@@ -1,0 +1,282 @@
+"""Tests para `src/stages/03_video.py` y el subcomando CLI `video`."""
+
+from __future__ import annotations
+
+import importlib
+import subprocess
+import wave
+from pathlib import Path
+from unittest.mock import patch
+
+from typer.testing import CliRunner
+
+from src.cli import app
+from src.db import get_job
+from src.models import (
+    AudioConfig,
+    AudioManifest,
+    ChannelConfig,
+    LLMConfig,
+    PackagingConfig,
+    Scene,
+    SceneTiming,
+    ScriptDocument,
+    SourceConfig,
+    TTSConfig,
+    VideoManifest,
+    VisualConfig,
+    load_json_model,
+    save_json_model,
+)
+from src.providers.image import MockPlaceholderImageProvider
+from src.subtitles import SUBTITLES_FILENAME
+from src.video_render import TMP_CLIPS_DIRNAME, get_media_duration_sec
+
+stage_video = importlib.import_module("src.stages.03_video")
+runner = CliRunner()
+
+SAMPLE_ASS = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 640
+PlayResY: 360
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Sans,22,&H00FFFFFF,&H0000FFFF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,0,2,20,20,24,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.20,0:00:01.80,Default,,0,0,0,,Hello world
+Dialogue: 0,0:00:02.00,0:00:03.80,Default,,0,0,0,,Testing subtitles
+"""
+
+
+def _write_silence_wav(path: Path, duration_sec: float = 4.0, sample_rate: int = 24000) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    num_frames = int(round(duration_sec * sample_rate))
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00\x00" * num_frames)
+    return path
+
+
+def _make_channel(*, mode: str = "scenes", enable_subtitles: bool = False) -> ChannelConfig:
+    return ChannelConfig(
+        channel_id="demo_video",
+        name="Demo Video",
+        language="en",
+        niche="mystery",
+        source=SourceConfig(type="original"),
+        llm=LLMConfig(provider="openai"),
+        tts=TTSConfig(provider="edge", voice="en-US-AndrewNeural"),
+        audio=AudioConfig(),
+        visual=VisualConfig(
+            mode=mode,  # type: ignore[arg-type]
+            resolution="320x180",
+            fps=24,
+            enable_subtitles=enable_subtitles,
+            image_provider="mock" if mode == "scenes" else None,
+        ),
+        packaging=PackagingConfig(thumbnail_template="tpl.png", brand_colors=["#0F172A"]),
+    )
+
+
+def _seed_job(runs_dir: Path, job_id: str, *, with_subtitles: bool = False) -> Path:
+    run_dir = runs_dir / job_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    voice = _write_silence_wav(run_dir / "03_voice_clean.wav", duration_sec=4.0)
+    master = _write_silence_wav(run_dir / "03_master.wav", duration_sec=4.0)
+    save_json_model(
+        ScriptDocument(
+            job_id=job_id,
+            channel_id="demo_video",
+            title="Test Video",
+            language="en",
+            target_duration_sec=4,
+            scenes=[
+                Scene(scene_id=1, narration_text="First.", visual_prompt="Dark sea", mood="mysterious"),
+                Scene(scene_id=2, narration_text="Second.", visual_prompt="Warm lamp", mood="warm"),
+            ],
+        ),
+        run_dir / "02_script.json",
+    )
+    save_json_model(
+        AudioManifest(
+            voice_clean_path=str(voice),
+            master_audio_path=str(master),
+            duration_sec=4.0,
+            lufs_measured=-16.0,
+            scene_timings=[
+                SceneTiming(scene_id=1, start_ms=0, end_ms=2000),
+                SceneTiming(scene_id=2, start_ms=2000, end_ms=4000),
+            ],
+        ),
+        run_dir / "03_audio_manifest.json",
+    )
+    if with_subtitles:
+        (run_dir / SUBTITLES_FILENAME).write_text(SAMPLE_ASS, encoding="utf-8")
+    return run_dir
+
+
+def _probe_audio_stream(path: Path) -> tuple[str, int]:
+    res = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=codec_name,sample_rate",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    codec, sr = res.stdout.strip().splitlines()
+    return codec, int(sr)
+
+
+def test_stage_video_remux_idempotency_and_clean_tmp(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    job_id = "20261218_101"
+    run_dir = _seed_job(runs_dir, job_id, with_subtitles=False)
+    channel = _make_channel(mode="scenes", enable_subtitles=False)
+
+    res = stage_video.run_video_stage(
+        job_id,
+        channel_cfg=channel,
+        test_mode=True,
+        runs_dir=runs_dir,
+        db_path=db_path,
+        image_provider=MockPlaceholderImageProvider(),
+        encoder="libx264",
+    )
+
+    assert res.skipped is False
+    assert res.subtitles_burned is False
+    assert res.output_path == run_dir / "05_final.mp4"
+    assert res.output_path.is_file()
+    assert res.manifest_path.is_file()
+    assert (run_dir / TMP_CLIPS_DIRNAME).is_dir()
+
+    codec, sr = _probe_audio_stream(res.output_path)
+    assert codec == "aac"
+    assert sr == 48000
+    assert abs(res.duration_delta_ms) < 250.0
+
+    manifest = load_json_model(VideoManifest, res.manifest_path)
+    assert manifest.resolution == "320x180"
+    assert manifest.fps == 24
+    assert manifest.visual_mode == "scenes"
+
+    job_row = get_job(job_id, db_path=db_path)
+    assert job_row is not None
+    assert job_row["status"] == "completed"
+    assert job_row["current_stage"] == "03_video"
+
+    # Idempotencia sin force: omite render y conserva el archivo.
+    mtime_before = res.output_path.stat().st_mtime_ns
+    second = stage_video.run_video_stage(
+        job_id,
+        channel_cfg=channel,
+        test_mode=True,
+        clean_tmp=True,
+        runs_dir=runs_dir,
+        db_path=db_path,
+        image_provider=MockPlaceholderImageProvider(),
+        encoder="libx264",
+    )
+    assert second.skipped is True
+    assert res.output_path.stat().st_mtime_ns == mtime_before
+    # Con clean_tmp=True se elimina tmp_clips/.
+    assert not (run_dir / TMP_CLIPS_DIRNAME).exists()
+
+
+def test_stage_video_burns_subtitles_with_special_chars_path(tmp_path: Path) -> None:
+    # Ruta con espacio, apóstrofe y corchetes para verificar el escape de `ass=`.
+    runs_dir = tmp_path / "my runs [test's]"
+    db_path = tmp_path / "test.db"
+    job_id = "20261218_102"
+    run_dir = _seed_job(runs_dir, job_id, with_subtitles=True)
+    channel = _make_channel(mode="scenes", enable_subtitles=True)
+
+    res = stage_video.run_video_stage(
+        job_id,
+        channel_cfg=channel,
+        test_mode=True,
+        clean_tmp=True,
+        runs_dir=runs_dir,
+        db_path=db_path,
+        image_provider=MockPlaceholderImageProvider(),
+        encoder="libx264",
+    )
+
+    assert res.skipped is False
+    assert res.subtitles_burned is True
+    assert res.output_path.is_file()
+    assert not (run_dir / TMP_CLIPS_DIRNAME).exists()
+    assert abs(get_media_duration_sec(res.output_path) - 4.0) < 0.25
+
+
+def test_stage_video_atmosphere_mode(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    loops_dir = tmp_path / "loops"
+    db_path = tmp_path / "test.db"
+    job_id = "20261218_103"
+    _seed_job(runs_dir, job_id, with_subtitles=False)
+    channel = _make_channel(mode="atmosphere", enable_subtitles=False)
+
+    res = stage_video.run_video_stage(
+        job_id,
+        channel_cfg=channel,
+        test_mode=True,
+        runs_dir=runs_dir,
+        loops_dir=loops_dir,
+        db_path=db_path,
+        encoder="libx264",
+    )
+
+    assert res.skipped is False
+    assert res.manifest.visual_mode == "atmosphere"
+    assert abs(res.duration_delta_ms) < 250.0
+
+
+def test_cli_video_requires_job_and_invokes_stage(tmp_path: Path) -> None:
+    missing = runner.invoke(app, ["video"])
+    assert missing.exit_code == 1
+    assert "--job" in missing.output
+
+    fake_manifest = VideoManifest(
+        output_path=str(tmp_path / "05_final.mp4"),
+        resolution="1280x720",
+        fps=24,
+        duration_sec=10.0,
+        encoder_used="libx264",
+        visual_mode="scenes",
+    )
+    fake_result = stage_video.VideoStageResult(
+        job_id="20261218_999",
+        manifest=fake_manifest,
+        manifest_path=tmp_path / "05_video_manifest.json",
+        output_path=tmp_path / "05_final.mp4",
+        subtitles_burned=True,
+        duration_delta_ms=12.5,
+        image_cost_usd=0.0,
+        skipped=False,
+    )
+    with patch.object(stage_video, "run_video_stage", return_value=fake_result) as mock_run:
+        res = runner.invoke(app, ["video", "--job", "20261218_999", "--test-mode", "--force", "--clean-tmp"])
+
+    assert res.exit_code == 0, res.output
+    mock_run.assert_called_once()
+    kwargs = mock_run.call_args.kwargs
+    assert kwargs["test_mode"] is True
+    assert kwargs["force"] is True
+    assert kwargs["clean_tmp"] is True

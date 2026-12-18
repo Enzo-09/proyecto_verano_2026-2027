@@ -224,13 +224,51 @@ def audio(
 @app.command()
 def video(
     ctx: typer.Context,
-    channel: ChannelOption = "demo_en",
     job_id: JobIdOption = None,
+    channel: Annotated[
+        str | None,
+        typer.Option("--channel", "-c", help="ID del canal (por defecto se lee de `02_script.json`)."),
+    ] = None,
     test_mode: TestModeOption = False,
     force: ForceOption = False,
+    clean_tmp: Annotated[
+        bool,
+        typer.Option("--clean-tmp", help="Elimina `tmp_clips/` al finalizar correctamente."),
+    ] = False,
 ) -> None:
-    """(Pendiente) Etapa 03: renderiza el video y genera `05_video_manifest.json`."""
-    _not_implemented_stub("video", ctx, channel, job_id, test_mode, force)
+    """Etapa 03: renderiza el video, une audio/subtítulos y genera `05_video_manifest.json`."""
+    eff_test, eff_force = _resolve_flags(ctx, test_mode, force)
+    if not job_id:
+        console.print("[bold red]Error en etapa `video`:[/bold red] debés indicar `--job <job_id>`.")
+        raise typer.Exit(code=1)
+    try:
+        channel_cfg = load_channel_config(channel)[0] if channel else None
+        stage_mod = importlib.import_module("src.stages.03_video")
+        result = stage_mod.run_video_stage(
+            job_id,
+            channel_cfg=channel_cfg,
+            test_mode=eff_test,
+            force=eff_force,
+            clean_tmp=clean_tmp,
+        )
+    except Exception as exc:
+        console.print(f"[bold red]Error en etapa `video`:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    if result.skipped:
+        console.print(
+            f"[bold cyan]Omitido (ya existe y es válido):[/bold cyan] {result.output_path} "
+            f"(job={result.job_id}, duracion={result.manifest.duration_sec:.2f}s)"
+        )
+    else:
+        console.print(
+            f"[bold green]Video generado:[/bold green] {result.output_path} "
+            f"(job={result.job_id}, modo={result.manifest.visual_mode}, "
+            f"duracion={result.manifest.duration_sec:.2f}s, "
+            f"delta={result.duration_delta_ms:+.1f}ms, "
+            f"encoder={result.manifest.encoder_used}, "
+            f"subtítulos={result.subtitles_burned})"
+        )
 
 
 @app.command()

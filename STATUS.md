@@ -27,9 +27,10 @@
 - [x] Implementar motor de audio (`src/audio_master.py`: silencios `anullsrc`, micro-fades, concatenación a `03_voice_clean.wav` con `SceneTiming`, `loudnorm` one/two-pass, mezcla ambiente loopeada a `03_master.wav`, generador `ensure_demo_ambient` y tests en `tests/test_audio_master.py`).
 - [x] Implementar `src/subtitles.py` (`faster-whisper` con detección CUDA/CPU, `04_timestamps.json`, agrupación legible y compilación `04_subtitles.ass` con karaoke `\kf`) y `src/stages/02_audio.py` (idempotente, SQLite, conectado a `python -m src.cli audio`), con tests en `tests/test_subtitles.py` y `tests/test_stage_audio.py`.
 
-## Fase 4 — Composición de video (Etapa 03)
-- [ ] Definir interfaz e implementación base de proveedor de imágenes (`src/providers/image.py`).
-- [ ] Implementar `src/stages/03_video.py` (ensamblado de visuales/loops, subtítulos y audio con `ffmpeg` logueado literal).
+## Fase 4 — Composición de video (Etapa 03) *(Completada)*
+- [x] Definir interfaz e implementación base de proveedor de imágenes (`src/providers/image.py`: `ImageProvider`, `MockPlaceholderImageProvider`, `OpenAICompatibleImageProvider`, `LocalDiffusersOrComfyProvider`, `build_image_provider`, idempotencia por escena `scene_{id:04d}.png` y tests en `tests/test_image_provider.py`).
+- [x] Implementar motor de renderizado en dos pasos (`src/video_render.py`: `detect_video_encoder` `h264_nvenc`/`libx264`, modo `scenes` con Ken Burns + fade-in/out + `concat demuxer -c:v copy` idempotente por clip, modo `atmosphere` con loops variados + `vignette` + `showwaves` opcional y loop sintético en `--test-mode`, y tests en `tests/test_video_render.py`).
+- [x] Implementar `src/stages/03_video.py` (compositor final idempotente `05_final.mp4` + `05_video_manifest.json`, audio AAC 192k/48kHz, quemado ASS con escape en dos niveles o remux `-c:v copy`, verificación de delta con `ffprobe`, `--clean-tmp`, SQLite), conectar `python -m src.cli video`, agregar script de estrés `tests/stress_sync_test.py` y tests en `tests/test_stage_video.py`.
 
 ## Fase 5 — Empaquetado y publicación (Etapa 04)
 - [ ] Implementar `src/stages/04_package.py` (metadatos, títulos, descripción, capítulos y miniatura).
