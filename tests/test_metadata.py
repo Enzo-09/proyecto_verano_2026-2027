@@ -16,6 +16,7 @@ from src.metadata_gen import (
     format_timestamp,
     generate_metadata,
     merge_tags,
+    sanitize_thumbnail_hook,
 )
 from src.models import (
     AudioConfig,
@@ -272,10 +273,95 @@ def test_metadata_llm_output_validates_exact_five_titles_and_hook_length() -> No
         _sample_llm_output(hook="RUN")
 
     with pytest.raises(ValidationError):
-        _sample_llm_output(hook="ONE TWO THREE FOUR FIVE")
+        _sample_llm_output(hook="   ...   ")
 
     assert _sample_llm_output(hook="  TWO   WORDS ").thumbnail_hook == "TWO WORDS"
     assert _sample_llm_output(hook="FOUR SHORT PUNCHY WORDS").thumbnail_hook == "FOUR SHORT PUNCHY WORDS"
+    assert _sample_llm_output(hook="ONE TWO THREE FOUR FIVE").thumbnail_hook == "ONE TWO THREE FOUR"
+    assert (
+        _sample_llm_output(hook="DO NOT OPEN THE DOOR IN THE BASEMENT.").thumbnail_hook
+        == "DO NOT OPEN"
+    )
+    assert (
+        _sample_llm_output(hook="NO MIRES ATRÁS CUANDO ESCUCHES TU NOMBRE.").thumbnail_hook
+        == "NO MIRES ATRÁS"
+    )
+    assert _sample_llm_output(hook='"THE HIDDEN ROOM."').thumbnail_hook == "THE HIDDEN ROOM"
+
+
+def test_sanitize_thumbnail_hook_strips_punctuation_and_truncates() -> None:
+    assert sanitize_thumbnail_hook("NEVER LOOK BACK.") == "NEVER LOOK BACK"
+    assert sanitize_thumbnail_hook("SILENCE — DO NOT MAKE A SINGLE SOUND!") == "SILENCE DO NOT MAKE"
+    assert sanitize_thumbnail_hook("THE LAST SIGNAL FROM THE ABANDONED TOWER...") == "THE LAST SIGNAL"
+    assert sanitize_thumbnail_hook("   ---   ") == ""
+
+
+def test_generate_metadata_sanitizes_long_thumbnail_hook_from_local_llm(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    job_id = "20261218_014"
+    run_dir = runs_dir / job_id
+
+    init_db(db_path)
+    script = ScriptDocument(
+        job_id=job_id,
+        channel_id="demo_en",
+        title="The Basement Door",
+        language="en",
+        target_duration_sec=60,
+        scenes=[
+            Scene(scene_id=1, chapter_title="The Door", narration_text="It was never locked.", visual_prompt="V", mood="eerie"),
+        ],
+    )
+    audio = AudioManifest(
+        voice_clean_path=str(run_dir / "03_voice_clean.wav"),
+        master_audio_path=str(run_dir / "03_master.wav"),
+        duration_sec=40.0,
+        lufs_measured=-15.0,
+        scene_timings=[SceneTiming(scene_id=1, start_ms=0, end_ms=40_000)],
+    )
+    save_json_model(script, run_dir / "02_script.json")
+    save_json_model(audio, run_dir / "03_audio_manifest.json")
+
+    raw_payload = {
+        "title_options": [
+            "The Door Beneath the Stairs",
+            "Why Was the Basement Locked?",
+            "Something Knocked From Below",
+            "Never Open the Cellar at Night",
+            "The Room Nobody Talked About",
+        ],
+        "description": "First paragraph.\n\nSecond paragraph.",
+        "tags": ["mystery", "horror", "basement"],
+        "thumbnail_hook": "DO NOT OPEN THE DOOR IN THE BASEMENT.",
+    }
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(
+                content=raw_payload,  # type: ignore[arg-type]
+                input_tokens=400,
+                output_tokens=150,
+                model="qwen3:8b",
+                estimated_cost_usd=0.0,
+            )
+        ]
+    )
+
+    result = generate_metadata(
+        job_id,
+        channel_cfg=_sample_channel(),
+        runs_dir=runs_dir,
+        prompts_dir=PROMPTS_DIR,
+        db_path=db_path,
+        llm=fake_llm,
+    )
+    assert not result.skipped
+    assert result.metadata.thumbnail_hook == "DO NOT OPEN"
+    assert len(result.metadata.thumbnail_hook.split()) <= 4
+    prompt_text = str(fake_llm.calls[0]["system"])
+    assert "DO NOT LOOK" in prompt_text
+    assert "THE HIDDEN ROOM" in prompt_text
+    assert "NO MIRES ATRÁS" in prompt_text
 
 
 def test_build_description_replaces_hallucinated_trailing_chapters() -> None:

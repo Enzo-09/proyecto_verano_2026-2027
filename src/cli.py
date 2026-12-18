@@ -121,8 +121,10 @@ def doctor(
         add_check("SQLite", False, f"Error al inicializar: {exc}")
 
     # e) Validación Pydantic de canal
+    channel_config = None
     try:
         config, config_path = load_channel_config(channel)
+        channel_config = config
         add_check(
             f"Canal ({channel})",
             True,
@@ -130,6 +132,24 @@ def doctor(
         )
     except Exception as exc:
         add_check(f"Canal ({channel})", False, f"Error de validación: {exc}")
+
+    # f) Dependencias TTS según proveedor del canal
+    if channel_config is not None and channel_config.tts.provider == "kokoro":
+        try:
+            kokoro_mod = importlib.import_module("kokoro_onnx")
+            importlib.import_module("soundfile")
+            kokoro_origin = getattr(kokoro_mod, "__file__", "instalado")
+            add_check(
+                "TTS (kokoro-onnx)",
+                True,
+                escape(f"Disponible ({kokoro_origin})"),
+            )
+        except Exception as exc:
+            add_check(
+                "TTS (kokoro-onnx)",
+                False,
+                escape(f"No disponible: {exc}. Instalá con `uv add kokoro-onnx soundfile`."),
+            )
 
     console.print(table)
     if has_failures:

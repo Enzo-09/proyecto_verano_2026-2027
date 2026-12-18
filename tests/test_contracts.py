@@ -17,10 +17,12 @@ from src.models import (
     MetadataDocument,
     Scene,
     SceneTiming,
+    ScriptConfig,
     ScriptDocument,
     SourceConfig,
     SourceDocument,
     TimestampsDocument,
+    TTSConfig,
     VideoManifest,
     VisualConfig,
     WordTimestamp,
@@ -65,7 +67,17 @@ def test_load_demo_en_channel_config() -> None:
     assert config.channel_id == "demo_en"
     assert config.language == "en"
     assert config.source.type == "original"
-    assert config.visual.mode == "scenes"
+    assert config.source.min_words == 2200
+    assert config.script.target_duration_sec == 900
+    assert config.script.min_words == 2200
+    assert config.script.max_words == 2500
+    assert config.script.min_scenes == 24
+    assert config.script.max_scenes == 36
+    assert config.llm.max_tokens == 4096
+    assert config.tts.provider == "kokoro"
+    assert config.tts.voice == "am_michael"
+    assert config.visual.mode == "atmosphere"
+    assert config.visual.image_provider == "mock"
     assert config.visual.resolution == "1280x720"
     assert config.packaging.brand_colors == ["#0F172A", "#F59E0B"]
 
@@ -219,7 +231,16 @@ def test_cross_field_validators() -> None:
         SourceConfig(type="reddit", subreddits=[])
 
     with pytest.raises(ValidationError):
+        ScriptConfig(min_words=2500, max_words=2000)
+
+    with pytest.raises(ValidationError):
+        ScriptConfig(min_scenes=30, max_scenes=10)
+
+    with pytest.raises(ValidationError):
         VisualConfig(mode="scenes", resolution="1920x1080", image_provider=None)
+
+    with pytest.raises(ValidationError):
+        TTSConfig(provider="invalid_tts", voice="am_michael")
 
     with pytest.raises(ValidationError):
         AudioManifest(

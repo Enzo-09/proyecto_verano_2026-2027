@@ -16,6 +16,7 @@ import time
 import wave
 from abc import ABC, abstractmethod
 from collections.abc import Coroutine
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -33,6 +34,32 @@ DEFAULT_MAX_CHARS = 350
 DEFAULT_EDGE_MAX_RETRIES = 3
 DEFAULT_EDGE_RETRY_BASE_DELAY_SEC = 2.0
 DEFAULT_EDGE_CHUNK_DELAY_SEC = 0.5
+
+DEFAULT_KOKORO_CACHE_DIR = Path("assets/tts/kokoro")
+KOKORO_MODEL_FILENAME = "kokoro-v1.0.onnx"
+KOKORO_VOICES_FILENAME = "voices-v1.0.bin"
+KOKORO_MODEL_URL = (
+    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx"
+)
+KOKORO_VOICES_URL = (
+    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
+)
+
+_KOKORO_LANG_MAP: dict[str, str] = {
+    "en": "en-us",
+    "en-us": "en-us",
+    "en-gb": "en-gb",
+    "es": "es",
+    "fr": "fr-fr",
+    "fr-fr": "fr-fr",
+    "it": "it",
+    "pt": "pt-br",
+    "pt-br": "pt-br",
+    "ja": "ja",
+    "hi": "hi",
+    "zh": "cmn",
+    "cmn": "cmn",
+}
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _COMMA_SPLIT_RE = re.compile(r"(?<=,)\s+")
@@ -184,6 +211,28 @@ def _run_async(coro: Coroutine[Any, Any, T]) -> T:
         return asyncio.run(coro)
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         return pool.submit(asyncio.run, coro).result()
+
+
+@dataclass(slots=True)
+class TTSSynthesisResult:
+    """Resultado detallado de una síntesis TTS."""
+
+    output_wav: Path
+    duration_ms: int
+    cost_usd: float = 0.0
+
+
+def resolve_kokoro_lang(language: str | None) -> str:
+    """Mapea el código de idioma del canal al identificador `lang` esperado por `kokoro-onnx`."""
+    if not language or not language.strip():
+        return "en-us"
+    normalized = language.strip().lower().replace("_", "-")
+    if normalized in _KOKORO_LANG_MAP:
+        return _KOKORO_LANG_MAP[normalized]
+    base = normalized.split("-", 1)[0]
+    if base in _KOKORO_LANG_MAP:
+        return _KOKORO_LANG_MAP[base]
+    return normalized
 
 
 class TTSProvider(ABC):
@@ -440,5 +489,182 @@ class ElevenLabsProvider(TTSProvider):
         if not self.api_key:
             raise ValueError("Falta configurar `ELEVENLABS_API_KEY` en `.env`.")
         raise NotImplementedError(
-            "ElevenLabsProvider aún no está implementado; usá `EdgeTTSProvider` o `KokoroLocalProvider`."
+            "ElevenLabsProvider aún no está implementado; usá `EdgeTTSProvider` o `KokoroTTSProvider`."
         )
+
+
+class KokoroTTSProvider(TTSProvider):
+    """Proveedor TTS 100% local basado en `kokoro-onnx` + `soundfile`.
+
+    Descarga y cachea automáticamente `kokoro-v1.0.onnx` y `voices-v1.0.bin`
+    en `assets/tts/kokoro/` la primera vez que se utiliza.
+    """
+
+    def __init__(
+        self,
+        *,
+        language: str = "en",
+        cache_dir: str | Path = DEFAULT_KOKORO_CACHE_DIR,
+        max_chars: int = DEFAULT_MAX_CHARS,
+        download_timeout: float = 300.0,
+        model_url: str = KOKORO_MODEL_URL,
+        voices_url: str = KOKORO_VOICES_URL,
+    ) -> None:
+        self.language = language
+        self.lang = resolve_kokoro_lang(language)
+        self.cache_dir = Path(cache_dir)
+        self.max_chars = max_chars
+        self.download_timeout = download_timeout
+        self.model_url = model_url
+        self.voices_url = voices_url
+        self._kokoro: Any = None
+        self._logger = get_logger(__name__)
+        self.last_duration_ms: int = 0
+        self.last_cost_usd: float = 0.0
+
+    @property
+    def model_path(self) -> Path:
+        return self.cache_dir / KOKORO_MODEL_FILENAME
+
+    @property
+    def voices_path(self) -> Path:
+        return self.cache_dir / KOKORO_VOICES_FILENAME
+
+    def _download_file(self, url: str, dest: Path) -> Path:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = dest.with_suffix(dest.suffix + ".part")
+        self._logger.info("Descargando recurso Kokoro `%s` desde %s...", dest.name, url)
+        try:
+            with httpx.stream("GET", url, follow_redirects=True, timeout=self.download_timeout) as response:
+                response.raise_for_status()
+                with tmp_path.open("wb") as fh:
+                    for chunk in response.iter_bytes(chunk_size=1024 * 256):
+                        if chunk:
+                            fh.write(chunk)
+            tmp_path.replace(dest)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+        self._logger.info("Recurso Kokoro guardado en `%s` (%d bytes).", dest, dest.stat().st_size)
+        return dest
+
+    def ensure_model_files(self) -> tuple[Path, Path]:
+        """Asegura que `kokoro-v1.0.onnx` y `voices-v1.0.bin` existan en caché local."""
+        model = self.model_path
+        voices = self.voices_path
+
+        if not (model.is_file() and model.stat().st_size > 0):
+            self._download_file(self.model_url, model)
+        if not (voices.is_file() and voices.stat().st_size > 0):
+            self._download_file(self.voices_url, voices)
+
+        return model, voices
+
+    def _get_engine(self) -> Any:
+        if self._kokoro is not None:
+            return self._kokoro
+
+        try:
+            kokoro_onnx = importlib.import_module("kokoro_onnx")
+        except ImportError as exc:
+            raise RuntimeError(
+                "Falta la dependencia `kokoro-onnx`. Instalala con `uv add kokoro-onnx soundfile`."
+            ) from exc
+
+        model_path, voices_path = self.ensure_model_files()
+        self._kokoro = kokoro_onnx.Kokoro(str(model_path), str(voices_path))
+        return self._kokoro
+
+    def synthesize_with_metadata(
+        self,
+        text: str,
+        voice: str,
+        output_wav: Path,
+        speed: float = 1.0,
+    ) -> TTSSynthesisResult:
+        """Sintetiza `text` con Kokoro ONNX y devuelve `(output_wav, duration_ms, cost_usd=0.0)`."""
+        cleaned_text, cleaned_voice = _validate_synthesis_args(text, voice, speed)
+        try:
+            np = importlib.import_module("numpy")
+            sf = importlib.import_module("soundfile")
+        except ImportError as exc:
+            raise RuntimeError(
+                "Faltan dependencias de audio para Kokoro (`numpy`, `soundfile`). "
+                "Instalalas con `uv add kokoro-onnx soundfile`."
+            ) from exc
+
+        engine = self._get_engine()
+        chunks = split_text_for_tts(cleaned_text, max_chars=self.max_chars)
+        if not chunks:
+            raise ValueError("El texto a sintetizar no produjo fragmentos válidos.")
+
+        audio_parts: list[Any] = []
+        sample_rate: int | None = None
+
+        for chunk in chunks:
+            samples, sr = engine.create(chunk, voice=cleaned_voice, speed=speed, lang=self.lang)
+            arr = np.asarray(samples, dtype=np.float32)
+            if arr.ndim > 1:
+                arr = arr.mean(axis=1).astype(np.float32)
+            if arr.size == 0:
+                continue
+            if sample_rate is None:
+                sample_rate = int(sr)
+            elif int(sr) != sample_rate:
+                raise RuntimeError(
+                    f"Kokoro devolvió frecuencias de muestreo inconsistentes ({sample_rate} vs {sr})."
+                )
+            audio_parts.append(arr)
+
+        if not audio_parts or sample_rate is None or sample_rate <= 0:
+            raise RuntimeError("Kokoro ONNX no devolvió muestras de audio para el texto provisto.")
+
+        merged = np.concatenate(audio_parts)
+        merged = np.clip(merged, -1.0, 1.0)
+        target_wav = Path(output_wav)
+        target_wav.parent.mkdir(parents=True, exist_ok=True)
+
+        if sample_rate == TTS_SAMPLE_RATE:
+            sf.write(str(target_wav), merged, TTS_SAMPLE_RATE, subtype="PCM_16", format="WAV")
+            duration_ms = max(1, round((len(merged) / TTS_SAMPLE_RATE) * 1000))
+        else:
+            with tempfile.TemporaryDirectory(prefix="kokoro_onnx_") as tmp_dir_str:
+                raw_wav = Path(tmp_dir_str) / "raw.wav"
+                sf.write(str(raw_wav), merged, sample_rate, subtype="PCM_16", format="WAV")
+                duration_sec = _convert_to_standard_wav(raw_wav, target_wav, logger=self._logger)
+                duration_ms = max(1, round(duration_sec * 1000))
+
+        self.last_duration_ms = duration_ms
+        self.last_cost_usd = 0.0
+        return TTSSynthesisResult(output_wav=target_wav, duration_ms=duration_ms, cost_usd=0.0)
+
+    def synthesize(
+        self,
+        text: str,
+        voice: str,
+        output_wav: Path,
+        speed: float = 1.0,
+    ) -> float:
+        result = self.synthesize_with_metadata(text, voice, output_wav, speed=speed)
+        return result.duration_ms / 1000.0
+
+
+def build_tts_provider(
+    provider_name: str,
+    *,
+    language: str = "en",
+) -> TTSProvider:
+    """Factory centralizada para instanciar el proveedor TTS configurado en un canal."""
+    normalized = provider_name.strip().lower()
+    if normalized in {"edge", "edge_tts", "edge-tts"}:
+        return EdgeTTSProvider()
+    if normalized == "kokoro":
+        return KokoroTTSProvider(language=language)
+    if normalized in {"kokoro_local", "kokoro-local"}:
+        return KokoroLocalProvider()
+    if normalized == "elevenlabs":
+        return ElevenLabsProvider()
+    raise ValueError(
+        f"Proveedor TTS no soportado: {provider_name!r}. Usá 'edge', 'kokoro' o 'elevenlabs'."
+    )

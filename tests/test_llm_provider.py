@@ -197,3 +197,38 @@ def test_generate_raises_after_exhausting_empty_plain_text_retries() -> None:
         llm.generate(system="Write a story.", prompt="Go")
 
     assert client.chat.completions.create.call_count == 3
+
+
+def test_local_endpoint_sets_ollama_num_ctx_and_uses_default_max_tokens() -> None:
+    llm, client = _make_llm(
+        _fake_completion('{"title": "OK", "count": 1}'),
+        base_url="http://localhost:11434/v1",
+        model="qwen2.5:7b",
+        max_tokens=4096,
+    )
+
+    llm.generate(system="Return JSON.", prompt="Go", json_schema=SampleOutput)
+
+    call_kwargs = client.chat.completions.create.call_args.kwargs
+    assert call_kwargs["max_tokens"] == 4096
+    assert call_kwargs["extra_body"]["options"]["num_ctx"] >= 4096
+
+
+def test_json_truncation_retries_with_higher_max_tokens_and_clean_messages() -> None:
+    llm, client = _make_llm(
+        [
+            _fake_completion('{"title": "Cut off', finish_reason="length"),
+            _fake_completion('{"title": "Complete", "count": 2}', finish_reason="stop"),
+        ],
+        max_json_retries=1,
+    )
+
+    resp = llm.generate(system="Return JSON.", prompt="Go", json_schema=SampleOutput, max_tokens=2000)
+
+    assert resp.content == SampleOutput(title="Complete", count=2)
+    assert client.chat.completions.create.call_count == 2
+    first_kwargs = client.chat.completions.create.call_args_list[0].kwargs
+    second_kwargs = client.chat.completions.create.call_args_list[1].kwargs
+    assert first_kwargs["max_tokens"] == 2000
+    assert second_kwargs["max_tokens"] == 3000
+    assert len(second_kwargs["messages"]) == 2

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import importlib
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from pydantic import BaseModel
 from typer.testing import CliRunner
 
@@ -105,6 +107,7 @@ def test_required_prompt_files_exist() -> None:
     for name in (
         "original_outline.md",
         "original_expand_block.md",
+        "original_expand_continue.md",
         "oral_polish.md",
         "scene_segmentation.md",
     ):
@@ -143,8 +146,20 @@ def test_original_test_mode_and_idempotency(tmp_path: Path) -> None:
     fake_llm = FakeLLM(
         [
             LLMResponse(content=outline, input_tokens=100, output_tokens=80, model="mock", estimated_cost_usd=0.001),
-            LLMResponse(content="Raw draft block one.", input_tokens=120, output_tokens=110, model="mock", estimated_cost_usd=0.002),
-            LLMResponse(content="Polished spoken text.", input_tokens=140, output_tokens=100, model="mock", estimated_cost_usd=0.0015),
+            LLMResponse(
+                content=" ".join(["draft"] * 90),
+                input_tokens=120,
+                output_tokens=110,
+                model="mock",
+                estimated_cost_usd=0.002,
+            ),
+            LLMResponse(
+                content=" ".join(["polished"] * 90),
+                input_tokens=140,
+                output_tokens=100,
+                model="mock",
+                estimated_cost_usd=0.0015,
+            ),
             LLMResponse(content=script_doc, input_tokens=160, output_tokens=150, model="mock", estimated_cost_usd=0.0025),
         ]
     )
@@ -194,8 +209,20 @@ def test_original_test_mode_and_idempotency(tmp_path: Path) -> None:
     force_llm = FakeLLM(
         [
             LLMResponse(content=outline, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.001),
-            LLMResponse(content="Draft v2.", input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.001),
-            LLMResponse(content="Polished v2.", input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.001),
+            LLMResponse(
+                content=" ".join(["draftv2"] * 90),
+                input_tokens=10,
+                output_tokens=10,
+                model="mock",
+                estimated_cost_usd=0.001,
+            ),
+            LLMResponse(
+                content=" ".join(["polishedv2"] * 90),
+                input_tokens=10,
+                output_tokens=10,
+                model="mock",
+                estimated_cost_usd=0.001,
+            ),
             LLMResponse(content=script_doc, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.001),
         ]
     )
@@ -277,3 +304,333 @@ def test_cli_script_command_accepts_job_flag(tmp_path: Path) -> None:
     mocked.assert_called_once()
     assert mocked.call_args.kwargs["job_id"] == "20261218_099"
     assert mocked.call_args.kwargs["test_mode"] is True
+
+
+def test_original_long_form_uses_script_config_and_chunks_polish_and_segment(tmp_path: Path) -> None:
+    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "demo_en.yaml")
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+
+    assert stage_script._compute_original_targets(channel_cfg, test_mode=True) == (105, 1, 40)
+
+    target_words, num_blocks, target_duration_sec = stage_script._compute_original_targets(channel_cfg, test_mode=False)
+    assert target_words == 2350
+    assert num_blocks == 8
+    assert target_duration_sec == 900
+
+    blocks = [
+        stage_script.OutlineBlock(
+            block_index=i,
+            chapter_title=f"Chapter {i}",
+            summary=f"Summary {i}",
+            key_beats=[f"Beat {i}A", f"Beat {i}B"],
+        )
+        for i in range(1, 9)
+    ]
+    outline = stage_script.StoryOutline(
+        title="The Fifteen-Minute Mystery",
+        premise="A long-form coastal mystery.",
+        characters=["Mara - archivist"],
+        blocks=blocks,
+        final_twist="The archive was built to hide a second lighthouse.",
+    )
+
+    responses: list[LLMResponse] = [
+        LLMResponse(content=outline, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.0),
+    ]
+    # 8 expand calls (~300 words each)
+    for i in range(1, 9):
+        responses.append(
+            LLMResponse(
+                content=" ".join([f"draft{i}"] * 300),
+                input_tokens=50,
+                output_tokens=100,
+                model="mock",
+                estimated_cost_usd=0.0,
+            )
+        )
+    # 8 polish calls (~300 words each)
+    for i in range(1, 9):
+        responses.append(
+            LLMResponse(
+                content=" ".join([f"polished{i}"] * 300),
+                input_tokens=50,
+                output_tokens=100,
+                model="mock",
+                estimated_cost_usd=0.0,
+            )
+        )
+    # 8 segment calls (each returning 3 scenes numbered 1..3 without chapter_title on first scene)
+    for i in range(1, 9):
+        chunk_doc = ScriptDocument(
+            job_id="20261218_050",
+            channel_id="demo_en",
+            title="The Fifteen-Minute Mystery",
+            language="en",
+            target_duration_sec=900,
+            scenes=[
+                Scene(
+                    scene_id=1,
+                    chapter_title=None,
+                    narration_text=" ".join([f"scene{i}a"] * 100),
+                    visual_prompt="Moody lighthouse corridor, cinematic lighting",
+                    mood="mysterious",
+                ),
+                Scene(
+                    scene_id=2,
+                    chapter_title=None,
+                    narration_text=" ".join([f"scene{i}b"] * 100),
+                    visual_prompt="Rain hitting a stone cliff at night",
+                    mood="tense",
+                ),
+                Scene(
+                    scene_id=3,
+                    chapter_title=None,
+                    narration_text=" ".join([f"scene{i}c"] * 100),
+                    visual_prompt="Lantern glowing over wet cobblestones",
+                    mood="eerie",
+                ),
+            ],
+        )
+        responses.append(
+            LLMResponse(content=chunk_doc, input_tokens=50, output_tokens=120, model="mock", estimated_cost_usd=0.0)
+        )
+
+    fake_llm = FakeLLM(responses)
+    result = stage_script.run_script_stage(
+        channel_cfg,
+        job_id="20261218_050",
+        test_mode=False,
+        runs_dir=runs_dir,
+        prompts_dir=PROMPTS_DIR,
+        db_path=db_path,
+        llm=fake_llm,
+    )
+
+    assert len(fake_llm.calls) == 25  # 1 outline + 8 expand + 8 polish + 8 segment
+    assert all((call["max_tokens"] or 0) >= 4096 for call in fake_llm.calls)
+    assert result.script.target_duration_sec == 900
+    assert [s.scene_id for s in result.script.scenes] == list(range(1, 25))
+    for block_idx in range(8):
+        assert result.script.scenes[block_idx * 3].chapter_title == f"Chapter {block_idx + 1}"
+    assert sum(len(s.narration_text.split()) for s in result.script.scenes) == 2400
+
+
+def _capture_stage_logs(caplog: pytest.LogCaptureFixture) -> logging.Logger:
+    logger = logging.getLogger(stage_script.__name__)
+    logger.addHandler(caplog.handler)
+    caplog.set_level(logging.INFO, logger=stage_script.__name__)
+    return logger
+
+
+def test_expand_short_block_retries_once_and_logs_substage_word_counts(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "demo_en.yaml")
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+
+    outline = stage_script.StoryOutline(
+        title="Short Block Story",
+        premise="A coastal keeper finds an unlogged tape.",
+        characters=["Mara - radio operator"],
+        blocks=[
+            stage_script.OutlineBlock(
+                block_index=1,
+                chapter_title="The Tape",
+                summary="Mara finds a dusty reel.",
+                key_beats=["Finds reel", "Presses play"],
+            )
+        ],
+        final_twist="The voice is hers.",
+    )
+    script_doc = _sample_script("20261218_060", "demo_en", title="Short Block Story")
+
+    # Initial expand is 40 words (< 75% of 105 = 79); retry adds 20 words (still < 79, must NOT retry twice).
+    initial_draft = " ".join(["initial"] * 40)
+    continuation = " ".join(["continued"] * 20)
+    polished = " ".join(["polished"] * 60)
+
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(content=outline, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=initial_draft, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=continuation, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=polished, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=script_doc, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+        ]
+    )
+
+    logger = _capture_stage_logs(caplog)
+    try:
+        result = stage_script.run_script_stage(
+            channel_cfg,
+            job_id="20261218_060",
+            test_mode=True,
+            runs_dir=runs_dir,
+            prompts_dir=PROMPTS_DIR,
+            db_path=db_path,
+            llm=fake_llm,
+        )
+    finally:
+        logger.removeHandler(caplog.handler)
+
+    assert len(fake_llm.calls) == 5  # outline + expand + 1 retry + polish + segment
+    assert "Continuation Rules" in str(fake_llm.calls[2]["system"])
+    saved_source = load_json_model(SourceDocument, result.source_path)
+    assert "initial" in saved_source.raw_text
+    assert "continued" in saved_source.raw_text
+    assert len(saved_source.raw_text.split()) == 60
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("sub-etapa expand completada" in msg and "60 palabras" in msg for msg in messages)
+    assert any("sub-etapa oral_polish completada" in msg and "60 palabras" in msg for msg in messages)
+    assert any("sub-etapa scene_segmentation completada" in msg for msg in messages)
+
+
+def test_oral_polish_excessive_compression_warns_and_preserves_expanded(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "demo_en.yaml")
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+
+    outline = stage_script.StoryOutline(
+        title="Compression Guard",
+        premise="A test for polish anti-compression.",
+        characters=["Mara - archivist"],
+        blocks=[
+            stage_script.OutlineBlock(
+                block_index=1,
+                chapter_title="Archive",
+                summary="Mara opens the vault.",
+                key_beats=["Unlocks door", "Reads ledger"],
+            )
+        ],
+        final_twist="The ledger is blank.",
+    )
+    expanded_text = " ".join(["expandedtoken"] * 100)
+    over_compressed_polish = " ".join(["shorttoken"] * 30)  # 70% loss (> 20%)
+    script_doc = ScriptDocument(
+        job_id="20261218_061",
+        channel_id="demo_en",
+        title="Compression Guard",
+        language="en",
+        target_duration_sec=40,
+        scenes=[
+            Scene(
+                scene_id=1,
+                chapter_title="Archive",
+                narration_text=" ".join(["narration"] * 95),
+                visual_prompt="Dark stone archive vault, moody lantern light",
+                mood="mysterious",
+            )
+        ],
+    )
+
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(content=outline, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=expanded_text, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(
+                content=over_compressed_polish,
+                input_tokens=10,
+                output_tokens=10,
+                model="mock",
+                estimated_cost_usd=0.0,
+            ),
+            LLMResponse(content=script_doc, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+        ]
+    )
+
+    logger = _capture_stage_logs(caplog)
+    try:
+        stage_script.run_script_stage(
+            channel_cfg,
+            job_id="20261218_061",
+            test_mode=True,
+            runs_dir=runs_dir,
+            prompts_dir=PROMPTS_DIR,
+            db_path=db_path,
+            llm=fake_llm,
+        )
+    finally:
+        logger.removeHandler(caplog.handler)
+
+    segment_system_prompt = str(fake_llm.calls[3]["system"])
+    assert "expandedtoken" in segment_system_prompt
+    assert "shorttoken" not in segment_system_prompt
+
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any("oral_polish" in msg and "conserva el texto expandido" in msg for msg in warnings)
+
+
+def test_scene_segmentation_word_loss_logs_warning(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "demo_en.yaml")
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+
+    outline = stage_script.StoryOutline(
+        title="Segmentation Loss",
+        premise="A test for segmentation warning.",
+        characters=["Mara - archivist"],
+        blocks=[
+            stage_script.OutlineBlock(
+                block_index=1,
+                chapter_title="Archive",
+                summary="Mara opens the vault.",
+                key_beats=["Unlocks door", "Reads ledger"],
+            )
+        ],
+        final_twist="The ledger is blank.",
+    )
+    expanded_text = " ".join(["expanded"] * 100)
+    polished_text = " ".join(["polished"] * 100)
+    # Only 20 words returned by segmentation -> 80% loss (> 20%)
+    short_script_doc = ScriptDocument(
+        job_id="20261218_062",
+        channel_id="demo_en",
+        title="Segmentation Loss",
+        language="en",
+        target_duration_sec=40,
+        scenes=[
+            Scene(
+                scene_id=1,
+                chapter_title="Archive",
+                narration_text=" ".join(["short"] * 20),
+                visual_prompt="Dark stone archive vault, moody lantern light",
+                mood="mysterious",
+            )
+        ],
+    )
+
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(content=outline, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=expanded_text, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=polished_text, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=short_script_doc, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+        ]
+    )
+
+    logger = _capture_stage_logs(caplog)
+    try:
+        stage_script.run_script_stage(
+            channel_cfg,
+            job_id="20261218_062",
+            test_mode=True,
+            runs_dir=runs_dir,
+            prompts_dir=PROMPTS_DIR,
+            db_path=db_path,
+            llm=fake_llm,
+        )
+    finally:
+        logger.removeHandler(caplog.handler)
+
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any("scene_segmentation" in msg and "perdió" in msg for msg in warnings)

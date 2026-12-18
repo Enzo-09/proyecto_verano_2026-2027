@@ -5,6 +5,9 @@
 runs/*
 !runs/.gitkeep
 
+# Pesos de modelos TTS descargados localmente
+assets/tts/
+
 # Secretos y configuración local
 .env
 client_secret*.json

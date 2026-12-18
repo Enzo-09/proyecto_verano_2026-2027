@@ -35,10 +35,8 @@ from src.models import (
     save_json_model,
 )
 from src.providers.tts import (
-    EdgeTTSProvider,
-    ElevenLabsProvider,
-    KokoroLocalProvider,
     TTSProvider,
+    build_tts_provider,
 )
 from src.subtitles import (
     SUBTITLES_FILENAME,
@@ -67,17 +65,8 @@ class AudioStageResult:
     skipped: bool
 
 
-def _build_tts_provider(provider_name: str) -> TTSProvider:
-    normalized = provider_name.strip().lower()
-    if normalized in {"edge", "edge_tts", "edge-tts"}:
-        return EdgeTTSProvider()
-    if normalized in {"kokoro", "kokoro_local", "kokoro-local"}:
-        return KokoroLocalProvider()
-    if normalized == "elevenlabs":
-        return ElevenLabsProvider()
-    raise ValueError(
-        f"Proveedor TTS no soportado: {provider_name!r}. Usá 'edge', 'kokoro' o 'elevenlabs'."
-    )
+def _build_tts_provider(provider_name: str, *, language: str = "en") -> TTSProvider:
+    return build_tts_provider(provider_name, language=language)
 
 
 def _try_load_existing_outputs(
@@ -186,7 +175,10 @@ def run_audio_stage(
             db_path=db_path,
         )
 
-    provider = tts or _build_tts_provider(resolved_channel.tts.provider)
+    provider = tts or _build_tts_provider(
+        resolved_channel.tts.provider,
+        language=resolved_channel.language,
+    )
     align_fn = aligner or align_audio_with_whisper
 
     try:

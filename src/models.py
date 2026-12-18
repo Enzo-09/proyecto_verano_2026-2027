@@ -19,6 +19,7 @@ CHANNEL_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]*$"
 
 SourceType = Literal["reddit", "original"]
 VisualMode = Literal["scenes", "atmosphere"]
+TTSProviderType = Literal["edge", "kokoro", "elevenlabs", "openai"]
 
 
 def _validate_non_blank(value: str) -> str:
@@ -253,12 +254,31 @@ class LLMConfig(StrictModel):
     provider: NonBlankStr
     model: NonBlankStr | None = None
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
+    max_tokens: int | None = Field(default=None, ge=1)
+
+
+class ScriptConfig(StrictModel):
+    """Configuración opcional de duración, extensión y segmentación del guion."""
+
+    target_duration_sec: int | None = Field(default=None, gt=0)
+    min_words: int | None = Field(default=None, ge=1)
+    max_words: int | None = Field(default=None, ge=1)
+    min_scenes: int | None = Field(default=None, ge=1)
+    max_scenes: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_ranges(self) -> ScriptConfig:
+        if self.min_words is not None and self.max_words is not None and self.max_words < self.min_words:
+            raise ValueError("`max_words` debe ser mayor o igual que `min_words`.")
+        if self.min_scenes is not None and self.max_scenes is not None and self.max_scenes < self.min_scenes:
+            raise ValueError("`max_scenes` debe ser mayor o igual que `min_scenes`.")
+        return self
 
 
 class TTSConfig(StrictModel):
     """Configuración del proveedor TTS de un canal."""
 
-    provider: NonBlankStr
+    provider: TTSProviderType
     voice: NonBlankStr
     speed: float = Field(default=1.0, gt=0.25, le=4.0)
 
@@ -304,6 +324,7 @@ class ChannelConfig(StrictModel):
     language: LanguageCode
     niche: NonBlankStr
     source: SourceConfig
+    script: ScriptConfig = Field(default_factory=ScriptConfig)
     llm: LLMConfig
     tts: TTSConfig
     audio: AudioConfig

@@ -250,6 +250,7 @@ Empaquetado final para publicación en YouTube.
 | `language` | `string` | Sí | No vacía, longitud entre 2 y 10. |
 | `niche` | `string` | Sí | No vacía. |
 | `source` | `SourceConfig` | Sí | Ver abajo. |
+| `script` | `ScriptConfig` | No (`ScriptConfig()`) | Ver abajo. |
 | `llm` | `LLMConfig` | Sí | Ver abajo. |
 | `tts` | `TTSConfig` | Sí | Ver abajo. |
 | `audio` | `AudioConfig` | Sí | Ver abajo. |
@@ -266,6 +267,16 @@ Empaquetado final para publicación en YouTube.
 | `min_words` | `integer` | No (`0`) | `>= 0`. |
 | `max_age_days` | `integer \| null` | No (`null`) | Si está presente, `>= 1`. |
 
+### `ScriptConfig`
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `target_duration_sec` | `integer \| null` | No (`null`) | Si está presente, `> 0`. |
+| `min_words` | `integer \| null` | No (`null`) | Si está presente, `>= 1`. |
+| `max_words` | `integer \| null` | No (`null`) | Si está presente, `>= 1` y `>= min_words` cuando ambos se definen. |
+| `min_scenes` | `integer \| null` | No (`null`) | Si está presente, `>= 1`. |
+| `max_scenes` | `integer \| null` | No (`null`) | Si está presente, `>= 1` y `>= min_scenes` cuando ambos se definen. |
+
 ### `LLMConfig`
 
 | Campo | Tipo | Requerido | Restricciones |
@@ -273,12 +284,13 @@ Empaquetado final para publicación en YouTube.
 | `provider` | `string` | Sí | No vacía. |
 | `model` | `string \| null` | No (`null`) | Si está presente, no vacía. Si es `null`, delega en `LLM_DEFAULT_MODEL` de `.env`. |
 | `temperature` | `float` | No (`0.7`) | `0.0 <= temperature <= 2.0`. |
+| `max_tokens` | `integer \| null` | No (`null`) | Si está presente, `>= 1`. Límite base de tokens de salida para el proveedor LLM. |
 
 ### `TTSConfig`
 
 | Campo | Tipo | Requerido | Restricciones |
 | --- | --- | --- | --- |
-| `provider` | `string` | Sí | No vacía. |
+| `provider` | `"edge" \| "kokoro" \| "elevenlabs" \| "openai"` | Sí | Literal exacto. |
 | `voice` | `string` | Sí | No vacía. |
 | `speed` | `float` | No (`1.0`) | `0.25 < speed <= 4.0`. |
 

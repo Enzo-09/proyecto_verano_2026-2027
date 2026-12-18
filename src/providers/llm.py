@@ -26,6 +26,8 @@ T = TypeVar("T", bound=BaseModel)
 DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_MAX_JSON_RETRIES = 2
 DEFAULT_MAX_EMPTY_RETRIES = 2
+DEFAULT_LOCAL_MIN_NUM_CTX = 4096
+DEFAULT_LOCAL_NUM_CTX_STEP = 2048
 
 # Tarifas orientativas en USD por 1M de tokens: (input, output).
 # Los modelos locales o desconocidos se estiman en 0.0 USD salvo override por env/constructor.
@@ -89,6 +91,28 @@ def _env_float(name: str) -> float | None:
     if raw is None or not raw.strip():
         return None
     return float(raw)
+
+
+def _env_int(name: str) -> int | None:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    return int(raw)
+
+
+def _resolve_local_num_ctx(
+    messages: list[dict[str, str]],
+    max_tokens: int | None,
+    configured_num_ctx: int | None,
+) -> int | None:
+    if configured_num_ctx is not None:
+        return configured_num_ctx
+    if max_tokens is None:
+        return None
+    prompt_tokens_est = max(256, sum(len(msg["content"]) for msg in messages) // 3)
+    needed = prompt_tokens_est + max_tokens
+    rounded = ((needed + DEFAULT_LOCAL_NUM_CTX_STEP - 1) // DEFAULT_LOCAL_NUM_CTX_STEP) * DEFAULT_LOCAL_NUM_CTX_STEP
+    return max(DEFAULT_LOCAL_MIN_NUM_CTX, rounded)
 
 
 def _strip_think_blocks(text: str) -> str:
@@ -168,6 +192,8 @@ class OpenAICompatibleLLM(LLMProvider):
         base_url: str | None = None,
         api_key: str | None = None,
         model: str | None = None,
+        max_tokens: int | None = None,
+        num_ctx: int | None = None,
         max_json_retries: int = DEFAULT_MAX_JSON_RETRIES,
         max_empty_retries: int = DEFAULT_MAX_EMPTY_RETRIES,
         timeout: float = 120.0,
@@ -178,6 +204,8 @@ class OpenAICompatibleLLM(LLMProvider):
         load_dotenv()
         self.base_url = (base_url if base_url is not None else os.getenv("LLM_BASE_URL")) or None
         self.model = model or (os.getenv("LLM_DEFAULT_MODEL") or "").strip() or DEFAULT_MODEL
+        self.max_tokens = max_tokens if max_tokens is not None else _env_int("LLM_MAX_TOKENS")
+        self.num_ctx = num_ctx if num_ctx is not None else _env_int("LLM_NUM_CTX")
         self.max_json_retries = max(0, max_json_retries)
         self.max_empty_retries = max(0, max_empty_retries)
         self.input_cost_per_1m = input_cost_per_1m if input_cost_per_1m is not None else _env_float("LLM_INPUT_COST_PER_1M")
@@ -214,6 +242,10 @@ class OpenAICompatibleLLM(LLMProvider):
         }
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
+        if _is_local_base_url(self.base_url):
+            local_num_ctx = _resolve_local_num_ctx(messages, max_tokens, self.num_ctx)
+            if local_num_ctx is not None:
+                kwargs["extra_body"] = {"options": {"num_ctx": local_num_ctx}}
         if response_format is not None:
             kwargs["response_format"] = response_format
         return self._client.chat.completions.create(**kwargs)
@@ -295,12 +327,13 @@ class OpenAICompatibleLLM(LLMProvider):
         last_error: Exception | None = None
 
         max_attempts = (self.max_empty_retries + 1) if json_schema is None else (self.max_json_retries + 1)
+        effective_max_tokens = max_tokens if max_tokens is not None else self.max_tokens
 
         for attempt in range(1, max_attempts + 1):
             completion = self._call_with_format_fallback(
                 messages,
                 temperature=temperature,
-                max_tokens=max_tokens,
+                max_tokens=effective_max_tokens,
                 json_schema=json_schema,
             )
 
@@ -319,6 +352,13 @@ class OpenAICompatibleLLM(LLMProvider):
 
             if json_schema is None:
                 if raw_text:
+                    if finish_reason == "length":
+                        self._logger.warning(
+                            "Respuesta truncada (finish_reason=length) para %s (max_tokens=%s, output_tokens=%d).",
+                            used_model,
+                            effective_max_tokens,
+                            total_output_tokens,
+                        )
                     cost = _estimate_cost(
                         used_model,
                         total_input_tokens,
@@ -367,6 +407,22 @@ class OpenAICompatibleLLM(LLMProvider):
                 last_error = exc
                 if attempt >= max_attempts:
                     break
+                if finish_reason == "length":
+                    next_max_tokens = (
+                        round(effective_max_tokens * 1.5)
+                        if effective_max_tokens is not None
+                        else None
+                    )
+                    self._logger.warning(
+                        "JSON truncado (finish_reason=length) en intento %d/%d para %s (max_tokens=%s -> %s); reintentando.",
+                        attempt,
+                        max_attempts,
+                        json_schema.__name__,
+                        effective_max_tokens,
+                        next_max_tokens,
+                    )
+                    effective_max_tokens = next_max_tokens
+                    continue
                 self._logger.warning(
                     "JSON inválido en intento %d/%d para %s; solicitando corrección.",
                     attempt,
@@ -390,8 +446,9 @@ class OpenAICompatibleLLM(LLMProvider):
                 f"El LLM `{used_model}` devolvió contenido vacío tras {max_attempts} intentos{reason_info}."
             )
 
+        reason_info = f" (finish_reason={last_finish_reason})" if last_finish_reason == "length" else ""
         raise LLMJSONError(
-            f"No se pudo obtener JSON válido para `{json_schema.__name__}` tras {max_attempts} intentos: {last_error}",
+            f"No se pudo obtener JSON válido para `{json_schema.__name__}` tras {max_attempts} intentos{reason_info}: {last_error}",
             raw_output=last_raw,
             last_error=last_error,
         ) from last_error

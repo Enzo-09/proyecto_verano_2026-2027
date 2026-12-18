@@ -7,17 +7,25 @@ source:
   type: original
   subreddits: []
   min_score: 0
-  min_words: 80
+  min_words: 2200
   max_age_days: null
+
+script:
+  target_duration_sec: 900
+  min_words: 2200
+  max_words: 2500
+  min_scenes: 24
+  max_scenes: 36
 
 llm:
   provider: openai
   model: null # Delega en LLM_DEFAULT_MODEL de .env
   temperature: 0.7
+  max_tokens: 4096
 
 tts:
-  provider: edge
-  voice: en-US-AndrewNeural
+  provider: kokoro
+  voice: am_michael
   speed: 1.0
 
 audio:
@@ -26,12 +34,12 @@ audio:
   target_lufs: -14.0
 
 visual:
-  mode: scenes
+  mode: atmosphere
   resolution: 1280x720
   fps: 24
   enable_subtitles: true
   subtitle_style: clean_bottom
-  image_provider: flux
+  image_provider: mock
 
 packaging:
   thumbnail_template: templates/thumbnails/default_en.png

@@ -32,7 +32,9 @@ Return ONLY valid JSON matching the provided `JSON_SCHEMA`. No markdown fences, 
    - No leading `#` symbols.
 
 4. `thumbnail_hook` (string):
-   - Ultra-short, high-impact text of **2 to 4 words** in `{{language}}` designed to be legible on a mobile YouTube thumbnail.
+   - **STRICTLY 2 to 4 words** in `{{language}}` — ultra-short, punchy, ALL-CAPS or short headline style designed to be legible at a glance on a mobile YouTube thumbnail.
+   - **NEVER write a full sentence**, NEVER exceed 4 words, and omit trailing periods.
+   - Concrete examples (2–4 words): `"DO NOT LOOK"`, `"THE HIDDEN ROOM"`, `"IT NEVER STOPPED"`, `"NO MIRES ATRÁS"`.
    - Must create instant curiosity and complement (not duplicate) the main title.
 
 ## Story Script

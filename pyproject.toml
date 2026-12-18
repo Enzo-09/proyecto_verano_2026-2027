@@ -17,6 +17,8 @@ dependencies = [
     "playwright>=1.66.1",
     "google-api-python-client>=2.204.1",
     "google-auth-oauthlib>=1.6.0",
+    "kokoro-onnx>=0.6.1",
+    "soundfile>=0.14.0",
 ]
 
 [dependency-groups]

@@ -44,17 +44,99 @@ DEFAULT_MAX_TAGS = 15
 
 _TIMESTAMP_LINE_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?\s+\S")
 _CHAPTER_HEADER_RE = re.compile(r"^(?:chapters|capítulos|capitulos)\s*:?\s*$", re.IGNORECASE)
+_ENCLOSING_QUOTES = "\"'“”‘’"
+_TRAILING_HOOK_PUNCT = ".,;:!?…—–-"
+_TRAILING_CONNECTORS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "of",
+        "in",
+        "on",
+        "at",
+        "to",
+        "for",
+        "with",
+        "from",
+        "by",
+        "and",
+        "or",
+        "but",
+        "if",
+        "as",
+        "that",
+        "when",
+        "while",
+        "de",
+        "del",
+        "la",
+        "el",
+        "los",
+        "las",
+        "un",
+        "una",
+        "en",
+        "con",
+        "sin",
+        "por",
+        "para",
+        "y",
+        "o",
+        "pero",
+        "que",
+        "si",
+        "como",
+        "cuando",
+    }
+)
+
+
+def sanitize_thumbnail_hook(value: str) -> str:
+    """Limpia puntuación final y recorta `thumbnail_hook` a un máximo de 4 palabras significativas."""
+    cleaned = value.strip().strip(_ENCLOSING_QUOTES).strip()
+    if not cleaned:
+        return ""
+
+    words = [tok for tok in cleaned.split() if any(ch.isalnum() for ch in tok)]
+    if not words:
+        return ""
+
+    truncated = len(words) > MAX_HOOK_WORDS
+    if truncated:
+        words = words[:MAX_HOOK_WORDS]
+        while (
+            len(words) > MIN_HOOK_WORDS
+            and words[-1].rstrip(_TRAILING_HOOK_PUNCT).casefold() in _TRAILING_CONNECTORS
+        ):
+            words.pop()
+
+    words[-1] = words[-1].rstrip(_TRAILING_HOOK_PUNCT)
+    result = " ".join(tok for tok in words if tok).rstrip(_TRAILING_HOOK_PUNCT).strip()
+    return result
 
 
 def _validate_thumbnail_hook(value: str) -> str:
-    cleaned = " ".join(value.strip().split())
+    raw_words = [
+        tok
+        for tok in value.strip().strip(_ENCLOSING_QUOTES).split()
+        if any(ch.isalnum() for ch in tok)
+    ]
+    cleaned = sanitize_thumbnail_hook(value)
     if not cleaned:
         raise ValueError("`thumbnail_hook` no puede estar vacío.")
     word_count = len(cleaned.split(" "))
-    if not (MIN_HOOK_WORDS <= word_count <= MAX_HOOK_WORDS):
+    if word_count < MIN_HOOK_WORDS:
         raise ValueError(
             f"`thumbnail_hook` debe tener entre {MIN_HOOK_WORDS} y {MAX_HOOK_WORDS} palabras "
             f"(recibido: {word_count})."
+        )
+    if len(raw_words) > MAX_HOOK_WORDS:
+        get_logger(__name__).warning(
+            "`thumbnail_hook` excedió %d palabras (%d); recortado a: %r",
+            MAX_HOOK_WORDS,
+            len(raw_words),
+            cleaned,
         )
     return cleaned
 

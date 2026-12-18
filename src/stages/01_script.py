@@ -31,6 +31,7 @@ SCRIPT_FILENAME = "02_script.json"
 
 PROMPT_OUTLINE = "original_outline.md"
 PROMPT_EXPAND = "original_expand_block.md"
+PROMPT_EXPAND_CONTINUE = "original_expand_continue.md"
 PROMPT_POLISH = "oral_polish.md"
 PROMPT_SEGMENT = "scene_segmentation.md"
 
@@ -38,7 +39,9 @@ WORDS_PER_SECOND = 2.5
 TEST_MODE_TARGET_WORDS = 105
 TEST_MODE_TARGET_DURATION_SEC = 40
 NORMAL_ORIGINAL_MIN_WORDS = 3000
-TARGET_WORDS_PER_BLOCK = 750
+TARGET_WORDS_PER_BLOCK = 300
+EXPAND_MIN_WORD_RATIO = 0.75
+MAX_WORD_LOSS_RATIO = 0.20
 PREVIOUS_EXCERPT_WORDS = 180
 
 
@@ -85,6 +88,10 @@ def _render_prompt(prompts_dir: Path, filename: str, **variables: object) -> str
     return text
 
 
+def _word_count(text: str) -> int:
+    return len(text.split())
+
+
 def _tail_words(text: str, count: int) -> str:
     words = text.split()
     if len(words) <= count:
@@ -105,10 +112,91 @@ def _compute_original_targets(channel_cfg: ChannelConfig, test_mode: bool) -> tu
     """Devuelve `(target_words, num_blocks, target_duration_sec)`."""
     if test_mode:
         return TEST_MODE_TARGET_WORDS, 1, TEST_MODE_TARGET_DURATION_SEC
-    target_words = max(channel_cfg.source.min_words, NORMAL_ORIGINAL_MIN_WORDS)
+
+    script_cfg = channel_cfg.script
+    if script_cfg.min_words is not None and script_cfg.max_words is not None:
+        target_words = round((script_cfg.min_words + script_cfg.max_words) / 2)
+    elif script_cfg.min_words is not None:
+        target_words = script_cfg.min_words
+    elif script_cfg.max_words is not None:
+        target_words = script_cfg.max_words
+    elif script_cfg.target_duration_sec is not None:
+        target_words = max(1, round(script_cfg.target_duration_sec * WORDS_PER_SECOND))
+    else:
+        target_words = max(channel_cfg.source.min_words, NORMAL_ORIGINAL_MIN_WORDS)
+
+    if script_cfg.target_duration_sec is not None:
+        target_duration_sec = script_cfg.target_duration_sec
+    else:
+        target_duration_sec = max(60, round(target_words / WORDS_PER_SECOND))
+
     num_blocks = max(3, min(10, round(target_words / TARGET_WORDS_PER_BLOCK)))
-    target_duration_sec = max(60, round(target_words / WORDS_PER_SECOND))
     return target_words, num_blocks, target_duration_sec
+
+
+def _compute_scene_range(channel_cfg: ChannelConfig, target_words: int, test_mode: bool) -> tuple[int, int]:
+    """Devuelve `(min_scenes, max_scenes)` objetivo para la segmentación."""
+    if test_mode:
+        return 1, 4
+    script_cfg = channel_cfg.script
+    default_min = max(1, round(target_words / 95))
+    default_max = max(default_min, round(target_words / 60))
+    if script_cfg.min_scenes is not None and script_cfg.max_scenes is not None:
+        return script_cfg.min_scenes, script_cfg.max_scenes
+    if script_cfg.min_scenes is not None:
+        return script_cfg.min_scenes, max(script_cfg.min_scenes, default_max)
+    if script_cfg.max_scenes is not None:
+        return min(default_min, script_cfg.max_scenes), script_cfg.max_scenes
+    return default_min, default_max
+
+
+def _split_range_evenly(min_total: int, max_total: int, num_chunks: int) -> list[tuple[int, int]]:
+    """Distribuye un rango `[min_total, max_total]` entre `num_chunks` bloques."""
+    count = max(1, num_chunks)
+    min_base, min_rem = divmod(max(count, min_total), count)
+    max_base, max_rem = divmod(max(count, max_total), count)
+    ranges: list[tuple[int, int]] = []
+    for idx in range(count):
+        low = min_base + (1 if idx < min_rem else 0)
+        high = max(low, max_base + (1 if idx < max_rem else 0))
+        ranges.append((low, high))
+    return ranges
+
+
+def _split_text_into_chunks(text: str, max_words: int) -> list[str]:
+    """Divide texto largo por párrafos en bloques de hasta `~max_words` palabras."""
+    cleaned = text.strip()
+    if not cleaned:
+        return []
+    if len(cleaned.split()) <= round(max_words * 1.4):
+        return [cleaned]
+
+    paragraphs = [p.strip() for p in cleaned.split("\n\n") if p.strip()]
+    chunks: list[str] = []
+    current: list[str] = []
+    current_words = 0
+
+    for para in paragraphs:
+        para_words = len(para.split())
+        if current and current_words + para_words > max_words:
+            chunks.append("\n\n".join(current))
+            current = [para]
+            current_words = para_words
+        else:
+            current.append(para)
+            current_words += para_words
+    if current:
+        chunks.append("\n\n".join(current))
+    return chunks or [cleaned]
+
+
+def _estimate_max_tokens(target_words: int, *, is_json: bool = False, configured: int | None = None) -> int:
+    """Calcula un `max_tokens` seguro para evitar truncado según extensión y formato."""
+    multiplier = 3.0 if is_json else 1.8
+    estimated = max(1024 if is_json else 768, round(target_words * multiplier))
+    if configured is not None:
+        return max(configured, estimated)
+    return estimated
 
 
 def run_script_stage(
@@ -179,8 +267,12 @@ def run_script_stage(
     total_output_tokens = 0
     total_cost_usd = 0.0
     temperature = channel_cfg.llm.temperature
+    configured_max_tokens = channel_cfg.llm.max_tokens
 
-    provider = llm or OpenAICompatibleLLM(model=channel_cfg.llm.model)
+    provider = llm or OpenAICompatibleLLM(
+        model=channel_cfg.llm.model,
+        max_tokens=configured_max_tokens,
+    )
 
     def _track(response: LLMResponse) -> LLMResponse:
         nonlocal total_input_tokens, total_output_tokens, total_cost_usd
@@ -212,7 +304,12 @@ def run_script_stage(
                 target_words = max(1, len(source.raw_text.split()))
                 target_duration_sec = max(30, round(target_words / WORDS_PER_SECOND))
 
-            raw_text_for_polish = source.raw_text
+            if test_mode:
+                draft_chunks: list[tuple[str, str | None]] = [(source.raw_text, None)]
+            else:
+                draft_chunks = [
+                    (chunk, None) for chunk in _split_text_into_chunks(source.raw_text, TARGET_WORDS_PER_BLOCK)
+                ]
         else:
             target_words, num_blocks, target_duration_sec = _compute_original_targets(channel_cfg, test_mode)
             mode_note = (
@@ -243,6 +340,7 @@ def run_script_stage(
                     prompt="Generate the JSON outline.",
                     json_schema=StoryOutline,
                     temperature=temperature,
+                    max_tokens=_estimate_max_tokens(num_blocks * 200, is_json=True, configured=configured_max_tokens),
                 )
             )
             outline = outline_resp.content
@@ -292,9 +390,75 @@ def run_script_stage(
                         system=expand_prompt,
                         prompt=f"Write block {idx} of {total_blocks}.",
                         temperature=temperature,
+                        max_tokens=_estimate_max_tokens(words_per_block, is_json=False, configured=configured_max_tokens),
                     )
                 )
-                expanded_parts.append(str(block_resp.content).strip())
+                block_text = str(block_resp.content).strip()
+                block_words = _word_count(block_text)
+                min_block_words = round(words_per_block * EXPAND_MIN_WORD_RATIO)
+                if block_words < min_block_words:
+                    missing_words = max(50, words_per_block - block_words)
+                    logger.warning(
+                        "Job %s: bloque %d/%d devolvió %d palabras (< %d, 75%% de %d); "
+                        "reintentando 1 vez para continuar y profundizar la escena (~%d palabras extra)...",
+                        resolved_job_id,
+                        idx,
+                        total_blocks,
+                        block_words,
+                        min_block_words,
+                        words_per_block,
+                        missing_words,
+                    )
+                    continue_prompt = _render_prompt(
+                        prompts_root,
+                        PROMPT_EXPAND_CONTINUE,
+                        language=channel_cfg.language,
+                        title=outline.title,
+                        block_index=idx,
+                        total_blocks=total_blocks,
+                        chapter_title=block.chapter_title,
+                        target_words=words_per_block,
+                        current_words=block_words,
+                        missing_words=missing_words,
+                        block_summary=block.summary,
+                        key_beats=beats_text,
+                        ending_rule=ending_rule,
+                        current_draft=block_text,
+                    )
+                    retry_resp = _track(
+                        provider.generate(
+                            system=continue_prompt,
+                            prompt=f"Continue block {idx} of {total_blocks} seamlessly.",
+                            temperature=temperature,
+                            max_tokens=_estimate_max_tokens(
+                                missing_words,
+                                is_json=False,
+                                configured=configured_max_tokens,
+                            ),
+                        )
+                    )
+                    continuation = str(retry_resp.content).strip()
+                    if continuation:
+                        block_text = f"{block_text}\n\n{continuation}" if block_text else continuation
+                        block_words = _word_count(block_text)
+                    logger.info(
+                        "Job %s: bloque %d/%d tras reintento tiene %d palabras (objetivo ~%d).",
+                        resolved_job_id,
+                        idx,
+                        total_blocks,
+                        block_words,
+                        words_per_block,
+                    )
+                expanded_parts.append(block_text)
+
+            expanded_total_words = sum(_word_count(part) for part in expanded_parts)
+            logger.info(
+                "Job %s: sub-etapa expand completada: %d bloque(s), %d palabras (objetivo ~%d).",
+                resolved_job_id,
+                len(expanded_parts),
+                expanded_total_words,
+                target_words,
+            )
 
             raw_draft = "\n\n".join(part for part in expanded_parts if part)
             source = SourceDocument(
@@ -314,57 +478,169 @@ def run_script_stage(
                 source_id=source.source_id,
                 db_path=db_path,
             )
-            raw_text_for_polish = raw_draft
+            draft_chunks = [
+                (part, block.chapter_title)
+                for part, block in zip(expanded_parts, blocks)
+                if part
+            ]
 
-        polish_prompt = _render_prompt(
-            prompts_root,
-            PROMPT_POLISH,
-            language=channel_cfg.language,
-            title=source.title,
-            target_words=target_words,
-            source_text=raw_text_for_polish,
-        )
-        logger.info("Job %s: aplicando pulido oral...", resolved_job_id)
-        polish_resp = _track(
-            provider.generate(
-                system=polish_prompt,
-                prompt="Return the polished spoken-word narration.",
-                temperature=temperature,
+        total_chunks = len(draft_chunks)
+        polished_chunks: list[tuple[str, str | None]] = []
+        for idx, (chunk_text, chapter_hint) in enumerate(draft_chunks, start=1):
+            input_words = _word_count(chunk_text)
+            chunk_target_words = target_words if total_chunks == 1 else max(90, input_words)
+            section_note = (
+                "1/1 (full story)"
+                if total_chunks == 1
+                else f"{idx}/{total_chunks} ({'opening' if idx == 1 else 'continuation'})"
             )
-        )
-        polished_text = str(polish_resp.content).strip()
-
-        segment_prompt = _render_prompt(
-            prompts_root,
-            PROMPT_SEGMENT,
-            job_id=resolved_job_id,
-            channel_id=channel_cfg.channel_id,
-            title=source.title,
-            language=channel_cfg.language,
-            target_duration_sec=target_duration_sec,
-            polished_text=polished_text,
-        )
-        logger.info("Job %s: segmentando escenas...", resolved_job_id)
-        segment_resp = _track(
-            provider.generate(
-                system=segment_prompt,
-                prompt="Return the segmented ScriptDocument JSON.",
-                json_schema=ScriptDocument,
-                temperature=min(temperature, 0.4),
+            polish_prompt = _render_prompt(
+                prompts_root,
+                PROMPT_POLISH,
+                language=channel_cfg.language,
+                title=source.title,
+                section_note=section_note,
+                target_words=chunk_target_words,
+                source_text=chunk_text,
             )
-        )
-        raw_script = segment_resp.content
-        assert isinstance(raw_script, ScriptDocument)
+            logger.info("Job %s: aplicando pulido oral (%d/%d)...", resolved_job_id, idx, total_chunks)
+            polish_resp = _track(
+                provider.generate(
+                    system=polish_prompt,
+                    prompt="Return the polished spoken-word narration.",
+                    temperature=temperature,
+                    max_tokens=_estimate_max_tokens(chunk_target_words, is_json=False, configured=configured_max_tokens),
+                )
+            )
+            polished_text = str(polish_resp.content).strip()
+            output_words = _word_count(polished_text)
+            reference_words = (
+                min(input_words, chunk_target_words)
+                if (test_mode and channel_cfg.source.type == "reddit")
+                else input_words
+            )
+            if not polished_text or (
+                reference_words > 0 and output_words < reference_words * (1.0 - MAX_WORD_LOSS_RATIO)
+            ):
+                loss_pct = (1.0 - (output_words / reference_words)) * 100.0 if reference_words > 0 else 100.0
+                logger.warning(
+                    "Job %s: oral_polish bloque %d/%d perdió %.1f%% de palabras (%d -> %d); "
+                    "se conserva el texto expandido para evitar compresión excesiva.",
+                    resolved_job_id,
+                    idx,
+                    total_chunks,
+                    loss_pct,
+                    reference_words,
+                    output_words,
+                )
+                final_polished = chunk_text
+            else:
+                final_polished = polished_text
+            polished_chunks.append((final_polished, chapter_hint))
 
-        script_payload = raw_script.model_dump()
-        script_payload.update(
-            {
-                "job_id": resolved_job_id,
-                "channel_id": channel_cfg.channel_id,
-                "language": channel_cfg.language,
-                "target_duration_sec": target_duration_sec,
-            }
+        polish_input_total_words = sum(_word_count(chunk_text) for chunk_text, _ in draft_chunks)
+        polished_total_words = sum(_word_count(text) for text, _ in polished_chunks)
+        logger.info(
+            "Job %s: sub-etapa oral_polish completada: %d bloque(s), %d palabras (entrada: %d).",
+            resolved_job_id,
+            len(polished_chunks),
+            polished_total_words,
+            polish_input_total_words,
         )
+
+        total_min_scenes, total_max_scenes = _compute_scene_range(channel_cfg, target_words, test_mode)
+        chunk_scene_ranges = _split_range_evenly(total_min_scenes, total_max_scenes, len(polished_chunks))
+        chunk_results: list[tuple[ScriptDocument, str | None]] = []
+        for idx, ((polished_part, chapter_hint), (min_sc, max_sc)) in enumerate(
+            zip(polished_chunks, chunk_scene_ranges),
+            start=1,
+        ):
+            section_note = (
+                "1/1 (full story)"
+                if len(polished_chunks) == 1
+                else f"{idx}/{len(polished_chunks)} ({'opening' if idx == 1 else 'continuation'})"
+            )
+            segment_prompt = _render_prompt(
+                prompts_root,
+                PROMPT_SEGMENT,
+                job_id=resolved_job_id,
+                channel_id=channel_cfg.channel_id,
+                title=source.title,
+                language=channel_cfg.language,
+                target_duration_sec=target_duration_sec,
+                section_note=section_note,
+                min_scenes=min_sc,
+                max_scenes=max_sc,
+                polished_text=polished_part,
+            )
+            logger.info(
+                "Job %s: segmentando escenas (%d/%d, rango %d-%d)...",
+                resolved_job_id,
+                idx,
+                len(polished_chunks),
+                min_sc,
+                max_sc,
+            )
+            seg_input_words = _word_count(polished_part)
+            part_words = max(90, seg_input_words)
+            segment_resp = _track(
+                provider.generate(
+                    system=segment_prompt,
+                    prompt="Return the segmented ScriptDocument JSON.",
+                    json_schema=ScriptDocument,
+                    temperature=min(temperature, 0.4),
+                    max_tokens=_estimate_max_tokens(part_words, is_json=True, configured=configured_max_tokens),
+                )
+            )
+            chunk_script = segment_resp.content
+            assert isinstance(chunk_script, ScriptDocument)
+            seg_output_words = sum(_word_count(scene.narration_text) for scene in chunk_script.scenes)
+            if seg_input_words > 0 and seg_output_words < seg_input_words * (1.0 - MAX_WORD_LOSS_RATIO):
+                loss_pct = (1.0 - (seg_output_words / seg_input_words)) * 100.0
+                logger.warning(
+                    "Job %s: scene_segmentation bloque %d/%d perdió %.1f%% de palabras respecto a su entrada (%d -> %d).",
+                    resolved_job_id,
+                    idx,
+                    len(polished_chunks),
+                    loss_pct,
+                    seg_input_words,
+                    seg_output_words,
+                )
+            chunk_results.append((chunk_script, chapter_hint))
+
+        segmented_total_words = sum(
+            _word_count(scene.narration_text)
+            for chunk_script, _ in chunk_results
+            for scene in chunk_script.scenes
+        )
+        logger.info(
+            "Job %s: sub-etapa scene_segmentation completada: %d bloque(s), %d escena(s), %d palabras (entrada: %d).",
+            resolved_job_id,
+            len(chunk_results),
+            sum(len(chunk_script.scenes) for chunk_script, _ in chunk_results),
+            segmented_total_words,
+            polished_total_words,
+        )
+
+        merged_scenes: list[dict[str, object]] = []
+        next_scene_id = 1
+        for chunk_script, chapter_hint in chunk_results:
+            for local_idx, scene in enumerate(chunk_script.scenes):
+                scene_data = scene.model_dump()
+                scene_data["scene_id"] = next_scene_id
+                if local_idx == 0 and scene_data.get("chapter_title") is None and chapter_hint:
+                    scene_data["chapter_title"] = chapter_hint
+                merged_scenes.append(scene_data)
+                next_scene_id += 1
+
+        script_payload = {
+            "job_id": resolved_job_id,
+            "channel_id": channel_cfg.channel_id,
+            "title": chunk_results[0][0].title,
+            "language": channel_cfg.language,
+            "target_duration_sec": target_duration_sec,
+            "scenes": merged_scenes,
+        }
         script = ScriptDocument.model_validate(script_payload)
         save_json_model(script, script_path)
 
@@ -384,10 +660,25 @@ def run_script_stage(
             db_path=db_path,
         )
 
+        total_words = sum(len(scene.narration_text.split()) for scene in script.scenes)
+        if (
+            not test_mode
+            and channel_cfg.script.min_words is not None
+            and total_words < round(channel_cfg.script.min_words * 0.85)
+        ):
+            logger.warning(
+                "Job %s: el guion final tiene %d palabras (por debajo del objetivo mínimo de %d).",
+                resolved_job_id,
+                total_words,
+                channel_cfg.script.min_words,
+            )
+
         logger.info(
-            "Etapa 01 completada: job=%s, escenas=%d, tokens_in=%d, tokens_out=%d, costo=$%.6f",
+            "Etapa 01 completada: job=%s, escenas=%d, palabras=%d, objetivo_seg=%d, tokens_in=%d, tokens_out=%d, costo=$%.6f",
             resolved_job_id,
             len(script.scenes),
+            total_words,
+            script.target_duration_sec,
             total_input_tokens,
             total_output_tokens,
             total_cost_usd,
