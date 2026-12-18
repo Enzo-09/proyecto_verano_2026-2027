@@ -182,13 +182,43 @@ def script(
 @app.command()
 def audio(
     ctx: typer.Context,
-    channel: ChannelOption = "demo_en",
     job_id: JobIdOption = None,
+    channel: Annotated[
+        str | None,
+        typer.Option("--channel", "-c", help="ID del canal (por defecto se lee de `02_script.json`)."),
+    ] = None,
     test_mode: TestModeOption = False,
     force: ForceOption = False,
 ) -> None:
-    """(Pendiente) Etapa 02: sintetiza narración y genera `03_audio_manifest.json` y `04_timestamps.json`."""
-    _not_implemented_stub("audio", ctx, channel, job_id, test_mode, force)
+    """Etapa 02: sintetiza narración, masteriza audio y genera `04_timestamps.json` y `04_subtitles.ass`."""
+    eff_test, eff_force = _resolve_flags(ctx, test_mode, force)
+    if not job_id:
+        console.print("[bold red]Error en etapa `audio`:[/bold red] debés indicar `--job <job_id>`.")
+        raise typer.Exit(code=1)
+    try:
+        channel_cfg = load_channel_config(channel)[0] if channel else None
+        stage_mod = importlib.import_module("src.stages.02_audio")
+        result = stage_mod.run_audio_stage(
+            job_id,
+            channel_cfg=channel_cfg,
+            test_mode=eff_test,
+            force=eff_force,
+        )
+    except Exception as exc:
+        console.print(f"[bold red]Error en etapa `audio`:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    if result.skipped:
+        console.print(
+            f"[bold cyan]Omitido (ya existe y es válido):[/bold cyan] {result.master_audio_path} "
+            f"(job={result.job_id}, duracion={result.manifest.duration_sec:.2f}s)"
+        )
+    else:
+        console.print(
+            f"[bold green]Audio generado:[/bold green] {result.master_audio_path} "
+            f"(job={result.job_id}, duracion={result.manifest.duration_sec:.2f}s, "
+            f"lufs={result.manifest.lufs_measured:.2f}, subtítulos={result.subtitles_path})"
+        )
 
 
 @app.command()

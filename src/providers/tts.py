@@ -1,1 +1,444 @@
-"""Interfaz y adaptadores para proveedores de síntesis de voz (TTS)."""
+"""Interfaz y adaptadores para proveedores de síntesis de voz (TTS).
+
+Normaliza toda salida de audio a un formato WAV consistente:
+PCM 16-bit (`pcm_s16le`), 24000 Hz, mono.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import importlib
+import os
+import re
+import tempfile
+import time
+import wave
+from abc import ABC, abstractmethod
+from collections.abc import Coroutine
+from pathlib import Path
+from typing import Any, TypeVar
+
+import httpx
+from dotenv import load_dotenv
+
+from src.utils import get_logger, run_cmd
+
+T = TypeVar("T")
+
+TTS_SAMPLE_RATE = 24000
+TTS_CHANNELS = 1
+TTS_CODEC = "pcm_s16le"
+DEFAULT_MAX_CHARS = 350
+DEFAULT_EDGE_MAX_RETRIES = 3
+DEFAULT_EDGE_RETRY_BASE_DELAY_SEC = 2.0
+DEFAULT_EDGE_CHUNK_DELAY_SEC = 0.5
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_COMMA_SPLIT_RE = re.compile(r"(?<=,)\s+")
+_PARAGRAPH_SPLIT_RE = re.compile(r"\n+")
+_WHITESPACE_RE = re.compile(r"[ \t\r\f\v]+")
+
+
+def split_text_for_tts(text: str, max_chars: int = DEFAULT_MAX_CHARS) -> list[str]:
+    """Divide texto en fragmentos para TTS cortando solo en finales de oración o comas.
+
+    Respeta finales de oración (`.`, `!`, `?`, `\\n`) y, si una oración individual
+    supera `max_chars`, divide por comas. Nunca corta a mitad de una palabra.
+    """
+    if max_chars <= 0:
+        raise ValueError("`max_chars` debe ser mayor a 0.")
+    if not text or not text.strip():
+        return []
+
+    units: list[str] = []
+    for raw_paragraph in _PARAGRAPH_SPLIT_RE.split(text):
+        paragraph = _WHITESPACE_RE.sub(" ", raw_paragraph).strip()
+        if not paragraph:
+            continue
+        for raw_sentence in _SENTENCE_SPLIT_RE.split(paragraph):
+            sentence = raw_sentence.strip()
+            if not sentence:
+                continue
+            if len(sentence) <= max_chars:
+                units.append(sentence)
+            else:
+                clauses = [c.strip() for c in _COMMA_SPLIT_RE.split(sentence) if c.strip()]
+                units.extend(clauses)
+
+    chunks: list[str] = []
+    current = ""
+    for unit in units:
+        if not current:
+            current = unit
+        elif len(current) + 1 + len(unit) <= max_chars:
+            current = f"{current} {unit}"
+        else:
+            chunks.append(current)
+            current = unit
+
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _validate_synthesis_args(text: str, voice: str, speed: float) -> tuple[str, str]:
+    cleaned_text = text.strip()
+    if not cleaned_text:
+        raise ValueError("El texto a sintetizar no puede estar vacío.")
+    cleaned_voice = voice.strip()
+    if not cleaned_voice:
+        raise ValueError("La voz (`voice`) no puede estar vacía.")
+    if not (0.25 < speed <= 4.0):
+        raise ValueError("`speed` debe estar en el rango (0.25, 4.0].")
+    return cleaned_text, cleaned_voice
+
+
+def get_audio_duration_sec(audio_path: str | Path, *, logger: Any = None) -> float:
+    """Devuelve la duración en segundos de un archivo de audio usando `ffprobe`."""
+    path = Path(audio_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Archivo de audio no encontrado: {path}")
+
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(path),
+    ]
+    result = run_cmd(cmd, logger=logger)
+    raw = result.stdout.strip()
+    try:
+        duration = float(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"No se pudo interpretar la duración devuelta por ffprobe: {raw!r}") from exc
+    if duration <= 0:
+        raise RuntimeError(f"El audio generado `{path}` tiene duración inválida: {duration}")
+    return duration
+
+
+def _convert_to_standard_wav(input_path: Path, output_wav: Path, *, logger: Any = None) -> float:
+    """Convierte cualquier audio soportado por FFmpeg a WAV PCM 16-bit, 24000 Hz, mono."""
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(input_path),
+        "-ar",
+        str(TTS_SAMPLE_RATE),
+        "-ac",
+        str(TTS_CHANNELS),
+        "-c:a",
+        TTS_CODEC,
+        str(output_wav),
+    ]
+    run_cmd(cmd, logger=logger)
+    return get_audio_duration_sec(output_wav, logger=logger)
+
+
+def _concat_wavs(wav_paths: list[Path], output_wav: Path, *, logger: Any = None) -> float:
+    """Concatena uno o más WAV ya normalizados y devuelve la duración total en segundos."""
+    if not wav_paths:
+        raise ValueError("No hay archivos WAV para concatenar.")
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    if len(wav_paths) == 1:
+        return _convert_to_standard_wav(wav_paths[0], output_wav, logger=logger)
+
+    list_file = wav_paths[0].parent / "concat_list.txt"
+    lines = []
+    for wav_path in wav_paths:
+        escaped = str(wav_path.resolve()).replace("'", "'\\''")
+        lines.append(f"file '{escaped}'")
+    list_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(list_file),
+        "-ar",
+        str(TTS_SAMPLE_RATE),
+        "-ac",
+        str(TTS_CHANNELS),
+        "-c:a",
+        TTS_CODEC,
+        str(output_wav),
+    ]
+    run_cmd(cmd, logger=logger)
+    return get_audio_duration_sec(output_wav, logger=logger)
+
+
+def _run_async(coro: Coroutine[Any, Any, T]) -> T:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+class TTSProvider(ABC):
+    """Interfaz base para proveedores de síntesis de voz."""
+
+    @abstractmethod
+    def synthesize(
+        self,
+        text: str,
+        voice: str,
+        output_wav: Path,
+        speed: float = 1.0,
+    ) -> float:
+        """Sintetiza `text` en `output_wav` (PCM 16-bit, 24000 Hz, mono).
+
+        Devuelve la duración en segundos del archivo WAV generado.
+        """
+
+
+def _is_transient_edge_error(exc: Exception, edge_tts_mod: Any) -> bool:
+    """Detecta errores transitorios de `edge-tts` / WebSocket (red, 1006, NoAudioReceived)."""
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    if getattr(exc, "code", None) == 1006 or "1006" in str(exc):
+        return True
+
+    transient_types: list[type[BaseException]] = []
+    exc_mod = getattr(edge_tts_mod, "exceptions", None)
+    for mod in (edge_tts_mod, exc_mod):
+        for name in ("NoAudioReceived", "WebSocketError", "UnexpectedResponse"):
+            candidate = getattr(mod, name, None)
+            if isinstance(candidate, type) and issubclass(candidate, BaseException):
+                transient_types.append(candidate)
+
+    try:
+        aiohttp_mod = importlib.import_module("aiohttp")
+        client_err = getattr(aiohttp_mod, "ClientError", None)
+        if isinstance(client_err, type) and issubclass(client_err, BaseException):
+            transient_types.append(client_err)
+    except ImportError:
+        pass
+
+    return bool(transient_types) and isinstance(exc, tuple(transient_types))
+
+
+class EdgeTTSProvider(TTSProvider):
+    """Proveedor gratuito y multilingüe basado en `edge-tts` + conversión FFmpeg."""
+
+    def __init__(
+        self,
+        *,
+        max_chars: int = DEFAULT_MAX_CHARS,
+        max_retries: int = DEFAULT_EDGE_MAX_RETRIES,
+        retry_base_delay_sec: float = DEFAULT_EDGE_RETRY_BASE_DELAY_SEC,
+        chunk_delay_sec: float = DEFAULT_EDGE_CHUNK_DELAY_SEC,
+    ) -> None:
+        self.max_chars = max_chars
+        self.max_retries = max(0, max_retries)
+        self.retry_base_delay_sec = max(0.0, retry_base_delay_sec)
+        self.chunk_delay_sec = max(0.0, chunk_delay_sec)
+        self._logger = get_logger(__name__)
+
+    @staticmethod
+    def _format_rate(speed: float) -> str:
+        pct = round((speed - 1.0) * 100)
+        return f"{pct:+d}%"
+
+    def synthesize(
+        self,
+        text: str,
+        voice: str,
+        output_wav: Path,
+        speed: float = 1.0,
+    ) -> float:
+        cleaned_text, cleaned_voice = _validate_synthesis_args(text, voice, speed)
+        try:
+            import edge_tts
+        except ImportError as exc:
+            raise RuntimeError(
+                "Falta la dependencia `edge-tts`. Instalala con `uv add edge-tts`."
+            ) from exc
+
+        chunks = split_text_for_tts(cleaned_text, max_chars=self.max_chars)
+        rate = self._format_rate(speed)
+        target_wav = Path(output_wav)
+        max_attempts = self.max_retries + 1
+
+        async def _save_chunk(chunk_text: str, dest_mp3: Path) -> None:
+            communicate = edge_tts.Communicate(text=chunk_text, voice=cleaned_voice, rate=rate)
+            await communicate.save(str(dest_mp3))
+
+        def _save_chunk_with_retry(chunk_text: str, dest_mp3: Path) -> None:
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    _run_async(_save_chunk(chunk_text, dest_mp3))
+                    return
+                except Exception as exc:
+                    if attempt >= max_attempts or not _is_transient_edge_error(exc, edge_tts):
+                        raise
+                    delay = self.retry_base_delay_sec * (2 ** (attempt - 1))
+                    self._logger.warning(
+                        "EdgeTTS falló (intento %d/%d): %s; reintentando en %.1fs...",
+                        attempt,
+                        max_attempts,
+                        exc,
+                        delay,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+
+        with tempfile.TemporaryDirectory(prefix="edge_tts_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            if len(chunks) == 1:
+                raw_mp3 = tmp_dir / "chunk_000.mp3"
+                _save_chunk_with_retry(chunks[0], raw_mp3)
+                return _convert_to_standard_wav(raw_mp3, target_wav, logger=self._logger)
+
+            wav_parts: list[Path] = []
+            for idx, chunk in enumerate(chunks):
+                raw_mp3 = tmp_dir / f"chunk_{idx:03d}.mp3"
+                part_wav = tmp_dir / f"chunk_{idx:03d}.wav"
+                _save_chunk_with_retry(chunk, raw_mp3)
+                _convert_to_standard_wav(raw_mp3, part_wav, logger=self._logger)
+                wav_parts.append(part_wav)
+                if idx < len(chunks) - 1 and self.chunk_delay_sec > 0:
+                    time.sleep(self.chunk_delay_sec)
+
+            return _concat_wavs(wav_parts, target_wav, logger=self._logger)
+
+
+class KokoroLocalProvider(TTSProvider):
+    """Proveedor Kokoro local vía endpoint HTTP OpenAI-compatible o librería `kokoro`."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        model: str | None = None,
+        lang_code: str | None = None,
+        timeout: float = 120.0,
+        max_chars: int = DEFAULT_MAX_CHARS,
+    ) -> None:
+        load_dotenv()
+        self.base_url = (base_url if base_url is not None else os.getenv("KOKORO_BASE_URL")) or None
+        self.api_key = (api_key if api_key is not None else os.getenv("KOKORO_API_KEY")) or "kokoro"
+        self.model = model or (os.getenv("KOKORO_MODEL") or "").strip() or "kokoro"
+        self.lang_code = lang_code or (os.getenv("KOKORO_LANG_CODE") or "").strip() or "a"
+        self.timeout = timeout
+        self.max_chars = max_chars
+        self._logger = get_logger(__name__)
+
+    def _synthesize_via_http(self, chunks: list[str], voice: str, speed: float, target_wav: Path) -> float:
+        assert self.base_url is not None
+        endpoint = f"{self.base_url.rstrip('/')}/audio/speech"
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+
+        with tempfile.TemporaryDirectory(prefix="kokoro_http_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            wav_parts: list[Path] = []
+            for idx, chunk in enumerate(chunks):
+                payload = {
+                    "model": self.model,
+                    "input": chunk,
+                    "voice": voice,
+                    "speed": speed,
+                    "response_format": "wav",
+                }
+                response = httpx.post(endpoint, json=payload, headers=headers, timeout=self.timeout)
+                response.raise_for_status()
+                raw_path = tmp_dir / f"raw_{idx:03d}.wav"
+                raw_path.write_bytes(response.content)
+                if len(chunks) == 1:
+                    return _convert_to_standard_wav(raw_path, target_wav, logger=self._logger)
+                part_wav = tmp_dir / f"part_{idx:03d}.wav"
+                _convert_to_standard_wav(raw_path, part_wav, logger=self._logger)
+                wav_parts.append(part_wav)
+
+            return _concat_wavs(wav_parts, target_wav, logger=self._logger)
+
+    def _synthesize_via_library(self, chunks: list[str], voice: str, speed: float, target_wav: Path) -> float:
+        try:
+            kokoro_mod = importlib.import_module("kokoro")
+            np = importlib.import_module("numpy")
+        except ImportError as exc:
+            raise RuntimeError(
+                "Kokoro no está disponible. Configurá `KOKORO_BASE_URL` en `.env` "
+                "(por ejemplo, Kokoro-FastAPI en `http://localhost:8880/v1`) o instalá "
+                "la dependencia local con `uv add kokoro soundfile` (requiere `espeak-ng` "
+                "instalado en el sistema)."
+            ) from exc
+
+        pipeline = kokoro_mod.KPipeline(lang_code=self.lang_code)
+        samples_list: list[Any] = []
+        for chunk in chunks:
+            for _gs, _ps, audio in pipeline(chunk, voice=voice, speed=speed):
+                if audio is not None and len(audio) > 0:
+                    samples_list.append(np.asarray(audio, dtype=np.float32))
+
+        if not samples_list:
+            raise RuntimeError("Kokoro no devolvió muestras de audio para el texto provisto.")
+
+        merged = np.concatenate(samples_list)
+        pcm16 = (np.clip(merged, -1.0, 1.0) * 32767.0).astype("<i2")
+
+        with tempfile.TemporaryDirectory(prefix="kokoro_lib_") as tmp_dir_str:
+            raw_wav = Path(tmp_dir_str) / "raw.wav"
+            with wave.open(str(raw_wav), "wb") as wf:
+                wf.setnchannels(TTS_CHANNELS)
+                wf.setsampwidth(2)
+                wf.setframerate(TTS_SAMPLE_RATE)
+                wf.writeframes(pcm16.tobytes())
+            return _convert_to_standard_wav(raw_wav, target_wav, logger=self._logger)
+
+    def synthesize(
+        self,
+        text: str,
+        voice: str,
+        output_wav: Path,
+        speed: float = 1.0,
+    ) -> float:
+        cleaned_text, cleaned_voice = _validate_synthesis_args(text, voice, speed)
+        chunks = split_text_for_tts(cleaned_text, max_chars=self.max_chars)
+        target_wav = Path(output_wav)
+        if self.base_url:
+            return self._synthesize_via_http(chunks, cleaned_voice, speed, target_wav)
+        return self._synthesize_via_library(chunks, cleaned_voice, speed, target_wav)
+
+
+class ElevenLabsProvider(TTSProvider):
+    """Stub listo para futura integración con ElevenLabs API."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        model_id: str = "eleven_multilingual_v2",
+        timeout: float = 120.0,
+    ) -> None:
+        load_dotenv()
+        self.api_key = (api_key if api_key is not None else os.getenv("ELEVENLABS_API_KEY")) or None
+        self.model_id = model_id
+        self.timeout = timeout
+        self._logger = get_logger(__name__)
+
+    def synthesize(
+        self,
+        text: str,
+        voice: str,
+        output_wav: Path,
+        speed: float = 1.0,
+    ) -> float:
+        _validate_synthesis_args(text, voice, speed)
+        if not self.api_key:
+            raise ValueError("Falta configurar `ELEVENLABS_API_KEY` en `.env`.")
+        raise NotImplementedError(
+            "ElevenLabsProvider aún no está implementado; usá `EdgeTTSProvider` o `KokoroLocalProvider`."
+        )

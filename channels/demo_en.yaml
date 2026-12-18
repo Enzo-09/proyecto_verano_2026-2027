@@ -16,14 +16,14 @@ llm:
   temperature: 0.7
 
 tts:
-  provider: openai
-  voice: alloy
+  provider: edge
+  voice: en-US-AndrewNeural
   speed: 1.0
 
 audio:
-  ambient_track: assets/music/rain_soft.wav
-  ambient_db: -26.0
-  target_lufs: -16.0
+  ambient_track: assets/music/demo_ambient.wav
+  ambient_db: -24.0
+  target_lufs: -14.0
 
 visual:
   mode: scenes

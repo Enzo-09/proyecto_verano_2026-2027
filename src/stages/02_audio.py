@@ -1,5 +1,285 @@
-"""Etapa 02 — Generación y procesamiento de audio.
+"""Etapa 02 — Narración, masterización y subtítulos (`02_script.json` -> `03_audio_manifest.json`).
 
-Sintetiza la narración a partir del guion, realiza normalización/mezcla básica
-y calcula duraciones o marcas de tiempo usando `ffmpeg`/`ffprobe`.
+Orquesta de forma idempotente:
+1. Síntesis TTS por escena -> `03_voice_clean.wav`
+2. Normalización y mezcla ambiente -> `03_master.wav`
+3. Alineación palabra por palabra con faster-whisper -> `04_timestamps.json`
+4. Compilación de subtítulos ASS estilo karaoke -> `04_subtitles.ass`
+5. Persistencia de `03_audio_manifest.json` y actualización de estado en SQLite.
 """
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+
+from src.audio_master import (
+    DEFAULT_AMBIENT_DIR,
+    MASTER_AUDIO_FILENAME,
+    VOICE_CLEAN_FILENAME,
+    concat_scene_clips,
+    master_audio,
+    synthesize_script_scenes,
+)
+from src.db import create_job, get_job, init_db, update_job_stage
+from src.models import (
+    AudioManifest,
+    ChannelConfig,
+    ScriptDocument,
+    TimestampsDocument,
+    load_json_model,
+    save_json_model,
+)
+from src.providers.tts import (
+    EdgeTTSProvider,
+    ElevenLabsProvider,
+    KokoroLocalProvider,
+    TTSProvider,
+)
+from src.subtitles import (
+    SUBTITLES_FILENAME,
+    TIMESTAMPS_FILENAME,
+    align_audio_with_whisper,
+    compile_ass_subtitles,
+)
+from src.utils import get_logger, load_channel_config
+
+SCRIPT_FILENAME = "02_script.json"
+AUDIO_MANIFEST_FILENAME = "03_audio_manifest.json"
+CLIPS_DIRNAME = "clips"
+
+
+@dataclass(slots=True)
+class AudioStageResult:
+    """Resultado de ejecutar la etapa 02."""
+
+    job_id: str
+    manifest: AudioManifest
+    manifest_path: Path
+    voice_clean_path: Path
+    master_audio_path: Path
+    timestamps_path: Path
+    subtitles_path: Path
+    skipped: bool
+
+
+def _build_tts_provider(provider_name: str) -> TTSProvider:
+    normalized = provider_name.strip().lower()
+    if normalized in {"edge", "edge_tts", "edge-tts"}:
+        return EdgeTTSProvider()
+    if normalized in {"kokoro", "kokoro_local", "kokoro-local"}:
+        return KokoroLocalProvider()
+    if normalized == "elevenlabs":
+        return ElevenLabsProvider()
+    raise ValueError(
+        f"Proveedor TTS no soportado: {provider_name!r}. Usá 'edge', 'kokoro' o 'elevenlabs'."
+    )
+
+
+def _try_load_existing_outputs(
+    *,
+    job_id: str,
+    voice_clean_path: Path,
+    master_path: Path,
+    manifest_path: Path,
+    timestamps_path: Path,
+    subtitles_path: Path,
+) -> AudioStageResult | None:
+    if not (
+        master_path.is_file()
+        and master_path.stat().st_size > 0
+        and manifest_path.is_file()
+        and timestamps_path.is_file()
+        and subtitles_path.is_file()
+        and subtitles_path.stat().st_size > 0
+    ):
+        return None
+
+    try:
+        manifest = load_json_model(AudioManifest, manifest_path)
+        load_json_model(TimestampsDocument, timestamps_path)
+    except ValidationError:
+        return None
+
+    return AudioStageResult(
+        job_id=job_id,
+        manifest=manifest,
+        manifest_path=manifest_path,
+        voice_clean_path=voice_clean_path,
+        master_audio_path=master_path,
+        timestamps_path=timestamps_path,
+        subtitles_path=subtitles_path,
+        skipped=True,
+    )
+
+
+def run_audio_stage(
+    job_id: str,
+    *,
+    channel_cfg: ChannelConfig | None = None,
+    test_mode: bool = False,
+    force: bool = False,
+    runs_dir: str | Path = "runs",
+    channels_dir: str | Path = "channels",
+    ambient_dir: str | Path = DEFAULT_AMBIENT_DIR,
+    db_path: str | Path | None = None,
+    tts: TTSProvider | None = None,
+    aligner: Callable[..., TimestampsDocument] | None = None,
+    style_cfg: dict[str, Any] | None = None,
+) -> AudioStageResult:
+    """Ejecuta la etapa 02 para `job_id` leyendo `runs/{job_id}/02_script.json`."""
+    logger = get_logger(__name__)
+    init_db(db_path)
+
+    run_dir = Path(runs_dir) / job_id
+    script_path = run_dir / SCRIPT_FILENAME
+    if not script_path.is_file():
+        raise FileNotFoundError(f"Guion no encontrado: {script_path}. Ejecutá primero la etapa `script`.")
+
+    script = load_json_model(ScriptDocument, script_path)
+    resolved_channel = channel_cfg
+    if resolved_channel is None:
+        resolved_channel, _ = load_channel_config(script.channel_id, channels_dir=channels_dir)
+
+    voice_clean_path = run_dir / VOICE_CLEAN_FILENAME
+    master_path = run_dir / MASTER_AUDIO_FILENAME
+    manifest_path = run_dir / AUDIO_MANIFEST_FILENAME
+    timestamps_path = run_dir / TIMESTAMPS_FILENAME
+    subtitles_path = run_dir / SUBTITLES_FILENAME
+
+    if not force:
+        existing = _try_load_existing_outputs(
+            job_id=job_id,
+            voice_clean_path=voice_clean_path,
+            master_path=master_path,
+            manifest_path=manifest_path,
+            timestamps_path=timestamps_path,
+            subtitles_path=subtitles_path,
+        )
+        if existing is not None:
+            logger.info(
+                "Etapa 02 omitida (idempotencia): artefactos de audio y subtítulos ya existen y son válidos (%s).",
+                run_dir,
+            )
+            return existing
+
+    existing_job = get_job(job_id, db_path=db_path)
+    if existing_job is None:
+        create_job(
+            job_id,
+            resolved_channel.channel_id,
+            status="running",
+            current_stage="02_audio",
+            test_mode=test_mode,
+            db_path=db_path,
+        )
+    else:
+        update_job_stage(
+            job_id,
+            status="running",
+            current_stage="02_audio",
+            clear_error=True,
+            db_path=db_path,
+        )
+
+    provider = tts or _build_tts_provider(resolved_channel.tts.provider)
+    align_fn = aligner or align_audio_with_whisper
+
+    try:
+        logger.info(
+            "Job %s: sintetizando %d escena(s) con voz=%s (speed=%.2f)...",
+            job_id,
+            len(script.scenes),
+            resolved_channel.tts.voice,
+            resolved_channel.tts.speed,
+        )
+        clips = synthesize_script_scenes(
+            script.scenes,
+            provider,
+            resolved_channel.tts.voice,
+            run_dir / CLIPS_DIRNAME,
+            speed=resolved_channel.tts.speed,
+            force=force,
+            logger=logger,
+        )
+
+        logger.info("Job %s: concatenando voz limpia en %s...", job_id, voice_clean_path.name)
+        scene_timings, _voice_dur = concat_scene_clips(clips, voice_clean_path, logger=logger)
+
+        logger.info(
+            "Job %s: masterizando audio en %s (two_pass=%s)...",
+            job_id,
+            master_path.name,
+            not test_mode,
+        )
+        master_res = master_audio(
+            voice_clean_path,
+            master_path,
+            target_lufs=resolved_channel.audio.target_lufs,
+            ambient_track=resolved_channel.audio.ambient_track,
+            ambient_db=resolved_channel.audio.ambient_db,
+            ambient_dir=ambient_dir,
+            two_pass=not test_mode,
+            logger=logger,
+        )
+
+        logger.info("Job %s: alineando palabras con Whisper sobre %s...", job_id, voice_clean_path.name)
+        timestamps = align_fn(
+            voice_clean_path,
+            script.language,
+            test_mode=test_mode,
+            output_json=timestamps_path,
+        )
+        if not timestamps_path.is_file():
+            save_json_model(timestamps, timestamps_path)
+
+        logger.info("Job %s: compilando subtítulos ASS en %s...", job_id, subtitles_path.name)
+        compile_ass_subtitles(timestamps, style_cfg, subtitles_path)
+
+        manifest = AudioManifest(
+            voice_clean_path=str(voice_clean_path),
+            master_audio_path=str(master_path),
+            duration_sec=master_res.duration_sec,
+            lufs_measured=master_res.lufs_measured,
+            scene_timings=scene_timings,
+        )
+        save_json_model(manifest, manifest_path)
+
+        update_job_stage(
+            job_id,
+            status="completed",
+            current_stage="02_audio",
+            db_path=db_path,
+        )
+
+        logger.info(
+            "Etapa 02 completada: job=%s, duracion=%.2fs, lufs=%.2f, palabras=%d",
+            job_id,
+            manifest.duration_sec,
+            manifest.lufs_measured,
+            len(timestamps.words),
+        )
+
+        return AudioStageResult(
+            job_id=job_id,
+            manifest=manifest,
+            manifest_path=manifest_path,
+            voice_clean_path=voice_clean_path,
+            master_audio_path=master_path,
+            timestamps_path=timestamps_path,
+            subtitles_path=subtitles_path,
+            skipped=False,
+        )
+    except Exception as exc:
+        update_job_stage(
+            job_id,
+            status="failed",
+            current_stage="02_audio",
+            error_message=str(exc),
+            db_path=db_path,
+        )
+        raise

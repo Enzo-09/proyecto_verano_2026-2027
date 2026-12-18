@@ -22,9 +22,10 @@
 - [x] Crear plantillas de prompts en `prompts/` (`original_outline.md`, `original_expand_block.md`, `oral_polish.md`, `scene_segmentation.md`).
 - [x] Implementar `src/stages/01_script.py` (idempotente, soporte `--test-mode`/`--force`), conectar subcomando `script` en `src/cli.py` y tests en `tests/test_stage_script.py`.
 
-## Fase 3 — Narración y audio (Etapa 02)
-- [ ] Definir interfaz e implementación base de proveedor TTS (`src/providers/tts.py`).
-- [ ] Implementar `src/stages/02_audio.py` (síntesis, normalización/mezcla y timestamps, logueando `ffmpeg`/`ffprobe`).
+## Fase 3 — Narración y audio (Etapa 02) *(Completada)*
+- [x] Definir interfaz e implementación base de proveedor TTS (`src/providers/tts.py`, `TTSProvider`, `EdgeTTSProvider`, `KokoroLocalProvider`, `ElevenLabsProvider`, `split_text_for_tts` y tests en `tests/test_tts.py`).
+- [x] Implementar motor de audio (`src/audio_master.py`: silencios `anullsrc`, micro-fades, concatenación a `03_voice_clean.wav` con `SceneTiming`, `loudnorm` one/two-pass, mezcla ambiente loopeada a `03_master.wav`, generador `ensure_demo_ambient` y tests en `tests/test_audio_master.py`).
+- [x] Implementar `src/subtitles.py` (`faster-whisper` con detección CUDA/CPU, `04_timestamps.json`, agrupación legible y compilación `04_subtitles.ass` con karaoke `\kf`) y `src/stages/02_audio.py` (idempotente, SQLite, conectado a `python -m src.cli audio`), con tests en `tests/test_subtitles.py` y `tests/test_stage_audio.py`.
 
 ## Fase 4 — Composición de video (Etapa 03)
 - [ ] Definir interfaz e implementación base de proveedor de imágenes (`src/providers/image.py`).
