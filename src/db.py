@@ -36,6 +36,18 @@ CREATE TABLE IF NOT EXISTS processed_sources (
     processed_at TEXT NOT NULL,
     PRIMARY KEY (source_type, source_id, channel_id)
 );
+
+CREATE TABLE IF NOT EXISTS video_metrics (
+    youtube_video_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    views INTEGER NOT NULL DEFAULT 0,
+    impressions INTEGER NOT NULL DEFAULT 0,
+    ctr_pct REAL NOT NULL DEFAULT 0.0,
+    retention_30s_pct REAL NOT NULL DEFAULT 0.0,
+    avg_view_percentage REAL NOT NULL DEFAULT 0.0,
+    avg_view_duration_sec REAL NOT NULL DEFAULT 0.0
+);
 """
 
 
@@ -140,6 +152,15 @@ def get_job(job_id: str, db_path: str | Path | None = None) -> dict[str, Any] | 
     return _row_to_job(row) if row is not None else None
 
 
+def list_jobs(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Lista todos los jobs registrados en SQLite ordenados del más reciente al más antiguo."""
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM jobs ORDER BY created_at DESC, job_id DESC"
+        ).fetchall()
+    return [_row_to_job(row) for row in rows]
+
+
 def update_job_stage(
     job_id: str,
     *,
@@ -219,3 +240,102 @@ def mark_source_processed(
             """,
             (source_type, source_id, channel_id, _utc_now_iso()),
         )
+
+
+def upsert_video_metrics(
+    youtube_video_id: str,
+    job_id: str,
+    *,
+    views: int = 0,
+    impressions: int = 0,
+    ctr_pct: float = 0.0,
+    retention_30s_pct: float = 0.0,
+    avg_view_percentage: float = 0.0,
+    avg_view_duration_sec: float = 0.0,
+    fetched_at: str | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Inserta o actualiza las métricas de YouTube Analytics para un video."""
+    ts = fetched_at or _utc_now_iso()
+    with _connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO video_metrics (
+                youtube_video_id,
+                job_id,
+                fetched_at,
+                views,
+                impressions,
+                ctr_pct,
+                retention_30s_pct,
+                avg_view_percentage,
+                avg_view_duration_sec
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(youtube_video_id) DO UPDATE SET
+                job_id = excluded.job_id,
+                fetched_at = excluded.fetched_at,
+                views = excluded.views,
+                impressions = excluded.impressions,
+                ctr_pct = excluded.ctr_pct,
+                retention_30s_pct = excluded.retention_30s_pct,
+                avg_view_percentage = excluded.avg_view_percentage,
+                avg_view_duration_sec = excluded.avg_view_duration_sec
+            """,
+            (
+                youtube_video_id,
+                job_id,
+                ts,
+                int(views),
+                int(impressions),
+                float(ctr_pct),
+                float(retention_30s_pct),
+                float(avg_view_percentage),
+                float(avg_view_duration_sec),
+            ),
+        )
+    row = get_video_metrics(youtube_video_id, db_path=db_path)
+    assert row is not None
+    return row
+
+
+def get_video_metrics(
+    youtube_video_id: str,
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Obtiene las métricas registradas para un `youtube_video_id`, o `None`."""
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM video_metrics WHERE youtube_video_id = ?",
+            (youtube_video_id,),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def list_video_metrics(
+    *,
+    channel_id: str | None = None,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Lista las métricas de videos registradas, con filtro opcional por `channel_id`."""
+    with _connect(db_path) as conn:
+        if channel_id is not None:
+            rows = conn.execute(
+                """
+                SELECT vm.*, j.channel_id
+                FROM video_metrics vm
+                LEFT JOIN jobs j ON j.job_id = vm.job_id
+                WHERE j.channel_id = ?
+                ORDER BY vm.fetched_at DESC, vm.job_id DESC
+                """,
+                (channel_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT vm.*, j.channel_id
+                FROM video_metrics vm
+                LEFT JOIN jobs j ON j.job_id = vm.job_id
+                ORDER BY vm.fetched_at DESC, vm.job_id DESC
+                """
+            ).fetchall()
+    return [dict(row) for row in rows]

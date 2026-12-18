@@ -1,4 +1,4 @@
-# STATUS.md — Estado del proyecto `yt-story-lab`
+# STATUS.md — Estado del proyecto `yt-story-lab` *(Proyecto completado)*
 
 ## Fase 0 — Fundación, entorno y gobierno *(Completada)*
 - [x] Inicializar repositorio, entorno con `uv` (`pyproject.toml`, Python 3.11+) y dependencias base mínimas.
@@ -38,6 +38,9 @@
 - [x] Implementar `src/stages/04_package.py` (orquestación idempotente de metadatos y miniatura, SQLite) y conectar `package`, `upload` y `run` en `src/cli.py`.
 - [x] Integración con YouTube Data API (`src/youtube_uploader.py`: OAuth por canal en `credentials/` gitignoreado, subida resumible con barra Rich, `privacyStatus="private"` hardcodeado, miniatura vía `thumbnails().set()`, `--dry-run`, con tests en `tests/test_package_upload.py`).
 - [x] Crear perfiles YAML multi-canal validados con `doctor` (`channels/scifi_hfy_en.yaml`, `channels/horror_nosleep_en.yaml`, `channels/misterio_es.yaml`).
+- [x] Implementar ejecutor por lotes confiable para corridas nocturnas (`src/batch.py`: soporte para colas YAML `{channel, count, test_mode}` y flags `--channel`/`--count`, aislamiento `try/except` por job con `runs/{job_id}/error.log` + `error_message`/`failed` en SQLite, tope opcional `--max-cost-usd` y tabla resumen con `rich`), conectar `python -m src.cli batch` en `src/cli.py`, crear `queues/example_batch.yaml` y agregar tests en `tests/test_batch.py`.
+- [x] Implementar interfaz web local de revisión y aprobación (`src/web/api.py` con FastAPI/Uvicorn en `127.0.0.1:8000`, endpoints `/api/jobs`, `/api/jobs/{job_id}`, streaming con Range Requests para video/audio/miniatura, `rerun/{stage}`, `PATCH /metadata`, `POST /upload` siempre `private`; frontend liviano en `web/` con Vite + React + TypeScript + Tailwind CSS; comando `python -m src.cli ui` en `src/cli.py`).
+- [x] Conectar métricas de YouTube Analytics API v2 y panel de experimentos (tabla `video_metrics` en `src/db.py`, `src/analytics.py` con OAuth `yt-analytics.readonly` y modo `--mock`, comando `python -m src.cli sync-metrics`, endpoint `GET /api/experiments` en `src/web/api.py`, pestaña `Experimentos` con tabla comparativa y gráfico de barras CTR/Retención 30s en `web/`, y tests en `tests/test_analytics.py`).
 
 ## Ajustes posteriores
 - [x] Configurar `channels/demo_en.yaml` para formato de ~15 minutos (`ScriptConfig` y `LLMConfig.max_tokens` en `src/models.py` / `CONTRACTS.md`, `target_duration_sec: 900`, `2200–2500` palabras, `24–36` escenas), soporte de `max_tokens`/`num_ctx` y manejo de `finish_reason=length` en `src/providers/llm.py`, y pulido/segmentación por bloques con refuerzo anti-compresión en `src/stages/01_script.py` y `prompts/`.

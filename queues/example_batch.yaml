@@ -1,0 +1,17 @@
+# Cola de ejemplo para ejecuciones nocturnas (`python -m src.cli batch --queue queues/example_batch.yaml`)
+# Cada entrada define:
+# - channel: ID del canal en `channels/` (o ruta a un YAML)
+# - count: cantidad de videos secuenciales a generar
+# - test_mode: true para pruebas rápidas de 30-45 s, false para producción completa
+
+- channel: demo_en
+  count: 1
+  test_mode: true
+
+- channel: scifi_hfy_en
+  count: 2
+  test_mode: false
+
+- channel: misterio_es
+  count: 1
+  test_mode: false

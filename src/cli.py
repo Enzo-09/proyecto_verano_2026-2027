@@ -506,5 +506,137 @@ def run(
     )
 
 
+@app.command()
+def batch(
+    ctx: typer.Context,
+    queue: Annotated[
+        Path | None,
+        typer.Option("--queue", "-q", help="Archivo YAML con la cola de jobs (`{channel, count, test_mode}`)."),
+    ] = None,
+    channel: Annotated[
+        str | None,
+        typer.Option("--channel", "-c", help="ID del canal para generar `--count` videos directamente."),
+    ] = None,
+    count: Annotated[
+        int | None,
+        typer.Option("--count", "-n", min=1, help="Cantidad de videos a producir cuando se usa `--channel`."),
+    ] = None,
+    max_cost_usd: Annotated[
+        float | None,
+        typer.Option("--max-cost-usd", min=0.0, help="Presupuesto máximo acumulado en USD para detener nuevos jobs."),
+    ] = None,
+    test_mode: TestModeOption = False,
+    force: ForceOption = False,
+    clean_tmp: Annotated[
+        bool,
+        typer.Option("--clean-tmp", help="Elimina `tmp_clips/` al finalizar cada video."),
+    ] = False,
+) -> None:
+    """Ejecuta una cola secuencial de videos con aislamiento de fallos y control de presupuesto."""
+    eff_test, eff_force = _resolve_flags(ctx, test_mode, force)
+    try:
+        from src.batch import print_batch_summary, run_batch
+
+        result = run_batch(
+            queue_path=queue,
+            channel=channel,
+            count=count,
+            test_mode=eff_test,
+            force=eff_force,
+            clean_tmp=clean_tmp,
+            max_cost_usd=max_cost_usd,
+        )
+    except Exception as exc:
+        console.print(f"[bold red]Error en `batch`:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    print_batch_summary(result, target_console=console)
+    if result.failed_count > 0:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def ui(
+    port: Annotated[
+        int,
+        typer.Option("--port", "-p", min=1024, max=65535, help="Puerto local en `127.0.0.1`."),
+    ] = 8000,
+    reload: Annotated[
+        bool,
+        typer.Option("--reload", help="Activa recarga automática de Uvicorn para desarrollo."),
+    ] = False,
+) -> None:
+    """Levanta la interfaz web local de revisión en `http://127.0.0.1:<port>`."""
+    from src.web.api import DEFAULT_HOST, run_server
+
+    console.print(
+        f"[bold green]Iniciando yt-story-lab Studio UI:[/bold green] "
+        f"http://{DEFAULT_HOST}:{port} (solo loopback local)"
+    )
+    if not Path("web/dist/index.html").is_file():
+        console.print(
+            "[dim]Aviso: `web/dist/` no está compilado aún. Ejecutá `cd web && npm install && npm run build` "
+            "para servir el frontend integrado.[/dim]"
+        )
+    run_server(port=port, reload=reload)
+
+
+@app.command(name="sync-metrics")
+def sync_metrics_cmd(
+    channel: Annotated[
+        str | None,
+        typer.Option("--channel", "-c", help="Filtra la sincronización a un canal específico."),
+    ] = None,
+    mock: Annotated[
+        bool,
+        typer.Option("--mock", help="Genera métricas realistas de prueba si el canal aún no reporta datos."),
+    ] = False,
+) -> None:
+    """Sincroniza métricas de YouTube Analytics (o `--mock`) en SQLite `video_metrics`."""
+    try:
+        from src.analytics import sync_metrics
+
+        result = sync_metrics(channel_id=channel, mock=mock)
+    except Exception as exc:
+        console.print(f"[bold red]Error en `sync-metrics`:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    if not result.synced and not result.errors:
+        console.print(
+            "[yellow]No se encontraron jobs con `youtube_video_id` para sincronizar.[/yellow] "
+            "Usá `--mock` para poblar métricas de prueba."
+        )
+        return
+
+    table = Table(
+        title=f"Métricas sincronizadas{' (MOCK)' if result.mocked else ''}",
+        show_lines=False,
+    )
+    table.add_column("Job ID", style="bold")
+    table.add_column("Canal")
+    table.add_column("YouTube ID")
+    table.add_column("Views", justify="right")
+    table.add_column("CTR %", justify="right")
+    table.add_column("Ret. 30s %", justify="right")
+    table.add_column("Avg View %", justify="right")
+
+    for rec in result.synced:
+        table.add_row(
+            rec.job_id,
+            rec.channel_id,
+            rec.youtube_video_id,
+            str(rec.views),
+            f"{rec.ctr_pct:.2f}%",
+            f"{rec.retention_30s_pct:.2f}%",
+            f"{rec.avg_view_percentage:.2f}%",
+        )
+
+    console.print(table)
+    if result.errors:
+        for job_id, err in result.errors:
+            console.print(f"[bold red]Error en {job_id}:[/bold red] {escape(err)}")
+        raise typer.Exit(code=1)
+
+
 if __name__ == "__main__":
     app()

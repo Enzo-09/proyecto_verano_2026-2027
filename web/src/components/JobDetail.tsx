@@ -1,0 +1,523 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  fetchJobDetail,
+  fetchJobTask,
+  patchJobMetadata,
+  rerunJobStage,
+  uploadJobToYouTube,
+} from "../api";
+import type { BackgroundTask, Chapter, JobDetailResponse } from "../types";
+import { StageBadge } from "./StageBadge";
+
+interface JobDetailProps {
+  jobId: string;
+  onBack: () => void;
+}
+
+function formatSecToTimestamp(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const rem = safe % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+  }
+  return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
+export function JobDetail({ jobId, onBack }: JobDetailProps) {
+  const [detail, setDetail] = useState<JobDetailResponse | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Estado editable de metadatos
+  const [selectedTitleIdx, setSelectedTitleIdx] = useState<number>(0);
+  const [titleOptions, setTitleOptions] = useState<string[]>([]);
+  const [description, setDescription] = useState<string>("");
+  const [chapters, setChapters] = useState<Chapter[]>([]);
+  const [savingMeta, setSavingMeta] = useState<boolean>(false);
+  const [saveMessage, setSaveMessage] = useState<string | null>(null);
+
+  // Estado de tareas en background y cache-buster de media
+  const [activeTask, setActiveTask] = useState<BackgroundTask | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [mediaVersion, setMediaVersion] = useState<number>(() => Date.now());
+
+  const syncMetadataForm = useCallback((data: JobDetailResponse) => {
+    if (data.metadata) {
+      setSelectedTitleIdx(data.metadata.selected_title_index);
+      setTitleOptions(data.metadata.title_options);
+      setDescription(data.metadata.description);
+      setChapters(data.metadata.chapters);
+    }
+  }, []);
+
+  const loadDetail = useCallback(async () => {
+    try {
+      const data = await fetchJobDetail(jobId);
+      setDetail(data);
+      setActiveTask(data.active_task);
+      syncMetadataForm(data);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [jobId, syncMetadataForm]);
+
+  useEffect(() => {
+    setLoading(true);
+    void loadDetail();
+  }, [loadDetail]);
+
+  // Polling mientras haya una tarea background activa
+  useEffect(() => {
+    if (!activeTask || activeTask.status !== "running") return;
+
+    const timer = window.setInterval(() => {
+      void (async () => {
+        try {
+          const latest = await fetchJobTask(jobId);
+          setActiveTask(latest);
+          if (!latest || latest.status !== "running") {
+            setMediaVersion(Date.now());
+            await loadDetail();
+          }
+        } catch (err) {
+          setActionError(err instanceof Error ? err.message : String(err));
+        }
+      })();
+    }, 2000);
+
+    return () => window.clearInterval(timer);
+  }, [activeTask, jobId, loadDetail]);
+
+  const isBusy = activeTask?.status === "running";
+
+  const handleSaveMetadata = async () => {
+    if (!detail?.metadata) return;
+    setSavingMeta(true);
+    setSaveMessage(null);
+    setActionError(null);
+    try {
+      const updated = await patchJobMetadata(jobId, {
+        selected_title_index: selectedTitleIdx,
+        title_options: titleOptions,
+        description,
+        chapters,
+      });
+      setDetail((prev) => (prev ? { ...prev, metadata: updated } : prev));
+      setSaveMessage("Metadatos guardados en 06_metadata.json.");
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingMeta(false);
+    }
+  };
+
+  const handleRerun = async (stage: "audio" | "video" | "package") => {
+    setActionError(null);
+    setSaveMessage(null);
+    try {
+      const task = await rerunJobStage(jobId, stage);
+      setActiveTask(task);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleUpload = async () => {
+    setActionError(null);
+    setSaveMessage(null);
+    try {
+      const task = await uploadJobToYouTube(jobId, selectedTitleIdx);
+      setActiveTask(task);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const updateSelectedTitleText = (value: string) => {
+    setTitleOptions((prev) =>
+      prev.map((opt, idx) => (idx === selectedTitleIdx ? value : opt)),
+    );
+  };
+
+  const updateChapterTitle = (index: number, title: string) => {
+    setChapters((prev) =>
+      prev.map((ch, idx) => (idx === index ? { ...ch, title } : ch)),
+    );
+  };
+
+  const updateChapterStart = (index: number, startSecRaw: string) => {
+    const parsed = Number.parseInt(startSecRaw, 10);
+    const value = Number.isNaN(parsed) ? 0 : Math.max(0, parsed);
+    setChapters((prev) =>
+      prev.map((ch, idx) => (idx === index ? { ...ch, start_sec: value } : ch)),
+    );
+  };
+
+  if (loading) {
+    return (
+      <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-8 text-center text-sm text-zinc-400">
+        Cargando detalle de {jobId}...
+      </div>
+    );
+  }
+
+  if (error || !detail) {
+    return (
+      <div className="space-y-4">
+        <button
+          type="button"
+          onClick={onBack}
+          className="rounded border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700"
+        >
+          ← Volver a jobs
+        </button>
+        <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 p-4 text-sm text-rose-200">
+          {error ?? "No se pudo cargar el job."}
+        </div>
+      </div>
+    );
+  }
+
+  const { job, metadata, video_manifest, audio_manifest, media, error_log } = detail;
+  const videoSrc = media.video_url ? `${media.video_url}?v=${mediaVersion}` : null;
+  const audioSrc = media.audio_url ? `${media.audio_url}?v=${mediaVersion}` : null;
+  const thumbSrc = media.thumbnail_url ? `${media.thumbnail_url}?v=${mediaVersion}` : null;
+
+  return (
+    <div className="space-y-5">
+      {/* Encabezado */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-zinc-800 bg-zinc-900/70 px-4 py-3">
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={onBack}
+            className="rounded border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
+          >
+            ← Jobs
+          </button>
+          <div>
+            <div className="flex items-center gap-2">
+              <h2 className="font-mono text-base font-semibold text-zinc-100">{job.job_id}</h2>
+              <span className="rounded border border-zinc-700 bg-zinc-950 px-2 py-0.5 font-mono text-xs text-zinc-300">
+                {job.channel_id}
+              </span>
+              {job.youtube_video_id && (
+                <a
+                  href={`https://studio.youtube.com/video/${job.youtube_video_id}/edit`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+                >
+                  YouTube Studio ({job.youtube_video_id}) ↗
+                </a>
+              )}
+            </div>
+            <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-zinc-400">
+              <span>
+                Duración:{" "}
+                <strong className="font-mono text-zinc-200">
+                  {job.duration_sec !== null ? `${job.duration_sec.toFixed(1)}s` : "—"}
+                </strong>
+              </span>
+              <span>
+                Costo:{" "}
+                <strong className="font-mono text-zinc-200">
+                  ${job.estimated_cost_usd.toFixed(4)}
+                </strong>
+              </span>
+              {video_manifest && (
+                <span className="font-mono text-zinc-400">
+                  {video_manifest.resolution} @ {video_manifest.fps}fps ({video_manifest.encoder_used})
+                </span>
+              )}
+              {audio_manifest && (
+                <span className="font-mono text-zinc-400">
+                  {audio_manifest.lufs_measured.toFixed(1)} LUFS
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          <StageBadge label="Script" state={job.stages.script} />
+          <StageBadge label="Audio" state={job.stages.audio} />
+          <StageBadge label="Video" state={job.stages.video} />
+          <StageBadge label="Packaging" state={job.stages.packaging} />
+          <StageBadge label="Subido" state={job.stages.uploaded} />
+        </div>
+      </div>
+
+      {/* Estado de tarea background */}
+      {activeTask && (
+        <div
+          className={`flex items-center justify-between rounded-lg border px-4 py-2.5 text-xs ${
+            activeTask.status === "running"
+              ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
+              : activeTask.status === "failed"
+                ? "border-rose-500/40 bg-rose-950/40 text-rose-200"
+                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+          }`}
+        >
+          <span>
+            {activeTask.status === "running" && (
+              <>
+                Ejecutando <strong>{activeTask.action}</strong> en segundo plano (polling activo)...
+              </>
+            )}
+            {activeTask.status === "completed" && (
+              <>
+                Tarea <strong>{activeTask.action}</strong> completada correctamente.
+              </>
+            )}
+            {activeTask.status === "failed" && (
+              <>
+                Error en tarea <strong>{activeTask.action}</strong>: {activeTask.error}
+              </>
+            )}
+          </span>
+          <span className="font-mono text-[11px] opacity-75">#{activeTask.task_id}</span>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-4 py-2.5 text-xs text-rose-200">
+          {actionError}
+        </div>
+      )}
+
+      {saveMessage && (
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
+          {saveMessage}
+        </div>
+      )}
+
+      {/* Grid principal: Media + Acciones | Metadatos */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        {/* Columna izquierda: Reproductor, Miniatura y Botones */}
+        <div className="space-y-4 lg:col-span-7">
+          <div className="overflow-hidden rounded-lg border border-zinc-800 bg-black">
+            {videoSrc ? (
+              <video
+                key={videoSrc}
+                src={videoSrc}
+                controls
+                preload="metadata"
+                className="aspect-video w-full bg-black"
+              />
+            ) : (
+              <div className="flex aspect-video w-full items-center justify-center bg-zinc-950 text-sm text-zinc-500">
+                `05_final.mp4` todavía no fue generado.
+              </div>
+            )}
+          </div>
+
+          {!videoSrc && audioSrc && (
+            <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
+              <p className="mb-2 text-xs text-zinc-400">Audio master (`03_master.wav`)</p>
+              <audio key={audioSrc} src={audioSrc} controls className="w-full" />
+            </div>
+          )}
+
+          {/* Barra de acciones */}
+          <div className="rounded-lg border border-zinc-800 bg-zinc-900/70 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => void handleRerun("audio")}
+                  className="rounded border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Re-generar Audio
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => void handleRerun("video")}
+                  className="rounded border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Re-generar Video
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => void handleRerun("package")}
+                  className="rounded border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Re-generar Miniatura
+                </button>
+              </div>
+
+              <button
+                type="button"
+                disabled={isBusy || !videoSrc || !metadata}
+                onClick={() => void handleUpload()}
+                className="rounded bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Subir a Borradores (Private)
+              </button>
+            </div>
+          </div>
+
+          {/* Vista de miniatura */}
+          <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
+            <div className="mb-2 flex items-center justify-between">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                Miniatura (1280×720)
+              </h3>
+              {metadata?.thumbnail_hook && (
+                <span className="font-mono text-xs text-zinc-400">
+                  Hook: {metadata.thumbnail_hook}
+                </span>
+              )}
+            </div>
+            {thumbSrc ? (
+              <img
+                src={thumbSrc}
+                alt={`Miniatura ${job.job_id}`}
+                className="aspect-video w-full rounded border border-zinc-800 object-cover"
+              />
+            ) : (
+              <div className="flex aspect-video w-full items-center justify-center rounded border border-zinc-800 bg-zinc-950 text-xs text-zinc-500">
+                `06_thumbnail.png` no generada aún.
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Columna derecha: Títulos, Descripción y Capítulos */}
+        <div className="space-y-4 lg:col-span-5">
+          <div className="rounded-lg border border-zinc-800 bg-zinc-900/70 p-4 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                Metadatos para YouTube
+              </h3>
+              <button
+                type="button"
+                disabled={savingMeta || !metadata}
+                onClick={() => void handleSaveMetadata()}
+                className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                {savingMeta ? "Guardando..." : "Guardar cambios"}
+              </button>
+            </div>
+
+            {!metadata ? (
+              <p className="text-xs text-zinc-500">
+                `06_metadata.json` no disponible todavía. Ejecutá `package` para generarlo.
+              </p>
+            ) : (
+              <>
+                {/* Selector radio de 5 títulos */}
+                <div className="space-y-2">
+                  <label className="block text-xs font-medium text-zinc-300">
+                    Opciones de título (elegí 1 de 5)
+                  </label>
+                  <div className="space-y-1.5">
+                    {titleOptions.map((option, idx) => (
+                      <label
+                        key={idx}
+                        className={`flex cursor-pointer items-start gap-2.5 rounded border p-2.5 text-xs transition-colors ${
+                          selectedTitleIdx === idx
+                            ? "border-indigo-500/60 bg-indigo-500/10 text-zinc-100"
+                            : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="selected_title"
+                          checked={selectedTitleIdx === idx}
+                          onChange={() => setSelectedTitleIdx(idx)}
+                          className="mt-0.5 accent-indigo-500"
+                        />
+                        <span className="leading-snug">{option}</span>
+                      </label>
+                    ))}
+                  </div>
+
+                  {/* Editor rápido del título seleccionado */}
+                  <div className="pt-1">
+                    <label className="mb-1 block text-[11px] text-zinc-400">
+                      Editar título seleccionado (#{selectedTitleIdx + 1})
+                    </label>
+                    <input
+                      type="text"
+                      value={titleOptions[selectedTitleIdx] ?? ""}
+                      onChange={(e) => updateSelectedTitleText(e.target.value)}
+                      maxLength={100}
+                      className="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Descripción */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-zinc-300">Descripción</label>
+                  <textarea
+                    rows={7}
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                    className="w-full rounded border border-zinc-700 bg-zinc-950 p-3 font-sans text-xs leading-relaxed text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+
+                {/* Capítulos */}
+                <div className="space-y-2">
+                  <label className="block text-xs font-medium text-zinc-300">
+                    Capítulos ({chapters.length})
+                  </label>
+                  {chapters.length === 0 ? (
+                    <p className="text-xs text-zinc-500">Sin capítulos definidos.</p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {chapters.map((chapter, idx) => (
+                        <div key={idx} className="flex items-center gap-2">
+                          <span className="w-12 font-mono text-[11px] text-zinc-400 tabular-nums">
+                            {formatSecToTimestamp(chapter.start_sec)}
+                          </span>
+                          <input
+                            type="number"
+                            min={0}
+                            value={chapter.start_sec}
+                            onChange={(e) => updateChapterStart(idx, e.target.value)}
+                            disabled={idx === 0}
+                            title="Segundo de inicio"
+                            className="w-20 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-xs text-zinc-200 disabled:opacity-50"
+                          />
+                          <input
+                            type="text"
+                            value={chapter.title}
+                            onChange={(e) => updateChapterTitle(idx, e.target.value)}
+                            className="flex-1 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Logs de error si existen */}
+          {(error_log || job.error_message) && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-950/30 p-4">
+              <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-rose-300">
+                Log de error
+              </h3>
+              <pre className="max-h-60 overflow-auto whitespace-pre-wrap rounded bg-zinc-950 p-3 font-mono text-[11px] text-rose-200">
+                {error_log ?? job.error_message}
+              </pre>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
