@@ -211,6 +211,7 @@ class MetadataDocument(StrictModel):
     description: NonBlankStr
     chapters: list[Chapter] = Field(default_factory=list)
     tags: list[NonBlankStr] = Field(default_factory=list)
+    thumbnail_hook: NonBlankStr | None = None
     thumbnail_path: NonBlankStr
     youtube_video_id: NonBlankStr | None = None
 

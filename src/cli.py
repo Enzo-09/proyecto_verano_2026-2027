@@ -136,12 +136,6 @@ def doctor(
         raise typer.Exit(code=1)
 
 
-def _not_implemented_stub(stage_name: str, ctx: typer.Context, channel: str, job_id: str | None, test_mode: bool, force: bool) -> None:
-    eff_test, eff_force = _resolve_flags(ctx, test_mode, force)
-    flags = f"channel={channel}, job_id={job_id or 'auto'}, test_mode={eff_test}, force={eff_force}"
-    console.print(f"[yellow]El comando `{stage_name}` aún no está implementado.[/yellow] ({flags})")
-
-
 @app.command()
 def script(
     ctx: typer.Context,
@@ -274,13 +268,133 @@ def video(
 @app.command()
 def package(
     ctx: typer.Context,
-    channel: ChannelOption = "demo_en",
     job_id: JobIdOption = None,
+    channel: Annotated[
+        str | None,
+        typer.Option("--channel", "-c", help="ID del canal (por defecto se lee de `02_script.json`)."),
+    ] = None,
     test_mode: TestModeOption = False,
     force: ForceOption = False,
 ) -> None:
-    """(Pendiente) Etapa 04: genera `06_metadata.json` y miniatura final."""
-    _not_implemented_stub("package", ctx, channel, job_id, test_mode, force)
+    """Etapa 04: genera `06_metadata.json` y `06_thumbnail.png`."""
+    eff_test, eff_force = _resolve_flags(ctx, test_mode, force)
+    if not job_id:
+        console.print("[bold red]Error en etapa `package`:[/bold red] debés indicar `--job <job_id>`.")
+        raise typer.Exit(code=1)
+    try:
+        channel_cfg = load_channel_config(channel)[0] if channel else None
+        stage_mod = importlib.import_module("src.stages.04_package")
+        result = stage_mod.run_package_stage(
+            job_id,
+            channel_cfg=channel_cfg,
+            test_mode=eff_test,
+            force=eff_force,
+        )
+    except Exception as exc:
+        console.print(f"[bold red]Error en etapa `package`:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    if result.skipped:
+        console.print(
+            f"[bold cyan]Omitido (ya existe y es válido):[/bold cyan] {result.metadata_path} "
+            f"y {result.thumbnail_path} (job={result.job_id})"
+        )
+    else:
+        console.print(
+            f"[bold green]Empaquetado generado:[/bold green] {result.metadata_path}, "
+            f"{result.thumbnail_path} (job={result.job_id}, "
+            f"títulos={len(result.metadata.title_options)}, "
+            f"capítulos={len(result.metadata.chapters)}, "
+            f"costo=${result.total_cost_usd:.6f})"
+        )
+
+
+@app.command()
+def upload(
+    job_id: JobIdOption = None,
+    title_index: Annotated[
+        int,
+        typer.Option("--title-index", min=0, max=4, help="Índice (0-4) del título elegido de `title_options`."),
+    ] = 0,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Valida todo el payload sin llamar a la API de YouTube."),
+    ] = False,
+) -> None:
+    """Sube `05_final.mp4` y `06_thumbnail.png` a YouTube (SIEMPRE en estado `private`)."""
+    if not job_id:
+        console.print("[bold red]Error en `upload`:[/bold red] debés indicar `--job <job_id>`.")
+        raise typer.Exit(code=1)
+    try:
+        from src.youtube_uploader import upload_video
+
+        result = upload_video(job_id, title_index=title_index, dry_run=dry_run)
+    except Exception as exc:
+        console.print(f"[bold red]Error en `upload`:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    if result.dry_run:
+        console.print(
+            f"[bold yellow][DRY-RUN] Payload válido (no se llamó a la API):[/bold yellow] "
+            f"job={result.job_id}, canal={result.channel_id}, privacy={result.privacy_status}, "
+            f"título={escape(result.title)!r}, miniatura={result.thumbnail_path or 'ninguna'}"
+        )
+    else:
+        console.print(
+            f"[bold green]Video subido (PRIVADO):[/bold green] "
+            f"https://studio.youtube.com/video/{result.video_id}/edit "
+            f"(job={result.job_id}, miniatura={result.thumbnail_uploaded})"
+        )
+
+
+@app.command(name="preview-thumb")
+def preview_thumb(
+    channel: ChannelOption = "demo_en",
+    hook: Annotated[
+        str | None,
+        typer.Option("--hook", help="Texto corto de prueba para sobreescribir el hook de cada plantilla."),
+    ] = None,
+    badge: Annotated[
+        str | None,
+        typer.Option("--badge", help="Etiqueta superior de prueba para sobreescribir el badge."),
+    ] = None,
+    output_dir: Annotated[
+        Path,
+        typer.Option("--output-dir", help="Carpeta donde se guardan las 3 previsualizaciones."),
+    ] = Path("runs/_thumb_previews"),
+) -> None:
+    """Genera 3 variantes rápidas de miniatura 1280x720 en `runs/_thumb_previews/`."""
+    try:
+        from src.thumbnails import generate_preview_thumbnails
+
+        channel_cfg, _ = load_channel_config(channel)
+        results = generate_preview_thumbnails(
+            channel_cfg,
+            output_dir=output_dir,
+            hook_text=hook,
+            subtitle_badge=badge,
+        )
+    except Exception as exc:
+        console.print(f"[bold red]Error en `preview-thumb`:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title=f"Previews de miniatura ({channel_cfg.channel_id})", show_lines=False)
+    table.add_column("Plantilla", style="bold")
+    table.add_column("Archivo")
+    table.add_column("Dimensiones", justify="center")
+    table.add_column("Peso", justify="right")
+    for item in results:
+        table.add_row(
+            item.template_name,
+            str(item.output_path),
+            f"{item.width}x{item.height}",
+            f"{item.size_bytes / 1024:.1f} KB",
+        )
+    console.print(table)
+    console.print(
+        "[dim]Nota: si Playwright aún no tiene Chromium gestionado, ejecutá "
+        "`uv run playwright install chromium`.[/dim]"
+    )
 
 
 @app.command()
@@ -290,9 +404,86 @@ def run(
     job_id: JobIdOption = None,
     test_mode: TestModeOption = False,
     force: ForceOption = False,
+    do_upload: Annotated[
+        bool,
+        typer.Option("--upload", help="Sube el video final como PRIVADO a YouTube al terminar el empaquetado."),
+    ] = False,
+    title_index: Annotated[
+        int,
+        typer.Option("--title-index", min=0, max=4, help="Índice (0-4) de título usado si se activa `--upload`."),
+    ] = 0,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Si se combina con `--upload`, valida sin llamar a la API de YouTube."),
+    ] = False,
 ) -> None:
-    """(Pendiente) Ejecuta el pipeline completo de punta a punta."""
-    _not_implemented_stub("run", ctx, channel, job_id, test_mode, force)
+    """Ejecuta el pipeline completo (`01_script -> 02_audio -> 03_video -> 04_package`)."""
+    eff_test, eff_force = _resolve_flags(ctx, test_mode, force)
+    try:
+        channel_cfg, _ = load_channel_config(channel)
+
+        script_mod = importlib.import_module("src.stages.01_script")
+        audio_mod = importlib.import_module("src.stages.02_audio")
+        video_mod = importlib.import_module("src.stages.03_video")
+        package_mod = importlib.import_module("src.stages.04_package")
+
+        console.print(f"[bold]1/4 Etapa script[/bold] (canal={channel_cfg.channel_id}, test_mode={eff_test})")
+        script_res = script_mod.run_script_stage(
+            channel_cfg,
+            job_id=job_id,
+            test_mode=eff_test,
+            force=eff_force,
+        )
+        active_job_id = script_res.job_id
+
+        console.print(f"[bold]2/4 Etapa audio[/bold] (job={active_job_id})")
+        audio_mod.run_audio_stage(
+            active_job_id,
+            channel_cfg=channel_cfg,
+            test_mode=eff_test,
+            force=eff_force,
+        )
+
+        console.print(f"[bold]3/4 Etapa video[/bold] (job={active_job_id})")
+        video_mod.run_video_stage(
+            active_job_id,
+            channel_cfg=channel_cfg,
+            test_mode=eff_test,
+            force=eff_force,
+        )
+
+        console.print(f"[bold]4/4 Etapa package[/bold] (job={active_job_id})")
+        package_res = package_mod.run_package_stage(
+            active_job_id,
+            channel_cfg=channel_cfg,
+            test_mode=eff_test,
+            force=eff_force,
+        )
+
+        if do_upload:
+            from src.youtube_uploader import upload_video
+
+            console.print(f"[bold]5/5 Subida a YouTube (PRIVADO)[/bold] (job={active_job_id}, dry_run={dry_run})")
+            upload_res = upload_video(
+                active_job_id,
+                title_index=title_index,
+                dry_run=dry_run,
+            )
+            if upload_res.dry_run:
+                console.print(f"[bold yellow][DRY-RUN] Subida validada[/bold yellow] (job={active_job_id})")
+            else:
+                console.print(
+                    f"[bold green]Subido como PRIVADO:[/bold green] "
+                    f"https://studio.youtube.com/video/{upload_res.video_id}/edit"
+                )
+    except Exception as exc:
+        console.print(f"[bold red]Error en `run`:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[bold green]Pipeline completado:[/bold green] job={active_job_id}, "
+        f"metadata={package_res.metadata_path}, miniatura={package_res.thumbnail_path}"
+    )
 
 
 if __name__ == "__main__":

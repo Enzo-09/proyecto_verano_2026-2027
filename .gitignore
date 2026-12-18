@@ -9,6 +9,8 @@ runs/*
 .env
 client_secret*.json
 token*.json
+credentials/*
+!credentials/.gitkeep
 
 # Bases de datos locales
 *.sqlite

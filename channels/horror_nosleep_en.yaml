@@ -1,0 +1,49 @@
+channel_id: horror_nosleep_en
+name: After Hours Dread
+language: en
+niche: horror_nosleep_stories
+
+source:
+  type: reddit
+  subreddits:
+    - nosleep
+    - LibraryofShadows
+  min_score: 250
+  min_words: 1200
+  max_age_days: 90
+
+llm:
+  provider: openai
+  model: null
+  temperature: 0.65
+
+tts:
+  provider: edge
+  voice: en-US-ChristopherNeural
+  speed: 0.96
+
+audio:
+  ambient_track: assets/music/demo_ambient.wav
+  ambient_db: -22.0
+  target_lufs: -15.0
+
+visual:
+  mode: scenes
+  resolution: 1920x1080
+  fps: 30
+  enable_subtitles: false
+  subtitle_style: null
+  image_provider: flux
+
+packaging:
+  thumbnail_template: templates/thumbnails/horror_high_contrast.html
+  brand_colors:
+    - "#050507"
+    - "#DC2626"
+    - "#F8FAFC"
+  default_tags:
+    - horror stories
+    - nosleep
+    - creepy stories
+    - scary stories
+    - horror narration

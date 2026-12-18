@@ -1,0 +1,47 @@
+channel_id: misterio_es
+name: Archivos del Umbral
+language: es
+niche: misterio_documental
+
+source:
+  type: original
+  subreddits: []
+  min_score: 0
+  min_words: 3200
+  max_age_days: null
+
+llm:
+  provider: openai
+  model: null
+  temperature: 0.7
+
+tts:
+  provider: edge
+  voice: es-MX-JorgeNeural
+  speed: 0.98
+
+audio:
+  ambient_track: assets/music/demo_ambient.wav
+  ambient_db: -24.0
+  target_lufs: -14.0
+
+visual:
+  mode: atmosphere
+  resolution: 1920x1080
+  fps: 30
+  enable_subtitles: true
+  subtitle_style: clean_bottom
+  image_provider: null
+
+packaging:
+  thumbnail_template: templates/thumbnails/mystery_editorial.html
+  brand_colors:
+    - "#0B1120"
+    - "#F59E0B"
+    - "#F8FAFC"
+  default_tags:
+    - misterio
+    - historias de misterio
+    - suspenso
+    - relatos narrados
+    - casos inexplicables

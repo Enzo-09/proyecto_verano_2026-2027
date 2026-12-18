@@ -14,6 +14,9 @@ dependencies = [
     "edge-tts>=7.4.2",
     "faster-whisper>=1.2.1",
     "pillow>=13.0.0",
+    "playwright>=1.66.1",
+    "google-api-python-client>=2.204.1",
+    "google-auth-oauthlib>=1.6.0",
 ]
 
 [dependency-groups]

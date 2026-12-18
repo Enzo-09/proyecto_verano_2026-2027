@@ -207,6 +207,7 @@ Empaquetado final para publicación en YouTube.
 | `description` | `string` | Sí | No vacía. |
 | `chapters` | `list[Chapter]` | No (`[]`) | Si no está vacía: primer capítulo con `start_sec == 0` y `start_sec` estrictamente creciente. |
 | `tags` | `list[string]` | No (`[]`) | Cada elemento no vacío. |
+| `thumbnail_hook` | `string \| null` | No (`null`) | Texto ultra corto de 2 a 4 palabras para la miniatura; si está presente, no vacía. |
 | `thumbnail_path` | `string` | Sí | No vacía. |
 | `youtube_video_id` | `string \| null` | No (`null`) | Si está presente, no vacía. |
 
@@ -232,6 +233,7 @@ Empaquetado final para publicación en YouTube.
     { "start_sec": 0, "title": "Arrival" }
   ],
   "tags": ["storytelling", "mystery", "sleep story"],
+  "thumbnail_hook": "IT NEVER STOPPED",
   "thumbnail_path": "runs/20261218_001/thumbnail.png",
   "youtube_video_id": null
 }

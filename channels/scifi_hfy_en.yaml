@@ -1,0 +1,47 @@
+channel_id: scifi_hfy_en
+name: Orbital Chronicles (HFY & Sci-Fi)
+language: en
+niche: scifi_hfy_stories
+
+source:
+  type: original
+  subreddits: []
+  min_score: 0
+  min_words: 3500
+  max_age_days: null
+
+llm:
+  provider: openai
+  model: null
+  temperature: 0.75
+
+tts:
+  provider: edge
+  voice: en-US-BrianNeural
+  speed: 1.0
+
+audio:
+  ambient_track: assets/music/demo_ambient.wav
+  ambient_db: -26.0
+  target_lufs: -15.0
+
+visual:
+  mode: scenes
+  resolution: 1920x1080
+  fps: 30
+  enable_subtitles: false
+  subtitle_style: subtle_bottom
+  image_provider: flux
+
+packaging:
+  thumbnail_template: templates/thumbnails/scifi_cinematic.html
+  brand_colors:
+    - "#040914"
+    - "#22D3EE"
+    - "#F59E0B"
+  default_tags:
+    - hfy
+    - scifi
+    - science fiction story
+    - space opera
+    - sci-fi narration

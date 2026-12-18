@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, height=720, initial-scale=1.0" />
+  <style>
+    :root {
+      --accent: {{accent_color}};
+      --cyan: #22d3ee;
+      --bg-deep: #040914;
+    }
+
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    html, body {
+      width: 1280px;
+      height: 720px;
+      overflow: hidden;
+      background: var(--bg-deep);
+      font-family: "DejaVu Sans Condensed", "Liberation Sans Narrow", "Arial Narrow", "Impact", "Cantarell", sans-serif;
+    }
+
+    .canvas {
+      position: relative;
+      width: 1280px;
+      height: 720px;
+      overflow: hidden;
+    }
+
+    .bg-image {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center;
+      filter: contrast(1.14) saturate(1.12) brightness(0.8);
+      transform: scale(1.03);
+    }
+
+    .color-grade {
+      position: absolute;
+      inset: 0;
+      background:
+        radial-gradient(circle at 78% 36%, rgba(34, 211, 238, 0.22) 0%, rgba(4, 9, 20, 0) 52%),
+        linear-gradient(96deg, rgba(4, 9, 20, 0.97) 0%, rgba(5, 13, 28, 0.88) 40%, rgba(5, 13, 28, 0.36) 68%, rgba(4, 9, 20, 0.52) 100%),
+        linear-gradient(180deg, rgba(4, 9, 20, 0.45) 0%, rgba(4, 9, 20, 0) 24%, rgba(4, 9, 20, 0) 76%, rgba(4, 9, 20, 0.72) 100%);
+    }
+
+    .scanlines {
+      position: absolute;
+      inset: 0;
+      background-image: repeating-linear-gradient(
+        0deg,
+        rgba(255, 255, 255, 0.028) 0px,
+        rgba(255, 255, 255, 0.028) 1px,
+        transparent 1px,
+        transparent 4px
+      );
+      pointer-events: none;
+    }
+
+    .hud-frame {
+      position: absolute;
+      inset: 28px;
+      pointer-events: none;
+    }
+
+    .corner {
+      position: absolute;
+      width: 34px;
+      height: 34px;
+      border-color: rgba(34, 211, 238, 0.65);
+      border-style: solid;
+    }
+
+    .corner.tl { top: 0; left: 0; border-width: 3px 0 0 3px; }
+    .corner.tr { top: 0; right: 0; border-width: 3px 3px 0 0; }
+    .corner.bl { bottom: 0; left: 0; border-width: 0 0 3px 3px; border-color: var(--accent); }
+    .corner.br { bottom: 0; right: 0; border-width: 0 3px 3px 0; border-color: var(--accent); }
+
+    .accent-rail {
+      position: absolute;
+      left: 72px;
+      top: 168px;
+      bottom: 168px;
+      width: 7px;
+      background: linear-gradient(180deg, var(--cyan) 0%, var(--accent) 100%);
+      box-shadow: 0 0 22px rgba(34, 211, 238, 0.65), 0 0 38px rgba(245, 158, 11, 0.35);
+      border-radius: 4px;
+    }
+
+    .content {
+      position: absolute;
+      left: 108px;
+      top: 0;
+      bottom: 0;
+      width: 740px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 28px;
+      z-index: 2;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      align-self: flex-start;
+      padding: 10px 22px;
+      background: rgba(6, 18, 38, 0.86);
+      border: 2px solid var(--cyan);
+      border-left: 6px solid var(--accent);
+      color: #e0f2fe;
+      font-size: 26px;
+      font-weight: 800;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      box-shadow: 0 0 24px rgba(34, 211, 238, 0.28);
+    }
+
+    .badge:empty {
+      display: none;
+    }
+
+    .hook {
+      font-size: 124px;
+      font-weight: 900;
+      line-height: 0.94;
+      letter-spacing: -0.015em;
+      text-transform: uppercase;
+      color: #f8fafc;
+      text-shadow:
+        0 6px 26px rgba(0, 0, 0, 0.95),
+        0 0 24px rgba(34, 211, 238, 0.45),
+        0 0 56px rgba(245, 158, 11, 0.22);
+      word-wrap: break-word;
+      overflow-wrap: break-word;
+    }
+
+    .signal-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-top: 4px;
+    }
+
+    .signal-bar span {
+      display: block;
+      height: 5px;
+      border-radius: 2px;
+      background: var(--accent);
+      box-shadow: 0 0 14px var(--accent);
+    }
+
+    .signal-bar .s1 { width: 120px; }
+    .signal-bar .s2 { width: 42px; opacity: 0.85; background: var(--cyan); box-shadow: 0 0 14px var(--cyan); }
+    .signal-bar .s3 { width: 18px; opacity: 0.65; }
+  </style>
+</head>
+<body>
+  <div class="canvas">
+    <img class="bg-image" src="{{image_data_uri}}" alt="" />
+    <div class="color-grade"></div>
+    <div class="scanlines"></div>
+    <div class="hud-frame">
+      <div class="corner tl"></div>
+      <div class="corner tr"></div>
+      <div class="corner bl"></div>
+      <div class="corner br"></div>
+    </div>
+    <div class="accent-rail"></div>
+    <div class="content">
+      <div class="badge">{{subtitle_badge}}</div>
+      <h1 class="hook">{{hook_text}}</h1>
+      <div class="signal-bar">
+        <span class="s1"></span>
+        <span class="s2"></span>
+        <span class="s3"></span>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

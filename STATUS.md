@@ -32,7 +32,9 @@
 - [x] Implementar motor de renderizado en dos pasos (`src/video_render.py`: `detect_video_encoder` `h264_nvenc`/`libx264`, modo `scenes` con Ken Burns + fade-in/out + `concat demuxer -c:v copy` idempotente por clip, modo `atmosphere` con loops variados + `vignette` + `showwaves` opcional y loop sintético en `--test-mode`, y tests en `tests/test_video_render.py`).
 - [x] Implementar `src/stages/03_video.py` (compositor final idempotente `05_final.mp4` + `05_video_manifest.json`, audio AAC 192k/48kHz, quemado ASS con escape en dos niveles o remux `-c:v copy`, verificación de delta con `ffprobe`, `--clean-tmp`, SQLite), conectar `python -m src.cli video`, agregar script de estrés `tests/stress_sync_test.py` y tests en `tests/test_stage_video.py`.
 
-## Fase 5 — Empaquetado y publicación (Etapa 04)
-- [ ] Implementar `src/stages/04_package.py` (metadatos, títulos, descripción, capítulos y miniatura).
-- [ ] Agregar pruebas de integración de punta a punta en `--test-mode` (`tests/`).
-- [ ] Integración opcional con YouTube Data API (borradores/subida controlada).
+## Fase 5 — Empaquetado y publicación (Etapa 04) *(Completada)*
+- [x] Implementar generador de metadatos y capítulos reales (`prompts/packaging_metadata.md`, `src/metadata_gen.py`: cálculo de capítulos desde `02_script.json` + `03_audio_manifest.json` o fallback automático cada ~5 min, formato `MM:SS`/`H:MM:SS`, `LLMProvider` con schema Pydantic, `thumbnail_hook` en `MetadataDocument`/`CONTRACTS.md`, `06_metadata.json` idempotente y acumulación de costo en SQLite, con tests en `tests/test_metadata.py`).
+- [x] Implementar generador de miniaturas 1280x720 con Playwright headless (`playwright` en `pyproject.toml`, 3 plantillas HTML+CSS en `templates/thumbnails/`, `src/thumbnails.py` con selección de escena por mood, fallback en modo `atmosphere`, límite `< 2 MB` con compresión PNG/JPEG y `python -m src.cli preview-thumb`, con tests en `tests/test_thumbnails.py`).
+- [x] Implementar `src/stages/04_package.py` (orquestación idempotente de metadatos y miniatura, SQLite) y conectar `package`, `upload` y `run` en `src/cli.py`.
+- [x] Integración con YouTube Data API (`src/youtube_uploader.py`: OAuth por canal en `credentials/` gitignoreado, subida resumible con barra Rich, `privacyStatus="private"` hardcodeado, miniatura vía `thumbnails().set()`, `--dry-run`, con tests en `tests/test_package_upload.py`).
+- [x] Crear perfiles YAML multi-canal validados con `doctor` (`channels/scifi_hfy_en.yaml`, `channels/horror_nosleep_en.yaml`, `channels/misterio_es.yaml`).

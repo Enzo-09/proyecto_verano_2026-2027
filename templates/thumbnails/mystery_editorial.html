@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, height=720, initial-scale=1.0" />
+  <style>
+    :root {
+      --accent: {{accent_color}};
+      --gold: #f59e0b;
+      --paper: #f8fafc;
+      --slate: #0b1120;
+    }
+
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    html, body {
+      width: 1280px;
+      height: 720px;
+      overflow: hidden;
+      background: var(--slate);
+      font-family: "DejaVu Sans", "Liberation Sans", "Cantarell", sans-serif;
+    }
+
+    .canvas {
+      position: relative;
+      width: 1280px;
+      height: 720px;
+      overflow: hidden;
+    }
+
+    .bg-image {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center;
+      filter: contrast(1.16) saturate(0.84) brightness(0.76);
+      transform: scale(1.02);
+    }
+
+    .overlay {
+      position: absolute;
+      inset: 0;
+      background:
+        linear-gradient(95deg, rgba(10, 14, 24, 0.96) 0%, rgba(10, 14, 24, 0.86) 44%, rgba(10, 14, 24, 0.24) 76%, rgba(10, 14, 24, 0.42) 100%),
+        linear-gradient(180deg, rgba(10, 14, 24, 0.28) 0%, rgba(10, 14, 24, 0) 28%, rgba(10, 14, 24, 0.82) 100%);
+    }
+
+    .editorial-frame {
+      position: absolute;
+      inset: 26px;
+      border: 2px solid rgba(248, 250, 252, 0.22);
+      pointer-events: none;
+    }
+
+    .editorial-frame::before {
+      content: "";
+      position: absolute;
+      top: -2px;
+      left: -2px;
+      width: 140px;
+      height: 6px;
+      background: var(--accent, var(--gold));
+    }
+
+    .editorial-frame::after {
+      content: "";
+      position: absolute;
+      bottom: -2px;
+      right: -2px;
+      width: 140px;
+      height: 6px;
+      background: var(--accent, var(--gold));
+    }
+
+    .content {
+      position: absolute;
+      left: 78px;
+      top: 0;
+      bottom: 0;
+      width: 780px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 26px;
+      z-index: 2;
+    }
+
+    .badge {
+      display: inline-block;
+      align-self: flex-start;
+      padding: 11px 24px;
+      background: var(--accent, var(--gold));
+      color: #090d16;
+      font-size: 24px;
+      font-weight: 900;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+    }
+
+    .badge:empty {
+      display: none;
+    }
+
+    .headline-wrap {
+      display: flex;
+      align-items: stretch;
+      gap: 28px;
+    }
+
+    .gold-stripe {
+      width: 14px;
+      flex-shrink: 0;
+      background: linear-gradient(180deg, var(--accent, var(--gold)) 0%, #fbbf24 100%);
+      box-shadow: 0 0 28px rgba(245, 158, 11, 0.4);
+    }
+
+    .hook {
+      font-size: 114px;
+      font-weight: 900;
+      line-height: 0.96;
+      letter-spacing: -0.025em;
+      text-transform: uppercase;
+      color: var(--paper);
+      text-shadow:
+        0 8px 30px rgba(0, 0, 0, 0.92),
+        0 2px 6px rgba(0, 0, 0, 0.95);
+      word-wrap: break-word;
+      overflow-wrap: break-word;
+    }
+
+    .bottom-rule {
+      position: absolute;
+      left: 78px;
+      bottom: 62px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .bottom-rule .dot {
+      width: 12px;
+      height: 12px;
+      background: var(--accent, var(--gold));
+    }
+
+    .bottom-rule .line {
+      width: 220px;
+      height: 3px;
+      background: rgba(248, 250, 252, 0.35);
+    }
+  </style>
+</head>
+<body>
+  <div class="canvas">
+    <img class="bg-image" src="{{image_data_uri}}" alt="" />
+    <div class="overlay"></div>
+    <div class="editorial-frame"></div>
+    <div class="content">
+      <div class="badge">{{subtitle_badge}}</div>
+      <div class="headline-wrap">
+        <div class="gold-stripe"></div>
+        <h1 class="hook">{{hook_text}}</h1>
+      </div>
+    </div>
+    <div class="bottom-rule">
+      <span class="dot"></span>
+      <span class="line"></span>
+    </div>
+  </div>
+</body>
+</html>

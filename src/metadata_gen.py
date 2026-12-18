@@ -1,0 +1,409 @@
+"""Generador de metadatos y capítulos reales para `06_metadata.json`.
+
+Calcula los capítulos cruzando `02_script.json` (`chapter_title`) con
+`03_audio_manifest.json` (`start_ms`) sin inventar timestamps, invoca a
+`LLMProvider` usando el prompt externo `prompts/packaging_metadata.md` con
+validación Pydantic estricta, persiste `06_metadata.json` y acumula el costo
+estimado en SQLite.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated, Any
+
+from pydantic import AfterValidator, Field, ValidationError
+
+from src.db import create_job, get_job, init_db, update_job_stage
+from src.models import (
+    AudioManifest,
+    ChannelConfig,
+    Chapter,
+    MetadataDocument,
+    NonBlankStr,
+    ScriptDocument,
+    StrictModel,
+    load_json_model,
+    save_json_model,
+)
+from src.providers.llm import LLMProvider, OpenAICompatibleLLM
+from src.utils import get_logger, load_channel_config
+
+SCRIPT_FILENAME = "02_script.json"
+AUDIO_MANIFEST_FILENAME = "03_audio_manifest.json"
+METADATA_FILENAME = "06_metadata.json"
+DEFAULT_THUMBNAIL_FILENAME = "thumbnail.png"
+PROMPT_PACKAGING_METADATA = "packaging_metadata.md"
+
+DEFAULT_AUTO_CHAPTER_INTERVAL_SEC = 300
+MIN_HOOK_WORDS = 2
+MAX_HOOK_WORDS = 4
+DEFAULT_MAX_TAGS = 15
+
+_TIMESTAMP_LINE_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?\s+\S")
+_CHAPTER_HEADER_RE = re.compile(r"^(?:chapters|capítulos|capitulos)\s*:?\s*$", re.IGNORECASE)
+
+
+def _validate_thumbnail_hook(value: str) -> str:
+    cleaned = " ".join(value.strip().split())
+    if not cleaned:
+        raise ValueError("`thumbnail_hook` no puede estar vacío.")
+    word_count = len(cleaned.split(" "))
+    if not (MIN_HOOK_WORDS <= word_count <= MAX_HOOK_WORDS):
+        raise ValueError(
+            f"`thumbnail_hook` debe tener entre {MIN_HOOK_WORDS} y {MAX_HOOK_WORDS} palabras "
+            f"(recibido: {word_count})."
+        )
+    return cleaned
+
+
+ThumbnailHookStr = Annotated[str, AfterValidator(_validate_thumbnail_hook)]
+
+
+class MetadataLLMOutput(StrictModel):
+    """Schema Pydantic esperado como respuesta estructurada del LLM."""
+
+    title_options: list[NonBlankStr] = Field(min_length=5, max_length=5)
+    description: NonBlankStr
+    tags: list[NonBlankStr] = Field(min_length=1)
+    thumbnail_hook: ThumbnailHookStr
+
+
+@dataclass(slots=True)
+class MetadataGenerationResult:
+    """Resultado de ejecutar la generación de metadatos para un job."""
+
+    job_id: str
+    metadata: MetadataDocument
+    metadata_path: Path
+    chapters_formatted: list[str]
+    skipped: bool
+    input_tokens: int
+    output_tokens: int
+    estimated_cost_usd: float
+
+
+def format_timestamp(seconds: int | float) -> str:
+    """Formatea segundos a `MM:SS` (< 1 h) o `H:MM:SS` (>= 1 h) según YouTube."""
+    if seconds < 0:
+        raise ValueError(f"El tiempo no puede ser negativo: {seconds}")
+    total = int(seconds)
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def _default_chapter_labels(language: str) -> tuple[str, str]:
+    if language.strip().lower().startswith("en"):
+        return "Introduction", "Part"
+    return "Introducción", "Parte"
+
+
+def compute_chapters(
+    script: ScriptDocument,
+    audio_manifest: AudioManifest,
+    *,
+    auto_interval_sec: int = DEFAULT_AUTO_CHAPTER_INTERVAL_SEC,
+    intro_title: str | None = None,
+    part_label: str | None = None,
+) -> list[Chapter]:
+    """Calcula capítulos reales desde `02_script.json` y `03_audio_manifest.json`.
+
+    - Si existen escenas con `chapter_title` y timing asociado, las usa como
+      inicio de capítulo.
+    - Si no hay ningún `chapter_title`, genera capítulos automáticos cada
+      `auto_interval_sec` segundos alineados al inicio de escena.
+    - Siempre garantiza que el primer capítulo comience en `start_sec == 0` y
+      que los `start_sec` sean estrictamente crecientes.
+    """
+    if auto_interval_sec <= 0:
+        raise ValueError(f"`auto_interval_sec` debe ser positivo: {auto_interval_sec}")
+
+    default_intro, default_part = _default_chapter_labels(script.language)
+    resolved_intro = (intro_title or default_intro).strip()
+    resolved_part = (part_label or default_part).strip()
+
+    timing_by_scene = {timing.scene_id: timing for timing in audio_manifest.scene_timings}
+
+    titled_chapters: list[Chapter] = []
+    for scene in script.scenes:
+        if not scene.chapter_title or not scene.chapter_title.strip():
+            continue
+        timing = timing_by_scene.get(scene.scene_id)
+        if timing is None:
+            continue
+        start_sec = timing.start_ms // 1000
+        title = scene.chapter_title.strip()
+        if titled_chapters:
+            if title.casefold() == titled_chapters[-1].title.casefold():
+                continue
+            if start_sec <= titled_chapters[-1].start_sec:
+                continue
+        titled_chapters.append(Chapter(start_sec=start_sec, title=title))
+
+    if titled_chapters:
+        if titled_chapters[0].start_sec != 0:
+            titled_chapters.insert(0, Chapter(start_sec=0, title=resolved_intro))
+        return titled_chapters
+
+    auto_chapters = [Chapter(start_sec=0, title=resolved_intro)]
+    last_start_sec = 0
+    part_index = 2
+    for timing in audio_manifest.scene_timings:
+        start_sec = timing.start_ms // 1000
+        if start_sec > last_start_sec and (start_sec - last_start_sec) >= auto_interval_sec:
+            auto_chapters.append(Chapter(start_sec=start_sec, title=f"{resolved_part} {part_index}"))
+            last_start_sec = start_sec
+            part_index += 1
+    return auto_chapters
+
+
+def format_chapters_block(chapters: list[Chapter]) -> str:
+    """Devuelve el bloque de capítulos con una línea por entrada (`00:00 Título`)."""
+    return "\n".join(f"{format_timestamp(ch.start_sec)} {ch.title}" for ch in chapters)
+
+
+def _strip_trailing_chapters(description: str) -> str:
+    lines = description.strip().splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+
+    removed_timestamp = False
+    while lines and _TIMESTAMP_LINE_RE.match(lines[-1].strip()):
+        lines.pop()
+        removed_timestamp = True
+
+    if removed_timestamp:
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if lines and _CHAPTER_HEADER_RE.match(lines[-1].strip()):
+            lines.pop()
+        while lines and not lines[-1].strip():
+            lines.pop()
+
+    return "\n".join(lines).strip()
+
+
+def build_description_with_chapters(
+    raw_description: str,
+    chapters: list[Chapter],
+    *,
+    language: str = "es",
+) -> str:
+    """Construye la descripción final anexando siempre el bloque exacto de capítulos."""
+    body = _strip_trailing_chapters(raw_description)
+    if not chapters:
+        return body or raw_description.strip()
+    header = "Chapters:" if language.strip().lower().startswith("en") else "Capítulos:"
+    block = format_chapters_block(chapters)
+    if not body:
+        return f"{header}\n{block}"
+    return f"{body}\n\n{header}\n{block}"
+
+
+def merge_tags(
+    llm_tags: list[str],
+    default_tags: list[str],
+    *,
+    max_tags: int = DEFAULT_MAX_TAGS,
+) -> list[str]:
+    """Combina `default_tags` y `llm_tags` deduplicando sin distinguir mayúsculas."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for raw_tag in (*default_tags, *llm_tags):
+        cleaned = raw_tag.strip().lstrip("#").strip()
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(cleaned)
+        if max_tags > 0 and len(merged) >= max_tags:
+            break
+    return merged
+
+
+def _render_prompt(prompts_dir: Path, filename: str, **variables: object) -> str:
+    path = prompts_dir / filename
+    if not path.is_file():
+        raise FileNotFoundError(f"Prompt no encontrado: {path}")
+    text = path.read_text(encoding="utf-8")
+    for key, value in variables.items():
+        text = text.replace(f"{{{{{key}}}}}", str(value))
+    return text
+
+
+def _format_script_for_prompt(script: ScriptDocument) -> str:
+    parts: list[str] = []
+    for scene in script.scenes:
+        if scene.chapter_title and scene.chapter_title.strip():
+            parts.append(f"### {scene.chapter_title.strip()}")
+        parts.append(scene.narration_text.strip())
+    return "\n\n".join(parts)
+
+
+def generate_metadata(
+    job_id: str,
+    *,
+    channel_cfg: ChannelConfig | None = None,
+    force: bool = False,
+    test_mode: bool = False,
+    runs_dir: str | Path = "runs",
+    channels_dir: str | Path = "channels",
+    prompts_dir: str | Path = "prompts",
+    db_path: str | Path | None = None,
+    llm: LLMProvider | None = None,
+    thumbnail_path: str | Path | None = None,
+    auto_interval_sec: int = DEFAULT_AUTO_CHAPTER_INTERVAL_SEC,
+    max_tags: int = DEFAULT_MAX_TAGS,
+) -> MetadataGenerationResult:
+    """Genera y guarda `06_metadata.json` para `job_id`, acumulando costo en SQLite."""
+    logger = get_logger(__name__)
+    init_db(db_path)
+
+    run_dir = Path(runs_dir) / job_id
+    script_path = run_dir / SCRIPT_FILENAME
+    audio_manifest_path = run_dir / AUDIO_MANIFEST_FILENAME
+    metadata_path = run_dir / METADATA_FILENAME
+
+    if not force and metadata_path.is_file():
+        try:
+            existing = load_json_model(MetadataDocument, metadata_path)
+            logger.info(
+                "Metadatos omitidos (idempotencia): %s ya existe y es válido.",
+                metadata_path,
+            )
+            return MetadataGenerationResult(
+                job_id=job_id,
+                metadata=existing,
+                metadata_path=metadata_path,
+                chapters_formatted=[
+                    f"{format_timestamp(ch.start_sec)} {ch.title}" for ch in existing.chapters
+                ],
+                skipped=True,
+                input_tokens=0,
+                output_tokens=0,
+                estimated_cost_usd=0.0,
+            )
+        except ValidationError as exc:
+            logger.warning("`%s` existente es inválido; se regenerará: %s", metadata_path, exc)
+
+    if not script_path.is_file():
+        raise FileNotFoundError(f"Guion no encontrado: {script_path}. Ejecutá primero la etapa `script`.")
+    if not audio_manifest_path.is_file():
+        raise FileNotFoundError(
+            f"Manifiesto de audio no encontrado: {audio_manifest_path}. Ejecutá primero la etapa `audio`."
+        )
+
+    script = load_json_model(ScriptDocument, script_path)
+    audio_manifest = load_json_model(AudioManifest, audio_manifest_path)
+    resolved_channel = channel_cfg or load_channel_config(script.channel_id, channels_dir=channels_dir)[0]
+
+    chapters = compute_chapters(script, audio_manifest, auto_interval_sec=auto_interval_sec)
+    chapters_block = format_chapters_block(chapters)
+    chapters_formatted = chapters_block.splitlines() if chapters_block else []
+
+    default_tags_str = (
+        ", ".join(resolved_channel.packaging.default_tags)
+        if resolved_channel.packaging.default_tags
+        else "(none)"
+    )
+
+    system_prompt = _render_prompt(
+        Path(prompts_dir),
+        PROMPT_PACKAGING_METADATA,
+        channel_name=resolved_channel.name,
+        niche=resolved_channel.niche,
+        language=resolved_channel.language,
+        story_title=script.title,
+        duration_formatted=format_timestamp(audio_manifest.duration_sec),
+        default_tags=default_tags_str,
+        chapters_block=chapters_block,
+        script_text=_format_script_for_prompt(script),
+    )
+
+    provider = llm or OpenAICompatibleLLM(model=resolved_channel.llm.model)
+    logger.info("Job %s: generando metadatos de YouTube con LLM...", job_id)
+    response = provider.generate(
+        system=system_prompt,
+        prompt="Return the MetadataLLMOutput JSON.",
+        json_schema=MetadataLLMOutput,
+        temperature=resolved_channel.llm.temperature,
+    )
+
+    raw_content: Any = response.content
+    if isinstance(raw_content, MetadataLLMOutput):
+        llm_output = raw_content
+    else:
+        llm_output = MetadataLLMOutput.model_validate(raw_content)
+
+    final_description = build_description_with_chapters(
+        llm_output.description,
+        chapters,
+        language=resolved_channel.language,
+    )
+    final_tags = merge_tags(
+        llm_output.tags,
+        resolved_channel.packaging.default_tags,
+        max_tags=max_tags,
+    )
+    resolved_thumb = (
+        str(thumbnail_path) if thumbnail_path is not None else str(run_dir / DEFAULT_THUMBNAIL_FILENAME)
+    )
+
+    metadata = MetadataDocument(
+        title_options=[title.strip() for title in llm_output.title_options],
+        selected_title_index=0,
+        description=final_description,
+        chapters=chapters,
+        tags=final_tags,
+        thumbnail_hook=llm_output.thumbnail_hook,
+        thumbnail_path=resolved_thumb,
+        youtube_video_id=None,
+    )
+    save_json_model(metadata, metadata_path)
+
+    call_cost = round(float(response.estimated_cost_usd), 8)
+    existing_job = get_job(job_id, db_path=db_path)
+    if existing_job is None:
+        create_job(
+            job_id,
+            resolved_channel.channel_id,
+            status="running",
+            current_stage="04_package",
+            test_mode=test_mode,
+            estimated_cost_usd=call_cost,
+            db_path=db_path,
+        )
+    else:
+        previous_cost = float(existing_job.get("estimated_cost_usd") or 0.0)
+        update_job_stage(
+            job_id,
+            estimated_cost_usd=round(previous_cost + call_cost, 8),
+            db_path=db_path,
+        )
+
+    logger.info(
+        "Metadatos generados: %s (job=%s, capitulos=%d, tags=%d, costo=$%.6f)",
+        metadata_path,
+        job_id,
+        len(chapters),
+        len(final_tags),
+        call_cost,
+    )
+
+    return MetadataGenerationResult(
+        job_id=job_id,
+        metadata=metadata,
+        metadata_path=metadata_path,
+        chapters_formatted=chapters_formatted,
+        skipped=False,
+        input_tokens=response.input_tokens,
+        output_tokens=response.output_tokens,
+        estimated_cost_usd=call_cost,
+    )
