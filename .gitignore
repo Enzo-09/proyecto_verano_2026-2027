@@ -1,0 +1,20 @@
+# Entorno virtual
+.venv/
+
+# Salidas de ejecución (mantener el directorio con .gitkeep)
+runs/*
+!runs/.gitkeep
+
+# Secretos y configuración local
+.env
+client_secret*.json
+token*.json
+
+# Bases de datos locales
+*.sqlite
+*.db
+
+# Cachés de Python y herramientas
+__pycache__/
+*.py[cod]
+.pytest_cache/

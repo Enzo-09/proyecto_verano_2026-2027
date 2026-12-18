@@ -1,0 +1,329 @@
+"""Modelos Pydantic v2 de dominio y contratos de datos entre etapas del pipeline.
+
+Cualquier modificación en este archivo debe actualizar CONTRACTS.md en el mismo cambio.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from typing import Annotated, Literal, TypeVar
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+
+T = TypeVar("T", bound=BaseModel)
+
+RESOLUTION_PATTERN = r"^\d{3,5}x\d{3,5}$"
+HEX_COLOR_PATTERN = r"^#[0-9A-Fa-f]{6}$"
+CHANNEL_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]*$"
+
+SourceType = Literal["reddit", "original"]
+VisualMode = Literal["scenes", "atmosphere"]
+
+
+def _validate_non_blank(value: str) -> str:
+    if not value.strip():
+        raise ValueError("El texto no puede estar vacío ni contener solo espacios.")
+    return value
+
+
+NonBlankStr = Annotated[str, AfterValidator(_validate_non_blank)]
+LanguageCode = Annotated[str, Field(min_length=2, max_length=10), AfterValidator(_validate_non_blank)]
+ResolutionStr = Annotated[str, Field(pattern=RESOLUTION_PATTERN)]
+HexColorStr = Annotated[str, Field(pattern=HEX_COLOR_PATTERN)]
+
+
+class StrictModel(BaseModel):
+    """Modelo base estricto que rechaza campos no declarados."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+# ---------------------------------------------------------------------------
+# 01_source.json
+# ---------------------------------------------------------------------------
+
+
+class SourceDocument(StrictModel):
+    """Contrato de `runs/{job_id}/01_source.json`."""
+
+    source_type: SourceType
+    source_id: NonBlankStr
+    url: NonBlankStr | None = None
+    title: NonBlankStr
+    raw_text: NonBlankStr
+    subreddit: NonBlankStr | None = None
+    score: int | None = None
+    fetched_at: datetime
+
+    @model_validator(mode="after")
+    def _validate_reddit_fields(self) -> SourceDocument:
+        if self.source_type == "reddit":
+            if self.url is None:
+                raise ValueError("`url` es obligatorio cuando `source_type` es 'reddit'.")
+            if self.subreddit is None:
+                raise ValueError("`subreddit` es obligatorio cuando `source_type` es 'reddit'.")
+        return self
+
+
+# ---------------------------------------------------------------------------
+# 02_script.json
+# ---------------------------------------------------------------------------
+
+
+class Scene(StrictModel):
+    """Escena individual dentro de `ScriptDocument`."""
+
+    scene_id: int = Field(ge=1)
+    chapter_title: NonBlankStr | None = None
+    narration_text: NonBlankStr
+    visual_prompt: NonBlankStr
+    mood: NonBlankStr
+    pause_after_ms: int = Field(default=600, ge=0)
+
+
+class ScriptDocument(StrictModel):
+    """Contrato de `runs/{job_id}/02_script.json`."""
+
+    job_id: NonBlankStr
+    channel_id: NonBlankStr
+    title: NonBlankStr
+    language: LanguageCode
+    target_duration_sec: int = Field(gt=0)
+    scenes: list[Scene] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_scene_ids(self) -> ScriptDocument:
+        ids = [scene.scene_id for scene in self.scenes]
+        expected = list(range(1, len(ids) + 1))
+        if ids != expected:
+            raise ValueError(
+                f"Los `scene_id` deben ser únicos, crecientes y secuenciales desde 1 ({expected}); recibido: {ids}."
+            )
+        return self
+
+
+# ---------------------------------------------------------------------------
+# 03_audio_manifest.json
+# ---------------------------------------------------------------------------
+
+
+class SceneTiming(StrictModel):
+    """Intervalo de tiempo en milisegundos de una escena en el audio."""
+
+    scene_id: int = Field(ge=1)
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(gt=0)
+
+    @model_validator(mode="after")
+    def _validate_range(self) -> SceneTiming:
+        if self.end_ms <= self.start_ms:
+            raise ValueError("`end_ms` debe ser estrictamente mayor que `start_ms`.")
+        return self
+
+
+class AudioManifest(StrictModel):
+    """Contrato de `runs/{job_id}/03_audio_manifest.json`."""
+
+    voice_clean_path: NonBlankStr
+    master_audio_path: NonBlankStr
+    duration_sec: float = Field(gt=0)
+    lufs_measured: float = Field(le=0.0)
+    scene_timings: list[SceneTiming] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_timings(self) -> AudioManifest:
+        for prev, curr in zip(self.scene_timings, self.scene_timings[1:]):
+            if curr.scene_id <= prev.scene_id:
+                raise ValueError("Los `scene_id` en `scene_timings` deben ser únicos y estrictamente crecientes.")
+            if curr.start_ms < prev.end_ms:
+                raise ValueError("Los intervalos en `scene_timings` no pueden solaparse.")
+        return self
+
+
+# ---------------------------------------------------------------------------
+# 04_timestamps.json
+# ---------------------------------------------------------------------------
+
+
+class WordTimestamp(StrictModel):
+    """Palabra alineada temporalmente."""
+
+    word: NonBlankStr
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    probability: float = Field(ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _validate_range(self) -> WordTimestamp:
+        if self.end_ms < self.start_ms:
+            raise ValueError("`end_ms` no puede ser menor que `start_ms`.")
+        return self
+
+
+class TimestampsDocument(StrictModel):
+    """Contrato de `runs/{job_id}/04_timestamps.json`."""
+
+    language: LanguageCode
+    words: list[WordTimestamp] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_monotonic_words(self) -> TimestampsDocument:
+        for prev, curr in zip(self.words, self.words[1:]):
+            if curr.start_ms < prev.start_ms:
+                raise ValueError("Los `start_ms` en `words` deben ser monótonos no decrecientes.")
+        return self
+
+
+# ---------------------------------------------------------------------------
+# 05_video_manifest.json
+# ---------------------------------------------------------------------------
+
+
+class VideoManifest(StrictModel):
+    """Contrato de `runs/{job_id}/05_video_manifest.json`."""
+
+    output_path: NonBlankStr
+    resolution: ResolutionStr
+    fps: int = Field(ge=1, le=120)
+    duration_sec: float = Field(gt=0)
+    encoder_used: NonBlankStr
+    visual_mode: VisualMode
+
+
+# ---------------------------------------------------------------------------
+# 06_metadata.json
+# ---------------------------------------------------------------------------
+
+
+class Chapter(StrictModel):
+    """Capítulo de YouTube."""
+
+    start_sec: int = Field(ge=0)
+    title: NonBlankStr
+
+
+class MetadataDocument(StrictModel):
+    """Contrato de `runs/{job_id}/06_metadata.json`."""
+
+    title_options: list[NonBlankStr] = Field(min_length=5, max_length=5)
+    selected_title_index: int = Field(ge=0, le=4)
+    description: NonBlankStr
+    chapters: list[Chapter] = Field(default_factory=list)
+    tags: list[NonBlankStr] = Field(default_factory=list)
+    thumbnail_path: NonBlankStr
+    youtube_video_id: NonBlankStr | None = None
+
+    @model_validator(mode="after")
+    def _validate_chapters(self) -> MetadataDocument:
+        if self.chapters:
+            if self.chapters[0].start_sec != 0:
+                raise ValueError("El primer capítulo debe comenzar en `start_sec == 0`.")
+            for prev, curr in zip(self.chapters, self.chapters[1:]):
+                if curr.start_sec <= prev.start_sec:
+                    raise ValueError("Los `start_sec` de `chapters` deben ser estrictamente crecientes.")
+        return self
+
+
+# ---------------------------------------------------------------------------
+# channels/{channel_id}.yaml
+# ---------------------------------------------------------------------------
+
+
+class SourceConfig(StrictModel):
+    """Configuración de fuente de historias de un canal."""
+
+    type: SourceType
+    subreddits: list[NonBlankStr] = Field(default_factory=list)
+    min_score: int = Field(default=0, ge=0)
+    min_words: int = Field(default=0, ge=0)
+    max_age_days: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_subreddits(self) -> SourceConfig:
+        if self.type == "reddit" and not self.subreddits:
+            raise ValueError("`subreddits` no puede estar vacío cuando `type` es 'reddit'.")
+        return self
+
+
+class LLMConfig(StrictModel):
+    """Configuración del proveedor LLM de un canal."""
+
+    provider: NonBlankStr
+    model: NonBlankStr | None = None
+    temperature: float = Field(default=0.7, ge=0.0, le=2.0)
+
+
+class TTSConfig(StrictModel):
+    """Configuración del proveedor TTS de un canal."""
+
+    provider: NonBlankStr
+    voice: NonBlankStr
+    speed: float = Field(default=1.0, gt=0.25, le=4.0)
+
+
+class AudioConfig(StrictModel):
+    """Configuración de mezcla y normalización de audio de un canal."""
+
+    ambient_track: NonBlankStr | None = None
+    ambient_db: float = Field(default=-24.0, le=0.0)
+    target_lufs: float = Field(default=-16.0, ge=-36.0, le=0.0)
+
+
+class VisualConfig(StrictModel):
+    """Configuración visual y de subtítulos de un canal."""
+
+    mode: VisualMode
+    resolution: ResolutionStr
+    fps: int = Field(default=30, ge=1, le=120)
+    enable_subtitles: bool = True
+    subtitle_style: NonBlankStr | None = None
+    image_provider: NonBlankStr | None = None
+
+    @model_validator(mode="after")
+    def _validate_image_provider(self) -> VisualConfig:
+        if self.mode == "scenes" and self.image_provider is None:
+            raise ValueError("`image_provider` es obligatorio cuando `mode` es 'scenes'.")
+        return self
+
+
+class PackagingConfig(StrictModel):
+    """Configuración de empaquetado y branding de un canal."""
+
+    thumbnail_template: NonBlankStr
+    brand_colors: list[HexColorStr] = Field(min_length=1)
+    default_tags: list[NonBlankStr] = Field(default_factory=list)
+
+
+class ChannelConfig(StrictModel):
+    """Contrato de `channels/{channel_id}.yaml`."""
+
+    channel_id: Annotated[str, Field(pattern=CHANNEL_ID_PATTERN)]
+    name: NonBlankStr
+    language: LanguageCode
+    niche: NonBlankStr
+    source: SourceConfig
+    llm: LLMConfig
+    tts: TTSConfig
+    audio: AudioConfig
+    visual: VisualConfig
+    packaging: PackagingConfig
+
+
+# ---------------------------------------------------------------------------
+# Helpers de persistencia JSON
+# ---------------------------------------------------------------------------
+
+
+def save_json_model(model: BaseModel, path: str | Path) -> Path:
+    """Guarda un modelo Pydantic como JSON UTF-8 formateado."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(f"{model.model_dump_json(indent=2)}\n", encoding="utf-8")
+    return target
+
+
+def load_json_model(model_cls: type[T], path: str | Path) -> T:
+    """Carga y valida un archivo JSON UTF-8 contra un modelo Pydantic."""
+    target = Path(path)
+    return model_cls.model_validate_json(target.read_text(encoding="utf-8"))

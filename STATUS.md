@@ -1,0 +1,36 @@
+# STATUS.md — Estado del proyecto `yt-story-lab`
+
+## Fase 0 — Fundación, entorno y gobierno *(Completada)*
+- [x] Inicializar repositorio, entorno con `uv` (`pyproject.toml`, Python 3.11+) y dependencias base mínimas.
+- [x] Crear estructura base de carpetas, archivos placeholder y `.gitignore` / `.env.example`.
+- [x] Redactar `AGENTS.md`, encabezado de `CONTRACTS.md` y `STATUS.md` inicial.
+- [x] Implementar utilidades base (`src/utils.py`: `generate_job_id`, logger Rich, `run_cmd`, `load_channel_config`).
+- [x] Implementar diagnóstico `doctor` y stubs de CLI (`src/cli.py`) verificados con código de salida `0`.
+
+## Fase 1 — Contratos, configuración y persistencia *(Completada)*
+- [x] Definir modelos Pydantic de dominio y contratos de etapas en `src/models.py` (incluye helpers `save_json_model` y `load_json_model`).
+- [x] Documentar todos los esquemas en `CONTRACTS.md`.
+- [x] Crear perfil de prueba `channels/demo_en.yaml` y tests unitarios de contratos en `tests/test_contracts.py`.
+- [x] Implementar helper de carga de configuración de canales (`channels/`) para el pipeline (`load_channel_config` en `src/utils.py`).
+- [x] Implementar persistencia local en SQLite (`src/db.py`) para tracking de ejecuciones y fuentes procesadas.
+- [x] Construir esqueleto de CLI con Typer y flags globales `--test-mode` y `--force` (`src/cli.py`).
+
+## Fase 2 — Fuentes y generación de guion (Etapa 01) *(Completada)*
+- [x] Definir interfaz e implementación base de proveedor LLM (`src/providers/llm.py`, `LLMProvider` + `OpenAICompatibleLLM`, extracción JSON, reintentos y tests en `tests/test_llm_provider.py`).
+- [x] Implementar Fuente A: ingesta desde Reddit con anti-duplicados (`src/sources/reddit.py` y tests en `tests/test_reddit_source.py`).
+- [x] Implementar Fuente B: pipeline encadenado de historias originales (escaleta -> bloques -> pulido -> segmentación en `src/stages/01_script.py`).
+- [x] Crear plantillas de prompts en `prompts/` (`original_outline.md`, `original_expand_block.md`, `oral_polish.md`, `scene_segmentation.md`).
+- [x] Implementar `src/stages/01_script.py` (idempotente, soporte `--test-mode`/`--force`), conectar subcomando `script` en `src/cli.py` y tests en `tests/test_stage_script.py`.
+
+## Fase 3 — Narración y audio (Etapa 02)
+- [ ] Definir interfaz e implementación base de proveedor TTS (`src/providers/tts.py`).
+- [ ] Implementar `src/stages/02_audio.py` (síntesis, normalización/mezcla y timestamps, logueando `ffmpeg`/`ffprobe`).
+
+## Fase 4 — Composición de video (Etapa 03)
+- [ ] Definir interfaz e implementación base de proveedor de imágenes (`src/providers/image.py`).
+- [ ] Implementar `src/stages/03_video.py` (ensamblado de visuales/loops, subtítulos y audio con `ffmpeg` logueado literal).
+
+## Fase 5 — Empaquetado y publicación (Etapa 04)
+- [ ] Implementar `src/stages/04_package.py` (metadatos, títulos, descripción, capítulos y miniatura).
+- [ ] Agregar pruebas de integración de punta a punta en `--test-mode` (`tests/`).
+- [ ] Integración opcional con YouTube Data API (borradores/subida controlada).

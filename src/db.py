@@ -1,0 +1,221 @@
+"""Capa de persistencia local en SQLite para ejecuciones y fuentes procesadas."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from dotenv import load_dotenv
+
+DEFAULT_DB_FILENAME = "yt_story_lab.db"
+DB_ENV_VAR = "DATABASE_PATH"
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL,
+    source_type TEXT,
+    source_id TEXT,
+    status TEXT NOT NULL,
+    current_stage TEXT,
+    test_mode INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    error_message TEXT
+);
+
+CREATE TABLE IF NOT EXISTS processed_sources (
+    source_type TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    processed_at TEXT NOT NULL,
+    PRIMARY KEY (source_type, source_id, channel_id)
+);
+"""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def get_db_path(db_path: str | Path | None = None) -> Path:
+    """Devuelve la ruta al archivo SQLite (argumento explícito, .env o default)."""
+    if db_path is not None:
+        return Path(db_path)
+    load_dotenv()
+    return Path(os.getenv(DB_ENV_VAR, DEFAULT_DB_FILENAME))
+
+
+@contextmanager
+def _connect(db_path: str | Path | None = None) -> Iterator[sqlite3.Connection]:
+    resolved = get_db_path(db_path)
+    if resolved.parent != Path("."):
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(resolved)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _row_to_job(row: sqlite3.Row) -> dict[str, Any]:
+    data = dict(row)
+    data["test_mode"] = bool(data["test_mode"])
+    return data
+
+
+def init_db(db_path: str | Path | None = None) -> Path:
+    """Inicializa la base de datos SQLite y crea las tablas si no existen."""
+    resolved = get_db_path(db_path)
+    with _connect(resolved) as conn:
+        conn.executescript(SCHEMA_SQL)
+    return resolved
+
+
+def create_job(
+    job_id: str,
+    channel_id: str,
+    *,
+    source_type: str | None = None,
+    source_id: str | None = None,
+    status: str = "pending",
+    current_stage: str | None = None,
+    test_mode: bool = False,
+    estimated_cost_usd: float = 0.0,
+    error_message: str | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Inserta un nuevo registro en la tabla `jobs` y devuelve su diccionario."""
+    now = _utc_now_iso()
+    with _connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                job_id,
+                channel_id,
+                source_type,
+                source_id,
+                status,
+                current_stage,
+                test_mode,
+                estimated_cost_usd,
+                created_at,
+                updated_at,
+                error_message
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                job_id,
+                channel_id,
+                source_type,
+                source_id,
+                status,
+                current_stage,
+                int(test_mode),
+                estimated_cost_usd,
+                now,
+                now,
+                error_message,
+            ),
+        )
+    job = get_job(job_id, db_path=db_path)
+    assert job is not None
+    return job
+
+
+def get_job(job_id: str, db_path: str | Path | None = None) -> dict[str, Any] | None:
+    """Obtiene un job por `job_id`, o `None` si no existe."""
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+    return _row_to_job(row) if row is not None else None
+
+
+def update_job_stage(
+    job_id: str,
+    *,
+    status: str | None = None,
+    current_stage: str | None = None,
+    source_type: str | None = None,
+    source_id: str | None = None,
+    estimated_cost_usd: float | None = None,
+    error_message: str | None = None,
+    clear_error: bool = False,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Actualiza el estado, etapa u otros metadatos de un job existente."""
+    updates: dict[str, Any] = {"updated_at": _utc_now_iso()}
+    if status is not None:
+        updates["status"] = status
+    if current_stage is not None:
+        updates["current_stage"] = current_stage
+    if source_type is not None:
+        updates["source_type"] = source_type
+    if source_id is not None:
+        updates["source_id"] = source_id
+    if estimated_cost_usd is not None:
+        updates["estimated_cost_usd"] = estimated_cost_usd
+    if clear_error:
+        updates["error_message"] = None
+    elif error_message is not None:
+        updates["error_message"] = error_message
+
+    assignments = ", ".join(f"{column} = ?" for column in updates)
+    values = list(updates.values()) + [job_id]
+
+    with _connect(db_path) as conn:
+        cursor = conn.execute(f"UPDATE jobs SET {assignments} WHERE job_id = ?", values)
+        if cursor.rowcount == 0:
+            raise KeyError(f"Job no encontrado: {job_id}")
+
+    job = get_job(job_id, db_path=db_path)
+    assert job is not None
+    return job
+
+
+def is_source_processed(
+    source_type: str,
+    source_id: str,
+    channel_id: str,
+    db_path: str | Path | None = None,
+) -> bool:
+    """Devuelve True si la combinación `(source_type, source_id, channel_id)` ya fue procesada."""
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT 1 FROM processed_sources
+            WHERE source_type = ? AND source_id = ? AND channel_id = ?
+            """,
+            (source_type, source_id, channel_id),
+        ).fetchone()
+    return row is not None
+
+
+def mark_source_processed(
+    source_type: str,
+    source_id: str,
+    channel_id: str,
+    db_path: str | Path | None = None,
+) -> None:
+    """Registra una fuente como procesada de forma idempotente."""
+    with _connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO processed_sources (
+                source_type,
+                source_id,
+                channel_id,
+                processed_at
+            ) VALUES (?, ?, ?, ?)
+            """,
+            (source_type, source_id, channel_id, _utc_now_iso()),
+        )

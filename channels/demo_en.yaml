@@ -1,0 +1,44 @@
+channel_id: demo_en
+name: Demo Story Lab (EN)
+language: en
+niche: mystery_short_stories
+
+source:
+  type: original
+  subreddits: []
+  min_score: 0
+  min_words: 80
+  max_age_days: null
+
+llm:
+  provider: openai
+  model: null # Delega en LLM_DEFAULT_MODEL de .env
+  temperature: 0.7
+
+tts:
+  provider: openai
+  voice: alloy
+  speed: 1.0
+
+audio:
+  ambient_track: assets/music/rain_soft.wav
+  ambient_db: -26.0
+  target_lufs: -16.0
+
+visual:
+  mode: scenes
+  resolution: 1280x720
+  fps: 24
+  enable_subtitles: true
+  subtitle_style: clean_bottom
+  image_provider: flux
+
+packaging:
+  thumbnail_template: templates/thumbnails/default_en.png
+  brand_colors:
+    - "#0F172A"
+    - "#F59E0B"
+  default_tags:
+    - storytelling
+    - short story
+    - mystery

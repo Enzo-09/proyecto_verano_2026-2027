@@ -1,0 +1,243 @@
+"""Tests unitarios para los contratos de datos en `src/models.py`."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+import yaml
+from pydantic import ValidationError
+
+from src.models import (
+    AudioManifest,
+    ChannelConfig,
+    Chapter,
+    MetadataDocument,
+    Scene,
+    SceneTiming,
+    ScriptDocument,
+    SourceConfig,
+    SourceDocument,
+    TimestampsDocument,
+    VideoManifest,
+    VisualConfig,
+    WordTimestamp,
+    load_json_model,
+    save_json_model,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _valid_script() -> ScriptDocument:
+    return ScriptDocument(
+        job_id="20261218_001",
+        channel_id="demo_en",
+        title="The Last Lighthouse Keeper",
+        language="en",
+        target_duration_sec=40,
+        scenes=[
+            Scene(
+                scene_id=1,
+                chapter_title="Arrival",
+                narration_text="Every winter the fog swallowed the headland.",
+                visual_prompt="Stone lighthouse in dense fog at dusk, moody lighting",
+                mood="mysterious",
+            ),
+            Scene(
+                scene_id=2,
+                narration_text="Only one lantern still burned inside the tower.",
+                visual_prompt="Warm lantern glow through a rain-streaked glass window",
+                mood="calm",
+                pause_after_ms=900,
+            ),
+        ],
+    )
+
+
+def test_load_demo_en_channel_config() -> None:
+    config_path = REPO_ROOT / "channels" / "demo_en.yaml"
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    config = ChannelConfig.model_validate(raw)
+
+    assert config.channel_id == "demo_en"
+    assert config.language == "en"
+    assert config.source.type == "original"
+    assert config.visual.mode == "scenes"
+    assert config.visual.resolution == "1280x720"
+    assert config.packaging.brand_colors == ["#0F172A", "#F59E0B"]
+
+
+def test_all_models_json_roundtrip(tmp_path: Path) -> None:
+    source = SourceDocument(
+        source_type="reddit",
+        source_id="t3_abc123",
+        url="https://www.reddit.com/r/shortstories/comments/abc123/example/",
+        title="The Last Lighthouse Keeper",
+        raw_text="Every winter the fog swallowed the headland.",
+        subreddit="shortstories",
+        score=1420,
+        fetched_at=datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc),
+    )
+    script = _valid_script()
+    assert script.scenes[0].pause_after_ms == 600
+
+    audio = AudioManifest(
+        voice_clean_path="runs/20261218_001/voice_clean.wav",
+        master_audio_path="runs/20261218_001/master_audio.wav",
+        duration_sec=38.4,
+        lufs_measured=-16.1,
+        scene_timings=[
+            SceneTiming(scene_id=1, start_ms=0, end_ms=19200),
+            SceneTiming(scene_id=2, start_ms=19200, end_ms=38400),
+        ],
+    )
+    timestamps = TimestampsDocument(
+        language="en",
+        words=[
+            WordTimestamp(word="Every", start_ms=100, end_ms=340, probability=0.98),
+            WordTimestamp(word="winter", start_ms=350, end_ms=680, probability=0.96),
+        ],
+    )
+    video = VideoManifest(
+        output_path="runs/20261218_001/final.mp4",
+        resolution="1920x1080",
+        fps=30,
+        duration_sec=38.4,
+        encoder_used="libx264",
+        visual_mode="scenes",
+    )
+    metadata = MetadataDocument(
+        title_options=[
+            "Title One",
+            "Title Two",
+            "Title Three",
+            "Title Four",
+            "Title Five",
+        ],
+        selected_title_index=2,
+        description="A quiet mystery on a foggy coastline.",
+        chapters=[
+            Chapter(start_sec=0, title="Arrival"),
+            Chapter(start_sec=20, title="The Lantern"),
+        ],
+        tags=["storytelling", "mystery"],
+        thumbnail_path="runs/20261218_001/thumbnail.png",
+        youtube_video_id=None,
+    )
+    channel_raw = yaml.safe_load((REPO_ROOT / "channels" / "demo_en.yaml").read_text(encoding="utf-8"))
+    channel = ChannelConfig.model_validate(channel_raw)
+
+    samples = [
+        ("01_source.json", source, SourceDocument),
+        ("02_script.json", script, ScriptDocument),
+        ("03_audio_manifest.json", audio, AudioManifest),
+        ("04_timestamps.json", timestamps, TimestampsDocument),
+        ("05_video_manifest.json", video, VideoManifest),
+        ("06_metadata.json", metadata, MetadataDocument),
+        ("channel.json", channel, ChannelConfig),
+    ]
+
+    for filename, instance, model_cls in samples:
+        target = tmp_path / "nested" / filename
+        save_json_model(instance, target)
+        reloaded = load_json_model(model_cls, target)
+        assert reloaded == instance
+
+
+def test_script_malformed_json_raises_validation_error(tmp_path: Path) -> None:
+    bad_file = tmp_path / "02_script.json"
+    bad_file.write_text("{not valid json", encoding="utf-8")
+
+    with pytest.raises(ValidationError):
+        load_json_model(ScriptDocument, bad_file)
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        lambda d: d.pop("title"),
+        lambda d: d.pop("scenes"),
+        lambda d: d.__setitem__("scenes", []),
+        lambda d: d["scenes"][0].pop("narration_text"),
+        lambda d: d["scenes"][0].__setitem__("narration_text", "   "),
+        lambda d: d["scenes"][0].__setitem__("scene_id", 2),
+        lambda d: d["scenes"][1].__setitem__("scene_id", 1),
+        lambda d: d["scenes"][1].__setitem__("scene_id", 3),
+        lambda d: d.__setitem__("unexpected_field", True),
+    ],
+)
+def test_script_invalid_payloads_raise_validation_error(tmp_path: Path, mutator) -> None:
+    payload = _valid_script().model_dump()
+    mutator(payload)
+
+    script_file = tmp_path / "02_script.json"
+    script_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValidationError):
+        load_json_model(ScriptDocument, script_file)
+
+
+def test_metadata_requires_exact_five_titles_and_valid_chapters() -> None:
+    base = {
+        "title_options": ["1", "2", "3", "4"],
+        "selected_title_index": 0,
+        "description": "Desc",
+        "thumbnail_path": "thumb.png",
+    }
+    with pytest.raises(ValidationError):
+        MetadataDocument.model_validate(base)
+
+    base["title_options"] = ["1", "2", "3", "4", "5", "6"]
+    with pytest.raises(ValidationError):
+        MetadataDocument.model_validate(base)
+
+    base["title_options"] = ["1", "2", "3", "4", "5"]
+    base["selected_title_index"] = 5
+    with pytest.raises(ValidationError):
+        MetadataDocument.model_validate(base)
+
+    base["selected_title_index"] = 0
+    base["chapters"] = [{"start_sec": 10, "title": "Not zero"}]
+    with pytest.raises(ValidationError):
+        MetadataDocument.model_validate(base)
+
+
+def test_cross_field_validators() -> None:
+    with pytest.raises(ValidationError):
+        SourceDocument(
+            source_type="reddit",
+            source_id="t3_1",
+            title="Title",
+            raw_text="Body",
+            fetched_at=datetime(2026, 12, 18, tzinfo=timezone.utc),
+        )
+
+    with pytest.raises(ValidationError):
+        SourceConfig(type="reddit", subreddits=[])
+
+    with pytest.raises(ValidationError):
+        VisualConfig(mode="scenes", resolution="1920x1080", image_provider=None)
+
+    with pytest.raises(ValidationError):
+        AudioManifest(
+            voice_clean_path="a.wav",
+            master_audio_path="b.wav",
+            duration_sec=10.0,
+            lufs_measured=-14.0,
+            scene_timings=[
+                SceneTiming(scene_id=1, start_ms=0, end_ms=6000),
+                SceneTiming(scene_id=2, start_ms=5000, end_ms=10000),
+            ],
+        )
+
+    with pytest.raises(ValidationError):
+        TimestampsDocument(
+            language="en",
+            words=[
+                WordTimestamp(word="b", start_ms=500, end_ms=600, probability=0.9),
+                WordTimestamp(word="a", start_ms=400, end_ms=450, probability=0.9),
+            ],
+        )

@@ -1,0 +1,367 @@
+"""Interfaz y adaptador para proveedores LLM compatibles con la API de OpenAI.
+
+Soporta de forma uniforme Ollama (http://localhost:11434/v1), OpenRouter,
+OpenAI, DeepSeek, Groq y cualquier otro endpoint OpenAI-compatible mediante
+variables de entorno (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_DEFAULT_MODEL`).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Any, TypeVar
+from urllib.parse import urlparse
+
+from dotenv import load_dotenv
+from openai import BadRequestError, OpenAI
+from pydantic import BaseModel, ValidationError
+
+from src.utils import get_logger
+
+T = TypeVar("T", bound=BaseModel)
+
+DEFAULT_MODEL = "gpt-4o-mini"
+DEFAULT_MAX_JSON_RETRIES = 2
+
+# Tarifas orientativas en USD por 1M de tokens: (input, output).
+# Los modelos locales o desconocidos se estiman en 0.0 USD salvo override por env/constructor.
+MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
+    "gpt-4o-mini": (0.15, 0.60),
+    "gpt-4o": (2.50, 10.00),
+    "gpt-4.1-mini": (0.40, 1.60),
+    "deepseek-chat": (0.27, 1.10),
+}
+
+_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0"}
+
+
+class LLMJSONError(ValueError):
+    """Error lanzado cuando el LLM no devuelve JSON válido tras los reintentos."""
+
+    def __init__(self, message: str, *, raw_output: str = "", last_error: Exception | None = None) -> None:
+        super().__init__(message)
+        self.raw_output = raw_output
+        self.last_error = last_error
+
+
+@dataclass(slots=True)
+class LLMResponse:
+    """Respuesta normalizada de una llamada a un proveedor LLM."""
+
+    content: str | BaseModel
+    input_tokens: int
+    output_tokens: int
+    model: str
+    estimated_cost_usd: float
+
+
+class LLMProvider(ABC):
+    """Interfaz base para proveedores de modelos de lenguaje."""
+
+    @abstractmethod
+    def generate(
+        self,
+        system: str,
+        prompt: str,
+        json_schema: type[BaseModel] | None = None,
+        temperature: float = 0.7,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        """Genera una respuesta de texto plano o validada contra `json_schema`."""
+
+
+def _is_local_base_url(base_url: str | None) -> bool:
+    if not base_url:
+        return False
+    host = (urlparse(base_url).hostname or "").lower()
+    return host in _LOCAL_HOSTS
+
+
+def _env_float(name: str) -> float | None:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    return float(raw)
+
+
+def _strip_trailing_commas(text: str) -> str:
+    return _TRAILING_COMMA_RE.sub(r"\1", text)
+
+
+def _try_parse_json(candidate: str) -> Any | None:
+    cleaned = candidate.strip()
+    if not cleaned:
+        return None
+    for variant in (cleaned, _strip_trailing_commas(cleaned)):
+        try:
+            return json.loads(variant)
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def extract_json_payload(raw_text: str) -> Any:
+    """Extrae y parsea el primer payload JSON válido desde texto plano o fences markdown."""
+    direct = _try_parse_json(raw_text)
+    if direct is not None:
+        return direct
+
+    for match in _FENCE_RE.finditer(raw_text):
+        parsed = _try_parse_json(match.group(1))
+        if parsed is not None:
+            return parsed
+
+    decoder = json.JSONDecoder()
+    for variant in (raw_text, _strip_trailing_commas(raw_text)):
+        for idx, ch in enumerate(variant):
+            if ch not in "{[":
+                continue
+            try:
+                parsed, _ = decoder.raw_decode(variant, idx)
+                return parsed
+            except json.JSONDecodeError:
+                continue
+
+    raise json.JSONDecodeError("No se encontró un bloque JSON válido en la respuesta.", raw_text, 0)
+
+
+def _estimate_cost(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    base_url: str | None,
+    input_cost_per_1m: float | None,
+    output_cost_per_1m: float | None,
+) -> float:
+    if input_cost_per_1m is None or output_cost_per_1m is None:
+        if _is_local_base_url(base_url):
+            rates = (0.0, 0.0)
+        else:
+            normalized = model.split("/")[-1]
+            rates = MODEL_PRICING_PER_1M.get(model) or MODEL_PRICING_PER_1M.get(normalized) or (0.0, 0.0)
+        in_rate = rates[0] if input_cost_per_1m is None else input_cost_per_1m
+        out_rate = rates[1] if output_cost_per_1m is None else output_cost_per_1m
+    else:
+        in_rate = input_cost_per_1m
+        out_rate = output_cost_per_1m
+
+    return round((input_tokens * in_rate + output_tokens * out_rate) / 1_000_000.0, 8)
+
+
+class OpenAICompatibleLLM(LLMProvider):
+    """Implementación uniforme para endpoints compatibles con OpenAI Chat Completions."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        model: str | None = None,
+        max_json_retries: int = DEFAULT_MAX_JSON_RETRIES,
+        timeout: float = 120.0,
+        input_cost_per_1m: float | None = None,
+        output_cost_per_1m: float | None = None,
+        client: Any | None = None,
+    ) -> None:
+        load_dotenv()
+        self.base_url = (base_url if base_url is not None else os.getenv("LLM_BASE_URL")) or None
+        self.model = model or (os.getenv("LLM_DEFAULT_MODEL") or "").strip() or DEFAULT_MODEL
+        self.max_json_retries = max(0, max_json_retries)
+        self.input_cost_per_1m = input_cost_per_1m if input_cost_per_1m is not None else _env_float("LLM_INPUT_COST_PER_1M")
+        self.output_cost_per_1m = output_cost_per_1m if output_cost_per_1m is not None else _env_float("LLM_OUTPUT_COST_PER_1M")
+        self._logger = get_logger(__name__)
+
+        if client is not None:
+            self._client = client
+        else:
+            resolved_key = api_key if api_key is not None else os.getenv("LLM_API_KEY")
+            if not resolved_key:
+                if _is_local_base_url(self.base_url):
+                    resolved_key = "ollama"
+                else:
+                    raise ValueError("Falta configurar `LLM_API_KEY` para el endpoint remoto.")
+            self._client = OpenAI(
+                api_key=resolved_key,
+                base_url=self.base_url,
+                timeout=timeout,
+            )
+
+    def _call_completion(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float,
+        max_tokens: int | None,
+        response_format: dict[str, Any] | None,
+    ) -> Any:
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+        }
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+        if response_format is not None:
+            kwargs["response_format"] = response_format
+        return self._client.chat.completions.create(**kwargs)
+
+    def _call_with_format_fallback(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float,
+        max_tokens: int | None,
+        json_schema: type[BaseModel] | None,
+    ) -> Any:
+        if json_schema is None:
+            return self._call_completion(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_format=None,
+            )
+
+        schema_dict = json_schema.model_json_schema()
+        formats: list[dict[str, Any] | None] = [
+            {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": json_schema.__name__,
+                    "schema": schema_dict,
+                    "strict": False,
+                },
+            },
+            {"type": "json_object"},
+            None,
+        ]
+
+        last_bad_request: BadRequestError | None = None
+        for idx, fmt in enumerate(formats):
+            try:
+                return self._call_completion(
+                    messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    response_format=fmt,
+                )
+            except BadRequestError as exc:
+                last_bad_request = exc
+                if idx == len(formats) - 1:
+                    raise
+                self._logger.debug(
+                    "Endpoint rechazó response_format=%s; probando fallback.",
+                    fmt["type"] if fmt else "none",
+                )
+
+        assert last_bad_request is not None
+        raise last_bad_request
+
+    def generate(
+        self,
+        system: str,
+        prompt: str,
+        json_schema: type[BaseModel] | None = None,
+        temperature: float = 0.7,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        system_content = system
+        if json_schema is not None:
+            schema_json = json.dumps(json_schema.model_json_schema(), ensure_ascii=False)
+            system_content = f"{system}\n\nJSON_SCHEMA:\n{schema_json}"
+
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": system_content},
+            {"role": "user", "content": prompt},
+        ]
+
+        total_input_tokens = 0
+        total_output_tokens = 0
+        used_model = self.model
+        last_raw = ""
+        last_error: Exception | None = None
+
+        max_attempts = 1 if json_schema is None else self.max_json_retries + 1
+
+        for attempt in range(1, max_attempts + 1):
+            completion = self._call_with_format_fallback(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                json_schema=json_schema,
+            )
+
+            raw_text = (completion.choices[0].message.content or "").strip() if completion.choices else ""
+            last_raw = raw_text
+            used_model = getattr(completion, "model", None) or self.model
+
+            usage = getattr(completion, "usage", None)
+            if usage is not None:
+                total_input_tokens += int(getattr(usage, "prompt_tokens", 0) or 0)
+                total_output_tokens += int(getattr(usage, "completion_tokens", 0) or 0)
+
+            if json_schema is None:
+                cost = _estimate_cost(
+                    used_model,
+                    total_input_tokens,
+                    total_output_tokens,
+                    self.base_url,
+                    self.input_cost_per_1m,
+                    self.output_cost_per_1m,
+                )
+                return LLMResponse(
+                    content=raw_text,
+                    input_tokens=total_input_tokens,
+                    output_tokens=total_output_tokens,
+                    model=used_model,
+                    estimated_cost_usd=cost,
+                )
+
+            try:
+                payload = extract_json_payload(raw_text)
+                validated = json_schema.model_validate(payload)
+                cost = _estimate_cost(
+                    used_model,
+                    total_input_tokens,
+                    total_output_tokens,
+                    self.base_url,
+                    self.input_cost_per_1m,
+                    self.output_cost_per_1m,
+                )
+                return LLMResponse(
+                    content=validated,
+                    input_tokens=total_input_tokens,
+                    output_tokens=total_output_tokens,
+                    model=used_model,
+                    estimated_cost_usd=cost,
+                )
+            except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+                last_error = exc
+                if attempt >= max_attempts:
+                    break
+                self._logger.warning(
+                    "JSON inválido en intento %d/%d para %s; solicitando corrección.",
+                    attempt,
+                    max_attempts,
+                    json_schema.__name__,
+                )
+                messages.append({"role": "assistant", "content": raw_text})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"VALIDATION_ERROR:\n{exc}\n\n"
+                            "Return only valid JSON matching JSON_SCHEMA."
+                        ),
+                    }
+                )
+
+        raise LLMJSONError(
+            f"No se pudo obtener JSON válido para `{json_schema.__name__}` tras {max_attempts} intentos: {last_error}",
+            raw_output=last_raw,
+            last_error=last_error,
+        ) from last_error
