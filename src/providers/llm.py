@@ -25,6 +25,7 @@ T = TypeVar("T", bound=BaseModel)
 
 DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_MAX_JSON_RETRIES = 2
+DEFAULT_MAX_EMPTY_RETRIES = 2
 
 # Tarifas orientativas en USD por 1M de tokens: (input, output).
 # Los modelos locales o desconocidos se estiman en 0.0 USD salvo override por env/constructor.
@@ -36,6 +37,7 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
 }
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+_THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0"}
 
@@ -87,6 +89,10 @@ def _env_float(name: str) -> float | None:
     if raw is None or not raw.strip():
         return None
     return float(raw)
+
+
+def _strip_think_blocks(text: str) -> str:
+    return _THINK_BLOCK_RE.sub("", text).strip()
 
 
 def _strip_trailing_commas(text: str) -> str:
@@ -163,6 +169,7 @@ class OpenAICompatibleLLM(LLMProvider):
         api_key: str | None = None,
         model: str | None = None,
         max_json_retries: int = DEFAULT_MAX_JSON_RETRIES,
+        max_empty_retries: int = DEFAULT_MAX_EMPTY_RETRIES,
         timeout: float = 120.0,
         input_cost_per_1m: float | None = None,
         output_cost_per_1m: float | None = None,
@@ -172,6 +179,7 @@ class OpenAICompatibleLLM(LLMProvider):
         self.base_url = (base_url if base_url is not None else os.getenv("LLM_BASE_URL")) or None
         self.model = model or (os.getenv("LLM_DEFAULT_MODEL") or "").strip() or DEFAULT_MODEL
         self.max_json_retries = max(0, max_json_retries)
+        self.max_empty_retries = max(0, max_empty_retries)
         self.input_cost_per_1m = input_cost_per_1m if input_cost_per_1m is not None else _env_float("LLM_INPUT_COST_PER_1M")
         self.output_cost_per_1m = output_cost_per_1m if output_cost_per_1m is not None else _env_float("LLM_OUTPUT_COST_PER_1M")
         self._logger = get_logger(__name__)
@@ -283,9 +291,10 @@ class OpenAICompatibleLLM(LLMProvider):
         total_output_tokens = 0
         used_model = self.model
         last_raw = ""
+        last_finish_reason: str | None = None
         last_error: Exception | None = None
 
-        max_attempts = 1 if json_schema is None else self.max_json_retries + 1
+        max_attempts = (self.max_empty_retries + 1) if json_schema is None else (self.max_json_retries + 1)
 
         for attempt in range(1, max_attempts + 1):
             completion = self._call_with_format_fallback(
@@ -295,8 +304,12 @@ class OpenAICompatibleLLM(LLMProvider):
                 json_schema=json_schema,
             )
 
-            raw_text = (completion.choices[0].message.content or "").strip() if completion.choices else ""
+            first_choice = completion.choices[0] if completion.choices else None
+            raw_content = (first_choice.message.content or "") if first_choice is not None else ""
+            finish_reason = getattr(first_choice, "finish_reason", None) if first_choice is not None else None
+            raw_text = _strip_think_blocks(raw_content)
             last_raw = raw_text
+            last_finish_reason = finish_reason
             used_model = getattr(completion, "model", None) or self.model
 
             usage = getattr(completion, "usage", None)
@@ -305,21 +318,32 @@ class OpenAICompatibleLLM(LLMProvider):
                 total_output_tokens += int(getattr(usage, "completion_tokens", 0) or 0)
 
             if json_schema is None:
-                cost = _estimate_cost(
+                if raw_text:
+                    cost = _estimate_cost(
+                        used_model,
+                        total_input_tokens,
+                        total_output_tokens,
+                        self.base_url,
+                        self.input_cost_per_1m,
+                        self.output_cost_per_1m,
+                    )
+                    return LLMResponse(
+                        content=raw_text,
+                        input_tokens=total_input_tokens,
+                        output_tokens=total_output_tokens,
+                        model=used_model,
+                        estimated_cost_usd=cost,
+                    )
+                if attempt >= max_attempts:
+                    break
+                self._logger.warning(
+                    "Respuesta vacía en intento %d/%d para %s (finish_reason=%s); reintentando.",
+                    attempt,
+                    max_attempts,
                     used_model,
-                    total_input_tokens,
-                    total_output_tokens,
-                    self.base_url,
-                    self.input_cost_per_1m,
-                    self.output_cost_per_1m,
+                    finish_reason or "desconocido",
                 )
-                return LLMResponse(
-                    content=raw_text,
-                    input_tokens=total_input_tokens,
-                    output_tokens=total_output_tokens,
-                    model=used_model,
-                    estimated_cost_usd=cost,
-                )
+                continue
 
             try:
                 payload = extract_json_payload(raw_text)
@@ -359,6 +383,12 @@ class OpenAICompatibleLLM(LLMProvider):
                         ),
                     }
                 )
+
+        if json_schema is None:
+            reason_info = f" (finish_reason={last_finish_reason})" if last_finish_reason is not None else ""
+            raise ValueError(
+                f"El LLM `{used_model}` devolvió contenido vacío tras {max_attempts} intentos{reason_info}."
+            )
 
         raise LLMJSONError(
             f"No se pudo obtener JSON válido para `{json_schema.__name__}` tras {max_attempts} intentos: {last_error}",

@@ -193,6 +193,7 @@ def run_script_stage(
         if channel_cfg.source.type == "reddit":
             source = None if force else _try_load_valid_source(source_path)
             if source is None:
+                logger.info("Job %s: obteniendo historia desde Reddit...", resolved_job_id)
                 fetcher = reddit_fetcher or fetch_next_reddit_story
                 source = fetcher(channel_cfg, test_mode=test_mode, db_path=db_path)
                 save_json_model(source, source_path)
@@ -229,6 +230,12 @@ def run_script_stage(
                 num_blocks=num_blocks,
                 target_words=target_words,
                 mode_note=mode_note,
+            )
+            logger.info(
+                "Job %s: generando outline (%d bloque(s), objetivo ~%d palabras)...",
+                resolved_job_id,
+                num_blocks,
+                target_words,
             )
             outline_resp = _track(
                 provider.generate(
@@ -273,6 +280,13 @@ def run_script_stage(
                     previous_excerpt=previous_excerpt,
                     ending_rule=ending_rule,
                 )
+                logger.info(
+                    "Job %s: expandiendo bloque %d/%d (%s)...",
+                    resolved_job_id,
+                    idx,
+                    total_blocks,
+                    block.chapter_title,
+                )
                 block_resp = _track(
                     provider.generate(
                         system=expand_prompt,
@@ -310,6 +324,7 @@ def run_script_stage(
             target_words=target_words,
             source_text=raw_text_for_polish,
         )
+        logger.info("Job %s: aplicando pulido oral...", resolved_job_id)
         polish_resp = _track(
             provider.generate(
                 system=polish_prompt,
@@ -329,6 +344,7 @@ def run_script_stage(
             target_duration_sec=target_duration_sec,
             polished_text=polished_text,
         )
+        logger.info("Job %s: segmentando escenas...", resolved_job_id)
         segment_resp = _track(
             provider.generate(
                 system=segment_prompt,

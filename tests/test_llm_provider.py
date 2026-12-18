@@ -17,10 +17,17 @@ class SampleOutput(BaseModel):
     count: int = Field(ge=1)
 
 
-def _fake_completion(content: str, *, prompt_tokens: int = 10, completion_tokens: int = 5, model: str = "gpt-4o-mini"):
+def _fake_completion(
+    content: str,
+    *,
+    prompt_tokens: int = 10,
+    completion_tokens: int = 5,
+    model: str = "gpt-4o-mini",
+    finish_reason: str | None = None,
+):
     return SimpleNamespace(
         model=model,
-        choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason=finish_reason)],
         usage=SimpleNamespace(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens),
     )
 
@@ -154,3 +161,39 @@ def test_uses_env_default_model_when_model_is_none(monkeypatch: pytest.MonkeyPat
         client=MagicMock(),
     )
     assert llm.model == "qwen3.5:9b"
+
+
+def test_generate_retries_on_empty_plain_text_and_strips_think_blocks() -> None:
+    llm, client = _make_llm(
+        [
+            _fake_completion("", prompt_tokens=10, completion_tokens=20, finish_reason="length"),
+            _fake_completion("<think>razonamiento interno</think>\n   ", prompt_tokens=10, completion_tokens=30),
+            _fake_completion("<think>pensando...</think>  Texto final útil. ", prompt_tokens=10, completion_tokens=15),
+        ],
+        base_url="http://localhost:11434/v1",
+        model="qwen3.5:9b",
+    )
+
+    resp = llm.generate(system="Write a story.", prompt="Go")
+
+    assert resp.content == "Texto final útil."
+    assert client.chat.completions.create.call_count == 3
+    assert resp.input_tokens == 30
+    assert resp.output_tokens == 65
+
+
+def test_generate_raises_after_exhausting_empty_plain_text_retries() -> None:
+    llm, client = _make_llm(
+        [
+            _fake_completion("", finish_reason="length"),
+            _fake_completion("   ", finish_reason="length"),
+            _fake_completion("<think>solo pensamiento</think>", finish_reason="length"),
+        ],
+        base_url="http://localhost:11434/v1",
+        model="qwen3.5:9b",
+    )
+
+    with pytest.raises(ValueError, match="finish_reason=length"):
+        llm.generate(system="Write a story.", prompt="Go")
+
+    assert client.chat.completions.create.call_count == 3
