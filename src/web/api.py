@@ -32,7 +32,14 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from src.analytics import build_experiments_summary
 from src.batch import BatchQueueItem, load_batch_queue
-from src.db import get_job, get_processed_source_ids, init_db, list_jobs, update_job_stage
+from src.db import (
+    get_daily_upload_stats,
+    get_job,
+    get_processed_source_ids,
+    init_db,
+    list_jobs,
+    update_job_stage,
+)
 from src.models import (
     AudioManifest,
     ChannelConfig,
@@ -75,8 +82,21 @@ from src.utils import (
     load_channel_config,
     load_effective_channel_config,
 )
+from src.web.upload_manager import UploadManager
 from src.web.worker import TERMINAL_JOB_STATUSES, StudioWorker
-from src.youtube_uploader import upload_video
+from src.youtube_uploader import (
+    DEFAULT_CREDENTIALS_DIR,
+    DEFAULT_OAUTH_FLOW_TIMEOUT_SEC,
+    FORCED_PRIVACY_STATUS,
+    MAX_TITLE_CHARS,
+    YOUTUBE_DAILY_QUOTA_LIMIT,
+    YOUTUBE_DAILY_VIDEOS_ESTIMATE,
+    get_channel_credential_paths,
+    get_gcp_project_key,
+    inspect_channel_oauth_status,
+    run_channel_oauth_flow,
+    upload_video,
+)
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
@@ -572,6 +592,26 @@ class UploadTriggerRequest(BaseModel):
     title_index: int | None = Field(default=None, ge=0, le=4)
 
 
+class BatchUploadItemRequest(BaseModel):
+    """Ítem individual de una subida en lote multi-canal (siempre `private`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str = Field(min_length=1)
+    title: str | None = None
+    title_index: int | None = Field(default=None, ge=0, le=4)
+    thumbnail_variant_index: int | None = Field(default=None, ge=0)
+
+
+class BatchUploadRequest(BaseModel):
+    """Payload para encolar múltiples subidas concurrentes en `UploadManager`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[BatchUploadItemRequest] = Field(min_length=1)
+    dry_run: bool = False
+
+
 def _validate_strict_hook_words(value: str) -> str:
     cleaned = " ".join(value.strip().split())
     if not cleaned:
@@ -622,6 +662,12 @@ class ThumbnailSelectRequest(StrictModel):
     @classmethod
     def _check_hook_words(cls, value: str) -> str:
         return _validate_strict_hook_words(value)
+
+
+class ThumbnailPickRequest(StrictModel):
+    """Payload para selección instantánea en 1 clic de una variante generada en Etapa 04."""
+
+    variant_index: Literal[0, 1, 2]
 
 
 def _atomic_copy_bytes(data: bytes, target: Path) -> Path:
@@ -1051,6 +1097,75 @@ class BackgroundTaskRegistry:
         return snapshot
 
 
+class OAuthFlowRegistry:
+    """Registro thread-safe de flujos OAuth locales en segundo plano por canal."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._flows_by_channel: dict[str, dict[str, Any]] = {}
+
+    def get(self, channel_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            flow = self._flows_by_channel.get(channel_id)
+            return dict(flow) if flow is not None else None
+
+    def start(
+        self,
+        channel_id: str,
+        *,
+        credentials_dir: Path,
+        timeout_sec: float = DEFAULT_OAUTH_FLOW_TIMEOUT_SEC,
+    ) -> dict[str, Any]:
+        with self._lock:
+            existing = self._flows_by_channel.get(channel_id)
+            if existing is not None and existing.get("status") == "running":
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Ya hay un flujo OAuth en curso para el canal `{channel_id}`.",
+                )
+            flow_state = {
+                "flow_id": uuid.uuid4().hex[:12],
+                "channel_id": channel_id,
+                "status": "running",
+                "timeout_sec": int(timeout_sec),
+                "started_at": _utc_now_iso(),
+                "finished_at": None,
+                "error": None,
+            }
+            self._flows_by_channel[channel_id] = flow_state
+            snapshot = dict(flow_state)
+
+        def _runner() -> None:
+            logger = get_logger(__name__)
+            try:
+                run_channel_oauth_flow(
+                    channel_id,
+                    credentials_dir=credentials_dir,
+                    timeout_sec=timeout_sec,
+                )
+            except TimeoutError as exc:
+                logger.warning("Flujo OAuth expirado para canal=%s: %s", channel_id, exc)
+                with self._lock:
+                    self._flows_by_channel[channel_id]["status"] = "timeout"
+                    self._flows_by_channel[channel_id]["finished_at"] = _utc_now_iso()
+                    self._flows_by_channel[channel_id]["error"] = str(exc)
+            except Exception as exc:
+                logger.exception("Error en flujo OAuth para canal=%s", channel_id)
+                with self._lock:
+                    self._flows_by_channel[channel_id]["status"] = "failed"
+                    self._flows_by_channel[channel_id]["finished_at"] = _utc_now_iso()
+                    self._flows_by_channel[channel_id]["error"] = str(exc)
+            else:
+                with self._lock:
+                    self._flows_by_channel[channel_id]["status"] = "completed"
+                    self._flows_by_channel[channel_id]["finished_at"] = _utc_now_iso()
+                    self._flows_by_channel[channel_id]["error"] = None
+
+        thread = threading.Thread(target=_runner, name=f"oauth-{channel_id}", daemon=True)
+        thread.start()
+        return snapshot
+
+
 def create_app(
     *,
     runs_dir: str | Path = "runs",
@@ -1059,10 +1174,12 @@ def create_app(
     templates_dir: str | Path = "templates",
     prompts_dir: str | Path = "prompts",
     queues_dir: str | Path = "queues",
+    credentials_dir: str | Path = DEFAULT_CREDENTIALS_DIR,
     db_path: str | Path | None = None,
     web_dist_dir: str | Path = Path("web/dist"),
     voice_preview_cache_dir: str | Path = DEFAULT_VOICE_PREVIEW_CACHE_DIR,
     worker: StudioWorker | None = None,
+    upload_manager: UploadManager | None = None,
 ) -> FastAPI:
     """Construye la aplicación FastAPI local para revisión y aprobación de videos."""
     init_db(db_path)
@@ -1073,18 +1190,27 @@ def create_app(
     templates_root = Path(templates_dir)
     prompts_root = Path(prompts_dir)
     queues_root = Path(queues_dir)
+    credentials_root = Path(credentials_dir)
     dist_root = Path(web_dist_dir)
     preview_cache_root = Path(voice_preview_cache_dir)
     tasks = BackgroundTaskRegistry()
+    oauth_flows = OAuthFlowRegistry()
     gpu_image_lock = threading.Lock()
     studio_worker = worker or StudioWorker(runs_dir=runs_root, db_path=db_path)
+    upload_mgr = upload_manager or UploadManager(
+        runs_dir=runs_root,
+        credentials_dir=credentials_root,
+        db_path=db_path,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         await studio_worker.start()
+        await upload_mgr.start()
         try:
             yield
         finally:
+            await upload_mgr.stop()
             await studio_worker.stop()
 
     api = FastAPI(
@@ -1095,6 +1221,7 @@ def create_app(
         lifespan=lifespan,
     )
     api.state.worker = studio_worker
+    api.state.upload_manager = upload_mgr
 
     # Permite desarrollo local con Vite dev server (`127.0.0.1:5173` / `localhost:5173`)
     api.add_middleware(
@@ -1644,6 +1771,11 @@ def create_app(
             status_code = exc.response.status_code if exc.response is not None else 502
             if status_code == 429:
                 msg = "Reddit devolvió rate limit (429). Esperá unos segundos y reintentá."
+            elif status_code == 403:
+                msg = (
+                    "Reddit bloqueó la petición (403). Configurá `REDDIT_MODE=arctic_shift` "
+                    "o credenciales `praw` en `.env`."
+                )
             elif status_code == 404:
                 msg = f"No se encontró el subreddit `r/{subreddit}` en Reddit."
             else:
@@ -1815,6 +1947,159 @@ def create_app(
     # -----------------------------------------------------------------------
     # Fase E — CRUD de Canales (`channels/*.yaml`)
     # -----------------------------------------------------------------------
+
+    def _load_channels_summary() -> list[tuple[str, str]]:
+        """Devuelve lista ordenada de `(channel_id, display_name)` para todos los canales válidos."""
+        logger = get_logger(__name__)
+        found: list[tuple[str, str]] = []
+        if channels_root.is_dir():
+            for yaml_path in sorted(channels_root.glob("*.yaml")):
+                try:
+                    cfg, _ = load_channel_config(yaml_path, channels_dir=channels_root)
+                    found.append((cfg.channel_id, cfg.name))
+                except Exception as exc:
+                    logger.warning("Canal inválido omitido (%s): %s", yaml_path.name, exc)
+        return found
+
+    def _build_quota_summary() -> dict[str, Any]:
+        """Calcula la cuota diaria por canal y por proyecto GCP desde SQLite + `credentials/`."""
+        daily_stats = get_daily_upload_stats(db_path=db_path)
+        by_channel_stats: dict[str, dict[str, int]] = daily_stats["by_channel"]
+        by_project_stats: dict[str, dict[str, int]] = daily_stats["by_project"]
+
+        channels_info = _load_channels_summary()
+        project_to_channels: dict[str, list[str]] = {}
+        channel_to_project: dict[str, str | None] = {}
+
+        for cid, _display_name in channels_info:
+            project_key = get_gcp_project_key(cid, credentials_dir=credentials_root)
+            channel_to_project[cid] = project_key
+            if project_key is not None:
+                project_to_channels.setdefault(project_key, []).append(cid)
+
+        channels_quota: dict[str, dict[str, Any]] = {}
+        for cid, display_name in channels_info:
+            project_key = channel_to_project[cid]
+            ch_stat = by_channel_stats.get(cid, {"uploads": 0, "quota_units": 0})
+            if project_key is not None:
+                proj_stat = by_project_stats.get(project_key, {"uploads": 0, "quota_units": 0})
+                uploads_today = int(proj_stat["uploads"])
+                quota_units_today = int(proj_stat["quota_units"])
+                shared_channels = [other for other in project_to_channels.get(project_key, []) if other != cid]
+            else:
+                uploads_today = int(ch_stat["uploads"])
+                quota_units_today = int(ch_stat["quota_units"])
+                shared_channels = []
+
+            channels_quota[cid] = {
+                "channel_id": cid,
+                "display_name": display_name,
+                "gcp_project_key": project_key,
+                "uploads_today": uploads_today,
+                "channel_uploads_today": int(ch_stat["uploads"]),
+                "quota_units_today": quota_units_today,
+                "daily_limit_estimate": YOUTUBE_DAILY_VIDEOS_ESTIMATE,
+                "daily_quota_limit": YOUTUBE_DAILY_QUOTA_LIMIT,
+                "remaining_today": max(0, YOUTUBE_DAILY_VIDEOS_ESTIMATE - uploads_today),
+                "shared_quota_channels": shared_channels,
+            }
+
+        projects_summary: list[dict[str, Any]] = []
+        for project_key, members in sorted(project_to_channels.items()):
+            proj_stat = by_project_stats.get(project_key, {"uploads": 0, "quota_units": 0})
+            uploads_today = int(proj_stat["uploads"])
+            projects_summary.append(
+                {
+                    "gcp_project_key": project_key,
+                    "channels": list(members),
+                    "shared": len(members) > 1,
+                    "uploads_today": uploads_today,
+                    "quota_units_today": int(proj_stat["quota_units"]),
+                    "daily_limit_estimate": YOUTUBE_DAILY_VIDEOS_ESTIMATE,
+                    "daily_quota_limit": YOUTUBE_DAILY_QUOTA_LIMIT,
+                    "remaining_today": max(0, YOUTUBE_DAILY_VIDEOS_ESTIMATE - uploads_today),
+                }
+            )
+
+        return {
+            "date_utc": daily_stats["date_utc"],
+            "channels": channels_quota,
+            "projects": projects_summary,
+        }
+
+    @api.get("/api/channels/auth-status")
+    async def get_channels_auth_status() -> dict[str, Any]:
+        channels_info = _load_channels_summary()
+        quota_summary = _build_quota_summary()
+        channels_quota = quota_summary["channels"]
+
+        inspections = await asyncio.gather(
+            *(
+                asyncio.to_thread(
+                    inspect_channel_oauth_status,
+                    cid,
+                    credentials_dir=credentials_root,
+                )
+                for cid, _name in channels_info
+            )
+        )
+
+        items: list[dict[str, Any]] = []
+        for (cid, display_name), diag in zip(channels_info, inspections):
+            q = channels_quota[cid]
+            items.append(
+                {
+                    "channel_id": cid,
+                    "display_name": display_name,
+                    "has_client_secret": bool(diag["has_client_secret"]),
+                    "has_token": bool(diag["has_token"]),
+                    "status": diag["status"],
+                    "error": diag.get("error"),
+                    "gcp_project_key": q["gcp_project_key"],
+                    "uploads_today": q["uploads_today"],
+                    "channel_uploads_today": q["channel_uploads_today"],
+                    "quota_units_today": q["quota_units_today"],
+                    "daily_limit_estimate": q["daily_limit_estimate"],
+                    "remaining_today": q["remaining_today"],
+                    "shared_quota_channels": q["shared_quota_channels"],
+                    "auth_flow": oauth_flows.get(cid),
+                }
+            )
+
+        return {
+            "date_utc": quota_summary["date_utc"],
+            "channels": items,
+            "projects": quota_summary["projects"],
+        }
+
+    @api.post("/api/channels/{slug}/auth/start", status_code=202)
+    def start_channel_oauth_endpoint(slug: str) -> dict[str, Any]:
+        clean_slug = _validate_channel_slug(slug)
+        channel_yaml = channels_root / f"{clean_slug}.yaml"
+        if not channel_yaml.is_file():
+            raise HTTPException(status_code=404, detail=f"Canal no encontrado: {clean_slug}")
+
+        client_secret_path, _ = get_channel_credential_paths(clean_slug, credentials_root)
+        if not client_secret_path.is_file():
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Falta el archivo `{clean_slug}_client_secret.json` en `{credentials_root}`. "
+                    "Descargá tus credenciales OAuth 2.0 desde Google Cloud Console y guardalas ahí antes de conectar."
+                ),
+            )
+
+        flow = oauth_flows.start(
+            clean_slug,
+            credentials_dir=credentials_root,
+            timeout_sec=DEFAULT_OAUTH_FLOW_TIMEOUT_SEC,
+        )
+        return {
+            "channel_id": clean_slug,
+            "status": "started",
+            "timeout_sec": int(DEFAULT_OAUTH_FLOW_TIMEOUT_SEC),
+            "flow": flow,
+        }
 
     @api.get("/api/channels")
     def list_channels_endpoint() -> dict[str, Any]:
@@ -2762,6 +3047,73 @@ def create_app(
             "thumbnail_url": f"/api/jobs/{safe_id}/media/thumbnail?t={ts_ms}",
         }
 
+    @api.post("/api/jobs/{job_id}/thumbnail/pick")
+    def pick_thumbnail_variant(
+        job_id: str,
+        payload: ThumbnailPickRequest,
+    ) -> dict[str, Any]:
+        job_row = _get_job_or_404(job_id)
+        safe_id = str(job_row["job_id"])
+        run_dir = runs_root / safe_id
+
+        metadata_path = run_dir / METADATA_FILENAME
+        if not metadata_path.is_file():
+            raise HTTPException(status_code=404, detail="`06_metadata.json` no existe para este job.")
+
+        try:
+            current_meta = load_json_model(MetadataDocument, metadata_path)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"`06_metadata.json` existente es inválido: {exc}",
+            ) from exc
+
+        if not current_meta.thumbnail_variants:
+            raise HTTPException(
+                status_code=404,
+                detail="Este job no tiene variantes de miniatura (`thumbnail_variants`) registradas.",
+            )
+
+        chosen_pos: int | None = None
+        chosen_variant = None
+        for pos, variant in enumerate(current_meta.thumbnail_variants):
+            if variant.index == payload.variant_index:
+                chosen_pos = pos
+                chosen_variant = variant
+                break
+        if chosen_variant is None and payload.variant_index < len(current_meta.thumbnail_variants):
+            chosen_pos = payload.variant_index
+            chosen_variant = current_meta.thumbnail_variants[payload.variant_index]
+        if chosen_variant is None or chosen_pos is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Variante de miniatura {payload.variant_index} no encontrada.",
+            )
+
+        variant_file = _resolve_safe_job_image(run_dir, chosen_variant.path)
+        target_thumb = run_dir / THUMBNAIL_PNG_FILENAME
+        _atomic_copy_bytes(variant_file.read_bytes(), target_thumb)
+
+        stale_jpg = run_dir / THUMBNAIL_JPG_FILENAME
+        if stale_jpg.is_file():
+            stale_jpg.unlink(missing_ok=True)
+
+        updated_meta = current_meta.model_copy(
+            update={
+                "selected_thumbnail_index": chosen_pos,
+                "thumbnail_hook": chosen_variant.hook_text,
+                "thumbnail_path": str(target_thumb),
+            }
+        )
+        save_json_model(updated_meta, metadata_path)
+
+        ts_ms = int(time.time() * 1000)
+        return {
+            "selected_thumbnail_index": chosen_pos,
+            "thumbnail_hook": chosen_variant.hook_text,
+            "thumbnail_version": ts_ms,
+        }
+
     @api.post("/api/jobs/{job_id}/rerun/{stage}", status_code=202)
     def rerun_stage(
         job_id: str,
@@ -2884,12 +3236,132 @@ def create_app(
                 title_index=title_index,
                 dry_run=False,
                 runs_dir=runs_root,
+                credentials_dir=credentials_root,
                 db_path=db_path,
                 show_progress=False,
             )
 
         task = tasks.start(safe_id, "upload", _execute_upload)
-        return {"task": task, "privacy_status": "private", "title_index": title_index}
+        return {"task": task, "privacy_status": FORCED_PRIVACY_STATUS, "title_index": title_index}
+
+    @api.post("/api/uploads/batch", status_code=202)
+    async def enqueue_batch_uploads(payload: BatchUploadRequest) -> dict[str, Any]:
+        prepared: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+
+        for item in payload.items:
+            safe_id = _validate_job_id(item.job_id)
+            if safe_id in seen_ids:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"El job `{safe_id}` aparece duplicado en el mismo lote de subida.",
+                )
+            seen_ids.add(safe_id)
+
+            job_row = get_job(safe_id, db_path=db_path)
+            if job_row is None:
+                raise HTTPException(status_code=404, detail=f"Job no encontrado: {safe_id}")
+
+            if upload_mgr.is_job_pending_or_active(safe_id):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"El job `{safe_id}` ya está en cola o subiéndose actualmente.",
+                )
+
+            run_dir = runs_root / safe_id
+            video_path = run_dir / FINAL_VIDEO_FILENAME
+            thumb_path = run_dir / THUMBNAIL_PNG_FILENAME
+            metadata_path = run_dir / METADATA_FILENAME
+
+            if not video_path.is_file() or video_path.stat().st_size == 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"El job `{safe_id}` no tiene `{FINAL_VIDEO_FILENAME}` listo para subir.",
+                )
+            if not thumb_path.is_file() or thumb_path.stat().st_size == 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"El job `{safe_id}` no tiene `{THUMBNAIL_PNG_FILENAME}` listo para subir.",
+                )
+            if not metadata_path.is_file():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"El job `{safe_id}` no tiene `{METADATA_FILENAME}`. Ejecutá `package` primero.",
+                )
+
+            metadata = _try_load_model(MetadataDocument, metadata_path)
+            if metadata is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"`{METADATA_FILENAME}` del job `{safe_id}` no pasa validación Pydantic.",
+                )
+
+            cleaned_title: str | None = None
+            if item.title is not None:
+                cleaned_title = item.title.strip()
+                if not cleaned_title:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"El título personalizado para `{safe_id}` no puede estar vacío.",
+                    )
+                if len(cleaned_title) > MAX_TITLE_CHARS:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            f"El título para `{safe_id}` excede el límite de YouTube "
+                            f"({len(cleaned_title)}/{MAX_TITLE_CHARS} caracteres)."
+                        ),
+                    )
+
+            if item.thumbnail_variant_index is not None:
+                if not metadata.thumbnail_variants:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"El job `{safe_id}` no tiene variantes de miniatura registradas.",
+                    )
+                chosen_variant = next(
+                    (v for v in metadata.thumbnail_variants if v.index == item.thumbnail_variant_index),
+                    None,
+                )
+                if chosen_variant is None and item.thumbnail_variant_index < len(metadata.thumbnail_variants):
+                    chosen_variant = metadata.thumbnail_variants[item.thumbnail_variant_index]
+                if chosen_variant is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=(
+                            f"Variante de miniatura {item.thumbnail_variant_index} no encontrada "
+                            f"para el job `{safe_id}`."
+                        ),
+                    )
+                _resolve_safe_job_image(run_dir, chosen_variant.path)
+
+            prepared.append(
+                {
+                    "job_id": safe_id,
+                    "channel_id": str(job_row["channel_id"]),
+                    "title": cleaned_title,
+                    "title_index": item.title_index,
+                    "thumbnail_variant_index": item.thumbnail_variant_index,
+                }
+            )
+
+        try:
+            enqueued = await upload_mgr.enqueue_batch(prepared, dry_run=payload.dry_run)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        return {
+            "enqueued": enqueued,
+            "count": len(enqueued),
+            "dry_run": payload.dry_run,
+            "privacy_status": FORCED_PRIVACY_STATUS,
+        }
+
+    @api.get("/api/uploads/status")
+    def get_uploads_status() -> dict[str, Any]:
+        status_snapshot = upload_mgr.get_status()
+        status_snapshot["quota_summary"] = _build_quota_summary()
+        return status_snapshot
 
     # Servir frontend compilado (`web/dist`) si existe
     if dist_root.is_dir():

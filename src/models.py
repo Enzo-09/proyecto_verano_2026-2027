@@ -216,6 +216,18 @@ class ThumbnailParams(StrictModel):
     background_path: NonBlankStr
 
 
+class ThumbnailVariantMeta(StrictModel):
+    """Metadatos de una variante de miniatura generada automáticamente en Etapa 04."""
+
+    index: int = Field(ge=0)
+    label: NonBlankStr
+    path: NonBlankStr
+    hook_text: NonBlankStr
+    template_id: NonBlankStr
+    accent_color: HexColorStr
+    background_path: NonBlankStr | None = None
+
+
 class MetadataDocument(StrictModel):
     """Contrato de `runs/{job_id}/06_metadata.json`."""
 
@@ -225,8 +237,11 @@ class MetadataDocument(StrictModel):
     chapters: list[Chapter] = Field(default_factory=list)
     tags: list[NonBlankStr] = Field(default_factory=list)
     thumbnail_hook: NonBlankStr | None = None
+    thumbnail_hooks: list[NonBlankStr] = Field(default_factory=list)
     thumbnail_path: NonBlankStr
     thumbnail_params: ThumbnailParams | None = None
+    thumbnail_variants: list[ThumbnailVariantMeta] = Field(default_factory=list)
+    selected_thumbnail_index: int = Field(default=0, ge=0)
     youtube_video_id: NonBlankStr | None = None
 
     @model_validator(mode="after")
@@ -237,6 +252,10 @@ class MetadataDocument(StrictModel):
             for prev, curr in zip(self.chapters, self.chapters[1:]):
                 if curr.start_sec <= prev.start_sec:
                     raise ValueError("Los `start_sec` de `chapters` deben ser estrictamente crecientes.")
+        if self.thumbnail_variants and self.selected_thumbnail_index >= len(self.thumbnail_variants):
+            raise ValueError(
+                "`selected_thumbnail_index` está fuera de rango para `thumbnail_variants`."
+            )
         return self
 
 

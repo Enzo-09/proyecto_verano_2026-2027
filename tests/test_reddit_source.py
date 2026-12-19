@@ -24,6 +24,8 @@ from src.sources.reddit import (
     SourceStory,
     clean_reddit_text,
     fetch_next_reddit_story,
+    fetch_reddit_story_by_id,
+    search_reddit_posts,
 )
 
 
@@ -233,3 +235,114 @@ def test_handles_429_rate_limit_and_polite_sleep_between_subreddits(tmp_path: Pa
 def test_clean_reddit_text_preserves_story_and_strips_noise() -> None:
     raw = "Once upon a time.\n\n> A whisper in *the* dark with [a map](https://x.com).\n\nEdit 2: Fixed a typo.\n\nThe end."
     assert clean_reddit_text(raw) == "Once upon a time.\n\nA whisper in the dark with a map.\n\nThe end."
+
+
+def test_arctic_shift_mode_fetches_and_sorts_top_posts(tmp_path: Path) -> None:
+    db = tmp_path / "test.db"
+    init_db(db)
+
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        assert "arctic-shift.photon-reddit.com/api/posts/search" in str(request.url)
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    _post("low", title="Lower Score", score=150, selftext=_words(160)),
+                    _post("high", title="Highest Score", score=920, selftext=_words(180)),
+                ]
+            },
+        )
+
+    with _mock_client(handler) as client:
+        story = fetch_next_reddit_story(
+            _make_channel(min_score=100, min_words=150),
+            mode="arctic_shift",
+            db_path=db,
+            client=client,
+            sleep_fn=lambda _: None,
+        )
+        results = search_reddit_posts(
+            "r/shortstories",
+            sort="top",
+            time_filter="week",
+            limit=5,
+            mode="arctic_shift",
+            client=client,
+            sleep_fn=lambda _: None,
+        )
+
+    assert story.source_id == "t3_high"
+    assert [r["id"] for r in results] == ["t3_high", "t3_low"]
+    assert len(seen_urls) == 2
+
+
+def test_json_public_falls_back_to_arctic_shift_on_403(tmp_path: Path) -> None:
+    db = tmp_path / "test.db"
+    init_db(db)
+
+    hosts_called: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts_called.append(request.url.host)
+        if request.url.host == "www.reddit.com":
+            return httpx.Response(403, text="You've been blocked by network security.")
+        return httpx.Response(
+            200,
+            json={"data": [_post("fallback_ok", title="Saved By Fallback", score=400)]},
+        )
+
+    with _mock_client(handler) as client:
+        story = fetch_next_reddit_story(
+            _make_channel(min_score=100, min_words=100),
+            mode="json_public",
+            db_path=db,
+            client=client,
+            sleep_fn=lambda _: None,
+        )
+
+    assert story.source_id == "t3_fallback_ok"
+    assert story.title == "Saved By Fallback"
+    assert hosts_called == ["www.reddit.com", "arctic-shift.photon-reddit.com"]
+
+
+def test_fetch_reddit_story_by_id_arctic_shift_and_403_fallback() -> None:
+    channel = _make_channel()
+    hosts_called: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts_called.append(request.url.host)
+        if request.url.host == "www.reddit.com":
+            return httpx.Response(403, text="Blocked")
+        assert "/api/posts/ids" in str(request.url)
+        return httpx.Response(
+            200,
+            json={"data": [_post("abc999", title="Pinned Story", selftext=_words(120), score=333)]},
+        )
+
+    with _mock_client(handler) as client:
+        story_direct = fetch_reddit_story_by_id(
+            "t3_abc999",
+            channel,
+            mode="arctic_shift",
+            client=client,
+            sleep_fn=lambda _: None,
+        )
+        story_fallback = fetch_reddit_story_by_id(
+            "abc999",
+            channel,
+            mode="json_public",
+            client=client,
+            sleep_fn=lambda _: None,
+        )
+
+    assert story_direct.source_id == "t3_abc999"
+    assert story_direct.title == "Pinned Story"
+    assert story_fallback.source_id == "t3_abc999"
+    assert hosts_called == [
+        "arctic-shift.photon-reddit.com",
+        "www.reddit.com",
+        "arctic-shift.photon-reddit.com",
+    ]

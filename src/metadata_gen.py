@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
-from pydantic import AfterValidator, Field, ValidationError
+from pydantic import AfterValidator, Field, ValidationError, model_validator
 
 from src.db import create_job, get_job, init_db, update_job_stage
 from src.models import (
@@ -40,7 +40,19 @@ PROMPT_PACKAGING_METADATA = "packaging_metadata.md"
 DEFAULT_AUTO_CHAPTER_INTERVAL_SEC = 300
 MIN_HOOK_WORDS = 2
 MAX_HOOK_WORDS = 4
+EXPECTED_THUMBNAIL_HOOKS = 3
 DEFAULT_MAX_TAGS = 15
+
+_FALLBACK_HOOKS_EN: tuple[str, ...] = (
+    "WHAT REALLY HAPPENED",
+    "DO NOT LOOK",
+    "THE HIDDEN TRUTH",
+)
+_FALLBACK_HOOKS_ES: tuple[str, ...] = (
+    "QUÉ PASÓ REALMENTE",
+    "NO MIRES ATRÁS",
+    "LA VERDAD OCULTA",
+)
 
 _TIMESTAMP_LINE_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?\s+\S")
 _CHAPTER_HEADER_RE = re.compile(r"^(?:chapters|capítulos|capitulos)\s*:?\s*$", re.IGNORECASE)
@@ -144,13 +156,115 @@ def _validate_thumbnail_hook(value: str) -> str:
 ThumbnailHookStr = Annotated[str, AfterValidator(_validate_thumbnail_hook)]
 
 
+def _is_valid_hook_length(cleaned: str) -> bool:
+    if not cleaned:
+        return False
+    words = [tok for tok in cleaned.split(" ") if tok]
+    return MIN_HOOK_WORDS <= len(words) <= MAX_HOOK_WORDS
+
+
+def _hook_candidates_from_text(text: str) -> list[str]:
+    """Extrae candidatos de hook cortos (2–4 palabras) a partir de un título o frase."""
+    segments = re.split(r"[:—–\-|?!]+", text)
+    candidates: list[str] = []
+    for seg in (text, *segments):
+        cleaned = sanitize_thumbnail_hook(seg)
+        if _is_valid_hook_length(cleaned):
+            candidates.append(cleaned.upper())
+    return candidates
+
+
+def normalize_thumbnail_hooks(
+    raw_hooks: list[str] | tuple[str, ...],
+    *,
+    primary_hook: str | None = None,
+    title_options: list[str] | None = None,
+    story_title: str = "",
+    language: str = "en",
+    count: int = EXPECTED_THUMBNAIL_HOOKS,
+) -> list[str]:
+    """Sanitiza hooks con `sanitize_thumbnail_hook()` y garantiza exactamente `count` hooks únicos."""
+    logger = get_logger(__name__)
+    result: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_value: str | None) -> bool:
+        if not raw_value:
+            return False
+        cleaned = sanitize_thumbnail_hook(raw_value)
+        if not _is_valid_hook_length(cleaned):
+            return False
+        key = cleaned.casefold()
+        if key in seen:
+            return False
+        seen.add(key)
+        result.append(cleaned)
+        return len(result) >= count
+
+    if primary_hook and not raw_hooks:
+        _add(primary_hook)
+
+    for candidate in raw_hooks:
+        if _add(candidate):
+            return result
+
+    if primary_hook and len(result) < count:
+        _add(primary_hook)
+
+    if len(result) < count:
+        logger.warning(
+            "El LLM devolvió solo %d/%d `thumbnail_hooks` válidos; completando con fallback seguro.",
+            len(result),
+            count,
+        )
+        for title in (*(title_options or ()), story_title):
+            for derived in _hook_candidates_from_text(title):
+                if _add(derived):
+                    return result
+
+        defaults = _FALLBACK_HOOKS_EN if language.strip().lower().startswith("en") else _FALLBACK_HOOKS_ES
+        for fallback in defaults:
+            if _add(fallback):
+                return result
+
+    return result[:count]
+
+
 class MetadataLLMOutput(StrictModel):
     """Schema Pydantic esperado como respuesta estructurada del LLM."""
 
     title_options: list[NonBlankStr] = Field(min_length=5, max_length=5)
     description: NonBlankStr
     tags: list[NonBlankStr] = Field(min_length=1)
-    thumbnail_hook: ThumbnailHookStr
+    thumbnail_hooks: list[str] = Field(default_factory=list)
+    thumbnail_hook: ThumbnailHookStr | None = None
+
+    @model_validator(mode="after")
+    def _validate_and_sync_hooks(self) -> MetadataLLMOutput:
+        cleaned_hooks: list[str] = []
+        seen: set[str] = set()
+        for raw in self.thumbnail_hooks:
+            cleaned = sanitize_thumbnail_hook(raw)
+            if _is_valid_hook_length(cleaned):
+                key = cleaned.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    cleaned_hooks.append(cleaned)
+                    if len(cleaned_hooks) >= EXPECTED_THUMBNAIL_HOOKS:
+                        break
+
+        if self.thumbnail_hook is not None:
+            if not cleaned_hooks:
+                cleaned_hooks = [self.thumbnail_hook]
+        else:
+            if not cleaned_hooks:
+                raise ValueError(
+                    "Se requiere al menos un hook válido (2–4 palabras) en `thumbnail_hooks` o `thumbnail_hook`."
+                )
+            self.thumbnail_hook = cleaned_hooks[0]
+
+        self.thumbnail_hooks = cleaned_hooks
+        return self
 
 
 @dataclass(slots=True)
@@ -437,6 +551,13 @@ def generate_metadata(
         resolved_channel.packaging.default_tags,
         max_tags=max_tags,
     )
+    final_hooks = normalize_thumbnail_hooks(
+        llm_output.thumbnail_hooks,
+        primary_hook=llm_output.thumbnail_hook,
+        title_options=llm_output.title_options,
+        story_title=script.title,
+        language=resolved_channel.language,
+    )
     resolved_thumb = (
         str(thumbnail_path) if thumbnail_path is not None else str(run_dir / DEFAULT_THUMBNAIL_FILENAME)
     )
@@ -447,8 +568,10 @@ def generate_metadata(
         description=final_description,
         chapters=chapters,
         tags=final_tags,
-        thumbnail_hook=llm_output.thumbnail_hook,
+        thumbnail_hook=final_hooks[0],
+        thumbnail_hooks=final_hooks,
         thumbnail_path=resolved_thumb,
+        selected_thumbnail_index=0,
         youtube_video_id=None,
     )
     save_json_model(metadata, metadata_path)

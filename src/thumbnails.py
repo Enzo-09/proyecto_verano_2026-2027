@@ -27,11 +27,13 @@ from typing import Any
 from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
 
+from src.metadata_gen import normalize_thumbnail_hooks
 from src.models import (
     ChannelConfig,
     MetadataDocument,
     Scene,
     ScriptDocument,
+    ThumbnailVariantMeta,
     load_json_model,
 )
 from src.providers.image import (
@@ -41,7 +43,7 @@ from src.providers.image import (
     build_image_provider,
     scene_image_path,
 )
-from src.utils import get_logger, load_effective_channel_config
+from src.utils import get_logger, load_effective_channel_config, run_cmd
 
 THUMBNAIL_WIDTH = 1280
 THUMBNAIL_HEIGHT = 720
@@ -51,13 +53,38 @@ SCRIPT_FILENAME = "02_script.json"
 METADATA_FILENAME = "06_metadata.json"
 THUMBNAIL_FILENAME = "06_thumbnail.png"
 THUMBNAIL_BG_FILENAME = "06_thumbnail_bg.png"
+FINAL_VIDEO_FILENAME = "05_final.mp4"
+THUMB_VARIANTS_DIRNAME = "thumb_variants"
+VARIANT_FILENAMES: tuple[str, ...] = ("variant_1.png", "variant_2.png", "variant_3.png")
 
 DEFAULT_TEMPLATES_DIR = Path("templates/thumbnails")
 DEFAULT_PREVIEWS_DIR = Path("runs/_thumb_previews")
+DEFAULT_LOOPS_DIR = Path("assets/loops")
 AVAILABLE_TEMPLATES: tuple[str, ...] = (
     "scifi_cinematic.html",
     "horror_high_contrast.html",
     "mystery_editorial.html",
+)
+
+_VARIANT_LABELS_EN: tuple[str, ...] = ("Curiosity", "Tension", "Plot Twist")
+_VARIANT_LABELS_ES: tuple[str, ...] = ("Curiosidad", "Tensión", "Detalle del giro")
+_VARIANT_ACCENT_FALLBACKS: tuple[str, ...] = (
+    "#F59E0B",
+    "#EF4444",
+    "#22D3EE",
+    "#A855F7",
+    "#10B981",
+)
+_VARIANT_EXTRA_CSS: tuple[str, ...] = (
+    "",
+    (
+        ".bg-image { filter: contrast(1.28) saturate(1.18) brightness(0.76) !important; "
+        "transform: scale(1.10) !important; object-position: 62% 40% !important; }"
+    ),
+    (
+        ".bg-image { filter: contrast(1.18) saturate(1.24) brightness(0.84) !important; "
+        "transform: scale(1.06) !important; object-position: 35% 50% !important; }"
+    ),
 )
 
 TEMPLATE_DEFAULT_ACCENTS: dict[str, str] = {
@@ -243,6 +270,17 @@ def render_thumbnail_html(
 
 def select_best_scene_image(script: ScriptDocument, run_dir: str | Path) -> tuple[Scene, Path] | None:
     """Elige la imagen de escena válida con mayor intensidad de `mood`."""
+    top = select_top_scene_images(script, run_dir, count=1)
+    return top[0] if top else None
+
+
+def select_top_scene_images(
+    script: ScriptDocument,
+    run_dir: str | Path,
+    *,
+    count: int = 3,
+) -> list[tuple[Scene, Path]]:
+    """Elige hasta `count` imágenes de escena válidas más intensas y variadas."""
     candidates: list[tuple[tuple[int, int], Scene, Path]] = []
     for scene in script.scenes:
         img_path = scene_image_path(run_dir, scene.scene_id)
@@ -252,11 +290,145 @@ def select_best_scene_image(script: ScriptDocument, run_dir: str | Path) -> tupl
         candidates.append((key, scene, img_path))
 
     if not candidates:
-        return None
+        return []
 
     candidates.sort(key=lambda item: item[0], reverse=True)
-    _, best_scene, best_path = candidates[0]
-    return best_scene, best_path
+    selected: list[tuple[Scene, Path]] = []
+    used_scene_ids: set[int] = set()
+    used_moods: set[str] = set()
+
+    # Primera pasada: priorizar máxima intensidad con moods distintos
+    for _, scene, img_path in candidates:
+        mood_key = scene.mood.strip().lower()
+        if mood_key in used_moods:
+            continue
+        selected.append((scene, img_path))
+        used_scene_ids.add(scene.scene_id)
+        used_moods.add(mood_key)
+        if len(selected) >= count:
+            return selected
+
+    # Segunda pasada: completar con las siguientes escenas más intensas no repetidas
+    for _, scene, img_path in candidates:
+        if scene.scene_id in used_scene_ids:
+            continue
+        selected.append((scene, img_path))
+        used_scene_ids.add(scene.scene_id)
+        if len(selected) >= count:
+            break
+
+    return selected
+
+
+def _probe_video_duration_sec(video_path: Path) -> float | None:
+    """Consulta la duración de un video con `ffprobe` logueando el comando literal."""
+    logger = get_logger(__name__)
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(video_path),
+    ]
+    res = run_cmd(cmd, check=False, logger=logger)
+    if res.returncode != 0:
+        return None
+    try:
+        dur = float(res.stdout.strip())
+        return dur if dur > 0 else None
+    except ValueError:
+        return None
+
+
+def extract_atmosphere_frames(
+    run_dir: str | Path,
+    *,
+    loops_dir: str | Path = DEFAULT_LOOPS_DIR,
+    count: int = 3,
+    force: bool = False,
+) -> list[Path]:
+    """Extrae `count` frames distintos del video final o loops en modo `atmosphere` usando `ffmpeg`."""
+    logger = get_logger(__name__)
+    run_root = Path(run_dir)
+    variants_dir = run_root / THUMB_VARIANTS_DIRNAME
+    frame_paths = [variants_dir / f"bg_frame_{idx}.png" for idx in range(1, count + 1)]
+
+    if not force and all(_is_valid_image_file(fp) for fp in frame_paths):
+        logger.info("Miniaturas (atmosphere): reutilizando %d frames extraídos.", count)
+        return frame_paths
+
+    final_video = run_root / FINAL_VIDEO_FILENAME
+    video_sources: list[Path] = []
+    if final_video.is_file() and final_video.stat().st_size > 0:
+        video_sources = [final_video]
+    else:
+        loops_path = Path(loops_dir)
+        if loops_path.is_dir():
+            video_sources = sorted(
+                p for p in loops_path.glob("*.mp4") if p.is_file() and p.stat().st_size > 0
+            )
+
+    if not video_sources:
+        return []
+
+    variants_dir.mkdir(parents=True, exist_ok=True)
+    fractions = (0.15, 0.50, 0.85)
+    duration_cache: dict[Path, float | None] = {}
+    extracted: list[Path] = []
+
+    for idx in range(count):
+        src_video = video_sources[idx % len(video_sources)]
+        if src_video not in duration_cache:
+            duration_cache[src_video] = _probe_video_duration_sec(src_video)
+        duration = duration_cache[src_video]
+        frac = fractions[idx % len(fractions)]
+        if duration is not None and duration > 0.2:
+            ts = min(max(0.0, duration * frac), max(0.0, duration - 0.1))
+        else:
+            ts = float(idx) * 1.5
+
+        out_frame = frame_paths[idx]
+        vf = (
+            f"scale={THUMBNAIL_WIDTH}:{THUMBNAIL_HEIGHT}:force_original_aspect_ratio=increase,"
+            f"crop={THUMBNAIL_WIDTH}:{THUMBNAIL_HEIGHT}"
+        )
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            f"{ts:.3f}",
+            "-i",
+            str(src_video),
+            "-frames:v",
+            "1",
+            "-vf",
+            vf,
+            str(out_frame),
+        ]
+        res = run_cmd(cmd, check=False, logger=logger)
+        if (res.returncode != 0 or not _is_valid_image_file(out_frame)) and ts > 0.0:
+            retry_cmd = [
+                "ffmpeg",
+                "-y",
+                "-ss",
+                "0.000",
+                "-i",
+                str(src_video),
+                "-frames:v",
+                "1",
+                "-vf",
+                vf,
+                str(out_frame),
+            ]
+            run_cmd(retry_cmd, check=False, logger=logger)
+
+        if _is_valid_image_file(out_frame):
+            extracted.append(out_frame)
+
+    return extracted
 
 
 def _pick_most_intense_scene(script: ScriptDocument) -> Scene:
@@ -647,6 +819,314 @@ def render_thumbnail_variants(
             )
         )
     return results
+
+
+@dataclass(slots=True)
+class ThumbnailVariantsBatchResult:
+    """Resultado de generar o reutilizar las 3 variantes de miniatura de un job."""
+
+    variants: list[ThumbnailVariantMeta]
+    thumbnail_path: Path
+    image_cost_usd: float
+    skipped: bool
+
+
+def _is_valid_thumbnail_file(path: Path, max_bytes: int = MAX_THUMBNAIL_BYTES) -> bool:
+    if not path.is_file():
+        return False
+    size_bytes = path.stat().st_size
+    if size_bytes <= 0 or size_bytes >= max_bytes:
+        return False
+    try:
+        width, height = _read_image_dimensions(path)
+    except (UnidentifiedImageError, OSError):
+        return False
+    return (width, height) == (THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT)
+
+
+def _build_variant_templates_and_accents(
+    channel_cfg: ChannelConfig,
+    templates_dir: str | Path,
+    *,
+    count: int = 3,
+) -> tuple[list[Path], list[str]]:
+    primary_tpl = pick_template_for_channel(channel_cfg, templates_dir)
+    templates: list[Path] = [primary_tpl]
+    for tpl_name in AVAILABLE_TEMPLATES:
+        try:
+            candidate = resolve_template_path(tpl_name, templates_dir)
+        except FileNotFoundError:
+            continue
+        if candidate not in templates:
+            templates.append(candidate)
+    while len(templates) < count:
+        templates.append(templates[len(templates) % len(templates)])
+
+    accents: list[str] = []
+    seen_accents: set[str] = set()
+    primary_accent = _pick_accent_color(channel_cfg, primary_tpl.name).upper()
+    for raw_color in (primary_accent, *channel_cfg.packaging.brand_colors, *_VARIANT_ACCENT_FALLBACKS):
+        norm = raw_color.strip().upper()
+        if not _HEX_COLOR_RE.match(norm) or norm in seen_accents:
+            continue
+        seen_accents.add(norm)
+        accents.append(norm)
+        if len(accents) >= count:
+            break
+    while len(accents) < count:
+        accents.append(_VARIANT_ACCENT_FALLBACKS[len(accents) % len(_VARIANT_ACCENT_FALLBACKS)])
+
+    return templates[:count], accents[:count]
+
+
+def _resolve_variant_backgrounds(
+    script: ScriptDocument,
+    run_dir: Path,
+    channel_cfg: ChannelConfig,
+    *,
+    count: int = 3,
+    loops_dir: str | Path = DEFAULT_LOOPS_DIR,
+    image_provider: ImageProvider | None = None,
+    test_mode: bool = False,
+    force_bg: bool = False,
+) -> tuple[list[Path], float]:
+    """Resuelve `count` imágenes de fondo distintas según `visual.mode`."""
+    logger = get_logger(__name__)
+
+    if channel_cfg.visual.mode == "scenes":
+        top_scenes = select_top_scene_images(script, run_dir, count=count)
+        if top_scenes:
+            paths = [img_path for _, img_path in top_scenes]
+            while len(paths) < count:
+                paths.append(paths[len(paths) % len(top_scenes)])
+            logger.info(
+                "Miniaturas (scenes): seleccionadas %d escenas (%s).",
+                len(top_scenes),
+                ", ".join(f"scene_{s.scene_id:04d}" for s, _ in top_scenes),
+            )
+            return paths[:count], 0.0
+
+    if channel_cfg.visual.mode == "atmosphere":
+        frames = extract_atmosphere_frames(run_dir, loops_dir=loops_dir, count=count, force=force_bg)
+        if frames:
+            paths = list(frames)
+            while len(paths) < count:
+                paths.append(paths[len(paths) % len(frames)])
+            return paths[:count], 0.0
+
+    # Fallback sin escenas previas o sin video/loop en disco:
+    # En test_mode o con MockPlaceholderImageProvider generamos 3 fondos sintéticos gratuitos.
+    if (image_provider is None and test_mode) or isinstance(image_provider, MockPlaceholderImageProvider):
+        provider = image_provider if isinstance(image_provider, MockPlaceholderImageProvider) else MockPlaceholderImageProvider()
+        variants_dir = run_dir / THUMB_VARIANTS_DIRNAME
+        variants_dir.mkdir(parents=True, exist_ok=True)
+        fallback_moods = ("mysterious", "horror", "eerie")
+        target_scene = _pick_most_intense_scene(script)
+        paths: list[Path] = []
+        for idx in range(count):
+            bg_path = variants_dir / f"bg_frame_{idx + 1}.png"
+            if force_bg or not _is_valid_image_file(bg_path):
+                provider.generate(
+                    target_scene.visual_prompt,
+                    bg_path,
+                    width=THUMBNAIL_WIDTH,
+                    height=THUMBNAIL_HEIGHT,
+                    seed=target_scene.scene_id + (idx * 31),
+                    mood=fallback_moods[idx % len(fallback_moods)],
+                    scene_id=target_scene.scene_id + idx,
+                )
+            paths.append(bg_path)
+        return paths, 0.0
+
+    bg_path, _, image_cost = resolve_background_image(
+        script,
+        run_dir,
+        channel_cfg,
+        image_provider=image_provider,
+        test_mode=test_mode,
+        force_bg=force_bg,
+    )
+    return [bg_path] * count, image_cost
+
+
+def _relative_to_run_or_str(path: Path, run_dir: Path) -> str:
+    try:
+        return path.resolve().relative_to(run_dir.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def generate_thumbnail_variants_for_job(
+    job_id: str,
+    *,
+    channel_cfg: ChannelConfig | None = None,
+    hooks: list[str] | None = None,
+    existing_variants: list[ThumbnailVariantMeta] | None = None,
+    subtitle_badge: str | None = None,
+    force: bool = False,
+    test_mode: bool = False,
+    runs_dir: str | Path = "runs",
+    channels_dir: str | Path = "channels",
+    templates_dir: str | Path = DEFAULT_TEMPLATES_DIR,
+    loops_dir: str | Path = DEFAULT_LOOPS_DIR,
+    image_provider: ImageProvider | None = None,
+    max_bytes: int = MAX_THUMBNAIL_BYTES,
+    executable_path: str | None = None,
+) -> ThumbnailVariantsBatchResult:
+    """Genera 3 variantes reales en `runs/{job_id}/thumb_variants/variant_1..3.png` en una sola sesión Chromium."""
+    logger = get_logger(__name__)
+    run_dir = Path(runs_dir) / job_id
+    target_official = run_dir / THUMBNAIL_FILENAME
+
+    if not force and existing_variants and len(existing_variants) >= len(VARIANT_FILENAMES):
+        existing_official = _try_load_existing_thumbnail(target_official, "", max_bytes)
+        all_variants_valid = True
+        for variant in existing_variants[: len(VARIANT_FILENAMES)]:
+            v_path = Path(variant.path)
+            if not v_path.is_absolute():
+                v_path = run_dir / v_path
+            if not _is_valid_thumbnail_file(v_path, max_bytes):
+                all_variants_valid = False
+                break
+        if existing_official is not None and all_variants_valid:
+            logger.info(
+                "Variantes de miniatura omitidas (idempotencia): 3 variantes y %s ya son válidas.",
+                existing_official.output_path,
+            )
+            return ThumbnailVariantsBatchResult(
+                variants=list(existing_variants),
+                thumbnail_path=existing_official.output_path,
+                image_cost_usd=0.0,
+                skipped=True,
+            )
+
+    script_path = run_dir / SCRIPT_FILENAME
+    if not script_path.is_file():
+        raise FileNotFoundError(f"Guion no encontrado: {script_path}. Ejecutá primero la etapa `script`.")
+    script = load_json_model(ScriptDocument, script_path)
+
+    resolved_channel = (
+        channel_cfg
+        or load_effective_channel_config(run_dir, script.channel_id, channels_dir=channels_dir)[0]
+    )
+
+    metadata_hooks: list[str] = list(hooks or [])
+    metadata_titles: list[str] = []
+    primary_hook: str | None = None
+    if not metadata_hooks:
+        metadata_path = run_dir / METADATA_FILENAME
+        if metadata_path.is_file():
+            try:
+                meta = load_json_model(MetadataDocument, metadata_path)
+                metadata_hooks = list(meta.thumbnail_hooks)
+                metadata_titles = list(meta.title_options)
+                primary_hook = meta.thumbnail_hook
+            except ValidationError:
+                pass
+
+    resolved_hooks = normalize_thumbnail_hooks(
+        metadata_hooks,
+        primary_hook=primary_hook,
+        title_options=metadata_titles,
+        story_title=script.title,
+        language=resolved_channel.language,
+        count=len(VARIANT_FILENAMES),
+    )
+
+    backgrounds, image_cost = _resolve_variant_backgrounds(
+        script,
+        run_dir,
+        resolved_channel,
+        count=len(VARIANT_FILENAMES),
+        loops_dir=loops_dir,
+        image_provider=image_provider,
+        test_mode=test_mode,
+        force_bg=force,
+    )
+
+    templates, accents = _build_variant_templates_and_accents(
+        resolved_channel,
+        templates_dir,
+        count=len(VARIANT_FILENAMES),
+    )
+    labels = (
+        _VARIANT_LABELS_EN
+        if resolved_channel.language.strip().lower().startswith("en")
+        else _VARIANT_LABELS_ES
+    )
+    resolved_badge = (
+        subtitle_badge.strip()
+        if subtitle_badge is not None
+        else resolved_channel.niche.replace("_", " ").upper()
+    )
+
+    variants_dir = run_dir / THUMB_VARIANTS_DIRNAME
+    variants_dir.mkdir(parents=True, exist_ok=True)
+
+    specs: list[ThumbnailVariantRequest] = []
+    for idx, filename in enumerate(VARIANT_FILENAMES):
+        specs.append(
+            ThumbnailVariantRequest(
+                template_id=templates[idx].name,
+                hook_text=resolved_hooks[idx],
+                subtitle_badge=resolved_badge,
+                accent_color=accents[idx],
+                background_path=backgrounds[idx],
+                output_path=variants_dir / filename,
+                extra_css=_VARIANT_EXTRA_CSS[idx % len(_VARIANT_EXTRA_CSS)],
+                label=labels[idx],
+            )
+        )
+
+    rendered_results = render_thumbnail_variants(
+        specs,
+        templates_dir=templates_dir,
+        max_bytes=max_bytes,
+        executable_path=executable_path,
+    )
+
+    # Copiar variante 0 como miniatura oficial `06_thumbnail.png` (o `.jpg` si se comprimió)
+    primary_rendered = rendered_results[0].output_path
+    official_target = (
+        target_official.with_suffix(".jpg")
+        if primary_rendered.suffix.lower() == ".jpg"
+        else target_official
+    )
+    _atomic_write_bytes(official_target, primary_rendered.read_bytes())
+    sibling = (
+        target_official
+        if official_target.suffix.lower() == ".jpg"
+        else target_official.with_suffix(".jpg")
+    )
+    if sibling != official_target and sibling.is_file():
+        sibling.unlink(missing_ok=True)
+
+    variant_metas: list[ThumbnailVariantMeta] = []
+    for idx, (spec, res) in enumerate(zip(specs, rendered_results)):
+        variant_metas.append(
+            ThumbnailVariantMeta(
+                index=idx,
+                label=spec.label,
+                path=_relative_to_run_or_str(res.output_path, run_dir),
+                hook_text=spec.hook_text,
+                template_id=Path(res.template_name).stem,
+                accent_color=spec.accent_color,
+                background_path=_relative_to_run_or_str(spec.background_path, run_dir),
+            )
+        )
+
+    logger.info(
+        "Variantes de miniatura generadas: %d variantes en %s; oficial=%s",
+        len(variant_metas),
+        variants_dir,
+        official_target,
+    )
+    return ThumbnailVariantsBatchResult(
+        variants=variant_metas,
+        thumbnail_path=official_target,
+        image_cost_usd=image_cost,
+        skipped=False,
+    )
 
 
 def _fallback_hook_from_title(title: str) -> str:

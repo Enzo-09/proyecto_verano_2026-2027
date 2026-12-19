@@ -1,7 +1,10 @@
 """Fuente A: ingesta de historias desde Reddit con limpieza y control anti-duplicados.
 
-Soporta dos modos configurables por `.env`:
-- `json_public` (por defecto): consulta el endpoint JSON público de Reddit con `httpx`.
+Soporta tres modos configurables por `.env`:
+- `arctic_shift` (por defecto): consulta la API pública de Arctic Shift (`arctic-shift.photon-reddit.com`),
+  que no requiere credenciales OAuth y evita el bloqueo 403 de Reddit a `.json` públicos.
+- `json_public`: consulta el endpoint JSON público de Reddit con `httpx`, con fallback automático
+  a `arctic_shift` si Reddit responde 403 (bloqueo de red) o 429 tras agotar reintentos.
 - `praw` (opcional): usa la librería `praw` si existen `REDDIT_CLIENT_ID` y `REDDIT_CLIENT_SECRET`.
 """
 
@@ -32,10 +35,18 @@ DEFAULT_TIME_FILTER = "month"
 DEFAULT_REQUEST_DELAY_SEC = 1.5
 DEFAULT_LIMIT = 50
 TEST_MODE_MAX_MIN_WORDS = 80
+ARCTIC_SHIFT_BASE_URL = "https://arctic-shift.photon-reddit.com"
 VALID_TIME_FILTERS = {"hour", "day", "week", "month", "year", "all"}
 VALID_SORTS = {"hot", "top", "new"}
-VALID_MODES = {"json_public", "praw"}
+VALID_MODES = {"arctic_shift", "json_public", "praw"}
 DELETED_MARKERS = {"", "[deleted]", "[removed]"}
+_TIME_FILTER_DELTAS: dict[str, timedelta] = {
+    "hour": timedelta(hours=1),
+    "day": timedelta(days=1),
+    "week": timedelta(days=7),
+    "month": timedelta(days=30),
+    "year": timedelta(days=365),
+}
 
 _META_EDIT_RE = re.compile(
     r"^\s*(?:\*{0,2}|_{0,2})(?:edit|update)\s*\d*\s*:?\s*(?:\*{0,2}|_{0,2})\s*(.+)$",
@@ -139,11 +150,20 @@ def _resolve_mode(mode: str | None) -> str:
         elif os.getenv("REDDIT_CLIENT_ID") and os.getenv("REDDIT_CLIENT_SECRET"):
             resolved = "praw"
         else:
-            resolved = "json_public"
+            resolved = "arctic_shift"
 
     if resolved not in VALID_MODES:
         raise ValueError(f"Modo de Reddit inválido: {resolved!r}. Use uno de {sorted(VALID_MODES)}.")
     return resolved
+
+
+def _normalize_subreddit_name(raw: str) -> str:
+    cleaned = raw.strip()
+    url_match = re.search(r"reddit\.com/r/([^/?#]+)", cleaned, re.IGNORECASE)
+    if url_match:
+        cleaned = url_match.group(1)
+    cleaned = re.sub(r"^/?r/", "", cleaned, flags=re.IGNORECASE).strip("/")
+    return cleaned
 
 
 def _resolve_time_filter(time_filter: str | None) -> str:
@@ -184,7 +204,25 @@ def _normalize_post_from_json(data: dict[str, Any], fallback_subreddit: str) -> 
     )
 
 
-def _fetch_subreddit_json_public(
+def _sort_arctic_shift_posts(posts: list[_RawRedditPost], sort: str) -> list[_RawRedditPost]:
+    if sort == "top":
+        return sorted(
+            posts,
+            key=lambda p: (p.score, p.created_utc or 0.0),
+            reverse=True,
+        )
+    if sort == "hot":
+        now_ts = datetime.now(timezone.utc).timestamp()
+
+        def _hot_rank(post: _RawRedditPost) -> float:
+            age_hours = max(0.0, (now_ts - (post.created_utc or now_ts)) / 3600.0)
+            return (max(post.score, 0) + 1.0) / ((age_hours + 2.0) ** 1.5)
+
+        return sorted(posts, key=_hot_rank, reverse=True)
+    return sorted(posts, key=lambda p: p.created_utc or 0.0, reverse=True)
+
+
+def _fetch_subreddit_arctic_shift(
     subreddit: str,
     *,
     sort: str = "top",
@@ -200,6 +238,77 @@ def _fetch_subreddit_json_public(
     resolved_sort = sort.strip().lower()
     if resolved_sort not in VALID_SORTS:
         raise ValueError(f"`sort` inválido: {sort!r}. Use uno de {sorted(VALID_SORTS)}.")
+
+    fetch_limit = 100 if resolved_sort in ("top", "hot") else max(1, min(int(limit), 100))
+    params: dict[str, Any] = {
+        "subreddit": subreddit,
+        "limit": fetch_limit,
+        "sort": "desc",
+    }
+    if resolved_sort == "top" and time_filter in _TIME_FILTER_DELTAS:
+        after_dt = datetime.now(timezone.utc) - _TIME_FILTER_DELTAS[time_filter]
+        params["after"] = int(after_dt.timestamp())
+
+    url = f"{ARCTIC_SHIFT_BASE_URL}/api/posts/search"
+    headers = {"User-Agent": user_agent, "Accept": "application/json"}
+
+    owns_client = client is None
+    http = client or httpx.Client(timeout=30.0, follow_redirects=True)
+    try:
+        response: httpx.Response | None = None
+        for attempt in range(max_retries + 1):
+            response = http.get(url, params=params, headers=headers)
+            if response.status_code in (429, 502, 503, 504) and attempt < max_retries:
+                retry_after_raw = response.headers.get("Retry-After", "").strip()
+                try:
+                    wait_sec = max(0.0, float(retry_after_raw))
+                except ValueError:
+                    wait_sec = max(delay_sec, 1.0) * (2**attempt)
+                logger.warning(
+                    "Arctic Shift respondió %s en r/%s; reintentando en %.1fs (%d/%d).",
+                    response.status_code,
+                    subreddit,
+                    wait_sec,
+                    attempt + 1,
+                    max_retries,
+                )
+                sleep_fn(wait_sec)
+                continue
+            response.raise_for_status()
+            break
+
+        assert response is not None
+        payload = response.json()
+    finally:
+        if owns_client:
+            http.close()
+
+    items = payload.get("data") if isinstance(payload, dict) else []
+    posts: list[_RawRedditPost] = []
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict):
+                posts.append(_normalize_post_from_json(item, subreddit))
+    return _sort_arctic_shift_posts(posts, resolved_sort)
+
+
+def _fetch_subreddit_json_public(
+    subreddit: str,
+    *,
+    sort: str = "top",
+    time_filter: str,
+    limit: int,
+    user_agent: str,
+    client: httpx.Client | None,
+    sleep_fn: Callable[[float], None],
+    delay_sec: float,
+    max_retries: int = 3,
+    allow_fallback: bool = True,
+) -> list[_RawRedditPost]:
+    logger = get_logger(__name__)
+    resolved_sort = sort.strip().lower()
+    if resolved_sort not in VALID_SORTS:
+        raise ValueError(f"`sort` inválido: {sort!r}. Use uno de {sorted(VALID_SORTS)}.")
     if resolved_sort == "top":
         url = f"https://www.reddit.com/r/{subreddit}/top.json?t={time_filter}&limit={limit}"
     else:
@@ -208,10 +317,18 @@ def _fetch_subreddit_json_public(
 
     owns_client = client is None
     http = client or httpx.Client(timeout=30.0, follow_redirects=True)
+    fallback_to_arctic = False
     try:
         response: httpx.Response | None = None
         for attempt in range(max_retries + 1):
             response = http.get(url, headers=headers)
+            if response.status_code == 403 and allow_fallback:
+                logger.warning(
+                    "Reddit bloqueó el endpoint JSON público (403) en r/%s; usando fallback Arctic Shift.",
+                    subreddit,
+                )
+                fallback_to_arctic = True
+                break
             if response.status_code in (429, 503) and attempt < max_retries:
                 retry_after_raw = response.headers.get("Retry-After", "").strip()
                 try:
@@ -228,8 +345,29 @@ def _fetch_subreddit_json_public(
                 )
                 sleep_fn(wait_sec)
                 continue
+            if response.status_code == 429 and allow_fallback:
+                logger.warning(
+                    "Reddit mantuvo rate limit (429) en r/%s tras %d reintentos; usando fallback Arctic Shift.",
+                    subreddit,
+                    max_retries,
+                )
+                fallback_to_arctic = True
+                break
             response.raise_for_status()
             break
+
+        if fallback_to_arctic:
+            return _fetch_subreddit_arctic_shift(
+                subreddit,
+                sort=resolved_sort,
+                time_filter=time_filter,
+                limit=limit,
+                user_agent=user_agent,
+                client=http,
+                sleep_fn=sleep_fn,
+                delay_sec=delay_sec,
+                max_retries=max_retries,
+            )
 
         assert response is not None
         payload = response.json()
@@ -343,11 +481,21 @@ def fetch_next_reddit_story(
     now_utc = datetime.now(timezone.utc)
 
     for idx, raw_subreddit in enumerate(channel_cfg.source.subreddits):
-        subreddit = raw_subreddit.strip().removeprefix("r/").strip()
-        if idx > 0 and resolved_mode == "json_public" and resolved_delay > 0:
+        subreddit = _normalize_subreddit_name(raw_subreddit)
+        if idx > 0 and resolved_mode in ("json_public", "arctic_shift") and resolved_delay > 0:
             sleep_fn(resolved_delay)
 
-        if resolved_mode == "json_public":
+        if resolved_mode == "arctic_shift":
+            posts = _fetch_subreddit_arctic_shift(
+                subreddit,
+                time_filter=resolved_time_filter,
+                limit=limit,
+                user_agent=user_agent,
+                client=client,
+                sleep_fn=sleep_fn,
+                delay_sec=resolved_delay,
+            )
+        elif resolved_mode == "json_public":
             posts = _fetch_subreddit_json_public(
                 subreddit,
                 time_filter=resolved_time_filter,
@@ -447,46 +595,144 @@ def build_source_from_pinned_post(
     )
 
 
+def _fetch_post_by_id_arctic_shift(
+    bare_id: str,
+    *,
+    user_agent: str,
+    client: httpx.Client,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    delay_sec: float = DEFAULT_REQUEST_DELAY_SEC,
+    max_retries: int = 3,
+) -> dict[str, Any] | None:
+    logger = get_logger(__name__)
+    url = f"{ARCTIC_SHIFT_BASE_URL}/api/posts/ids"
+    headers = {"User-Agent": user_agent, "Accept": "application/json"}
+    response: httpx.Response | None = None
+    for attempt in range(max_retries + 1):
+        response = client.get(url, params={"ids": bare_id}, headers=headers)
+        if response.status_code in (429, 502, 503, 504) and attempt < max_retries:
+            wait_sec = max(delay_sec, 1.0) * (2**attempt)
+            logger.warning(
+                "Arctic Shift respondió %s al buscar post %s; reintentando en %.1fs (%d/%d).",
+                response.status_code,
+                bare_id,
+                wait_sec,
+                attempt + 1,
+                max_retries,
+            )
+            sleep_fn(wait_sec)
+            continue
+        response.raise_for_status()
+        break
+
+    assert response is not None
+    payload = response.json()
+    items = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(items, list) and items and isinstance(items[0], dict):
+        return items[0]
+    return None
+
+
 def fetch_reddit_story_by_id(
     post_id: str,
     channel_cfg: ChannelConfig,
     *,
+    mode: str | None = None,
     client: httpx.Client | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    delay_sec: float | None = None,
 ) -> SourceStory:
     """Obtiene un post específico de Reddit por su ID (`abc123` o `t3_abc123`)."""
     load_dotenv()
+    logger = get_logger(__name__)
     cleaned_id = post_id.strip()
     if not cleaned_id:
         raise ValueError("`post_id` no puede estar vacío.")
     bare_id = cleaned_id.removeprefix("t3_")
+    resolved_mode = _resolve_mode(mode)
+    resolved_delay = _resolve_delay(delay_sec)
     user_agent = os.getenv("REDDIT_USER_AGENT", "").strip() or DEFAULT_USER_AGENT
-    url = f"https://www.reddit.com/comments/{bare_id}.json"
     headers = {"User-Agent": user_agent, "Accept": "application/json"}
+    fallback_sub = channel_cfg.source.subreddits[0] if channel_cfg.source.subreddits else "reddit"
 
+    if resolved_mode == "praw":
+        client_id = os.getenv("REDDIT_CLIENT_ID", "").strip()
+        client_secret = os.getenv("REDDIT_CLIENT_SECRET", "").strip()
+        if not client_id or not client_secret:
+            raise ValueError("El modo `praw` requiere `REDDIT_CLIENT_ID` y `REDDIT_CLIENT_SECRET` en `.env`.")
+        try:
+            import praw  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError(
+                "El modo `praw` requiere instalar el paquete opcional `praw` (ej. `uv add praw`)."
+            ) from exc
+        reddit = praw.Reddit(
+            client_id=client_id,
+            client_secret=client_secret,
+            user_agent=user_agent,
+        )
+        submission = reddit.submission(id=bare_id)
+        permalink = getattr(submission, "permalink", "") or ""
+        url = f"https://www.reddit.com{permalink}" if permalink else (getattr(submission, "url", "") or "")
+        return build_source_from_pinned_post(
+            {
+                "id": str(getattr(submission, "name", "") or f"t3_{submission.id}"),
+                "subreddit": str(getattr(submission.subreddit, "display_name", fallback_sub)),
+                "title": str(getattr(submission, "title", "") or ""),
+                "selftext": str(getattr(submission, "selftext", "") or ""),
+                "score": int(getattr(submission, "score", 0) or 0),
+                "url": url,
+            },
+            fallback_post_id=cleaned_id,
+            fallback_subreddit=fallback_sub,
+        )
+
+    post_data: dict[str, Any] | None = None
     owns_client = client is None
     http = client or httpx.Client(timeout=30.0, follow_redirects=True)
     try:
-        response = http.get(url, headers=headers)
-        response.raise_for_status()
-        payload = response.json()
+        if resolved_mode == "arctic_shift":
+            post_data = _fetch_post_by_id_arctic_shift(
+                bare_id,
+                user_agent=user_agent,
+                client=http,
+                sleep_fn=sleep_fn,
+                delay_sec=resolved_delay,
+            )
+        else:
+            url = f"https://www.reddit.com/comments/{bare_id}.json"
+            response = http.get(url, headers=headers)
+            if response.status_code in (403, 429):
+                logger.warning(
+                    "Reddit devolvió %s al buscar post %s en endpoint JSON público; usando fallback Arctic Shift.",
+                    response.status_code,
+                    bare_id,
+                )
+                post_data = _fetch_post_by_id_arctic_shift(
+                    bare_id,
+                    user_agent=user_agent,
+                    client=http,
+                    sleep_fn=sleep_fn,
+                    delay_sec=resolved_delay,
+                )
+            else:
+                response.raise_for_status()
+                payload = response.json()
+                if isinstance(payload, list) and payload:
+                    first_listing = payload[0]
+                    if isinstance(first_listing, dict):
+                        children = first_listing.get("data", {}).get("children", [])
+                        if children and isinstance(children[0], dict):
+                            candidate = children[0].get("data")
+                            if isinstance(candidate, dict):
+                                post_data = candidate
     finally:
         if owns_client:
             http.close()
 
-    post_data: dict[str, Any] | None = None
-    if isinstance(payload, list) and payload:
-        first_listing = payload[0]
-        if isinstance(first_listing, dict):
-            children = first_listing.get("data", {}).get("children", [])
-            if children and isinstance(children[0], dict):
-                candidate = children[0].get("data")
-                if isinstance(candidate, dict):
-                    post_data = candidate
-
     if post_data is None:
         raise NoEligibleStoryError(f"No se pudo obtener el post de Reddit `{post_id}`.")
 
-    fallback_sub = channel_cfg.source.subreddits[0] if channel_cfg.source.subreddits else "reddit"
     normalized = _normalize_post_from_json(post_data, fallback_sub)
     return build_source_from_pinned_post(
         {
@@ -502,7 +748,7 @@ def fetch_reddit_story_by_id(
     )
 
 
-_SUBREDDIT_NAME_RE = re.compile(r"^[A-Za-z0-9_]{2,32}$")
+_SUBREDDIT_NAME_RE = re.compile(r"^[A-Za-z0-9_]{2,30}$")
 
 
 def search_reddit_posts(
@@ -518,7 +764,7 @@ def search_reddit_posts(
     delay_sec: float | None = None,
 ) -> list[dict[str, Any]]:
     """Busca posts de texto en un subreddit para el explorador del Studio."""
-    cleaned_sub = subreddit.strip().removeprefix("r/").removeprefix("/r/").strip("/")
+    cleaned_sub = _normalize_subreddit_name(subreddit)
     if not cleaned_sub or not _SUBREDDIT_NAME_RE.match(cleaned_sub):
         raise ValueError(f"Subreddit inválido: {subreddit!r}.")
 
@@ -536,7 +782,18 @@ def search_reddit_posts(
     user_agent = os.getenv("REDDIT_USER_AGENT", "").strip() or DEFAULT_USER_AGENT
     fetch_limit = min(max(resolved_limit * 2, 25), 100)
 
-    if resolved_mode == "json_public":
+    if resolved_mode == "arctic_shift":
+        raw_posts = _fetch_subreddit_arctic_shift(
+            cleaned_sub,
+            sort=resolved_sort,
+            time_filter=resolved_time_filter,
+            limit=fetch_limit,
+            user_agent=user_agent,
+            client=client,
+            sleep_fn=sleep_fn,
+            delay_sec=resolved_delay,
+        )
+    elif resolved_mode == "json_public":
         raw_posts = _fetch_subreddit_json_public(
             cleaned_sub,
             sort=resolved_sort,

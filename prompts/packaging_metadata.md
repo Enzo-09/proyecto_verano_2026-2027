@@ -31,11 +31,17 @@ Return ONLY valid JSON matching the provided `JSON_SCHEMA`. No markdown fences, 
    - Complement (avoid blindly repeating) the channel's default tags listed above.
    - No leading `#` symbols.
 
-4. `thumbnail_hook` (string):
-   - **STRICTLY 2 to 4 words** in `{{language}}` — ultra-short, punchy, ALL-CAPS or short headline style designed to be legible at a glance on a mobile YouTube thumbnail.
-   - **NEVER write a full sentence**, NEVER exceed 4 words, and omit trailing periods.
-   - Concrete examples (2–4 words): `"DO NOT LOOK"`, `"THE HIDDEN ROOM"`, `"IT NEVER STOPPED"`, `"NO MIRES ATRÁS"`.
+4. `thumbnail_hooks` (array of **exact length 3** strings):
+   - Exactly **3 psychologically distinct** hooks in `{{language}}`, each **STRICTLY 2 to 4 words** — ultra-short, punchy, ALL-CAPS or short headline style designed to be legible at a glance on a mobile YouTube thumbnail.
+   - **NEVER write a full sentence**, NEVER exceed 4 words per hook, and omit trailing periods.
+   - The 3 hooks MUST cover these 3 distinct angles in order:
+     1. **Curiosity / mystery**: evokes an unanswered question or hidden secret (e.g., `"THE HIDDEN ROOM"`, `"WHAT WAS INSIDE"`).
+     2. **Tension / warning**: urgent alert, danger, or psychological dread (e.g., `"DO NOT LOOK"`, `"NO MIRES ATRÁS"`).
+     3. **Concrete twist detail**: a specific, eerie, or unforgettable detail from the story's turning point (e.g., `"IT NEVER STOPPED"`, `"THREE EMPTY BEDS"`).
    - Must create instant curiosity and complement (not duplicate) the main title.
+
+5. `thumbnail_hook` (string):
+   - Must equal `thumbnail_hooks[0]` (**STRICTLY 2 to 4 words**, no trailing periods).
 
 ## Story Script
 {{script_text}}

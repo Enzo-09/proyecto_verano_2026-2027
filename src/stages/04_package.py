@@ -18,9 +18,10 @@ from src.models import ChannelConfig, MetadataDocument, ScriptDocument, load_jso
 from src.providers.image import ImageProvider
 from src.providers.llm import LLMProvider
 from src.thumbnails import (
+    DEFAULT_LOOPS_DIR,
     DEFAULT_TEMPLATES_DIR,
     THUMBNAIL_FILENAME,
-    generate_thumbnail,
+    generate_thumbnail_variants_for_job,
 )
 from src.utils import get_logger, load_effective_channel_config
 
@@ -52,11 +53,12 @@ def run_package_stage(
     channels_dir: str | Path = "channels",
     prompts_dir: str | Path = "prompts",
     templates_dir: str | Path = DEFAULT_TEMPLATES_DIR,
+    loops_dir: str | Path = DEFAULT_LOOPS_DIR,
     db_path: str | Path | None = None,
     llm: LLMProvider | None = None,
     image_provider: ImageProvider | None = None,
 ) -> PackageStageResult:
-    """Ejecuta la etapa 04 para `job_id` produciendo `06_metadata.json` y `06_thumbnail.png`."""
+    """Ejecuta la etapa 04 para `job_id` produciendo `06_metadata.json`, 3 variantes y `06_thumbnail.png`."""
     logger = get_logger(__name__)
     init_db(db_path)
 
@@ -109,31 +111,50 @@ def run_package_stage(
             thumbnail_path=run_dir / THUMBNAIL_FILENAME,
         )
 
-        thumb_result = generate_thumbnail(
+        variants_result = generate_thumbnail_variants_for_job(
             job_id,
             channel_cfg=resolved_channel,
-            hook_text=meta_result.metadata.thumbnail_hook,
+            hooks=meta_result.metadata.thumbnail_hooks or None,
+            existing_variants=meta_result.metadata.thumbnail_variants or None,
             force=force,
             test_mode=test_mode,
             runs_dir=runs_dir,
             channels_dir=channels_dir,
             templates_dir=templates_dir,
+            loops_dir=loops_dir,
             image_provider=image_provider,
         )
 
         final_metadata = meta_result.metadata
-        if final_metadata.thumbnail_path != str(thumb_result.output_path):
-            final_metadata = final_metadata.model_copy(
-                update={"thumbnail_path": str(thumb_result.output_path)}
-            )
+        selected_idx = (
+            final_metadata.selected_thumbnail_index
+            if variants_result.skipped and final_metadata.selected_thumbnail_index < len(variants_result.variants)
+            else 0
+        )
+        synced_hook = (
+            variants_result.variants[selected_idx].hook_text
+            if variants_result.variants
+            else final_metadata.thumbnail_hook
+        )
+        updates: dict[str, object] = {}
+        if final_metadata.thumbnail_path != str(variants_result.thumbnail_path):
+            updates["thumbnail_path"] = str(variants_result.thumbnail_path)
+        if final_metadata.thumbnail_variants != variants_result.variants:
+            updates["thumbnail_variants"] = variants_result.variants
+        if final_metadata.selected_thumbnail_index != selected_idx:
+            updates["selected_thumbnail_index"] = selected_idx
+        if synced_hook is not None and final_metadata.thumbnail_hook != synced_hook:
+            updates["thumbnail_hook"] = synced_hook
+        if updates:
+            final_metadata = final_metadata.model_copy(update=updates)
             save_json_model(final_metadata, meta_result.metadata_path)
 
-        if thumb_result.image_cost_usd > 0:
+        if variants_result.image_cost_usd > 0:
             current_job = get_job(job_id, db_path=db_path)
             prev_cost = float((current_job or {}).get("estimated_cost_usd") or 0.0)
             update_job_stage(
                 job_id,
-                estimated_cost_usd=round(prev_cost + thumb_result.image_cost_usd, 8),
+                estimated_cost_usd=round(prev_cost + variants_result.image_cost_usd, 8),
                 db_path=db_path,
             )
 
@@ -145,23 +166,24 @@ def run_package_stage(
             db_path=db_path,
         )
 
-        skipped = meta_result.skipped and thumb_result.skipped
-        total_cost = round(meta_result.estimated_cost_usd + thumb_result.image_cost_usd, 8)
+        skipped = meta_result.skipped and variants_result.skipped
+        total_cost = round(meta_result.estimated_cost_usd + variants_result.image_cost_usd, 8)
         logger.info(
-            "Etapa 04 %s: job=%s, metadata=%s, miniatura=%s, costo=$%.6f",
+            "Etapa 04 %s: job=%s, metadata=%s, miniatura=%s, variantes=%d, costo=$%.6f",
             "omitida (idempotencia)" if skipped else "completada",
             job_id,
             meta_result.metadata_path,
-            thumb_result.output_path,
+            variants_result.thumbnail_path,
+            len(variants_result.variants),
             total_cost,
         )
         return PackageStageResult(
             job_id=job_id,
             metadata=final_metadata,
             metadata_path=meta_result.metadata_path,
-            thumbnail_path=thumb_result.output_path,
+            thumbnail_path=variants_result.thumbnail_path,
             metadata_skipped=meta_result.skipped,
-            thumbnail_skipped=thumb_result.skipped,
+            thumbnail_skipped=variants_result.skipped,
             skipped=skipped,
             total_cost_usd=total_cost,
         )

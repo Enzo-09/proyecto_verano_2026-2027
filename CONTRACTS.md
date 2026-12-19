@@ -251,10 +251,25 @@ Empaquetado final para publicación en YouTube.
 | `description` | `string` | Sí | No vacía. |
 | `chapters` | `list[Chapter]` | No (`[]`) | Si no está vacía: primer capítulo con `start_sec == 0` y `start_sec` estrictamente creciente. |
 | `tags` | `list[string]` | No (`[]`) | Cada elemento no vacío. |
-| `thumbnail_hook` | `string \| null` | No (`null`) | Texto ultra corto de 2 a 4 palabras para la miniatura; si está presente, no vacía. |
+| `thumbnail_hook` | `string \| null` | No (`null`) | Texto ultra corto de 2 a 4 palabras para la miniatura seleccionada (sincronizado con `thumbnail_variants[selected_thumbnail_index].hook_text`); si está presente, no vacía. |
+| `thumbnail_hooks` | `list[string]` | No (`[]`) | Lista de hasta 3 hooks psicológicamente distintos de 2 a 4 palabras para las variantes de miniatura; cada elemento no vacío. |
 | `thumbnail_path` | `string` | Sí | No vacía. |
 | `thumbnail_params` | `ThumbnailParams \| null` | No (`null`) | Parámetros opcionales guardados por Thumbnail Studio (`template_id`, `subtitle_badge`, `accent_color`, `background_path`). |
+| `thumbnail_variants` | `list[ThumbnailVariantMeta]` | No (`[]`) | Variantes de miniatura generadas automáticamente en Etapa 04 (`thumb_variants/variant_1..3.png`). |
+| `selected_thumbnail_index` | `integer` | No (`0`) | Índice `>= 0` de la variante activa; si `thumbnail_variants` no está vacía, debe ser `< len(thumbnail_variants)`. |
 | `youtube_video_id` | `string \| null` | No (`null`) | Si está presente, no vacía. |
+
+### `ThumbnailVariantMeta`
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `index` | `integer` | Sí | `>= 0` (posición de la variante: `0`, `1`, `2`). |
+| `label` | `string` | Sí | No vacía (etiqueta corta del ángulo o variante). |
+| `path` | `string` | Sí | No vacía (ruta relativa al job, ej. `"thumb_variants/variant_1.png"`). |
+| `hook_text` | `string` | Sí | No vacía (hook de 2 a 4 palabras renderizado en la variante). |
+| `template_id` | `string` | Sí | No vacía (ID de plantilla en `templates/thumbnails/`). |
+| `accent_color` | `string` | Sí | Color hexadecimal `^#[0-9A-Fa-f]{6}$`. |
+| `background_path` | `string \| null` | No (`null`) | Si está presente, no vacía (ruta relativa del fondo usado). |
 
 ### `ThumbnailParams`
 
