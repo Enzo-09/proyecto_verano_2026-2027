@@ -83,6 +83,7 @@ function makeDefaultChannelConfig(slug: string): ChannelConfig {
       enable_subtitles: true,
       subtitle_style: "clean_bottom",
       image_provider: "mock",
+      loop_asset: null,
     },
     packaging: {
       thumbnail_template: "templates/thumbnails/mystery_editorial.html",
@@ -484,6 +485,12 @@ export function ChannelsPromptsAssetsView() {
     const fname = draftConfig.audio.ambient_track.split("/").pop();
     const found = catalog.music.find((m) => m.filename === fname);
     return found?.url ?? null;
+  }, [draftConfig, catalog]);
+
+  const selectedLoopItem = useMemo(() => {
+    if (!draftConfig?.visual.loop_asset || !catalog) return null;
+    const fname = draftConfig.visual.loop_asset.split("/").pop();
+    return catalog.loops.find((l) => l.filename === fname) ?? null;
   }, [draftConfig, catalog]);
 
   const yamlPreviewText = useMemo(() => {
@@ -1125,6 +1132,87 @@ export function ChannelsPromptsAssetsView() {
                       />
                     </div>
                   </div>
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-xs text-zinc-300">
+                          Loop visual (`assets/loops/`)
+                        </label>
+                        <select
+                          disabled={draftConfig.visual.mode !== "atmosphere"}
+                          value={draftConfig.visual.loop_asset ?? ""}
+                          onChange={(e) =>
+                            setDraftConfig({
+                              ...draftConfig,
+                              visual: {
+                                ...draftConfig.visual,
+                                loop_asset: e.target.value ? e.target.value : null,
+                              },
+                            })
+                          }
+                          className="w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          <option value="">Automático / Aleatorio</option>
+                          {(catalog?.loops ?? []).map((loop) => (
+                            <option key={loop.filename} value={`assets/loops/${loop.filename}`}>
+                              {loop.filename}
+                            </option>
+                          ))}
+                          {draftConfig.visual.loop_asset && !selectedLoopItem && (
+                            <option value={draftConfig.visual.loop_asset}>
+                              {draftConfig.visual.loop_asset} (no encontrado en assets/loops/)
+                            </option>
+                          )}
+                        </select>
+                        {draftConfig.visual.mode !== "atmosphere" ? (
+                          <p className="mt-1 text-[11px] text-zinc-500">
+                            Solo aplica cuando Modo visual es <span className="font-mono">atmosphere (loops)</span>.
+                          </p>
+                        ) : (
+                          <p className="mt-1 text-[11px] text-zinc-400">
+                            Elegí un loop fijo para este canal o dejalo en Automático / Aleatorio.
+                          </p>
+                        )}
+                        {findFieldError(channelIssues, "visual.loop_asset") && (
+                          <p className="mt-1 text-[11px] text-rose-400">
+                            {findFieldError(channelIssues, "visual.loop_asset")}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    {draftConfig.visual.mode === "atmosphere" && selectedLoopItem && (
+                      <div className="flex flex-wrap items-center gap-3 rounded-md border border-zinc-800 bg-zinc-950/70 p-2.5">
+                        {selectedLoopItem.media_type.startsWith("video/") ? (
+                          <video
+                            key={selectedLoopItem.url}
+                            src={selectedLoopItem.url}
+                            muted
+                            loop
+                            playsInline
+                            controls
+                            className="aspect-video max-h-36 w-full max-w-xs rounded border border-zinc-800 bg-black object-cover"
+                          />
+                        ) : (
+                          <img
+                            key={selectedLoopItem.url}
+                            src={selectedLoopItem.url}
+                            alt={selectedLoopItem.filename}
+                            className="aspect-video max-h-36 w-full max-w-xs rounded border border-zinc-800 bg-black object-cover"
+                          />
+                        )}
+                        <div className="min-w-0 space-y-1 text-[11px]">
+                          <div className="truncate font-mono text-zinc-200">
+                            {selectedLoopItem.filename}
+                          </div>
+                          <div className="font-mono text-zinc-500">
+                            {selectedLoopItem.media_type} · {formatBytes(selectedLoopItem.size_bytes)}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
                   <div className="flex flex-wrap items-center gap-4">
                     <label className="flex items-center gap-2 text-xs text-zinc-300">
                       <input

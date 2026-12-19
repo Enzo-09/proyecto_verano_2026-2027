@@ -573,3 +573,160 @@ def test_stage_04_split_only_metadata_and_only_thumbnails(tmp_path: Path) -> Non
     assert res_thumbs.thumbnail_path.is_file()
     assert len(res_thumbs.metadata.thumbnail_variants) == 3
     assert get_job(job_id, db_path=db_path)["status"] == "completed"
+
+
+def test_intermediate_stage_completion_does_not_mark_job_completed_in_db(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Si una etapa intermedia marca `jobs.status='completed'`, StudioWorker lo mantiene `running` hasta el final."""
+    db_path = tmp_path / "studio.db"
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    init_db(db_path)
+
+    job_id = "20261219_midstatus"
+    create_job(job_id, "scifi_hfy_en", test_mode=True, db_path=db_path)
+
+    observed_db_statuses: list[tuple[str, str]] = []
+
+    async def _run() -> None:
+        worker = StudioWorker(
+            runs_dir=runs_dir,
+            db_path=db_path,
+            gpu_slots=1,
+            audio_slots=1,
+            render_slots=1,
+            package_slots=1,
+        )
+
+        def _fake_build(stage: str, *, job_id: str, channel_id: str, test_mode: bool = False, force: bool = False) -> list[str]:
+            # Simula el comportamiento real de 01_script/02_audio/03_video que escriben status='completed' en SQLite
+            code = (
+                "import sys, time; "
+                "from src.db import update_job_stage; "
+                f"update_job_stage({job_id!r}, status='completed', current_stage={stage!r}, db_path={str(db_path)!r}); "
+                "time.sleep(0.05)"
+            )
+            return [sys.executable, "-c", code]
+
+        monkeypatch.setattr(worker, "build_stage_command", _fake_build)
+        await worker.start()
+        try:
+            await worker.enqueue(job_id=job_id, channel_id="scifi_hfy_en", test_mode=True)
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                state = worker.get_job_state(job_id) or {}
+                row = get_job(job_id, db_path=db_path) or {}
+                if state.get("status") == "queued":
+                    observed_db_statuses.append((str(state.get("stage")), str(row.get("status"))))
+                if state.get("status") == "completed":
+                    break
+                await asyncio.sleep(0.02)
+            assert (worker.get_job_state(job_id) or {}).get("status") == "completed"
+            assert (get_job(job_id, db_path=db_path) or {}).get("status") == "completed"
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+    # Mientras espera la siguiente etapa, jobs.status nunca debe quedar en 'completed'
+    for stage_name, db_status in observed_db_statuses:
+        assert db_status in {"queued", "running"}, f"Stage {stage_name} dejó jobs.status={db_status!r}"
+
+
+def test_retry_failed_job_endpoint_resumes_from_failed_stage_without_deleting_artifacts(
+    tmp_path: Path,
+) -> None:
+    """`POST /api/jobs/{job_id}/retry` reencola desde `package_metadata` reutilizando `05_final.mp4`."""
+    from fastapi.testclient import TestClient
+    from src.models import VideoManifest
+    from src.web.api import create_app
+
+    db_path = tmp_path / "studio.db"
+    runs_dir = tmp_path / "runs"
+    job_id = "20261219_retry_014"
+    run_dir = runs_dir / job_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    init_db(db_path)
+
+    create_job(
+        job_id,
+        "horror_nosleep_en",
+        status="failed",
+        current_stage="04_package_metadata",
+        error_message="El subproceso (package_metadata) terminó con código 1.",
+        db_path=db_path,
+    )
+
+    save_json_model(
+        ScriptDocument(
+            job_id=job_id,
+            channel_id="horror_nosleep_en",
+            title="Franklin Expedition",
+            language="en",
+            target_duration_sec=1440,
+            scenes=[
+                Scene(scene_id=1, narration_text="Opening scene.", visual_prompt="Arctic ice", mood="tense"),
+            ],
+        ),
+        run_dir / "02_script.json",
+    )
+    save_json_model(
+        AudioManifest(
+            voice_clean_path=str(run_dir / "03_voice_clean.wav"),
+            master_audio_path=str(run_dir / "03_master.wav"),
+            duration_sec=1440.0,
+            lufs_measured=-15.0,
+            scene_timings=[SceneTiming(scene_id=1, start_ms=0, end_ms=1_440_000)],
+        ),
+        run_dir / "03_audio_manifest.json",
+    )
+    (run_dir / "05_final.mp4").write_bytes(b"fake-mp4-video-bytes")
+    save_json_model(
+        VideoManifest(
+            output_path=str(run_dir / "05_final.mp4"),
+            resolution="1920x1080",
+            fps=30,
+            duration_sec=1440.0,
+            encoder_used="h264_nvenc",
+            visual_mode="atmosphere",
+        ),
+        run_dir / "05_video_manifest.json",
+    )
+
+    worker = StudioWorker(
+        runs_dir=runs_dir,
+        channels_dir=REPO_ROOT / "channels",
+        db_path=db_path,
+    )
+    # Pausamos el worker para inspeccionar la cola sin ejecutar el subproceso real
+    worker._paused = True
+
+    app = create_app(
+        runs_dir=runs_dir,
+        channels_dir=REPO_ROOT / "channels",
+        db_path=db_path,
+        worker=worker,
+    )
+
+    with TestClient(app) as client:
+        # Antes del retry, el tablero debe marcar packaging=failed
+        list_resp = client.get("/api/jobs")
+        assert list_resp.status_code == 200
+        job_item = next(j for j in list_resp.json()["jobs"] if j["job_id"] == job_id)
+        assert job_item["status"] == "failed"
+        assert job_item["stages"]["video"] == "done"
+        assert job_item["stages"]["packaging"] == "failed"
+
+        retry_resp = client.post(f"/api/jobs/{job_id}/retry")
+        assert retry_resp.status_code == 200
+        body = retry_resp.json()
+        assert body["job_id"] == job_id
+        assert body["status"] == "queued"
+        assert body["from_stage"] == "package_metadata"
+
+    # Ningún artefacto completado fue borrado
+    assert (run_dir / "02_script.json").is_file()
+    assert (run_dir / "03_audio_manifest.json").is_file()
+    assert (run_dir / "05_video_manifest.json").is_file()
+    assert (run_dir / "05_final.mp4").read_bytes() == b"fake-mp4-video-bytes"

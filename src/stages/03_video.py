@@ -359,16 +359,18 @@ def run_video_stage(
             )
         else:
             logger.info(
-                "Job %s: renderizando video base en modo `atmosphere` (%s @ %dfps, encoder=%s)...",
+                "Job %s: renderizando video base en modo `atmosphere` (%s @ %dfps, encoder=%s, loop=%s)...",
                 job_id,
                 visual.resolution,
                 visual.fps,
                 selected_encoder,
+                visual.loop_asset or "auto",
             )
             render_atmosphere_video(
                 master_audio_path,
                 base_video_path,
                 loops_dir=loops_dir,
+                loop_asset=visual.loop_asset,
                 include_audio=False,
                 resolution=visual.resolution,
                 fps=visual.fps,

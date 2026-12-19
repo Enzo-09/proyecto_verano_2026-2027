@@ -812,6 +812,7 @@ _FLAT_OVERRIDE_MAP: dict[str, tuple[str, ...]] = {
     "enable_subtitles": ("visual", "enable_subtitles"),
     "subtitle_style": ("visual", "subtitle_style"),
     "image_provider": ("visual", "image_provider"),
+    "loop_asset": ("visual", "loop_asset"),
     "resolution": ("visual", "resolution"),
     "fps": ("visual", "fps"),
     "ambient_track": ("audio", "ambient_track"),
@@ -1026,10 +1027,14 @@ def _compute_stage_statuses(
         "02_audio": "audio",
         "03_video": "video",
         "04_package": "packaging",
+        "04_package_metadata": "packaging",
+        "04_package_thumbnails": "packaging",
         "05_upload": "uploaded",
         "audio": "audio",
         "video": "video",
         "package": "packaging",
+        "package_metadata": "packaging",
+        "package_thumbnails": "packaging",
         "upload": "uploaded",
     }
 
@@ -1314,14 +1319,22 @@ def create_app(
                     }
                 )
 
+        worker_state = studio_worker.get_job_state(job_id)
+        effective_status = str(job_row["status"])
+        effective_stage = job_row["current_stage"]
+        if worker_state is not None and worker_state.get("status") in {"queued", "running"}:
+            effective_status = str(worker_state["status"])
+            if worker_state.get("stage"):
+                effective_stage = str(worker_state["stage"])
+
         return {
             "job_id": job_id,
             "channel_id": job_row["channel_id"],
             "title": title,
             "title_options": list(metadata.title_options) if metadata is not None else [],
             "selected_title_index": metadata.selected_title_index if metadata is not None else 0,
-            "status": job_row["status"],
-            "current_stage": job_row["current_stage"],
+            "status": effective_status,
+            "current_stage": effective_stage,
             "test_mode": bool(job_row["test_mode"]),
             "duration_sec": duration_sec,
             "estimated_cost_usd": float(job_row.get("estimated_cost_usd") or 0.0),
@@ -1779,6 +1792,47 @@ def create_app(
                 job_id=safe_id,
                 channel_id=str(job_row["channel_id"]),
                 test_mode=bool(job_row.get("test_mode")),
+                from_stage=from_stage,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        return {
+            "job_id": safe_id,
+            "status": "queued",
+            "from_stage": from_stage,
+        }
+
+    @api.post("/api/jobs/{job_id}/retry")
+    async def retry_failed_job(job_id: str) -> dict[str, Any]:
+        """Reencola un job fallido desde la primera etapa incompleta sin borrar artefactos válidos."""
+        job_row = _get_job_or_404(job_id)
+        safe_id = str(job_row["job_id"])
+        run_dir = runs_root / safe_id
+
+        script_ok = _try_load_model(ScriptDocument, run_dir / SCRIPT_FILENAME) is not None
+        audio_ok = _try_load_model(AudioManifest, run_dir / AUDIO_MANIFEST_FILENAME) is not None
+        video_manifest_ok = _try_load_model(VideoManifest, run_dir / VIDEO_MANIFEST_FILENAME) is not None
+        video_ok = video_manifest_ok and (run_dir / FINAL_VIDEO_FILENAME).is_file()
+        metadata_ok = _try_load_model(MetadataDocument, run_dir / METADATA_FILENAME) is not None
+
+        if not script_ok:
+            from_stage = "script"
+        elif not audio_ok:
+            from_stage = "audio"
+        elif not video_ok:
+            from_stage = "video"
+        elif not metadata_ok:
+            from_stage = "package_metadata"
+        else:
+            from_stage = "package_thumbnails"
+
+        try:
+            await studio_worker.enqueue(
+                job_id=safe_id,
+                channel_id=str(job_row["channel_id"]),
+                test_mode=bool(job_row.get("test_mode")),
+                force=False,
                 from_stage=from_stage,
             )
         except ValueError as exc:

@@ -28,6 +28,9 @@ TMP_CLIPS_DIRNAME = "tmp_clips"
 CLIPS_LIST_FILENAME = "clips.txt"
 DEFAULT_LOOPS_DIR = Path("assets/loops")
 SYNTHETIC_LOOP_FILENAME = "synthetic_dark_loop.mp4"
+SUPPORTED_LOOP_VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".mkv"}
+SUPPORTED_LOOP_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+SUPPORTED_LOOP_EXTENSIONS = SUPPORTED_LOOP_VIDEO_EXTENSIONS | SUPPORTED_LOOP_IMAGE_EXTENSIONS
 
 DEFAULT_FPS = 30
 DEFAULT_FADE_SEC = 0.3
@@ -509,6 +512,46 @@ def ensure_synthetic_loop(
     return target
 
 
+def resolve_loop_asset_path(
+    loop_asset: str,
+    *,
+    loops_dir: str | Path = DEFAULT_LOOPS_DIR,
+) -> Path:
+    """Resuelve un `loop_asset` de canal dentro de `loops_dir` bloqueando path traversal.
+
+    Acepta tanto rutas relativas con prefijo `assets/loops/archivo.mp4` como nombres
+    directos `archivo.mp4`, garantizando que el destino resuelto permanezca dentro de
+    `loops_dir` y tenga una extensión multimedia soportada.
+    """
+    raw = loop_asset.strip()
+    if not raw:
+        raise ValueError("`loop_asset` no puede estar vacío.")
+
+    raw_path = Path(raw.replace("\\", "/"))
+    if raw_path.is_absolute() or ".." in raw_path.parts:
+        raise ValueError(f"Ruta de loop inválida o fuera de `assets/loops/`: {loop_asset!r}")
+
+    if len(raw_path.parts) >= 2 and raw_path.parts[0] == "assets" and raw_path.parts[1] == "loops":
+        rel_path = Path(*raw_path.parts[2:])
+    else:
+        rel_path = raw_path
+
+    if not rel_path.parts or rel_path == Path("."):
+        raise ValueError(f"Ruta de loop inválida: {loop_asset!r}")
+
+    loops_root = Path(loops_dir).resolve()
+    candidate = (loops_root / rel_path).resolve()
+    if candidate == loops_root or not candidate.is_relative_to(loops_root):
+        raise ValueError(f"Ruta de loop fuera del directorio permitido ({loops_root}): {loop_asset!r}")
+
+    if candidate.suffix.lower() not in SUPPORTED_LOOP_EXTENSIONS:
+        raise ValueError(
+            f"Extensión de loop no soportada ({candidate.suffix!r}) en {loop_asset!r}. "
+            f"Permitidas: {', '.join(sorted(SUPPORTED_LOOP_EXTENSIONS))}."
+        )
+    return candidate
+
+
 def _normalize_loop_clip(
     src: Path,
     dst: Path,
@@ -524,14 +567,18 @@ def _normalize_loop_clip(
         f"crop={width}:{height},fps={fps},format=yuv420p,setpts=PTS-STARTPTS"
     )
     tmp_dst = _atomic_tmp_mp4(dst)
+    input_args = (
+        ["-loop", "1", "-t", "5.0", "-i", str(src)]
+        if src.suffix.lower() in SUPPORTED_LOOP_IMAGE_EXTENSIONS
+        else ["-i", str(src)]
+    )
     cmd = [
         "ffmpeg",
         "-y",
         "-hide_banner",
         "-loglevel",
         "error",
-        "-i",
-        str(src),
+        *input_args,
         "-vf",
         vf,
         "-r",
@@ -577,6 +624,7 @@ def render_atmosphere_video(
     output_video: str | Path,
     *,
     loops_dir: str | Path = DEFAULT_LOOPS_DIR,
+    loop_asset: str | None = None,
     include_audio: bool = True,
     resolution: str = "1920x1080",
     fps: int = DEFAULT_FPS,
@@ -588,6 +636,8 @@ def render_atmosphere_video(
 ) -> RenderResult:
     """Renderiza un video en modo `atmosphere` encadenando loops en orden variado.
 
+    Si se especifica `loop_asset`, valida que permanezca dentro de `loops_dir` y
+    utiliza exclusivamente ese archivo. Si es `None`, rota entre los loops disponibles.
     Aplica una viñeta oscura sutil (`vignette`) y, si `enable_waveform=True`,
     superpone una onda de audio minimalista (`showwaves`).
     """
@@ -601,7 +651,35 @@ def render_atmosphere_video(
     audio_duration = get_media_duration_sec(audio, logger=log)
 
     loops_path = Path(loops_dir)
-    raw_loops = sorted(p for p in loops_path.glob("*.mp4") if p.is_file()) if loops_path.is_dir() else []
+    raw_loops: list[Path] = []
+    if loop_asset is not None and loop_asset.strip():
+        resolved_loop = resolve_loop_asset_path(loop_asset, loops_dir=loops_path)
+        if resolved_loop.is_file():
+            raw_loops = [resolved_loop]
+            log.info("Modo atmosphere: usando loop configurado del canal: %s", resolved_loop)
+        elif test_mode:
+            log.warning(
+                "Loop configurado `%s` no encontrado en `%s`; usando fallback seguro en --test-mode.",
+                loop_asset,
+                loops_path,
+            )
+        else:
+            raise FileNotFoundError(
+                f"El loop configurado `{loop_asset}` no existe en `{loops_path}`."
+            )
+
+    if not raw_loops:
+        raw_loops = (
+            sorted(
+                p
+                for p in loops_path.iterdir()
+                if p.is_file()
+                and not p.name.startswith(".")
+                and p.suffix.lower() in SUPPORTED_LOOP_EXTENSIONS
+            )
+            if loops_path.is_dir()
+            else []
+        )
     if not raw_loops:
         if test_mode:
             raw_loops = [
@@ -617,8 +695,8 @@ def render_atmosphere_video(
             ]
         else:
             raise FileNotFoundError(
-                f"No se encontraron clips `.mp4` en `{loops_path}` para el modo `atmosphere`. "
-                "Agregá uno o más loops `.mp4` o ejecutá con `--test-mode` para generar un loop sintético."
+                f"No se encontraron loops multimedia en `{loops_path}` para el modo `atmosphere`. "
+                "Agregá uno o más loops o ejecutá con `--test-mode` para generar un loop sintético."
             )
 
     dst = Path(output_video)

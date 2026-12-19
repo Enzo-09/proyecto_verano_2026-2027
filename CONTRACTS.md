@@ -381,6 +381,7 @@ Empaquetado final para publicación en YouTube.
 | `enable_subtitles` | `bool` | No (`true`) | Booleano. |
 | `subtitle_style` | `string \| null` | No (`null`) | Si está presente, no vacía. |
 | `image_provider` | `string \| null` | No (`null`) | Si está presente, no vacía. Obligatoria cuando `mode == "scenes"`. |
+| `loop_asset` | `string \| null` | No (`null`) | Si está presente, no vacía. Archivo opcional dentro de `assets/loops/` (ej. `"assets/loops/rain.mp4"` o `"rain.mp4"`) usado en modo `atmosphere`; `null` selecciona automáticamente/aleatoriamente entre los loops disponibles. |
 
 ### `PackagingConfig`
 

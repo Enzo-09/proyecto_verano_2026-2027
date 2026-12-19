@@ -258,6 +258,14 @@ def _fetch_subreddit_arctic_shift(
         response: httpx.Response | None = None
         for attempt in range(max_retries + 1):
             response = http.get(url, params=params, headers=headers)
+            if response.status_code == 422 and "after" in params:
+                logger.warning(
+                    "Arctic Shift respondió 422 en r/%s con parámetro `after` (%s); reintentando sin `after`.",
+                    subreddit,
+                    params["after"],
+                )
+                params.pop("after", None)
+                continue
             if response.status_code in (429, 502, 503, 504) and attempt < max_retries:
                 retry_after_raw = response.headers.get("Retry-After", "").strip()
                 try:

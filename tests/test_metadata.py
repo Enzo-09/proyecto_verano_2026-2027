@@ -498,3 +498,107 @@ def test_generate_metadata_end_to_end_idempotent_and_updates_cost(tmp_path: Path
     job_after_third = get_job(job_id, db_path=db_path)
     assert job_after_third is not None
     assert job_after_third["estimated_cost_usd"] == pytest.approx(0.018)
+
+
+def test_long_script_truncation_snake_case_hook_and_fallback_regression(tmp_path: Path) -> None:
+    """Regresión 20261219_014: guion largo (~24 min) + hook en snake_case o fallback de `thumbnail_hooks`."""
+    assert sanitize_thumbnail_hook("franklin_expedition") == "franklin expedition"
+
+    # Si `thumbnail_hook` es de 1 palabra pero `thumbnail_hooks` trae hooks válidos, hace fallback limpio.
+    fallback_out = MetadataLLMOutput(
+        title_options=["T1", "T2", "T3", "T4", "T5"],
+        description="Paragraph one.\n\nParagraph two.",
+        tags=["mystery", "arctic"],
+        thumbnail_hooks=["TRAPPED IN ICE", "NO ONE RETURNED", "THE FROZEN SHIP"],
+        thumbnail_hook="RUN",
+    )
+    assert fallback_out.thumbnail_hook == "TRAPPED IN ICE"
+
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    job_id = "20261219_014"
+    run_dir = runs_dir / job_id
+    init_db(db_path)
+
+    # Guion largo de 45 escenas (~27.000 caracteres, ~24 min)
+    scenes = [
+        Scene(
+            scene_id=i,
+            chapter_title=f"Chapter {i}" if i in (1, 20, 45) else None,
+            narration_text=(
+                f"Scene {i} opening marker. " if i == 1
+                else (f"Scene {i} midpoint turning point. " if i == 23 else (f"Scene {i} final climax reveal. " if i == 45 else ""))
+            )
+            + ("The two ships Erebus and Terror pushed deeper into the frozen arctic strait without a single sign of thaw. " * 6),
+            visual_prompt="Frozen ships trapped in arctic pack ice",
+            mood="tense",
+        )
+        for i in range(1, 46)
+    ]
+    timings = [
+        SceneTiming(scene_id=i, start_ms=(i - 1) * 32_000, end_ms=i * 32_000)
+        for i in range(1, 46)
+    ]
+    script = ScriptDocument(
+        job_id=job_id,
+        channel_id="demo_en",
+        title="The Vanished Franklin Expedition",
+        language="en",
+        target_duration_sec=1440,
+        scenes=scenes,
+    )
+    audio = AudioManifest(
+        voice_clean_path=str(run_dir / "03_voice_clean.wav"),
+        master_audio_path=str(run_dir / "03_master.wav"),
+        duration_sec=1440.0,
+        lufs_measured=-15.0,
+        scene_timings=timings,
+    )
+    save_json_model(script, run_dir / "02_script.json")
+    save_json_model(audio, run_dir / "03_audio_manifest.json")
+
+    raw_payload = {
+        "title_options": [
+            "The Vanished Crew of the Franklin Expedition",
+            "What Really Happened to HMS Erebus and Terror?",
+            "Trapped in Arctic Ice for Three Years",
+            "The Last Note Left on King William Island",
+            "Why 129 Sailors Disappeared Without a Trace",
+        ],
+        "description": "In 1845 two British ships sailed into the Northwest Passage.\n\nSubscribe for more historical mysteries.",
+        "tags": ["franklin expedition", "arctic mystery", "lost ships"],
+        "thumbnail_hooks": ["franklin_expedition", "TRAPPED IN ICE", "129 MEN VANISHED"],
+        "thumbnail_hook": "franklin_expedition",
+    }
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(
+                content=raw_payload,  # type: ignore[arg-type]
+                input_tokens=2200,
+                output_tokens=260,
+                model="qwen2.5:7b",
+                estimated_cost_usd=0.0,
+            )
+        ]
+    )
+
+    result = generate_metadata(
+        job_id,
+        channel_cfg=_sample_channel(),
+        runs_dir=runs_dir,
+        prompts_dir=PROMPTS_DIR,
+        db_path=db_path,
+        llm=fake_llm,
+    )
+    assert not result.skipped
+    assert result.metadata.thumbnail_hook == "franklin expedition"
+    assert len(result.metadata.thumbnail_hooks) == 3
+    assert result.metadata.thumbnail_hooks[0] == "franklin expedition"
+
+    # Verifica recorte seguro del guion largo y envío de max_tokens para calcular num_ctx en Ollama
+    system_sent = str(fake_llm.calls[0]["system"])
+    assert "[...]" in system_sent
+    assert "Scene 1 opening marker." in system_sent
+    assert "Scene 45 final climax reveal." in system_sent
+    assert len(system_sent) < 13_000
+    assert fake_llm.calls[0]["max_tokens"] == 2048

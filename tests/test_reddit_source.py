@@ -346,3 +346,34 @@ def test_fetch_reddit_story_by_id_arctic_shift_and_403_fallback() -> None:
         "www.reddit.com",
         "arctic-shift.photon-reddit.com",
     ]
+
+
+def test_arctic_shift_retries_without_after_on_422(tmp_path: Path) -> None:
+    db = tmp_path / "test.db"
+    init_db(db)
+
+    seen_params: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        seen_params.append(params)
+        if "after" in params:
+            return httpx.Response(422, json={"data": None, "error": "Timeout. Maybe slow down a bit"})
+        return httpx.Response(
+            200,
+            json={"data": [_post("ok422", title="Recovered Story", score=500, selftext=_words(160))]},
+        )
+
+    with _mock_client(handler) as client:
+        story = fetch_next_reddit_story(
+            _make_channel(min_score=100, min_words=100),
+            mode="arctic_shift",
+            db_path=db,
+            client=client,
+            sleep_fn=lambda _: None,
+        )
+
+    assert story.source_id == "t3_ok422"
+    assert len(seen_params) == 2
+    assert "after" in seen_params[0]
+    assert "after" not in seen_params[1]

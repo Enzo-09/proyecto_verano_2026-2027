@@ -1307,6 +1307,14 @@ class StudioWorker:
                         clear_error=True,
                         db_path=self.db_path,
                     )
+                    if get_job(job_id, db_path=self.db_path) is not None:
+                        update_job_stage(
+                            job_id,
+                            status="running",
+                            current_stage=next_stage,
+                            clear_error=True,
+                            db_path=self.db_path,
+                        )
                     queued_state = {
                         "job_id": job_id,
                         "channel_id": req.channel_id,

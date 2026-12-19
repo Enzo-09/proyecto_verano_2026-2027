@@ -1,47 +1,50 @@
 channel_id: scifi_hfy_en
-name: Orbital Chronicles (HFY & Sci-Fi)
+name: Bedtime History
 language: en
-niche: scifi_hfy_stories
-
+niche: relaxing_bedtime_history_for_sleep
 source:
   type: original
   subreddits: []
   min_score: 0
-  min_words: 3500
+  min_words: 2500
   max_age_days: null
-
+script:
+  target_duration_sec: null
+  min_words: null
+  max_words: null
+  min_scenes: null
+  max_scenes: null
 llm:
-  provider: openai
+  provider: ollama
   model: null
-  temperature: 0.75
-
+  temperature: 0.6
+  max_tokens: 4096
 tts:
   provider: edge
   voice: en-US-BrianNeural
-  speed: 1.0
-
+  speed: 0.88
 audio:
-  ambient_track: assets/music/demo_ambient.wav
+  ambient_track: assets/music/music_for_stress_relief_-_ultimate_workday_chill.mp3
   ambient_db: -26.0
-  target_lufs: -15.0
-
+  target_lufs: -16.0
 visual:
-  mode: scenes
+  mode: atmosphere
   resolution: 1920x1080
   fps: 30
   enable_subtitles: false
   subtitle_style: subtle_bottom
   image_provider: flux
-
+  loop_asset: assets/loops/15161525-uhd_3840_2160_24fps.mp4
 packaging:
   thumbnail_template: templates/thumbnails/scifi_cinematic.html
   brand_colors:
-    - "#040914"
-    - "#22D3EE"
-    - "#F59E0B"
+  - '#0C1220'
+  - '#EAB308'
+  - '#F1F5F9'
   default_tags:
-    - hfy
-    - scifi
-    - science fiction story
-    - space opera
-    - sci-fi narration
+  - bedtime history
+  - history for sleep
+  - boring history for sleep
+  - sleep stories for adults
+  - calm history narration
+  - relaxing history

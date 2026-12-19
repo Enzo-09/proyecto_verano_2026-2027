@@ -219,6 +219,16 @@ export async function approveJobScript(jobId: string): Promise<{
   });
 }
 
+export async function retryJob(jobId: string): Promise<{
+  job_id: string;
+  status: string;
+  from_stage: string;
+}> {
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/retry`, {
+    method: "POST",
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Fase C — Thumbnail Studio Interactivo
 // ---------------------------------------------------------------------------

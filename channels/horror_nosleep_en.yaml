@@ -1,49 +1,52 @@
 channel_id: horror_nosleep_en
-name: After Hours Dread
+name: Uncharted archive
 language: en
-niche: horror_nosleep_stories
-
+niche: real_mysteries_and_lost_expeditions
 source:
-  type: reddit
+  type: original
   subreddits:
-    - nosleep
-    - LibraryofShadows
-  min_score: 250
-  min_words: 1200
+  - nosleep
+  - LibraryofShadows
+  min_score: 0
+  min_words: 1600
   max_age_days: 90
-
+script:
+  target_duration_sec: null
+  min_words: null
+  max_words: null
+  min_scenes: null
+  max_scenes: null
 llm:
-  provider: openai
+  provider: ollama
   model: null
   temperature: 0.65
-
+  max_tokens: 4096
 tts:
   provider: edge
   voice: en-US-ChristopherNeural
   speed: 0.96
-
 audio:
-  ambient_track: assets/music/demo_ambient.wav
+  ambient_track: assets/music/silent_partner_-_court_and_page.mp3
   ambient_db: -22.0
   target_lufs: -15.0
-
 visual:
-  mode: scenes
+  mode: atmosphere
   resolution: 1920x1080
   fps: 30
-  enable_subtitles: false
-  subtitle_style: null
+  enable_subtitles: true
+  subtitle_style: clean_bottom
   image_provider: flux
-
+  loop_asset: assets/loops/11028763-hd_1920_1080_60fps.mp4
 packaging:
   thumbnail_template: templates/thumbnails/horror_high_contrast.html
   brand_colors:
-    - "#050507"
-    - "#DC2626"
-    - "#F8FAFC"
+  - '#0B1116'
+  - '#D97706'
+  - '#F8FAFC'
   default_tags:
-    - horror stories
-    - nosleep
-    - creepy stories
-    - scary stories
-    - horror narration
+  - real mysteries
+  - lost expeditions
+  - unexplained history
+  - historical mysteries
+  - documentary narration
+  - uncharted archive

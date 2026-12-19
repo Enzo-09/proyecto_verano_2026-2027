@@ -10,6 +10,7 @@ import {
   pauseQueue,
   pickThumbnailVariant,
   resumeQueue,
+  retryJob,
   startChannelOAuth,
 } from "../api";
 import type {
@@ -219,6 +220,7 @@ export function PublishBoardView({
   const [savedTitleJobId, setSavedTitleJobId] = useState<string | null>(null);
   const [titleDrafts, setTitleDrafts] = useState<Record<string, string>>({});
   const [approvingJobId, setApprovingJobId] = useState<string | null>(null);
+  const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
 
   const loadAuthStatus = useCallback(async () => {
     try {
@@ -721,6 +723,27 @@ export function PublishBoardView({
       });
     } finally {
       setApprovingJobId(null);
+    }
+  };
+
+  const handleRetryJob = async (jobId: string) => {
+    setRetryingJobId(jobId);
+    setBoardNotice(null);
+    try {
+      const res = await retryJob(jobId);
+      setBoardNotice({
+        kind: "info",
+        text: `Job ${jobId} reencolado desde ${res.from_stage} (reutilizando etapas ya completadas).`,
+      });
+      await onRefreshQueue();
+      await onRefreshJobs();
+    } catch (err) {
+      setBoardNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setRetryingJobId(null);
     }
   };
 
@@ -1478,6 +1501,27 @@ export function PublishBoardView({
                                   : "Aprobar guión y producir video"}
                               </button>
                             )}
+                          </div>
+                        )}
+
+                        {job.status === "failed" && (
+                          <div className="rounded-md border border-rose-500/30 bg-rose-950/25 p-2 space-y-1.5">
+                            {job.error_message && (
+                              <p
+                                className="line-clamp-2 text-[10px] leading-snug text-rose-200/90"
+                                title={job.error_message}
+                              >
+                                {job.error_message}
+                              </p>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handleRetryJob(job.job_id)}
+                              disabled={retryingJobId === job.job_id}
+                              className="w-full rounded bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                            >
+                              {retryingJobId === job.job_id ? "Reencolando..." : "Reintentar"}
+                            </button>
                           </div>
                         )}
 

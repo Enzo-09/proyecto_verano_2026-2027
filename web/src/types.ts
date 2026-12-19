@@ -218,6 +218,7 @@ export interface ChannelConfig {
     enable_subtitles: boolean;
     subtitle_style: string | null;
     image_provider: string | null;
+    loop_asset?: string | null;
   };
   packaging: {
     thumbnail_template: string;

@@ -30,7 +30,14 @@ from src.models import (
 )
 from src.providers.image import MockPlaceholderImageProvider
 from src.subtitles import SUBTITLES_FILENAME
-from src.video_render import TMP_CLIPS_DIRNAME, get_media_duration_sec
+from src.video_render import (
+    TMP_CLIPS_DIRNAME,
+    ensure_synthetic_loop,
+    get_media_duration_sec,
+    resolve_loop_asset_path,
+)
+
+import pytest
 
 stage_video = importlib.import_module("src.stages.03_video")
 runner = CliRunner()
@@ -62,7 +69,12 @@ def _write_silence_wav(path: Path, duration_sec: float = 4.0, sample_rate: int =
     return path
 
 
-def _make_channel(*, mode: str = "scenes", enable_subtitles: bool = False) -> ChannelConfig:
+def _make_channel(
+    *,
+    mode: str = "scenes",
+    enable_subtitles: bool = False,
+    loop_asset: str | None = None,
+) -> ChannelConfig:
     return ChannelConfig(
         channel_id="demo_video",
         name="Demo Video",
@@ -78,6 +90,7 @@ def _make_channel(*, mode: str = "scenes", enable_subtitles: bool = False) -> Ch
             fps=24,
             enable_subtitles=enable_subtitles,
             image_provider="mock" if mode == "scenes" else None,
+            loop_asset=loop_asset,
         ),
         packaging=PackagingConfig(thumbnail_template="tpl.png", brand_colors=["#0F172A"]),
     )
@@ -245,6 +258,62 @@ def test_stage_video_atmosphere_mode(tmp_path: Path) -> None:
 
     assert res.skipped is False
     assert res.manifest.visual_mode == "atmosphere"
+    assert abs(res.duration_delta_ms) < 250.0
+
+
+def test_stage_video_atmosphere_uses_configured_loop_asset_and_blocks_traversal(
+    tmp_path: Path,
+) -> None:
+    runs_dir = tmp_path / "runs"
+    loops_dir = tmp_path / "loops"
+    db_path = tmp_path / "test.db"
+    job_id = "20261218_104"
+    _seed_job(runs_dir, job_id, with_subtitles=False)
+
+    # Creamos dos loops reales en `loops_dir`.
+    synth = ensure_synthetic_loop(loops_dir, width=320, height=180, fps=24, duration_sec=2.0, encoder="libx264")
+    loop_a = loops_dir / "loop_a.mp4"
+    loop_b = loops_dir / "loop_b.mp4"
+    loop_a.write_bytes(synth.read_bytes())
+    loop_b.write_bytes(synth.read_bytes())
+    synth.unlink()
+
+    # Path-safety: rechaza traversal o rutas absolutas.
+    with pytest.raises(ValueError):
+        resolve_loop_asset_path("../outside.mp4", loops_dir=loops_dir)
+    with pytest.raises(ValueError):
+        resolve_loop_asset_path("/etc/passwd", loops_dir=loops_dir)
+    assert resolve_loop_asset_path("assets/loops/loop_b.mp4", loops_dir=loops_dir) == loop_b.resolve()
+
+    channel = _make_channel(
+        mode="atmosphere",
+        enable_subtitles=False,
+        loop_asset="assets/loops/loop_b.mp4",
+    )
+
+    normalized_sources: list[Path] = []
+    import src.video_render as video_render_mod
+
+    original_normalize = video_render_mod._normalize_loop_clip
+
+    def _spy_normalize(src: Path, *args, **kwargs):
+        normalized_sources.append(src)
+        return original_normalize(src, *args, **kwargs)
+
+    with patch.object(video_render_mod, "_normalize_loop_clip", side_effect=_spy_normalize):
+        res = stage_video.run_video_stage(
+            job_id,
+            channel_cfg=channel,
+            test_mode=True,
+            runs_dir=runs_dir,
+            loops_dir=loops_dir,
+            db_path=db_path,
+            encoder="libx264",
+        )
+
+    assert res.skipped is False
+    assert res.manifest.visual_mode == "atmosphere"
+    assert normalized_sources == [loop_b.resolve()]
     assert abs(res.duration_delta_ms) < 250.0
 
 

@@ -332,6 +332,7 @@ class VisualConfig(StrictModel):
     enable_subtitles: bool = True
     subtitle_style: NonBlankStr | None = None
     image_provider: NonBlankStr | None = None
+    loop_asset: NonBlankStr | None = None
 
     @model_validator(mode="after")
     def _validate_image_provider(self) -> VisualConfig:

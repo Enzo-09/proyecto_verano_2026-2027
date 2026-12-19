@@ -42,6 +42,9 @@ MIN_HOOK_WORDS = 2
 MAX_HOOK_WORDS = 4
 EXPECTED_THUMBNAIL_HOOKS = 3
 DEFAULT_MAX_TAGS = 15
+MAX_METADATA_SCRIPT_CHARS = 8000
+DEFAULT_METADATA_MAX_TOKENS = 2048
+DEFAULT_METADATA_TIMEOUT_SEC = 180.0
 
 _FALLBACK_HOOKS_EN: tuple[str, ...] = (
     "WHAT REALLY HAPPENED",
@@ -110,6 +113,8 @@ def sanitize_thumbnail_hook(value: str) -> str:
     if not cleaned:
         return ""
 
+    # Los modelos locales a veces devuelven slugs en snake_case (ej. "franklin_expedition").
+    cleaned = re.sub(r"_+", " ", cleaned).strip()
     words = [tok for tok in cleaned.split() if any(ch.isalnum() for ch in tok)]
     if not words:
         return ""
@@ -129,9 +134,10 @@ def sanitize_thumbnail_hook(value: str) -> str:
 
 
 def _validate_thumbnail_hook(value: str) -> str:
+    normalized_raw = re.sub(r"_+", " ", value.strip().strip(_ENCLOSING_QUOTES))
     raw_words = [
         tok
-        for tok in value.strip().strip(_ENCLOSING_QUOTES).split()
+        for tok in normalized_raw.split()
         if any(ch.isalnum() for ch in tok)
     ]
     cleaned = sanitize_thumbnail_hook(value)
@@ -237,7 +243,7 @@ class MetadataLLMOutput(StrictModel):
     description: NonBlankStr
     tags: list[NonBlankStr] = Field(min_length=1)
     thumbnail_hooks: list[str] = Field(default_factory=list)
-    thumbnail_hook: ThumbnailHookStr | None = None
+    thumbnail_hook: str | None = None
 
     @model_validator(mode="after")
     def _validate_and_sync_hooks(self) -> MetadataLLMOutput:
@@ -254,8 +260,22 @@ class MetadataLLMOutput(StrictModel):
                         break
 
         if self.thumbnail_hook is not None:
-            if not cleaned_hooks:
-                cleaned_hooks = [self.thumbnail_hook]
+            try:
+                validated_primary = _validate_thumbnail_hook(self.thumbnail_hook)
+            except ValueError as exc:
+                if cleaned_hooks:
+                    get_logger(__name__).warning(
+                        "`thumbnail_hook` inválido (%r); usando primer hook válido de `thumbnail_hooks`: %r",
+                        self.thumbnail_hook,
+                        cleaned_hooks[0],
+                    )
+                    self.thumbnail_hook = cleaned_hooks[0]
+                else:
+                    raise exc
+            else:
+                self.thumbnail_hook = validated_primary
+                if not cleaned_hooks:
+                    cleaned_hooks = [validated_primary]
         else:
             if not cleaned_hooks:
                 raise ValueError(
@@ -434,13 +454,52 @@ def _render_prompt(prompts_dir: Path, filename: str, **variables: object) -> str
     return text
 
 
-def _format_script_for_prompt(script: ScriptDocument) -> str:
+def _format_script_for_prompt(
+    script: ScriptDocument,
+    *,
+    max_chars: int = MAX_METADATA_SCRIPT_CHARS,
+) -> str:
     parts: list[str] = []
     for scene in script.scenes:
         if scene.chapter_title and scene.chapter_title.strip():
             parts.append(f"### {scene.chapter_title.strip()}")
         parts.append(scene.narration_text.strip())
-    return "\n\n".join(parts)
+    full_text = "\n\n".join(parts)
+    if max_chars <= 0 or len(full_text) <= max_chars:
+        return full_text
+
+    # Guiones largos (20-30 min) exceden el contexto útil de modelos locales si se envían completos.
+    # Conservamos inicio (premisa), centro (giro) y final (clímax) respetando límites de palabra.
+    sep = "\n\n[...]\n\n"
+    usable = max(300, max_chars - 2 * len(sep))
+    head_budget = int(usable * 0.45)
+    mid_budget = int(usable * 0.20)
+    tail_budget = usable - head_budget - mid_budget
+
+    head = full_text[:head_budget].rsplit(" ", 1)[0].rstrip() or full_text[:head_budget]
+
+    mid_center = len(full_text) // 2
+    mid_start = max(head_budget, mid_center - mid_budget // 2)
+    mid_end = min(len(full_text) - tail_budget, mid_start + mid_budget)
+    mid_raw = full_text[mid_start:mid_end]
+    if " " in mid_raw:
+        mid_raw = mid_raw.split(" ", 1)[1]
+    if " " in mid_raw:
+        mid_raw = mid_raw.rsplit(" ", 1)[0]
+    mid = mid_raw.strip()
+
+    tail_raw = full_text[-tail_budget:]
+    tail = (tail_raw.split(" ", 1)[1] if " " in tail_raw else tail_raw).lstrip()
+
+    segments = [seg for seg in (head, mid, tail) if seg]
+    truncated = sep.join(segments)
+    get_logger(__name__).info(
+        "Guion largo recortado para metadata LLM: %d -> %d caracteres (límite=%d).",
+        len(full_text),
+        len(truncated),
+        max_chars,
+    )
+    return truncated
 
 
 def generate_metadata(
@@ -526,13 +585,22 @@ def generate_metadata(
         script_text=_format_script_for_prompt(script),
     )
 
-    provider = llm or OpenAICompatibleLLM(model=resolved_channel.llm.model)
+    metadata_max_tokens = min(
+        resolved_channel.llm.max_tokens or DEFAULT_METADATA_MAX_TOKENS,
+        DEFAULT_METADATA_MAX_TOKENS,
+    )
+    provider = llm or OpenAICompatibleLLM(
+        model=resolved_channel.llm.model,
+        max_tokens=metadata_max_tokens,
+        timeout=DEFAULT_METADATA_TIMEOUT_SEC,
+    )
     logger.info("Job %s: generando metadatos de YouTube con LLM...", job_id)
     response = provider.generate(
         system=system_prompt,
         prompt="Return the MetadataLLMOutput JSON.",
         json_schema=MetadataLLMOutput,
         temperature=resolved_channel.llm.temperature,
+        max_tokens=metadata_max_tokens,
     )
 
     raw_content: Any = response.content

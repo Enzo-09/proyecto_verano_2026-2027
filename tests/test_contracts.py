@@ -262,3 +262,37 @@ def test_cross_field_validators() -> None:
                 WordTimestamp(word="a", start_ms=400, end_ms=450, probability=0.9),
             ],
         )
+
+
+def test_visual_config_loop_asset_and_contracts_sync() -> None:
+    # Retrocompatible: `loop_asset` es opcional y por defecto `None`.
+    default_visual = VisualConfig(mode="atmosphere", resolution="1920x1080")
+    assert default_visual.loop_asset is None
+
+    # Acepta ruta válida no vacía.
+    with_loop = VisualConfig(
+        mode="atmosphere",
+        resolution="1920x1080",
+        loop_asset="assets/loops/rain_night.mp4",
+    )
+    assert with_loop.loop_asset == "assets/loops/rain_night.mp4"
+
+    # Rechaza cadena vacía o solo espacios.
+    with pytest.raises(ValidationError):
+        VisualConfig(mode="atmosphere", resolution="1920x1080", loop_asset="   ")
+
+    # Respeta extra="forbid".
+    with pytest.raises(ValidationError):
+        VisualConfig.model_validate(
+            {
+                "mode": "atmosphere",
+                "resolution": "1920x1080",
+                "loop_asset": "assets/loops/rain_night.mp4",
+                "unknown_visual_field": True,
+            }
+        )
+
+    # Verifica sincronización con CONTRACTS.md.
+    contracts_text = (REPO_ROOT / "CONTRACTS.md").read_text(encoding="utf-8")
+    assert "`loop_asset`" in contracts_text
+    assert "### `VisualConfig`" in contracts_text
