@@ -221,6 +221,33 @@ def is_source_processed(
     return row is not None
 
 
+def get_processed_source_ids(
+    source_type: str,
+    *,
+    channel_id: str | None = None,
+    db_path: str | Path | None = None,
+) -> set[str]:
+    """Devuelve el conjunto de `source_id` ya procesados para `source_type` (y opcionalmente `channel_id`)."""
+    with _connect(db_path) as conn:
+        if channel_id is not None:
+            rows = conn.execute(
+                """
+                SELECT source_id FROM processed_sources
+                WHERE source_type = ? AND channel_id = ?
+                """,
+                (source_type, channel_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT source_id FROM processed_sources
+                WHERE source_type = ?
+                """,
+                (source_type,),
+            ).fetchall()
+    return {str(row["source_id"]) for row in rows}
+
+
 def mark_source_processed(
     source_type: str,
     source_id: str,

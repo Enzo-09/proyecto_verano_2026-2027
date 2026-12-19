@@ -41,7 +41,7 @@ from src.providers.image import (
     build_image_provider,
     scene_image_path,
 )
-from src.utils import get_logger, load_channel_config
+from src.utils import get_logger, load_effective_channel_config
 
 THUMBNAIL_WIDTH = 1280
 THUMBNAIL_HEIGHT = 720
@@ -209,6 +209,7 @@ def render_thumbnail_html(
     hook_text: str,
     subtitle_badge: str = "",
     accent_color: str = "#F59E0B",
+    extra_css: str = "",
 ) -> str:
     """Inyecta variables de forma segura en una plantilla HTML+CSS."""
     path = Path(template_path)
@@ -233,6 +234,10 @@ def render_thumbnail_html(
     }
     for placeholder, value in replacements.items():
         raw_html = raw_html.replace(placeholder, value)
+
+    cleaned_css = extra_css.strip()
+    if cleaned_css and "</style>" in raw_html:
+        raw_html = raw_html.replace("</style>", f"\n    {cleaned_css}\n  </style>", 1)
     return raw_html
 
 
@@ -499,6 +504,7 @@ def render_thumbnail(
     hook_text: str,
     subtitle_badge: str = "",
     accent_color: str = "#F59E0B",
+    extra_css: str = "",
     templates_dir: str | Path = DEFAULT_TEMPLATES_DIR,
     max_bytes: int = MAX_THUMBNAIL_BYTES,
     executable_path: str | None = None,
@@ -513,6 +519,7 @@ def render_thumbnail(
         hook_text=hook_text,
         subtitle_badge=subtitle_badge,
         accent_color=accent_color,
+        extra_css=extra_css,
     )
     png_bytes = render_html_batch_to_png([rendered_html], executable_path=executable_path)[0]
     saved_path, size_bytes, compressed = enforce_thumbnail_size(png_bytes, output_path, max_bytes=max_bytes)
@@ -536,6 +543,112 @@ def render_thumbnail(
     )
 
 
+@dataclass(slots=True)
+class ThumbnailVariantRequest:
+    """Especificación explícita para renderizar una variante en lote."""
+
+    template_id: str | Path
+    hook_text: str
+    subtitle_badge: str
+    accent_color: str
+    background_path: Path
+    output_path: Path
+    extra_css: str = ""
+    label: str = ""
+
+
+def render_thumbnail_from_params(
+    *,
+    template_id: str | Path,
+    hook_text: str,
+    subtitle_badge: str = "",
+    accent_color: str = "#F59E0B",
+    background_path: str | Path,
+    output_path: str | Path,
+    extra_css: str = "",
+    templates_dir: str | Path = DEFAULT_TEMPLATES_DIR,
+    max_bytes: int = MAX_THUMBNAIL_BYTES,
+    executable_path: str | None = None,
+) -> ThumbnailResult:
+    """Renderiza una miniatura con parámetros explícitos sin depender de `06_metadata.json`."""
+    return render_thumbnail(
+        template_id,
+        background_path,
+        output_path,
+        hook_text=hook_text,
+        subtitle_badge=subtitle_badge,
+        accent_color=accent_color,
+        extra_css=extra_css,
+        templates_dir=templates_dir,
+        max_bytes=max_bytes,
+        executable_path=executable_path,
+    )
+
+
+def render_thumbnail_variants(
+    variants: list[ThumbnailVariantRequest],
+    *,
+    templates_dir: str | Path = DEFAULT_TEMPLATES_DIR,
+    max_bytes: int = MAX_THUMBNAIL_BYTES,
+    executable_path: str | None = None,
+) -> list[ThumbnailResult]:
+    """Renderiza múltiples variantes de miniatura en una única sesión de Chromium."""
+    if not variants:
+        return []
+
+    data_uri_cache: dict[Path, str] = {}
+    html_docs: list[str] = []
+    resolved_templates: list[Path] = []
+
+    for spec in variants:
+        tpl_path = resolve_template_path(spec.template_id, templates_dir)
+        bg_resolved = spec.background_path.resolve()
+        if bg_resolved not in data_uri_cache:
+            data_uri_cache[bg_resolved] = image_to_data_uri(bg_resolved)
+        html_docs.append(
+            render_thumbnail_html(
+                tpl_path,
+                image_data_uri=data_uri_cache[bg_resolved],
+                hook_text=spec.hook_text,
+                subtitle_badge=spec.subtitle_badge,
+                accent_color=spec.accent_color,
+                extra_css=spec.extra_css,
+            )
+        )
+        resolved_templates.append(tpl_path)
+
+    png_list = render_html_batch_to_png(html_docs, executable_path=executable_path)
+
+    results: list[ThumbnailResult] = []
+    for spec, tpl_path, png_bytes in zip(variants, resolved_templates, png_list):
+        saved_path, size_bytes, compressed = enforce_thumbnail_size(
+            png_bytes,
+            spec.output_path,
+            max_bytes=max_bytes,
+        )
+        width, height = _read_image_dimensions(saved_path)
+        if (width, height) != (THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT):
+            raise RuntimeError(
+                f"Dimensión inesperada de miniatura: {width}x{height} "
+                f"(esperado {THUMBNAIL_WIDTH}x{THUMBNAIL_HEIGHT})."
+            )
+        results.append(
+            ThumbnailResult(
+                output_path=saved_path,
+                width=width,
+                height=height,
+                size_bytes=size_bytes,
+                template_name=tpl_path.name,
+                source_image_path=spec.background_path,
+                scene_id=None,
+                compressed=compressed,
+                image_cost_usd=0.0,
+                skipped=False,
+            )
+        )
+    return results
+
+
 def _fallback_hook_from_title(title: str) -> str:
     words = [w for w in title.strip().split() if w]
     if not words:
@@ -551,6 +664,8 @@ def generate_thumbnail(
     subtitle_badge: str | None = None,
     template: str | Path | None = None,
     accent_color: str | None = None,
+    background_path: str | Path | None = None,
+    output_path: str | Path | None = None,
     force: bool = False,
     test_mode: bool = False,
     runs_dir: str | Path = "runs",
@@ -563,10 +678,10 @@ def generate_thumbnail(
     """Genera `06_thumbnail.png` (1280x720, < 2 MB) para un `job_id`."""
     logger = get_logger(__name__)
     run_dir = Path(runs_dir) / job_id
-    output_path = run_dir / THUMBNAIL_FILENAME
+    target_output = Path(output_path) if output_path is not None else (run_dir / THUMBNAIL_FILENAME)
 
     if not force:
-        existing = _try_load_existing_thumbnail(output_path, Path(template).name if template else "", max_bytes)
+        existing = _try_load_existing_thumbnail(target_output, Path(template).name if template else "", max_bytes)
         if existing is not None:
             logger.info("Miniatura omitida (idempotencia): %s ya existe y es válida.", existing.output_path)
             return existing
@@ -576,7 +691,10 @@ def generate_thumbnail(
         raise FileNotFoundError(f"Guion no encontrado: {script_path}. Ejecutá primero la etapa `script`.")
     script = load_json_model(ScriptDocument, script_path)
 
-    resolved_channel = channel_cfg or load_channel_config(script.channel_id, channels_dir=channels_dir)[0]
+    resolved_channel = (
+        channel_cfg
+        or load_effective_channel_config(run_dir, script.channel_id, channels_dir=channels_dir)[0]
+    )
     template_path = (
         resolve_template_path(template, templates_dir)
         if template is not None
@@ -603,19 +721,24 @@ def generate_thumbnail(
     )
     resolved_accent = accent_color or _pick_accent_color(resolved_channel, template_path.name)
 
-    bg_path, scene_id, image_cost = resolve_background_image(
-        script,
-        run_dir,
-        resolved_channel,
-        image_provider=image_provider,
-        test_mode=test_mode,
-        force_bg=force,
-    )
+    if background_path is not None:
+        bg_path = Path(background_path)
+        scene_id = None
+        image_cost = 0.0
+    else:
+        bg_path, scene_id, image_cost = resolve_background_image(
+            script,
+            run_dir,
+            resolved_channel,
+            image_provider=image_provider,
+            test_mode=test_mode,
+            force_bg=force,
+        )
 
     result = render_thumbnail(
         template_path,
         bg_path,
-        output_path,
+        target_output,
         hook_text=resolved_hook,
         subtitle_badge=resolved_badge,
         accent_color=resolved_accent,

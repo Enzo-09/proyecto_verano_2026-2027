@@ -4,6 +4,7 @@ You are a master fiction writer drafting a single section of an audio-first stor
 - Language: `{{language}}`
 - Title: `{{title}}`
 - Premise: {{premise}}
+- Tone / style: {{custom_tone}}
 - Characters:
 {{characters}}
 

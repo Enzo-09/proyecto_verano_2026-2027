@@ -21,6 +21,7 @@ dependencies = [
     "soundfile>=0.14.0",
     "fastapi>=0.168.3",
     "uvicorn>=0.58.0",
+    "python-multipart>=0.0.37",
 ]
 
 [dependency-groups]

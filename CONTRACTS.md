@@ -13,8 +13,52 @@
 
 ## Helpers de persistencia JSON (`src/models.py`)
 
-- `save_json_model(model: BaseModel, path: str | Path) -> Path`: crea directorios padre si no existen y guarda `model.model_dump_json(indent=2) + "\n"` en UTF-8.
+- `save_json_model(model: BaseModel, path: str | Path) -> Path`: crea directorios padre si no existen y guarda `model.model_dump_json(indent=2) + "\n"` en UTF-8 de forma **atómica** (archivo temporal en el mismo directorio + `fsync` + `os.replace`).
 - `load_json_model(model_cls: type[T], path: str | Path) -> T`: lee el archivo en UTF-8 y valida con `model_cls.model_validate_json(...)` (lanza `pydantic.ValidationError` ante JSON inválido o violaciones de contrato).
+
+---
+
+## 0. `00_job_config.json` — `JobRunConfig`
+
+Configuración efectiva y overrides por corrida para un job (opcional; si no existe, el pipeline carga `channels/{channel_id}.yaml`).
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `job_id` | `string` | Sí | No vacía. |
+| `base_channel` | `string` | Sí | No vacía (ID/slug del canal base). |
+| `resolved_channel_config` | `ChannelConfig` | Sí | Instancia completa y validada del canal con los overrides ya aplicados. |
+| `overrides` | `object (dict)` | No (`{}`) | Registro explícito de campos sobrescritos respecto al canal base. |
+| `source_mode` | `"channel_default" \| "original" \| "reddit"` | No (`"channel_default"`) | Literal exacto. |
+| `custom_topic` | `string \| null` | No (`null`) | Si está presente, no vacía; premisa/temática obligatoria para la etapa 01. |
+| `custom_tone` | `string \| null` | No (`null`) | Si está presente, no vacía; tono/estilo narrativo para la etapa 01. |
+| `target_duration_minutes` | `float \| null` | No (`null`) | Si está presente, `> 0`. |
+| `target_words` | `integer \| null` | No (`null`) | Si está presente, `>= 1`. |
+| `pinned_reddit_post_id` | `string \| null` | No (`null`) | Si está presente, no vacía (ID de post Reddit fijado). |
+| `pinned_reddit_post` | `object \| null` | No (`null`) | Snapshot del post fijado (`id`, `subreddit`, `title`, `selftext`, `score`, `url`, `word_count`); si está presente, `title` y `selftext` deben ser no vacíos. |
+| `test_mode` | `bool` | No (`false`) | Booleano. |
+| `pause_after_script` | `bool` | No (`false`) | Si es `true`, `cli run` pausa al completar `02_script.json` marcando `paused_after_script` en SQLite. |
+| `created_at` | `string (ISO-8601 UTC)` | No (UTC actual) | Cadena no vacía validada con `datetime.fromisoformat`. |
+
+```json
+{
+  "job_id": "20261218_001",
+  "base_channel": "demo_en",
+  "resolved_channel_config": { "...": "ChannelConfig completo" },
+  "overrides": {
+    "tts.voice": "af_heart"
+  },
+  "source_mode": "original",
+  "custom_topic": "A subway train that stops at a forgotten station from 1924",
+  "custom_tone": "melancholic noir suspense",
+  "target_duration_minutes": 12.0,
+  "target_words": 1800,
+  "pinned_reddit_post_id": null,
+  "pinned_reddit_post": null,
+  "test_mode": false,
+  "pause_after_script": true,
+  "created_at": "2026-12-18T22:00:00+00:00"
+}
+```
 
 ---
 
@@ -209,7 +253,17 @@ Empaquetado final para publicación en YouTube.
 | `tags` | `list[string]` | No (`[]`) | Cada elemento no vacío. |
 | `thumbnail_hook` | `string \| null` | No (`null`) | Texto ultra corto de 2 a 4 palabras para la miniatura; si está presente, no vacía. |
 | `thumbnail_path` | `string` | Sí | No vacía. |
+| `thumbnail_params` | `ThumbnailParams \| null` | No (`null`) | Parámetros opcionales guardados por Thumbnail Studio (`template_id`, `subtitle_badge`, `accent_color`, `background_path`). |
 | `youtube_video_id` | `string \| null` | No (`null`) | Si está presente, no vacía. |
+
+### `ThumbnailParams`
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `template_id` | `string` | Sí | No vacía (ID o nombre de plantilla en `templates/thumbnails/`). |
+| `subtitle_badge` | `string` | No (`""`) | Texto del badge secundario (puede ser vacío). |
+| `accent_color` | `string` | Sí | Color hexadecimal `^#[0-9A-Fa-f]{6}$`. |
+| `background_path` | `string` | Sí | Ruta relativa o de asset del fondo seleccionado (no vacía). |
 
 ### `Chapter`
 

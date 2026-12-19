@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import importlib
+import importlib.util
 import os
 import re
 import tempfile
@@ -668,3 +669,66 @@ def build_tts_provider(
     raise ValueError(
         f"Proveedor TTS no soportado: {provider_name!r}. Usá 'edge', 'kokoro' o 'elevenlabs'."
     )
+
+
+def get_tts_providers_catalog() -> dict[str, dict[str, Any]]:
+    """Devuelve el catálogo dinámico de proveedores TTS detectados y sus voces por idioma."""
+    kokoro_available = importlib.util.find_spec("kokoro_onnx") is not None
+    edge_available = importlib.util.find_spec("edge_tts") is not None
+    elevenlabs_configured = bool((os.getenv("ELEVENLABS_API_KEY") or "").strip())
+
+    return {
+        "kokoro": {
+            "label": "Kokoro ONNX (Local)",
+            "local": True,
+            "available": kokoro_available,
+            "voices": {
+                "en": [
+                    {"id": "am_michael", "label": "Michael (US)", "gender": "male", "style": "narration"},
+                    {"id": "am_adam", "label": "Adam (US)", "gender": "male", "style": "deep"},
+                    {"id": "am_fenrir", "label": "Fenrir (US)", "gender": "male", "style": "dramatic"},
+                    {"id": "af_heart", "label": "Heart (US)", "gender": "female", "style": "warm"},
+                    {"id": "af_bella", "label": "Bella (US)", "gender": "female", "style": "expressive"},
+                    {"id": "af_sarah", "label": "Sarah (US)", "gender": "female", "style": "calm"},
+                    {"id": "bm_george", "label": "George (UK)", "gender": "male", "style": "storyteller"},
+                    {"id": "bf_emma", "label": "Emma (UK)", "gender": "female", "style": "clear"},
+                ],
+                "es": [
+                    {"id": "em_alex", "label": "Alex (ES)", "gender": "male", "style": "narration"},
+                    {"id": "ef_dora", "label": "Dora (ES)", "gender": "female", "style": "narration"},
+                ],
+            },
+        },
+        "edge": {
+            "label": "Microsoft Edge TTS",
+            "local": False,
+            "available": edge_available,
+            "voices": {
+                "en": [
+                    {"id": "en-US-AndrewNeural", "label": "Andrew (US)", "gender": "male", "style": "conversational"},
+                    {"id": "en-US-ChristopherNeural", "label": "Christopher (US)", "gender": "male", "style": "narration"},
+                    {"id": "en-US-GuyNeural", "label": "Guy (US)", "gender": "male", "style": "storyteller"},
+                    {"id": "en-US-AriaNeural", "label": "Aria (US)", "gender": "female", "style": "expressive"},
+                    {"id": "en-GB-RyanNeural", "label": "Ryan (UK)", "gender": "male", "style": "calm"},
+                    {"id": "en-GB-SoniaNeural", "label": "Sonia (UK)", "gender": "female", "style": "clear"},
+                ],
+                "es": [
+                    {"id": "es-MX-JorgeNeural", "label": "Jorge (MX)", "gender": "male", "style": "narration"},
+                    {"id": "es-MX-DaliaNeural", "label": "Dalia (MX)", "gender": "female", "style": "narration"},
+                    {"id": "es-ES-AlvaroNeural", "label": "Alvaro (ES)", "gender": "male", "style": "documentary"},
+                    {"id": "es-ES-ElviraNeural", "label": "Elvira (ES)", "gender": "female", "style": "clear"},
+                    {"id": "es-AR-TomasNeural", "label": "Tomas (AR)", "gender": "male", "style": "conversational"},
+                    {"id": "es-AR-ElenaNeural", "label": "Elena (AR)", "gender": "female", "style": "conversational"},
+                ],
+            },
+        },
+        "elevenlabs": {
+            "label": "ElevenLabs (Stub)",
+            "local": False,
+            "available": elevenlabs_configured,
+            "voices": {
+                "en": [],
+                "es": [],
+            },
+        },
+    }

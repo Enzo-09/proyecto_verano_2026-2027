@@ -17,14 +17,19 @@ from pydantic import BaseModel, Field, ValidationError
 from src.db import create_job, get_job, init_db, mark_source_processed, update_job_stage
 from src.models import (
     ChannelConfig,
+    JobRunConfig,
     ScriptDocument,
     SourceDocument,
     load_json_model,
     save_json_model,
 )
 from src.providers.llm import LLMProvider, LLMResponse, OpenAICompatibleLLM
-from src.sources.reddit import fetch_next_reddit_story
-from src.utils import generate_job_id, get_logger
+from src.sources.reddit import (
+    build_source_from_pinned_post,
+    fetch_next_reddit_story,
+    fetch_reddit_story_by_id,
+)
+from src.utils import generate_job_id, get_logger, load_effective_channel_config
 
 SOURCE_FILENAME = "01_source.json"
 SCRIPT_FILENAME = "02_script.json"
@@ -108,13 +113,22 @@ def _try_load_valid_source(source_path: Path) -> SourceDocument | None:
         return None
 
 
-def _compute_original_targets(channel_cfg: ChannelConfig, test_mode: bool) -> tuple[int, int, int]:
+def _compute_original_targets(
+    channel_cfg: ChannelConfig,
+    test_mode: bool,
+    *,
+    job_run_cfg: JobRunConfig | None = None,
+) -> tuple[int, int, int]:
     """Devuelve `(target_words, num_blocks, target_duration_sec)`."""
     if test_mode:
         return TEST_MODE_TARGET_WORDS, 1, TEST_MODE_TARGET_DURATION_SEC
 
     script_cfg = channel_cfg.script
-    if script_cfg.min_words is not None and script_cfg.max_words is not None:
+    if job_run_cfg is not None and job_run_cfg.target_words is not None:
+        target_words = job_run_cfg.target_words
+    elif job_run_cfg is not None and job_run_cfg.target_duration_minutes is not None:
+        target_words = max(1, round(job_run_cfg.target_duration_minutes * 60.0 * WORDS_PER_SECOND))
+    elif script_cfg.min_words is not None and script_cfg.max_words is not None:
         target_words = round((script_cfg.min_words + script_cfg.max_words) / 2)
     elif script_cfg.min_words is not None:
         target_words = script_cfg.min_words
@@ -125,12 +139,17 @@ def _compute_original_targets(channel_cfg: ChannelConfig, test_mode: bool) -> tu
     else:
         target_words = max(channel_cfg.source.min_words, NORMAL_ORIGINAL_MIN_WORDS)
 
-    if script_cfg.target_duration_sec is not None:
+    if job_run_cfg is not None and job_run_cfg.target_duration_minutes is not None:
+        target_duration_sec = max(30, round(job_run_cfg.target_duration_minutes * 60.0))
+    elif job_run_cfg is not None and job_run_cfg.target_words is not None:
+        target_duration_sec = max(60, round(target_words / WORDS_PER_SECOND))
+    elif script_cfg.target_duration_sec is not None:
         target_duration_sec = script_cfg.target_duration_sec
     else:
         target_duration_sec = max(60, round(target_words / WORDS_PER_SECOND))
 
-    num_blocks = max(3, min(10, round(target_words / TARGET_WORDS_PER_BLOCK)))
+    min_blocks = 1 if target_words < TARGET_WORDS_PER_BLOCK * 3 else 3
+    num_blocks = max(min_blocks, min(10, round(target_words / TARGET_WORDS_PER_BLOCK)))
     return target_words, num_blocks, target_duration_sec
 
 
@@ -221,6 +240,31 @@ def run_script_stage(
     script_path = run_dir / SCRIPT_FILENAME
     prompts_root = Path(prompts_dir)
 
+    effective_channel, job_run_cfg = load_effective_channel_config(run_dir, channel_cfg)
+    channel_cfg = effective_channel
+    effective_test_mode = bool(test_mode or (job_run_cfg.test_mode if job_run_cfg is not None else False))
+    test_mode = effective_test_mode
+
+    if job_run_cfg is not None and job_run_cfg.source_mode in {"original", "reddit"}:
+        effective_source_type = job_run_cfg.source_mode
+    elif job_run_cfg is not None and (
+        job_run_cfg.pinned_reddit_post is not None or job_run_cfg.pinned_reddit_post_id is not None
+    ):
+        effective_source_type = "reddit"
+    else:
+        effective_source_type = channel_cfg.source.type
+
+    custom_topic_text = (
+        job_run_cfg.custom_topic
+        if job_run_cfg is not None and job_run_cfg.custom_topic
+        else "(none — choose an original premise fitting the channel niche)"
+    )
+    custom_tone_text = (
+        job_run_cfg.custom_tone
+        if job_run_cfg is not None and job_run_cfg.custom_tone
+        else "(default tone for the channel niche)"
+    )
+
     if not force and script_path.is_file():
         try:
             existing_script = load_json_model(ScriptDocument, script_path)
@@ -282,12 +326,31 @@ def run_script_stage(
         return response
 
     try:
-        if channel_cfg.source.type == "reddit":
+        if effective_source_type == "reddit":
             source = None if force else _try_load_valid_source(source_path)
             if source is None:
-                logger.info("Job %s: obteniendo historia desde Reddit...", resolved_job_id)
-                fetcher = reddit_fetcher or fetch_next_reddit_story
-                source = fetcher(channel_cfg, test_mode=test_mode, db_path=db_path)
+                if job_run_cfg is not None and job_run_cfg.pinned_reddit_post is not None:
+                    logger.info(
+                        "Job %s: usando post fijado de Reddit desde `00_job_config.json`...",
+                        resolved_job_id,
+                    )
+                    fallback_sub = channel_cfg.source.subreddits[0] if channel_cfg.source.subreddits else None
+                    source = build_source_from_pinned_post(
+                        job_run_cfg.pinned_reddit_post,
+                        fallback_post_id=job_run_cfg.pinned_reddit_post_id,
+                        fallback_subreddit=fallback_sub,
+                    )
+                elif job_run_cfg is not None and job_run_cfg.pinned_reddit_post_id is not None:
+                    logger.info(
+                        "Job %s: obteniendo post fijado de Reddit id=%s...",
+                        resolved_job_id,
+                        job_run_cfg.pinned_reddit_post_id,
+                    )
+                    source = fetch_reddit_story_by_id(job_run_cfg.pinned_reddit_post_id, channel_cfg)
+                else:
+                    logger.info("Job %s: obteniendo historia desde Reddit...", resolved_job_id)
+                    fetcher = reddit_fetcher or fetch_next_reddit_story
+                    source = fetcher(channel_cfg, test_mode=test_mode, db_path=db_path)
                 save_json_model(source, source_path)
 
             update_job_stage(
@@ -300,6 +363,16 @@ def run_script_stage(
             if test_mode:
                 target_words = TEST_MODE_TARGET_WORDS
                 target_duration_sec = TEST_MODE_TARGET_DURATION_SEC
+            elif job_run_cfg is not None and job_run_cfg.target_words is not None:
+                target_words = job_run_cfg.target_words
+                target_duration_sec = (
+                    max(30, round(job_run_cfg.target_duration_minutes * 60.0))
+                    if job_run_cfg.target_duration_minutes is not None
+                    else max(30, round(target_words / WORDS_PER_SECOND))
+                )
+            elif job_run_cfg is not None and job_run_cfg.target_duration_minutes is not None:
+                target_duration_sec = max(30, round(job_run_cfg.target_duration_minutes * 60.0))
+                target_words = max(1, round(target_duration_sec * WORDS_PER_SECOND))
             else:
                 target_words = max(1, len(source.raw_text.split()))
                 target_duration_sec = max(30, round(target_words / WORDS_PER_SECOND))
@@ -311,7 +384,11 @@ def run_script_stage(
                     (chunk, None) for chunk in _split_text_into_chunks(source.raw_text, TARGET_WORDS_PER_BLOCK)
                 ]
         else:
-            target_words, num_blocks, target_duration_sec = _compute_original_targets(channel_cfg, test_mode)
+            target_words, num_blocks, target_duration_sec = _compute_original_targets(
+                channel_cfg,
+                test_mode,
+                job_run_cfg=job_run_cfg,
+            )
             mode_note = (
                 f"test_mode=true; 1 short block, 90-120 words total (~{TEST_MODE_TARGET_DURATION_SEC}s)"
                 if test_mode
@@ -324,6 +401,8 @@ def run_script_stage(
                 language=channel_cfg.language,
                 niche=channel_cfg.niche,
                 channel_name=channel_cfg.name,
+                custom_topic=custom_topic_text,
+                custom_tone=custom_tone_text,
                 num_blocks=num_blocks,
                 target_words=target_words,
                 mode_note=mode_note,
@@ -368,6 +447,7 @@ def run_script_stage(
                     language=channel_cfg.language,
                     title=outline.title,
                     premise=outline.premise,
+                    custom_tone=custom_tone_text,
                     characters=characters_text,
                     block_index=idx,
                     total_blocks=total_blocks,
@@ -516,7 +596,7 @@ def run_script_stage(
             output_words = _word_count(polished_text)
             reference_words = (
                 min(input_words, chunk_target_words)
-                if (test_mode and channel_cfg.source.type == "reddit")
+                if (test_mode and effective_source_type == "reddit")
                 else input_words
             )
             if not polished_text or (

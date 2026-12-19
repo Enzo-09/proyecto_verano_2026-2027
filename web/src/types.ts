@@ -41,6 +41,13 @@ export interface Chapter {
   title: string;
 }
 
+export interface ThumbnailParams {
+  template_id: string;
+  subtitle_badge: string;
+  accent_color: string;
+  background_path: string;
+}
+
 export interface MetadataDocument {
   title_options: string[];
   selected_title_index: number;
@@ -49,7 +56,17 @@ export interface MetadataDocument {
   tags: string[];
   thumbnail_hook: string | null;
   thumbnail_path: string;
+  thumbnail_params?: ThumbnailParams | null;
   youtube_video_id: string | null;
+}
+
+export interface ScriptScene {
+  scene_id: number;
+  chapter_title: string | null;
+  narration_text: string;
+  visual_prompt: string;
+  mood: string;
+  pause_after_ms: number;
 }
 
 export interface ScriptDocument {
@@ -58,14 +75,7 @@ export interface ScriptDocument {
   title: string;
   language: string;
   target_duration_sec: number;
-  scenes: Array<{
-    scene_id: number;
-    chapter_title: string | null;
-    narration_text: string;
-    visual_prompt: string;
-    mood: string;
-    pause_after_ms: number;
-  }>;
+  scenes: ScriptScene[];
 }
 
 export interface AudioManifest {
@@ -109,6 +119,7 @@ export interface MetadataPatchPayload {
   selected_title?: string;
   title_options?: string[];
   description?: string;
+  tags?: string[];
   chapters?: Chapter[];
 }
 
@@ -129,4 +140,406 @@ export interface ExperimentsResponse {
   by_thumbnail_template: ExperimentGroup[];
   by_visual_mode: ExperimentGroup[];
   by_combination: ExperimentGroup[];
+}
+
+// ---------------------------------------------------------------------------
+// Fase B — Studio Catalog, Creator, Reddit Search, TTS Preview, Queue & SSE
+// ---------------------------------------------------------------------------
+
+export interface ChannelConfig {
+  channel_id: string;
+  name: string;
+  language: string;
+  niche: string;
+  source: {
+    type: "reddit" | "original";
+    subreddits: string[];
+    min_score: number;
+    min_words: number;
+    max_age_days: number | null;
+  };
+  script?: {
+    target_duration_sec: number | null;
+    min_words: number | null;
+    max_words: number | null;
+    min_scenes: number | null;
+    max_scenes: number | null;
+  };
+  llm: {
+    provider: string;
+    model: string | null;
+    temperature: number;
+    max_tokens: number | null;
+  };
+  tts: {
+    provider: "edge" | "kokoro" | "elevenlabs" | "openai";
+    voice: string;
+    speed: number;
+  };
+  audio: {
+    ambient_track: string | null;
+    ambient_db: number;
+    target_lufs: number;
+  };
+  visual: {
+    mode: "scenes" | "atmosphere";
+    resolution: string;
+    fps: number;
+    enable_subtitles: boolean;
+    subtitle_style: string | null;
+    image_provider: string | null;
+  };
+  packaging: {
+    thumbnail_template: string;
+    brand_colors: string[];
+    default_tags: string[];
+  };
+}
+
+export interface CatalogChannelItem {
+  slug: string;
+  filename: string;
+  config: ChannelConfig;
+}
+
+export interface CatalogThumbnailTemplate {
+  id: string;
+  filename: string;
+  label: string;
+}
+
+export interface CatalogMusicItem {
+  filename: string;
+  size_bytes: number;
+  url: string;
+}
+
+export interface CatalogLoopItem {
+  filename: string;
+  size_bytes: number;
+  media_type: string;
+  url: string;
+}
+
+export interface CatalogTTSVoice {
+  id: string;
+  label: string;
+  gender: string;
+  style: string;
+}
+
+export interface CatalogTTSProvider {
+  label: string;
+  local: boolean;
+  available: boolean;
+  voices: Record<string, CatalogTTSVoice[]>;
+}
+
+export interface StudioCatalogResponse {
+  channels: CatalogChannelItem[];
+  thumbnail_templates: CatalogThumbnailTemplate[];
+  music: CatalogMusicItem[];
+  loops: CatalogLoopItem[];
+  prompts: Array<{ path: string; name: string; size_bytes: number }>;
+  tts_providers: Record<string, CatalogTTSProvider>;
+  visual_modes: Array<"scenes" | "atmosphere">;
+  subtitle_styles?: string[];
+}
+
+export interface RedditPostItem {
+  id: string;
+  subreddit: string;
+  title: string;
+  author: string;
+  score: number;
+  word_count: number;
+  created_utc: number | null;
+  preview_text: string;
+  selftext: string;
+  url: string;
+  already_used: boolean;
+}
+
+export interface RedditSearchResponse {
+  subreddit: string;
+  sort: "hot" | "top" | "new";
+  time_filter: "day" | "week" | "month" | "year" | "all";
+  posts: RedditPostItem[];
+}
+
+export interface TTSPreviewResponse {
+  url: string;
+  cached: boolean;
+  content_type: string;
+}
+
+export interface CreateJobPayload {
+  base_channel: string;
+  source_mode: "original" | "reddit" | "channel_default";
+  custom_topic?: string | null;
+  custom_tone?: string | null;
+  target_duration_minutes?: number | null;
+  pinned_reddit_post_id?: string | null;
+  pinned_reddit_post?: Record<string, unknown> | null;
+  overrides: Record<string, unknown>;
+  test_mode: boolean;
+  pause_after_script: boolean;
+}
+
+export interface CreateJobResponse {
+  job_id: string;
+  status: string;
+  config: Record<string, unknown>;
+}
+
+export interface WorkerJobSummary {
+  job_id: string;
+  channel_id: string;
+  status: string;
+  stage: string | null;
+  progress_pct?: number;
+  test_mode?: boolean;
+  enqueued_at?: string;
+  started_at?: string;
+  finished_at?: string;
+  updated_at?: string;
+  pid?: number | null;
+  error?: string | null;
+}
+
+export interface WorkerBatchSummary {
+  batch_id: string;
+  name: string | null;
+  job_ids: string[];
+  max_cost_usd: number | null;
+  accumulated_cost_usd: number;
+  completed_jobs: number;
+  failed_jobs: number;
+  stopped_by_budget: boolean;
+  cancelled_due_to_budget: string[];
+  created_at: string;
+}
+
+export interface QueueSnapshotResponse {
+  worker_status: "idle" | "busy" | "paused" | "stopped" | string;
+  queue_paused: boolean;
+  active_job: WorkerJobSummary | null;
+  queued_jobs: WorkerJobSummary[];
+  recent_jobs: WorkerJobSummary[];
+  batches?: WorkerBatchSummary[];
+}
+
+export interface WorkerLogEntry {
+  job_id: string;
+  stream: "stdout" | "stderr" | string;
+  line: string;
+  timestamp: string | null;
+}
+
+export interface ValidationIssue {
+  loc: Array<string | number>;
+  msg: string;
+  type?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Fase C — Thumbnail Studio Interactivo
+// ---------------------------------------------------------------------------
+
+export interface SceneMediaItem {
+  id: string;
+  source: "scene" | "uploaded" | "generated";
+  filename: string;
+  relative_path: string;
+  url: string;
+  scene_index: number | null;
+  visual_prompt: string | null;
+}
+
+export interface ScenesMediaResponse {
+  job_id: string;
+  items: SceneMediaItem[];
+}
+
+export interface ThumbnailGenerateBgResponse extends SceneMediaItem {
+  prompt: string;
+  cost_usd: number;
+}
+
+export interface ThumbnailVariantItem {
+  id: string;
+  label?: string;
+  path: string;
+  url: string;
+  template_id: string;
+  hook_text: string;
+  subtitle_badge: string;
+  accent_color: string;
+  background_path: string;
+}
+
+export interface ThumbnailRenderPayload {
+  template_id: string;
+  hook_text: string;
+  subtitle_badge: string;
+  accent_color: string;
+  background_path: string;
+  variants: 1 | 2 | 3;
+}
+
+export interface ThumbnailRenderResponse {
+  job_id: string;
+  variants: ThumbnailVariantItem[];
+}
+
+export interface ThumbnailSelectPayload {
+  variant_path: string;
+  template_id: string;
+  hook_text: string;
+  subtitle_badge: string;
+  accent_color: string;
+  background_path: string;
+}
+
+export interface ThumbnailSelectResponse {
+  status: string;
+  thumbnail_url: string;
+}
+
+// ---------------------------------------------------------------------------
+// Fase D — Inspector del Job (Guión, Escenas, Regeneración Puntual y Re-render)
+// ---------------------------------------------------------------------------
+
+export interface ScriptStats {
+  scene_count: number;
+  total_words: number;
+  estimated_duration_sec: number;
+}
+
+export interface ScriptSceneMedia {
+  scene_id: number;
+  image_exists: boolean;
+  image_url: string | null;
+  updated_at: number | null;
+  relative_path: string;
+}
+
+export interface JobScriptResponse {
+  job_id: string;
+  status: string;
+  script: ScriptDocument;
+  stats: ScriptStats;
+  scenes_media: ScriptSceneMedia[];
+}
+
+export interface ScriptPatchPayload {
+  title?: string;
+  language?: string;
+  target_duration_sec?: number;
+  scenes?: ScriptScene[];
+  patches?: Array<{
+    scene_id: number;
+    chapter_title?: string | null;
+    narration_text?: string;
+    visual_prompt?: string;
+    mood?: string;
+    pause_after_ms?: number;
+  }>;
+}
+
+export interface ScriptPatchResponse {
+  job_id: string;
+  status: string;
+  script: ScriptDocument;
+  stats: ScriptStats;
+  narration_changed: boolean;
+  visuals_changed: boolean;
+  backup_created: boolean;
+}
+
+export interface RegenerateSceneImagePayload {
+  visual_prompt?: string;
+  negative_prompt?: string;
+  seed?: number;
+}
+
+export interface RegenerateSceneImageResponse {
+  scene_id: number;
+  visual_prompt: string;
+  image_url: string;
+  updated_at: number;
+  cost_usd: number;
+}
+
+export interface RerenderJobResponse {
+  job_id: string;
+  status: string;
+  from_stage: "audio" | "video" | "package";
+}
+
+// ---------------------------------------------------------------------------
+// Fase E — Canales, Prompts, Assets y Armador Visual de Batch
+// ---------------------------------------------------------------------------
+
+export interface ChannelRecord {
+  slug: string;
+  filename: string;
+  config: ChannelConfig;
+  raw_yaml: string;
+}
+
+export interface PromptListItem {
+  path: string;
+  name: string;
+  size_bytes: number;
+  updated_at: string;
+}
+
+export interface PromptDetailResponse {
+  path: string;
+  name: string;
+  content: string;
+  variables: string[];
+  size_bytes: number;
+  updated_at: string;
+}
+
+export interface BatchQueueItemSpec {
+  channel: string;
+  count: number;
+  test_mode: boolean;
+}
+
+export interface BatchTemplateItem {
+  name: string;
+  filename: string;
+  items: BatchQueueItemSpec[];
+  total_jobs: number;
+  updated_at: string;
+}
+
+export interface BatchRunItemPayload {
+  base_channel: string;
+  count: number;
+  source_mode: "channel_default" | "original" | "reddit";
+  custom_topic?: string | null;
+  custom_tone?: string | null;
+  target_duration_minutes?: number | null;
+  overrides: Record<string, unknown>;
+  test_mode: boolean;
+  pause_after_script: boolean;
+}
+
+export interface RunBatchPayload {
+  items: BatchRunItemPayload[];
+  max_cost_usd?: number | null;
+  save_as?: string | null;
+}
+
+export interface RunBatchResponse {
+  batch_id: string;
+  status: string;
+  max_cost_usd: number | null;
+  job_ids: string[];
+  saved_as: string | null;
 }

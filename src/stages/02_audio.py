@@ -44,7 +44,7 @@ from src.subtitles import (
     align_audio_with_whisper,
     compile_ass_subtitles,
 )
-from src.utils import get_logger, load_channel_config
+from src.utils import get_logger, load_effective_channel_config
 
 SCRIPT_FILENAME = "02_script.json"
 AUDIO_MANIFEST_FILENAME = "03_audio_manifest.json"
@@ -132,7 +132,11 @@ def run_audio_stage(
     script = load_json_model(ScriptDocument, script_path)
     resolved_channel = channel_cfg
     if resolved_channel is None:
-        resolved_channel, _ = load_channel_config(script.channel_id, channels_dir=channels_dir)
+        resolved_channel, _ = load_effective_channel_config(
+            run_dir,
+            script.channel_id,
+            channels_dir=channels_dir,
+        )
 
     voice_clean_path = run_dir / VOICE_CLEAN_FILENAME
     master_path = run_dir / MASTER_AUDIO_FILENAME

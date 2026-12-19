@@ -14,9 +14,10 @@ import yaml
 from rich.console import Console
 from rich.logging import RichHandler
 
-from src.models import ChannelConfig
+from src.models import ChannelConfig, JobRunConfig, load_json_model
 
 console = Console()
+JOB_CONFIG_FILENAME = "00_job_config.json"
 
 
 def get_logger(name: str = "yt_story_lab") -> logging.Logger:
@@ -110,3 +111,35 @@ def load_channel_config(channel: str | Path, channels_dir: str | Path = "channel
 
     raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     return ChannelConfig.model_validate(raw), config_path
+
+
+def load_job_run_config(job_dir: str | Path) -> JobRunConfig | None:
+    """Carga `runs/{job_id}/00_job_config.json` si existe, o devuelve `None`."""
+    config_path = Path(job_dir) / JOB_CONFIG_FILENAME
+    if not config_path.is_file():
+        return None
+    return load_json_model(JobRunConfig, config_path)
+
+
+def load_effective_channel_config(
+    job_dir: str | Path | None,
+    fallback_channel: str | Path | ChannelConfig,
+    *,
+    channels_dir: str | Path = "channels",
+) -> tuple[ChannelConfig, JobRunConfig | None]:
+    """Devuelve `(channel_config_efectiva, job_run_config_o_None)`.
+
+    Si `job_dir/00_job_config.json` existe, usa `resolved_channel_config` de ese archivo.
+    En caso contrario, carga `channels/{fallback_channel}.yaml` (o devuelve el `ChannelConfig`
+    ya instanciado si se pasó uno).
+    """
+    if job_dir is not None:
+        job_run_cfg = load_job_run_config(job_dir)
+        if job_run_cfg is not None:
+            return job_run_cfg.resolved_channel_config, job_run_cfg
+
+    if isinstance(fallback_channel, ChannelConfig):
+        return fallback_channel, None
+
+    cfg, _ = load_channel_config(fallback_channel, channels_dir=channels_dir)
+    return cfg, None

@@ -2,38 +2,87 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
+import hashlib
 import importlib
+import io
+import json
+import mimetypes
+import os
 import re
+import shutil
+import tempfile
 import threading
+import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, AsyncIterator, Literal, get_args
 
-from fastapi import FastAPI, HTTPException
+import httpx
+import yaml
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from src.analytics import build_experiments_summary
-from src.db import get_job, init_db, list_jobs
+from src.batch import BatchQueueItem, load_batch_queue
+from src.db import get_job, get_processed_source_ids, init_db, list_jobs, update_job_stage
 from src.models import (
     AudioManifest,
+    ChannelConfig,
     Chapter,
+    HexColorStr,
+    JobRunConfig,
+    JobSourceMode,
     MetadataDocument,
+    NonBlankStr,
     ScriptDocument,
+    StrictModel,
+    TTSProviderType,
+    ThumbnailParams,
     VideoManifest,
+    VisualMode,
     load_json_model,
     save_json_model,
 )
-from src.utils import get_logger
+from src.providers.image import (
+    LocalDiffusersOrComfyProvider,
+    MockPlaceholderImageProvider,
+    build_image_provider,
+    generate_scene_image,
+    parse_resolution,
+    scene_image_path,
+)
+from src.providers.tts import build_tts_provider, get_tts_providers_catalog
+from src.sources.reddit import search_reddit_posts
+from src.thumbnails import (
+    THUMBNAIL_HEIGHT,
+    THUMBNAIL_WIDTH,
+    ThumbnailVariantRequest,
+    render_thumbnail_variants,
+    resolve_template_path,
+)
+from src.utils import (
+    JOB_CONFIG_FILENAME,
+    generate_job_id,
+    get_logger,
+    load_channel_config,
+    load_effective_channel_config,
+)
+from src.web.worker import TERMINAL_JOB_STATUSES, StudioWorker
 from src.youtube_uploader import upload_video
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 
 SCRIPT_FILENAME = "02_script.json"
+SCRIPT_BACKUP_FILENAME = "02_script.bak.json"
 AUDIO_MANIFEST_FILENAME = "03_audio_manifest.json"
 MASTER_AUDIO_FILENAME = "03_master.wav"
 FINAL_VIDEO_FILENAME = "05_final.mp4"
@@ -45,10 +94,202 @@ ERROR_LOG_FILENAME = "error.log"
 
 ALLOWED_RERUN_STAGES = ("audio", "video", "package")
 JOB_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+CHANNEL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
+BATCH_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+PROMPT_VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}|\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}")
+CACHE_KEY_PATTERN = re.compile(r"^[a-f0-9]{16,64}$")
+SCENE_FILENAME_RE = re.compile(r"scene[_-]?(\d+)", re.IGNORECASE)
+MUSIC_EXTENSIONS = {".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac", ".opus"}
+MUSIC_UPLOAD_EXTENSIONS = {".mp3", ".wav", ".ogg", ".m4a"}
+LOOP_EXTENSIONS = {".mp4", ".webm", ".mov", ".mkv", ".png", ".jpg", ".jpeg", ".webp"}
+LOOP_UPLOAD_EXTENSIONS = {".mp4", ".webm", ".mov", ".png", ".jpg", ".jpeg"}
+MAX_MUSIC_UPLOAD_BYTES = 30 * 1024 * 1024  # 30 MB
+MAX_LOOP_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB
+THUMB_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+ALLOWED_UPLOAD_CONTENT_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/webp"}
+ALLOWED_PIL_FORMATS: dict[str, str] = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}
+MAX_THUMB_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
+ALLOWED_JOB_IMAGE_ROOT_FILES = {"06_thumbnail.png", "06_thumbnail.jpg", "06_thumbnail_bg.png"}
+ALLOWED_JOB_IMAGE_SUBDIRS = {"scenes", "thumb_assets", "thumb_variants"}
+VARIANT_ACCENT_PALETTE = ("#F59E0B", "#22D3EE", "#EF4444", "#A855F7", "#10B981")
+MIN_HOOK_WORDS = 2
+MAX_HOOK_WORDS = 4
+DEFAULT_VOICE_PREVIEW_CACHE_DIR = Path(".cache/voice_previews")
+DEFAULT_VOICE_PREVIEW_SAMPLES: dict[str, str] = {
+    "es": "Esta es una prueba de voz para tu próximo video narrado en yt-story-lab.",
+    "en": "This is a voice preview for your next narrated story on yt-story-lab.",
+    "pt": "Esta é uma prévia de voz para a sua próxima história narrada no yt-story-lab.",
+    "fr": "Ceci est un aperçu vocal pour votre prochaine histoire narrée sur yt-story-lab.",
+}
+DEFAULT_SUBTITLE_STYLES = ["clean_bottom", "subtle_bottom"]
+WORDS_PER_MINUTE_ESTIMATE = 150
+
+
+def _format_sse_event(event: str, data: dict[str, Any]) -> str:
+    payload = json.dumps(data, ensure_ascii=False)
+    return f"event: {event}\ndata: {payload}\n\n"
+
+
+def _resolve_safe_asset(base_dir: Path, filename: str) -> Path:
+    """Valida que `filename` pertenezca estrictamente a `base_dir` sin path traversal."""
+    if (
+        not filename
+        or "\x00" in filename
+        or filename.startswith("/")
+        or filename.startswith("\\")
+    ):
+        raise HTTPException(status_code=400, detail="Nombre de archivo inválido.")
+
+    parts = Path(filename.replace("\\", "/")).parts
+    if any(part in {"..", "."} for part in parts):
+        raise HTTPException(status_code=403, detail="Path traversal no permitido.")
+
+    base_resolved = base_dir.resolve()
+    candidate = (base_resolved / filename).resolve()
+    try:
+        candidate.relative_to(base_resolved)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="Acceso denegado fuera del directorio de assets.") from exc
+
+    if candidate == base_resolved or not candidate.is_file():
+        raise HTTPException(status_code=404, detail=f"Asset no encontrado: {filename}")
+    return candidate
+
+
+def _guess_media_type(path: Path, default: str = "application/octet-stream") -> str:
+    guessed, _ = mimetypes.guess_type(path.name)
+    return guessed or default
+
+
+def _template_label(stem: str) -> str:
+    return " ".join(part.capitalize() for part in stem.replace("-", "_").split("_") if part)
+
+
+def _scan_catalog(
+    *,
+    channels_root: Path,
+    templates_root: Path,
+    assets_root: Path,
+    prompts_root: Path,
+) -> dict[str, Any]:
+    """Escanea el disco dinámicamente y devuelve el catálogo completo del Studio."""
+    logger = get_logger(__name__)
+
+    channels_list: list[dict[str, Any]] = []
+    if channels_root.is_dir():
+        for yaml_path in sorted(channels_root.glob("*.yaml")):
+            try:
+                cfg, _ = load_channel_config(yaml_path, channels_dir=channels_root)
+                channels_list.append(
+                    {
+                        "slug": cfg.channel_id,
+                        "filename": yaml_path.name,
+                        "config": cfg.model_dump(mode="json"),
+                    }
+                )
+            except Exception as exc:
+                logger.warning("Canal inválido omitido en catálogo (%s): %s", yaml_path.name, exc)
+
+    thumbs_dir = templates_root / "thumbnails"
+    thumbnail_templates: list[dict[str, Any]] = []
+    if thumbs_dir.is_dir():
+        for html_path in sorted(thumbs_dir.glob("*.html")):
+            thumbnail_templates.append(
+                {
+                    "id": html_path.stem,
+                    "filename": html_path.name,
+                    "label": _template_label(html_path.stem),
+                }
+            )
+
+    music_dir = assets_root / "music"
+    music_items: list[dict[str, Any]] = []
+    if music_dir.is_dir():
+        for file_path in sorted(music_dir.iterdir()):
+            if file_path.is_file() and not file_path.name.startswith(".") and file_path.suffix.lower() in MUSIC_EXTENSIONS:
+                music_items.append(
+                    {
+                        "filename": file_path.name,
+                        "size_bytes": file_path.stat().st_size,
+                        "url": f"/api/assets/music/{file_path.name}",
+                    }
+                )
+
+    loops_dir = assets_root / "loops"
+    loop_items: list[dict[str, Any]] = []
+    if loops_dir.is_dir():
+        for file_path in sorted(loops_dir.iterdir()):
+            if file_path.is_file() and not file_path.name.startswith(".") and file_path.suffix.lower() in LOOP_EXTENSIONS:
+                loop_items.append(
+                    {
+                        "filename": file_path.name,
+                        "size_bytes": file_path.stat().st_size,
+                        "media_type": _guess_media_type(file_path),
+                        "url": f"/api/assets/loops/{file_path.name}",
+                    }
+                )
+
+    prompt_items: list[dict[str, Any]] = []
+    if prompts_root.is_dir():
+        for md_path in sorted(prompts_root.glob("*.md")):
+            if md_path.is_file():
+                prompt_items.append(
+                    {
+                        "path": f"prompts/{md_path.name}",
+                        "name": md_path.name,
+                        "size_bytes": md_path.stat().st_size,
+                    }
+                )
+
+    subtitle_styles_set = set(DEFAULT_SUBTITLE_STYLES)
+    for ch in channels_list:
+        style = (ch.get("config") or {}).get("visual", {}).get("subtitle_style")
+        if isinstance(style, str) and style.strip():
+            subtitle_styles_set.add(style.strip())
+
+    return {
+        "channels": channels_list,
+        "thumbnail_templates": thumbnail_templates,
+        "music": music_items,
+        "loops": loop_items,
+        "prompts": prompt_items,
+        "tts_providers": get_tts_providers_catalog(),
+        "visual_modes": list(get_args(VisualMode)),
+        "subtitle_styles": sorted(subtitle_styles_set),
+    }
+
+
+class CreateJobRequest(BaseModel):
+    """Payload para crear, validar y encolar un nuevo video desde el Studio."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    base_channel: str = Field(min_length=1)
+    source_mode: JobSourceMode = "channel_default"
+    custom_topic: str | None = None
+    custom_tone: str | None = None
+    target_duration_minutes: float | None = Field(default=None, gt=0)
+    target_words: int | None = Field(default=None, ge=1)
+    pinned_reddit_post_id: str | None = None
+    pinned_reddit_post: dict[str, Any] | None = None
+    overrides: dict[str, Any] = Field(default_factory=dict)
+    test_mode: bool = False
+    pause_after_script: bool = False
+
+
+class TTSPreviewRequest(BaseModel):
+    """Payload para generar o recuperar del caché una vista previa de voz TTS."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: TTSProviderType
+    voice: str = Field(min_length=1)
+    language: str = Field(default="en", min_length=2, max_length=10)
+    text: str | None = Field(default=None, max_length=180)
 
 
 class MetadataPatchRequest(BaseModel):
-    """Payload para editar título seleccionado, texto de título, descripción o capítulos."""
+    """Payload para editar título seleccionado, texto de título, descripción, tags o capítulos."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -56,7 +297,271 @@ class MetadataPatchRequest(BaseModel):
     selected_title: str | None = Field(default=None, min_length=1)
     title_options: list[str] | None = Field(default=None, min_length=5, max_length=5)
     description: str | None = Field(default=None, min_length=1)
+    tags: list[str] | None = None
     chapters: list[Chapter] | None = None
+
+
+class ScriptScenePatch(StrictModel):
+    """Parche parcial sobre una escena existente de `02_script.json`."""
+
+    scene_id: int = Field(ge=1)
+    chapter_title: str | None = None
+    narration_text: str | None = None
+    visual_prompt: str | None = None
+    mood: str | None = None
+    pause_after_ms: int | None = None
+
+
+class ScriptPatchRequest(StrictModel):
+    """Payload para guardar el guión completo o aplicar parches por escena."""
+
+    title: str | None = None
+    language: str | None = None
+    target_duration_sec: int | None = None
+    scenes: list[dict[str, Any]] | None = None
+    patches: list[ScriptScenePatch] | None = None
+
+
+class RegenerateSceneImageRequest(StrictModel):
+    """Payload opcional para regenerar una única imagen de escena."""
+
+    visual_prompt: str | None = None
+    negative_prompt: str | None = None
+    seed: int | None = None
+
+
+class RerenderJobRequest(StrictModel):
+    """Payload para encolar un re-render desde la etapa mínima necesaria."""
+
+    from_stage: Literal["audio", "video", "package"]
+
+
+def _compute_script_stats(script: ScriptDocument) -> dict[str, int]:
+    """Calcula estadísticas derivadas (escenas, palabras y duración estimada en segundos)."""
+    scene_count = len(script.scenes)
+    total_words = sum(len(scene.narration_text.split()) for scene in script.scenes)
+    total_pause_ms = sum(scene.pause_after_ms for scene in script.scenes)
+    speech_sec = (total_words / float(WORDS_PER_MINUTE_ESTIMATE)) * 60.0
+    estimated_duration_sec = max(1, int(round(speech_sec + (total_pause_ms / 1000.0))))
+    return {
+        "scene_count": scene_count,
+        "total_words": total_words,
+        "estimated_duration_sec": estimated_duration_sec,
+    }
+
+
+def _build_script_scenes_media(
+    job_id: str,
+    run_dir: Path,
+    script: ScriptDocument,
+) -> list[dict[str, Any]]:
+    """Adjunta para cada escena la URL actual de `scenes/scene_XXXX.png` y su timestamp."""
+    media_items: list[dict[str, Any]] = []
+    for scene in script.scenes:
+        img_path = scene_image_path(run_dir, scene.scene_id)
+        rel_path = f"scenes/{img_path.name}"
+        exists = img_path.is_file() and img_path.stat().st_size > 0
+        updated_at = int(img_path.stat().st_mtime * 1000) if exists else None
+        image_url = (
+            f"/api/jobs/{job_id}/files/{rel_path}?t={updated_at}"
+            if exists and updated_at is not None
+            else None
+        )
+        media_items.append(
+            {
+                "scene_id": scene.scene_id,
+                "image_exists": exists,
+                "image_url": image_url,
+                "updated_at": updated_at,
+                "relative_path": rel_path,
+            }
+        )
+    return media_items
+
+
+def _ensure_script_backup(run_dir: Path, script_path: Path) -> bool:
+    """Crea `02_script.bak.json` una única vez antes de sobrescribir `02_script.json`."""
+    backup_path = run_dir / SCRIPT_BACKUP_FILENAME
+    if backup_path.exists() or not script_path.is_file():
+        return False
+    _atomic_copy_bytes(script_path.read_bytes(), backup_path)
+    return True
+
+
+def _is_local_gpu_image_provider(provider: Any) -> bool:
+    return isinstance(provider, LocalDiffusersOrComfyProvider)
+
+
+class CreateChannelRequest(StrictModel):
+    """Payload para crear un nuevo canal YAML en `channels/`."""
+
+    slug: str
+    config: dict[str, Any]
+
+
+class CloneChannelRequest(StrictModel):
+    """Payload para clonar un canal existente a un nuevo slug."""
+
+    new_slug: str
+    new_name: str | None = None
+
+
+class UpdatePromptRequest(StrictModel):
+    """Payload para guardar el contenido de una plantilla Markdown en `prompts/`."""
+
+    content: str
+
+
+class BatchConfigPayload(StrictModel):
+    """Payload compatible con `BatchQueueItem` para guardar una plantilla en `queues/`."""
+
+    items: list[BatchQueueItem] = Field(min_length=1)
+    max_cost_usd: float | None = Field(default=None, ge=0.0)
+
+
+class SaveBatchRequest(StrictModel):
+    """Payload para guardar una plantilla de lote en `queues/{name}.yaml`."""
+
+    name: str
+    batch: BatchConfigPayload | list[BatchQueueItem]
+
+
+class BatchRunItemRequest(StrictModel):
+    """Ítem individual configurable para lanzar un lote visualmente en `StudioWorker`."""
+
+    base_channel: str = Field(min_length=1)
+    count: int = Field(default=1, ge=1, le=50)
+    source_mode: JobSourceMode = "channel_default"
+    custom_topic: str | None = None
+    custom_tone: str | None = None
+    target_duration_minutes: float | None = Field(default=None, gt=0)
+    target_words: int | None = Field(default=None, ge=1)
+    pinned_reddit_post_id: str | None = None
+    pinned_reddit_post: dict[str, Any] | None = None
+    overrides: dict[str, Any] = Field(default_factory=dict)
+    test_mode: bool = False
+    pause_after_script: bool = False
+
+
+class RunBatchRequest(StrictModel):
+    """Payload para lanzar un lote secuencial en `StudioWorker` con tope de costo."""
+
+    items: list[BatchRunItemRequest] = Field(min_length=1)
+    max_cost_usd: float | None = Field(default=None, ge=0.0)
+    save_as: str | None = None
+
+
+def _atomic_write_text(text: str, target: Path) -> Path:
+    """Escribe texto UTF-8 con saltos de línea LF de forma atómica (`mkstemp` + `os.replace`)."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return _atomic_copy_bytes(normalized.encode("utf-8"), target)
+
+
+def _dump_channel_yaml(cfg: ChannelConfig) -> str:
+    return yaml.safe_dump(
+        cfg.model_dump(mode="json"),
+        sort_keys=False,
+        allow_unicode=True,
+        default_flow_style=False,
+    )
+
+
+def _validate_channel_slug(slug: str) -> str:
+    cleaned = slug.strip()
+    if not CHANNEL_SLUG_RE.match(cleaned):
+        raise HTTPException(
+            status_code=422,
+            detail=[
+                {
+                    "loc": ["body", "slug"],
+                    "msg": (
+                        "El slug debe cumplir `^[a-z0-9][a-z0-9_-]{1,48}$` "
+                        "(minúsculas, números, guiones o guión bajo, 2 a 49 caracteres)."
+                    ),
+                    "type": "value_error",
+                }
+            ],
+        )
+    return cleaned
+
+
+def _validate_batch_name(name: str) -> str:
+    cleaned = name.strip().removesuffix(".yaml").removesuffix(".yml")
+    if not cleaned or not BATCH_NAME_RE.match(cleaned) or ".." in cleaned:
+        raise HTTPException(
+            status_code=422,
+            detail=[
+                {
+                    "loc": ["body", "name"],
+                    "msg": (
+                        "El nombre de la plantilla debe cumplir `^[a-z0-9][a-z0-9_-]{0,63}$`."
+                    ),
+                    "type": "value_error",
+                }
+            ],
+        )
+    return cleaned
+
+
+def _resolve_safe_prompt_path(prompts_root: Path, prompt_path: str) -> tuple[Path, str]:
+    """Valida que `prompt_path` viva estrictamente dentro de `prompts/` y termine en `.md`."""
+    raw = prompt_path.replace("\\", "/").strip()
+    if not raw or "\x00" in raw or raw.startswith("/"):
+        raise HTTPException(status_code=403, detail="Ruta de prompt inválida.")
+
+    if raw.startswith("prompts/"):
+        raw = raw[len("prompts/"):]
+
+    parts = Path(raw).parts
+    if not parts or any(part in {"..", "."} for part in parts):
+        raise HTTPException(status_code=403, detail="Path traversal no permitido en prompts.")
+
+    base_resolved = prompts_root.resolve()
+    candidate = (base_resolved / raw).resolve()
+    try:
+        rel = candidate.relative_to(base_resolved)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="Acceso denegado fuera de `prompts/`.") from exc
+
+    if candidate.suffix.lower() != ".md":
+        raise HTTPException(status_code=400, detail="Solo se permiten archivos Markdown (`.md`) en `prompts/`.")
+
+    return candidate, rel.as_posix()
+
+
+def _extract_prompt_variables(content: str) -> list[str]:
+    """Extrae placeholders `{var}` y `{{var}}` preservando orden de aparición."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for match in PROMPT_VAR_RE.finditer(content):
+        name = match.group(1) or match.group(2)
+        if name and name not in seen:
+            seen.add(name)
+            ordered.append(name)
+    return ordered
+
+
+def _sanitize_upload_filename(raw_filename: str, allowed_exts: set[str]) -> tuple[str, str]:
+    """Valida extensión permitida, bloquea path traversal y devuelve `(safe_filename, ext)`."""
+    if not raw_filename or "\x00" in raw_filename:
+        raise HTTPException(status_code=400, detail="Nombre de archivo inválido.")
+    if ".." in raw_filename or "/" in raw_filename or "\\" in raw_filename:
+        raise HTTPException(status_code=403, detail="Path traversal no permitido en el nombre del archivo.")
+
+    ext = Path(raw_filename).suffix.lower()
+    if ext not in allowed_exts:
+        allowed_str = ", ".join(sorted(allowed_exts))
+        raise HTTPException(
+            status_code=400,
+            detail=f"Extensión `{ext or 'sin extensión'}` no permitida. Permitidas: {allowed_str}.",
+        )
+
+    stem = Path(raw_filename).stem.strip().lower()
+    safe_stem = re.sub(r"[^a-z0-9_-]+", "_", stem).strip("_-")
+    if not safe_stem:
+        safe_stem = f"asset_{int(time.time())}"
+    safe_stem = safe_stem[:64]
+    return f"{safe_stem}{ext}", ext
 
 
 class UploadTriggerRequest(BaseModel):
@@ -65,6 +570,348 @@ class UploadTriggerRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title_index: int | None = Field(default=None, ge=0, le=4)
+
+
+def _validate_strict_hook_words(value: str) -> str:
+    cleaned = " ".join(value.strip().split())
+    if not cleaned:
+        raise ValueError("`hook_text` no puede estar vacío.")
+    words = [tok for tok in cleaned.split(" ") if tok]
+    if len(words) < MIN_HOOK_WORDS or len(words) > MAX_HOOK_WORDS:
+        raise ValueError(
+            f"`hook_text` debe tener entre {MIN_HOOK_WORDS} y {MAX_HOOK_WORDS} palabras "
+            f"(recibido: {len(words)})."
+        )
+    return cleaned
+
+
+class ThumbnailGenerateBgRequest(StrictModel):
+    """Payload para generar 1 fondo 16:9 dedicado para Thumbnail Studio."""
+
+    prompt: NonBlankStr
+    style: str | None = None
+
+
+class ThumbnailRenderRequest(StrictModel):
+    """Payload para renderizar 1 o 3 variantes de miniatura en vivo."""
+
+    template_id: NonBlankStr
+    hook_text: str
+    subtitle_badge: str = ""
+    accent_color: HexColorStr
+    background_path: NonBlankStr
+    variants: int = Field(default=1, ge=1, le=3)
+
+    @field_validator("hook_text")
+    @classmethod
+    def _check_hook_words(cls, value: str) -> str:
+        return _validate_strict_hook_words(value)
+
+
+class ThumbnailSelectRequest(StrictModel):
+    """Payload para promover una variante a miniatura oficial `06_thumbnail.png`."""
+
+    variant_path: NonBlankStr
+    template_id: NonBlankStr
+    hook_text: str
+    subtitle_badge: str = ""
+    accent_color: HexColorStr
+    background_path: NonBlankStr
+
+    @field_validator("hook_text")
+    @classmethod
+    def _check_hook_words(cls, value: str) -> str:
+        return _validate_strict_hook_words(value)
+
+
+def _atomic_copy_bytes(data: bytes, target: Path) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def _resolve_safe_job_image(run_dir: Path, rel_path: str) -> Path:
+    """Resuelve una imagen permitida dentro de `runs/{job_id}/` bloqueando path traversal."""
+    normalized = rel_path.replace("\\", "/").strip()
+    if not normalized or "\x00" in normalized or normalized.startswith("/"):
+        raise HTTPException(status_code=400, detail="Ruta de archivo inválida.")
+
+    parts = Path(normalized).parts
+    if any(part in {"..", "."} for part in parts):
+        raise HTTPException(status_code=403, detail="Path traversal no permitido.")
+
+    if len(parts) == 1:
+        if parts[0] not in ALLOWED_JOB_IMAGE_ROOT_FILES:
+            raise HTTPException(status_code=403, detail="Archivo no permitido en la raíz del job.")
+    elif parts[0] not in ALLOWED_JOB_IMAGE_SUBDIRS:
+        raise HTTPException(status_code=403, detail="Directorio no permitido dentro del job.")
+
+    base_resolved = run_dir.resolve()
+    candidate = (base_resolved / normalized).resolve()
+    try:
+        candidate.relative_to(base_resolved)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="Acceso denegado fuera del directorio del job.") from exc
+
+    if candidate.suffix.lower() not in THUMB_IMAGE_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Tipo de imagen no soportado.")
+    if not candidate.is_file():
+        raise HTTPException(status_code=404, detail=f"Imagen no encontrada: {normalized}")
+    return candidate
+
+
+def _resolve_safe_background_path(
+    raw_path: str,
+    *,
+    run_dir: Path,
+    job_id: str,
+    assets_root: Path,
+) -> tuple[Path, str]:
+    """Resuelve `background_path` validando que viva dentro de `runs/{job_id}/` o `assets/`."""
+    cleaned = raw_path.replace("\\", "/").strip()
+    if not cleaned or "\x00" in cleaned or cleaned.startswith("/"):
+        raise HTTPException(status_code=400, detail="Ruta de fondo inválida.")
+
+    parts = Path(cleaned).parts
+    if any(part in {"..", "."} for part in parts):
+        raise HTTPException(status_code=403, detail="Path traversal no permitido en `background_path`.")
+
+    run_resolved = run_dir.resolve()
+    assets_resolved = assets_root.resolve()
+
+    # Permitir prefijo explícito `runs/{job_id}/...` o relativo al job (`scenes/...`, `thumb_assets/...`)
+    job_prefix = f"runs/{job_id}/"
+    if cleaned.startswith(job_prefix):
+        rel_inside_job = cleaned[len(job_prefix):]
+        candidate = (run_resolved / rel_inside_job).resolve()
+        try:
+            rel = candidate.relative_to(run_resolved)
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail="Acceso denegado fuera del job.") from exc
+        if candidate.suffix.lower() not in THUMB_IMAGE_EXTENSIONS:
+            raise HTTPException(status_code=400, detail="Extensión de imagen de fondo no soportada.")
+        if not candidate.is_file():
+            raise HTTPException(status_code=404, detail=f"Imagen de fondo no encontrada: {cleaned}")
+        return candidate, rel.as_posix()
+
+    if cleaned.startswith("assets/"):
+        rel_inside_assets = cleaned[len("assets/"):]
+        candidate = (assets_resolved / rel_inside_assets).resolve()
+        try:
+            rel = candidate.relative_to(assets_resolved)
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail="Acceso denegado fuera de `assets/`.") from exc
+        if candidate.suffix.lower() not in THUMB_IMAGE_EXTENSIONS:
+            raise HTTPException(status_code=400, detail="Extensión de imagen de fondo no soportada.")
+        if not candidate.is_file():
+            raise HTTPException(status_code=404, detail=f"Imagen de fondo no encontrada: {cleaned}")
+        return candidate, f"assets/{rel.as_posix()}"
+
+    candidate = (run_resolved / cleaned).resolve()
+    try:
+        rel = candidate.relative_to(run_resolved)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="Acceso denegado fuera del directorio del job.") from exc
+    if candidate.suffix.lower() not in THUMB_IMAGE_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Extensión de imagen de fondo no soportada.")
+    if not candidate.is_file():
+        raise HTTPException(status_code=404, detail=f"Imagen de fondo no encontrada: {cleaned}")
+    return candidate, rel.as_posix()
+
+
+def _pick_alternate_accent(current_hex: str) -> str:
+    norm = current_hex.strip().upper()
+    for candidate in VARIANT_ACCENT_PALETTE:
+        if candidate.upper() != norm:
+            return candidate
+    return "#22D3EE"
+
+
+def _pick_alternate_template_id(current_template_id: str, thumbs_dir: Path) -> str:
+    current_stem = Path(current_template_id).stem
+    available = sorted(p.stem for p in thumbs_dir.glob("*.html") if p.is_file())
+    if not available:
+        return current_stem
+    if current_stem in available and len(available) > 1:
+        idx = available.index(current_stem)
+        return available[(idx + 1) % len(available)]
+    for stem in available:
+        if stem != current_stem:
+            return stem
+    return current_stem
+
+
+_FLAT_OVERRIDE_MAP: dict[str, tuple[str, ...]] = {
+    "language": ("language",),
+    "tts_provider": ("tts", "provider"),
+    "tts_voice": ("tts", "voice"),
+    "tts_speed": ("tts", "speed"),
+    "visual_mode": ("visual", "mode"),
+    "enable_subtitles": ("visual", "enable_subtitles"),
+    "subtitle_style": ("visual", "subtitle_style"),
+    "image_provider": ("visual", "image_provider"),
+    "resolution": ("visual", "resolution"),
+    "fps": ("visual", "fps"),
+    "ambient_track": ("audio", "ambient_track"),
+    "ambient_db": ("audio", "ambient_db"),
+    "target_lufs": ("audio", "target_lufs"),
+    "thumbnail_template": ("packaging", "thumbnail_template"),
+}
+
+
+def _set_nested(target: dict[str, Any], path: tuple[str, ...], value: Any) -> None:
+    cursor = target
+    for key in path[:-1]:
+        existing = cursor.get(key)
+        if not isinstance(existing, dict):
+            existing = {}
+            cursor[key] = existing
+        cursor = existing
+    cursor[path[-1]] = value
+
+
+def _flatten_overrides(raw: dict[str, Any], prefix: str = "") -> list[tuple[str, Any]]:
+    items: list[tuple[str, Any]] = []
+    for key, val in raw.items():
+        full_key = f"{prefix}.{key}" if prefix else str(key)
+        if isinstance(val, dict):
+            items.extend(_flatten_overrides(val, full_key))
+        else:
+            items.append((full_key, val))
+    return items
+
+
+def _clean_optional_str(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped if stripped else None
+
+
+def _apply_channel_overrides(
+    base_config: ChannelConfig,
+    payload: CreateJobRequest,
+) -> tuple[dict[str, Any], dict[str, Any], float | None, int | None]:
+    """Aplica los overrides de `CreateJobRequest` sobre `base_config` y devuelve el dict listo para validar."""
+    resolved = copy.deepcopy(base_config.model_dump(mode="python"))
+    recorded_overrides: dict[str, Any] = {}
+
+    target_duration_minutes = payload.target_duration_minutes
+    target_words = payload.target_words
+
+    for key, val in _flatten_overrides(payload.overrides):
+        if key in {"visual_loop", "loop", "visual.loop"}:
+            cleaned_loop = _clean_optional_str(val) if isinstance(val, str) else val
+            if cleaned_loop:
+                recorded_overrides["visual_loop"] = cleaned_loop
+            continue
+
+        if key == "target_duration_minutes":
+            if val is not None:
+                target_duration_minutes = val
+                recorded_overrides["target_duration_minutes"] = val
+            continue
+
+        if key == "target_words":
+            if val is not None:
+                target_words = val
+                recorded_overrides["target_words"] = val
+            continue
+
+        if key == "subreddit":
+            if isinstance(val, str):
+                cleaned_sub = val.strip().removeprefix("r/").removeprefix("/r/").strip("/")
+                if cleaned_sub:
+                    _set_nested(resolved, ("source", "subreddits"), [cleaned_sub])
+                    recorded_overrides["source.subreddits"] = [cleaned_sub]
+            elif isinstance(val, list):
+                _set_nested(resolved, ("source", "subreddits"), val)
+                recorded_overrides["source.subreddits"] = val
+            continue
+
+        if key in _FLAT_OVERRIDE_MAP:
+            path = _FLAT_OVERRIDE_MAP[key]
+            _set_nested(resolved, path, val)
+            recorded_overrides[".".join(path)] = val
+            continue
+
+        if "." in key:
+            path = tuple(key.split("."))
+            _set_nested(resolved, path, val)
+            recorded_overrides[key] = val
+            continue
+
+        resolved[key] = val
+        recorded_overrides[key] = val
+
+    if payload.source_mode == "original":
+        resolved["source"]["type"] = "original"
+        recorded_overrides["source.type"] = "original"
+    elif payload.source_mode == "reddit":
+        resolved["source"]["type"] = "reddit"
+        recorded_overrides["source.type"] = "reddit"
+        if not resolved["source"].get("subreddits"):
+            pinned_sub = None
+            if isinstance(payload.pinned_reddit_post, dict):
+                raw_sub = payload.pinned_reddit_post.get("subreddit")
+                if isinstance(raw_sub, str) and raw_sub.strip():
+                    pinned_sub = raw_sub.strip().removeprefix("r/").strip()
+            if pinned_sub:
+                resolved["source"]["subreddits"] = [pinned_sub]
+
+    if target_duration_minutes is not None:
+        if isinstance(target_duration_minutes, (int, float)) and target_duration_minutes > 0:
+            duration_sec = max(1, round(float(target_duration_minutes) * 60))
+            _set_nested(resolved, ("script", "target_duration_sec"), duration_sec)
+            if target_words is None:
+                target_words = max(1, round(float(target_duration_minutes) * WORDS_PER_MINUTE_ESTIMATE))
+            recorded_overrides["target_duration_minutes"] = float(target_duration_minutes)
+
+    return resolved, recorded_overrides, target_duration_minutes, target_words
+
+
+def _next_unique_job_id(runs_root: Path, *, db_path: str | Path | None = None) -> str:
+    """Genera un `job_id` secuencial diario que no colisione ni en `runs/` ni en SQLite."""
+    candidate = generate_job_id(runs_dir=runs_root)
+    if get_job(candidate, db_path=db_path) is None and not (runs_root / candidate).exists():
+        return candidate
+
+    prefix, seq_str = candidate.rsplit("_", 1)
+    seq = int(seq_str)
+    while True:
+        seq += 1
+        next_id = f"{prefix}_{seq:03d}"
+        if get_job(next_id, db_path=db_path) is None and not (runs_root / next_id).exists():
+            return next_id
+
+
+def _resolve_voice_preview_text(language: str, text: str | None) -> str:
+    cleaned = _clean_optional_str(text)
+    if cleaned is not None:
+        return cleaned
+    lang_base = language.strip().lower().split("-", 1)[0]
+    return DEFAULT_VOICE_PREVIEW_SAMPLES.get(lang_base, DEFAULT_VOICE_PREVIEW_SAMPLES["en"])
+
+
+def _voice_preview_cache_key(provider: str, voice: str, language: str, text: str) -> str:
+    raw = f"{provider.strip().lower()}|{voice.strip()}|{language.strip().lower()}|{text.strip()}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _serialize_validation_errors(exc: ValidationError) -> list[dict[str, Any]]:
+    """Convierte `ValidationError` de Pydantic v2 en una lista 100% JSON-serializable."""
+    return list(json.loads(exc.json()))
 
 
 def _utc_now_iso() -> str:
@@ -208,23 +1055,46 @@ def create_app(
     *,
     runs_dir: str | Path = "runs",
     channels_dir: str | Path = "channels",
+    assets_dir: str | Path = "assets",
+    templates_dir: str | Path = "templates",
+    prompts_dir: str | Path = "prompts",
+    queues_dir: str | Path = "queues",
     db_path: str | Path | None = None,
     web_dist_dir: str | Path = Path("web/dist"),
+    voice_preview_cache_dir: str | Path = DEFAULT_VOICE_PREVIEW_CACHE_DIR,
+    worker: StudioWorker | None = None,
 ) -> FastAPI:
     """Construye la aplicación FastAPI local para revisión y aprobación de videos."""
     init_db(db_path)
 
     runs_root = Path(runs_dir)
     channels_root = Path(channels_dir)
+    assets_root = Path(assets_dir)
+    templates_root = Path(templates_dir)
+    prompts_root = Path(prompts_dir)
+    queues_root = Path(queues_dir)
     dist_root = Path(web_dist_dir)
+    preview_cache_root = Path(voice_preview_cache_dir)
     tasks = BackgroundTaskRegistry()
+    gpu_image_lock = threading.Lock()
+    studio_worker = worker or StudioWorker(runs_dir=runs_root, db_path=db_path)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        await studio_worker.start()
+        try:
+            yield
+        finally:
+            await studio_worker.stop()
 
     api = FastAPI(
         title="yt-story-lab Studio UI",
-        version="0.1.0",
+        version="0.2.0",
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
+        lifespan=lifespan,
     )
+    api.state.worker = studio_worker
 
     # Permite desarrollo local con Vite dev server (`127.0.0.1:5173` / `localhost:5173`)
     api.add_middleware(
@@ -305,6 +1175,1126 @@ def create_app(
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    @api.get("/api/catalog")
+    def get_catalog() -> dict[str, Any]:
+        return _scan_catalog(
+            channels_root=channels_root,
+            templates_root=templates_root,
+            assets_root=assets_root,
+            prompts_root=prompts_root,
+        )
+
+    @api.post("/api/jobs/create", status_code=201)
+    async def create_and_enqueue_job(payload: CreateJobRequest) -> dict[str, Any]:
+        base_slug = payload.base_channel.strip()
+        if not base_slug or "/" in base_slug or "\\" in base_slug or ".." in base_slug:
+            raise HTTPException(status_code=422, detail=[{
+                "loc": ["body", "base_channel"],
+                "msg": "Nombre de canal base inválido.",
+                "type": "value_error",
+            }])
+
+        try:
+            base_cfg, _ = load_channel_config(base_slug, channels_dir=channels_root)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Canal base no encontrado: {base_slug}") from exc
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=_serialize_validation_errors(exc)) from exc
+
+        resolved_dict, recorded_overrides, target_duration_minutes, target_words = _apply_channel_overrides(
+            base_cfg,
+            payload,
+        )
+
+        try:
+            resolved_cfg = ChannelConfig.model_validate(resolved_dict)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=_serialize_validation_errors(exc)) from exc
+
+        job_id = _next_unique_job_id(runs_root, db_path=db_path)
+
+        try:
+            job_run_config = JobRunConfig(
+                job_id=job_id,
+                base_channel=base_cfg.channel_id,
+                resolved_channel_config=resolved_cfg,
+                overrides=recorded_overrides,
+                source_mode=payload.source_mode,
+                custom_topic=_clean_optional_str(payload.custom_topic),
+                custom_tone=_clean_optional_str(payload.custom_tone),
+                target_duration_minutes=target_duration_minutes,
+                target_words=target_words,
+                pinned_reddit_post_id=_clean_optional_str(payload.pinned_reddit_post_id),
+                pinned_reddit_post=payload.pinned_reddit_post,
+                test_mode=payload.test_mode,
+                pause_after_script=payload.pause_after_script,
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=_serialize_validation_errors(exc)) from exc
+
+        config_path = runs_root / job_id / JOB_CONFIG_FILENAME
+        save_json_model(job_run_config, config_path)
+
+        try:
+            await studio_worker.enqueue(
+                job_id=job_id,
+                channel_id=resolved_cfg.channel_id,
+                test_mode=payload.test_mode,
+                pause_after_script=payload.pause_after_script,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        return {
+            "job_id": job_id,
+            "status": "queued",
+            "config": job_run_config.model_dump(mode="json"),
+        }
+
+    @api.post("/api/jobs/{job_id}/approve-script")
+    async def approve_job_script(job_id: str) -> dict[str, Any]:
+        job_row = _get_job_or_404(job_id)
+        safe_id = str(job_row["job_id"])
+        script_path = runs_root / safe_id / SCRIPT_FILENAME
+        if not script_path.is_file():
+            raise HTTPException(
+                status_code=400,
+                detail=f"El job `{safe_id}` no tiene `{SCRIPT_FILENAME}` generado para aprobar.",
+            )
+
+        try:
+            queue_item = await studio_worker.enqueue(
+                job_id=safe_id,
+                channel_id=str(job_row["channel_id"]),
+                test_mode=bool(job_row.get("test_mode")),
+                from_stage="audio",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        return {
+            "job_id": safe_id,
+            "status": "queued",
+            "from_stage": "audio",
+            "queue_item": queue_item,
+        }
+
+    @api.get("/api/jobs/{job_id}/script")
+    def get_job_script(job_id: str) -> dict[str, Any]:
+        job_row = _get_job_or_404(job_id)
+        safe_id = str(job_row["job_id"])
+        run_dir = runs_root / safe_id
+        script_path = run_dir / SCRIPT_FILENAME
+        if not script_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail=f"El guión `{SCRIPT_FILENAME}` todavía no existe para el job `{safe_id}`.",
+            )
+
+        try:
+            script = load_json_model(ScriptDocument, script_path)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=_serialize_validation_errors(exc)) from exc
+
+        return {
+            "job_id": safe_id,
+            "status": str(job_row["status"]),
+            "script": script.model_dump(mode="json"),
+            "stats": _compute_script_stats(script),
+            "scenes_media": _build_script_scenes_media(safe_id, run_dir, script),
+        }
+
+    @api.patch("/api/jobs/{job_id}/script")
+    def patch_job_script(job_id: str, payload: ScriptPatchRequest) -> dict[str, Any]:
+        job_row = _get_job_or_404(job_id)
+        safe_id = str(job_row["job_id"])
+        run_dir = runs_root / safe_id
+        script_path = run_dir / SCRIPT_FILENAME
+        if not script_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail=f"El guión `{SCRIPT_FILENAME}` todavía no existe para el job `{safe_id}`.",
+            )
+
+        try:
+            current = load_json_model(ScriptDocument, script_path)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=_serialize_validation_errors(exc)) from exc
+
+        updated_data = current.model_dump(mode="python")
+
+        if payload.title is not None:
+            updated_data["title"] = payload.title
+        if payload.language is not None:
+            updated_data["language"] = payload.language
+        if payload.target_duration_sec is not None:
+            updated_data["target_duration_sec"] = payload.target_duration_sec
+
+        if payload.scenes is not None:
+            updated_data["scenes"] = payload.scenes
+        elif payload.patches is not None:
+            scenes_by_id: dict[int, dict[str, Any]] = {
+                int(scene["scene_id"]): dict(scene) for scene in updated_data["scenes"]
+            }
+            for patch_idx, scene_patch in enumerate(payload.patches):
+                target_scene = scenes_by_id.get(scene_patch.scene_id)
+                if target_scene is None:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=[
+                            {
+                                "loc": ["body", "patches", patch_idx, "scene_id"],
+                                "msg": f"Escena {scene_patch.scene_id} no existe en el guión.",
+                                "type": "value_error",
+                            }
+                        ],
+                    )
+                for field_name in scene_patch.model_fields_set:
+                    if field_name == "scene_id":
+                        continue
+                    target_scene[field_name] = getattr(scene_patch, field_name)
+            updated_data["scenes"] = [
+                scenes_by_id[int(scene["scene_id"])] for scene in updated_data["scenes"]
+            ]
+
+        try:
+            validated = ScriptDocument.model_validate(updated_data)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=_serialize_validation_errors(exc)) from exc
+
+        narration_changed = len(current.scenes) != len(validated.scenes)
+        visuals_changed = len(current.scenes) != len(validated.scenes)
+        if not narration_changed:
+            for old_scene, new_scene in zip(current.scenes, validated.scenes):
+                if (
+                    old_scene.narration_text != new_scene.narration_text
+                    or old_scene.pause_after_ms != new_scene.pause_after_ms
+                ):
+                    narration_changed = True
+                if (
+                    old_scene.visual_prompt != new_scene.visual_prompt
+                    or old_scene.mood != new_scene.mood
+                ):
+                    visuals_changed = True
+
+        backup_created = _ensure_script_backup(run_dir, script_path)
+        save_json_model(validated, script_path)
+
+        return {
+            "job_id": safe_id,
+            "status": str(job_row["status"]),
+            "script": validated.model_dump(mode="json"),
+            "stats": _compute_script_stats(validated),
+            "narration_changed": narration_changed,
+            "visuals_changed": visuals_changed,
+            "backup_created": backup_created,
+        }
+
+    @api.post("/api/jobs/{job_id}/scenes/{scene_id}/regenerate-image")
+    def regenerate_scene_image_endpoint(
+        job_id: str,
+        scene_id: int,
+        payload: RegenerateSceneImageRequest | None = None,
+    ) -> dict[str, Any]:
+        if scene_id < 1:
+            raise HTTPException(status_code=400, detail="`scene_id` debe ser >= 1.")
+
+        job_row = _get_job_or_404(job_id)
+        safe_id = str(job_row["job_id"])
+        run_dir = runs_root / safe_id
+        script_path = run_dir / SCRIPT_FILENAME
+        if not script_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail=f"El guión `{SCRIPT_FILENAME}` todavía no existe para el job `{safe_id}`.",
+            )
+
+        try:
+            script = load_json_model(ScriptDocument, script_path)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=_serialize_validation_errors(exc)) from exc
+
+        target_idx = next(
+            (idx for idx, sc in enumerate(script.scenes) if sc.scene_id == scene_id),
+            None,
+        )
+        if target_idx is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"La escena #{scene_id} no existe en `{SCRIPT_FILENAME}`.",
+            )
+
+        req_payload = payload or RegenerateSceneImageRequest()
+        target_scene = script.scenes[target_idx]
+
+        # Si viene un nuevo visual_prompt, validarlo y persistirlo atómicamente en 02_script.json
+        if req_payload.visual_prompt is not None:
+            cleaned_prompt = req_payload.visual_prompt.strip()
+            if not cleaned_prompt:
+                raise HTTPException(
+                    status_code=422,
+                    detail=[
+                        {
+                            "loc": ["body", "visual_prompt"],
+                            "msg": "El `visual_prompt` no puede estar vacío.",
+                            "type": "value_error",
+                        }
+                    ],
+                )
+            if cleaned_prompt != target_scene.visual_prompt:
+                updated_scenes = [sc.model_dump(mode="python") for sc in script.scenes]
+                updated_scenes[target_idx]["visual_prompt"] = cleaned_prompt
+                updated_dict = script.model_dump(mode="python")
+                updated_dict["scenes"] = updated_scenes
+                try:
+                    script = ScriptDocument.model_validate(updated_dict)
+                except ValidationError as exc:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=_serialize_validation_errors(exc),
+                    ) from exc
+                _ensure_script_backup(run_dir, script_path)
+                save_json_model(script, script_path)
+                target_scene = script.scenes[target_idx]
+
+        channel_cfg: ChannelConfig | None = None
+        try:
+            channel_cfg, _ = load_effective_channel_config(
+                run_dir,
+                str(job_row["channel_id"]),
+                channels_dir=channels_root,
+            )
+        except Exception:
+            channel_cfg = None
+
+        width, height = (1920, 1080)
+        if channel_cfg is not None:
+            try:
+                width, height = parse_resolution(channel_cfg.visual.resolution)
+            except ValueError:
+                width, height = (1920, 1080)
+
+        try:
+            provider = build_image_provider(
+                channel_cfg,
+                fallback_to_mock=bool(job_row.get("test_mode")),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        uses_local_gpu = _is_local_gpu_image_provider(provider)
+        lock_acquired = False
+        if uses_local_gpu:
+            if studio_worker.worker_status == "busy":
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Hay un job pesado ejecutándose en el worker. Esperá a que termine "
+                        "antes de regenerar con proveedor de GPU local para no saturar la VRAM."
+                    ),
+                )
+            lock_acquired = gpu_image_lock.acquire(blocking=False)
+            if not lock_acquired:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Ya hay una regeneración de imagen usando la GPU local en curso. Reintentá en unos segundos.",
+                )
+
+        try:
+            result = generate_scene_image(
+                provider,
+                run_dir=run_dir,
+                scene_id=scene_id,
+                prompt=target_scene.visual_prompt,
+                width=width,
+                height=height,
+                seed=req_payload.seed,
+                mood=target_scene.mood,
+                force=True,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"No se pudo regenerar la imagen de la escena #{scene_id}: {exc}",
+            ) from exc
+        finally:
+            if lock_acquired:
+                gpu_image_lock.release()
+
+        # Invalidar únicamente el clip cacheado de esta escena para que el próximo re-render solo la regenere a ella
+        scene_clip = run_dir / "tmp_clips" / f"clip_{scene_id:04d}.mp4"
+        if scene_clip.is_file():
+            scene_clip.unlink(missing_ok=True)
+
+        cost_val = round(float(result.cost_usd), 8)
+        if cost_val > 0:
+            prev_cost = float(job_row.get("estimated_cost_usd") or 0.0)
+            update_job_stage(
+                safe_id,
+                estimated_cost_usd=round(prev_cost + cost_val, 8),
+                db_path=db_path,
+            )
+
+        updated_at = int(result.path.stat().st_mtime * 1000)
+        rel_path = f"scenes/{result.path.name}"
+        return {
+            "scene_id": scene_id,
+            "visual_prompt": target_scene.visual_prompt,
+            "image_url": f"/api/jobs/{safe_id}/files/{rel_path}?t={updated_at}",
+            "updated_at": updated_at,
+            "cost_usd": cost_val,
+        }
+
+    @api.post("/api/jobs/{job_id}/rerender")
+    async def rerender_job_from_stage(
+        job_id: str,
+        payload: RerenderJobRequest,
+    ) -> dict[str, Any]:
+        job_row = _get_job_or_404(job_id)
+        safe_id = str(job_row["job_id"])
+        run_dir = runs_root / safe_id
+        from_stage = payload.from_stage
+
+        script_path = run_dir / SCRIPT_FILENAME
+        audio_manifest_path = run_dir / AUDIO_MANIFEST_FILENAME
+        video_manifest_path = run_dir / VIDEO_MANIFEST_FILENAME
+        final_video_path = run_dir / FINAL_VIDEO_FILENAME
+
+        if not script_path.is_file():
+            raise HTTPException(
+                status_code=400,
+                detail=f"Falta `{SCRIPT_FILENAME}`. No se puede re-renderizar desde `{from_stage}` sin guión.",
+            )
+
+        if from_stage in {"video", "package"}:
+            if not audio_manifest_path.is_file():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Falta `{AUDIO_MANIFEST_FILENAME}`. Ejecutá la etapa `audio` antes de re-renderizar `{from_stage}`.",
+                )
+            audio_manifest = _try_load_model(AudioManifest, audio_manifest_path)
+            if audio_manifest is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"`{AUDIO_MANIFEST_FILENAME}` es inválido. Re-generá el audio primero.",
+                )
+            master_audio = Path(audio_manifest.master_audio_path)
+            fallback_audio = run_dir / MASTER_AUDIO_FILENAME
+            if not master_audio.is_file() and not fallback_audio.is_file():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Falta `{MASTER_AUDIO_FILENAME}`. Ejecutá la etapa `audio` antes de re-renderizar `{from_stage}`.",
+                )
+
+        if from_stage == "package":
+            if not final_video_path.is_file():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Falta `{FINAL_VIDEO_FILENAME}`. Ejecutá la etapa `video` antes de re-renderizar `package`.",
+                )
+
+        # Invalidar únicamente los manifiestos necesarios para re-ejecutar desde `from_stage`
+        # sin forzar la regeneración de imágenes existentes en `scenes/`.
+        if from_stage == "audio":
+            audio_manifest_path.unlink(missing_ok=True)
+            video_manifest_path.unlink(missing_ok=True)
+            tmp_clips_dir = run_dir / "tmp_clips"
+            if tmp_clips_dir.is_dir():
+                shutil.rmtree(tmp_clips_dir, ignore_errors=True)
+        elif from_stage == "video":
+            video_manifest_path.unlink(missing_ok=True)
+        elif from_stage == "package":
+            (run_dir / METADATA_FILENAME).unlink(missing_ok=True)
+
+        try:
+            await studio_worker.enqueue(
+                job_id=safe_id,
+                channel_id=str(job_row["channel_id"]),
+                test_mode=bool(job_row.get("test_mode")),
+                from_stage=from_stage,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        return {
+            "job_id": safe_id,
+            "status": "queued",
+            "from_stage": from_stage,
+        }
+
+    @api.get("/api/sources/reddit/search")
+    def reddit_search(
+        subreddit: str = Query(..., min_length=1),
+        sort: Literal["hot", "top", "new"] = "top",
+        time_filter: Literal["day", "week", "month", "year", "all"] = "week",
+        limit: int = Query(default=15, ge=1, le=50),
+        min_words: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        try:
+            raw_posts = search_reddit_posts(
+                subreddit,
+                sort=sort,
+                time_filter=time_filter,
+                limit=limit,
+                min_words=min_words,
+            )
+        except (ValueError, ImportError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code if exc.response is not None else 502
+            if status_code == 429:
+                msg = "Reddit devolvió rate limit (429). Esperá unos segundos y reintentá."
+            elif status_code == 404:
+                msg = f"No se encontró el subreddit `r/{subreddit}` en Reddit."
+            else:
+                msg = f"Error HTTP {status_code} al consultar Reddit."
+            raise HTTPException(status_code=502, detail=msg) from exc
+        except (httpx.HTTPError, OSError) as exc:
+            raise HTTPException(status_code=502, detail=f"Error de red al consultar Reddit: {exc}") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"No se pudo consultar Reddit: {exc}") from exc
+
+        used_ids = get_processed_source_ids("reddit", db_path=db_path)
+        enriched_posts: list[dict[str, Any]] = []
+        for post in raw_posts:
+            post_id = str(post["id"])
+            bare_id = post_id.removeprefix("t3_")
+            already_used = (
+                post_id in used_ids
+                or bare_id in used_ids
+                or f"t3_{bare_id}" in used_ids
+            )
+            enriched_posts.append({**post, "already_used": already_used})
+
+        return {
+            "subreddit": subreddit.strip().removeprefix("r/").removeprefix("/r/").strip("/"),
+            "sort": sort,
+            "time_filter": time_filter,
+            "posts": enriched_posts,
+        }
+
+    @api.post("/api/tts/preview")
+    def generate_tts_preview(payload: TTSPreviewRequest) -> dict[str, Any]:
+        sample_text = _resolve_voice_preview_text(payload.language, payload.text)
+        cache_key = _voice_preview_cache_key(
+            payload.provider,
+            payload.voice,
+            payload.language,
+            sample_text,
+        )
+        preview_cache_root.mkdir(parents=True, exist_ok=True)
+
+        mp3_path = preview_cache_root / f"{cache_key}.mp3"
+        wav_path = preview_cache_root / f"{cache_key}.wav"
+
+        if mp3_path.is_file() and mp3_path.stat().st_size > 0:
+            return {
+                "url": f"/api/tts/preview/{cache_key}",
+                "cached": True,
+                "content_type": "audio/mpeg",
+            }
+        if wav_path.is_file() and wav_path.stat().st_size > 0:
+            return {
+                "url": f"/api/tts/preview/{cache_key}",
+                "cached": True,
+                "content_type": "audio/wav",
+            }
+
+        try:
+            tts_provider = build_tts_provider(payload.provider, language=payload.language)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{cache_key}_", suffix=".wav", dir=preview_cache_root)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            tts_provider.synthesize(sample_text, payload.voice.strip(), tmp_path)
+            if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+                raise RuntimeError("El proveedor TTS no generó audio válido para el preview.")
+            os.replace(tmp_path, wav_path)
+        except (ValueError, NotImplementedError) as exc:
+            tmp_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=502, detail=f"Error al generar preview TTS: {exc}") from exc
+
+        return {
+            "url": f"/api/tts/preview/{cache_key}",
+            "cached": False,
+            "content_type": "audio/wav",
+        }
+
+    @api.get("/api/tts/preview/{cache_key}")
+    def get_tts_preview(cache_key: str) -> FileResponse:
+        if not CACHE_KEY_PATTERN.match(cache_key):
+            raise HTTPException(status_code=400, detail="Clave de caché de preview inválida.")
+
+        mp3_path = preview_cache_root / f"{cache_key}.mp3"
+        if mp3_path.is_file() and mp3_path.stat().st_size > 0:
+            return FileResponse(path=mp3_path, media_type="audio/mpeg", filename=mp3_path.name)
+
+        wav_path = preview_cache_root / f"{cache_key}.wav"
+        if wav_path.is_file() and wav_path.stat().st_size > 0:
+            return FileResponse(path=wav_path, media_type="audio/wav", filename=wav_path.name)
+
+        raise HTTPException(status_code=404, detail="Preview de voz no encontrado en caché.")
+
+    @api.get("/api/assets/music/{filename:path}")
+    def get_music_asset(filename: str) -> FileResponse:
+        asset_path = _resolve_safe_asset(assets_root / "music", filename)
+        return FileResponse(
+            path=asset_path,
+            media_type=_guess_media_type(asset_path, "audio/wav"),
+            filename=asset_path.name,
+        )
+
+    @api.get("/api/assets/loops/{filename:path}")
+    def get_loop_asset(filename: str) -> FileResponse:
+        asset_path = _resolve_safe_asset(assets_root / "loops", filename)
+        return FileResponse(
+            path=asset_path,
+            media_type=_guess_media_type(asset_path, "video/mp4"),
+            filename=asset_path.name,
+        )
+
+    @api.post("/api/assets/music/upload", status_code=201)
+    async def upload_music_asset(file: UploadFile = File(...)) -> dict[str, Any]:
+        safe_name, _ = _sanitize_upload_filename(file.filename or "", MUSIC_UPLOAD_EXTENSIONS)
+        data = await file.read(MAX_MUSIC_UPLOAD_BYTES + 1)
+        if not data:
+            raise HTTPException(status_code=400, detail="El archivo de audio está vacío.")
+        if len(data) > MAX_MUSIC_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="El archivo de audio supera el límite máximo permitido de 30 MB.",
+            )
+
+        target = assets_root / "music" / safe_name
+        if target.exists():
+            stem = target.stem
+            ext = target.suffix
+            target = assets_root / "music" / f"{stem}_{int(time.time())}{ext}"
+            safe_name = target.name
+
+        _atomic_copy_bytes(data, target)
+        return {
+            "filename": safe_name,
+            "size_bytes": len(data),
+            "url": f"/api/assets/music/{safe_name}",
+        }
+
+    @api.post("/api/assets/loops/upload", status_code=201)
+    async def upload_loop_asset(file: UploadFile = File(...)) -> dict[str, Any]:
+        safe_name, _ = _sanitize_upload_filename(file.filename or "", LOOP_UPLOAD_EXTENSIONS)
+        data = await file.read(MAX_LOOP_UPLOAD_BYTES + 1)
+        if not data:
+            raise HTTPException(status_code=400, detail="El archivo de loop está vacío.")
+        if len(data) > MAX_LOOP_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="El archivo de loop supera el límite máximo permitido de 100 MB.",
+            )
+
+        target = assets_root / "loops" / safe_name
+        if target.exists():
+            stem = target.stem
+            ext = target.suffix
+            target = assets_root / "loops" / f"{stem}_{int(time.time())}{ext}"
+            safe_name = target.name
+
+        _atomic_copy_bytes(data, target)
+        return {
+            "filename": safe_name,
+            "size_bytes": len(data),
+            "media_type": _guess_media_type(target, "video/mp4"),
+            "url": f"/api/assets/loops/{safe_name}",
+        }
+
+    # -----------------------------------------------------------------------
+    # Fase E — CRUD de Canales (`channels/*.yaml`)
+    # -----------------------------------------------------------------------
+
+    @api.get("/api/channels")
+    def list_channels_endpoint() -> dict[str, Any]:
+        logger = get_logger(__name__)
+        items: list[dict[str, Any]] = []
+        if channels_root.is_dir():
+            for yaml_path in sorted(channels_root.glob("*.yaml")):
+                try:
+                    raw_yaml = yaml_path.read_text(encoding="utf-8")
+                    cfg, _ = load_channel_config(yaml_path, channels_dir=channels_root)
+                    items.append(
+                        {
+                            "slug": yaml_path.stem,
+                            "filename": yaml_path.name,
+                            "config": cfg.model_dump(mode="json"),
+                            "raw_yaml": raw_yaml,
+                        }
+                    )
+                except Exception as exc:
+                    logger.warning("Canal inválido omitido (%s): %s", yaml_path.name, exc)
+        return {"channels": items}
+
+    @api.post("/api/channels", status_code=201)
+    def create_channel_endpoint(payload: CreateChannelRequest) -> dict[str, Any]:
+        slug = _validate_channel_slug(payload.slug)
+        target = channels_root / f"{slug}.yaml"
+        if target.exists():
+            raise HTTPException(
+                status_code=409,
+                detail=f"El canal `{slug}` ya existe en `channels/{slug}.yaml`.",
+            )
+
+        cfg_data = copy.deepcopy(payload.config)
+        cfg_data["channel_id"] = slug
+        try:
+            validated = ChannelConfig.model_validate(cfg_data)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=_serialize_validation_errors(exc)) from exc
+
+        yaml_text = _dump_channel_yaml(validated)
+        _atomic_write_text(yaml_text, target)
+        return {
+            "slug": slug,
+            "filename": target.name,
+            "config": validated.model_dump(mode="json"),
+            "raw_yaml": yaml_text,
+        }
+
+    @api.put("/api/channels/{slug}")
+    def update_channel_endpoint(slug: str, body: dict[str, Any]) -> dict[str, Any]:
+        clean_slug = _validate_channel_slug(slug)
+        target = channels_root / f"{clean_slug}.yaml"
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail=f"Canal no encontrado: {clean_slug}")
+
+        raw_cfg = body.get("config") if isinstance(body.get("config"), dict) else body
+        if not isinstance(raw_cfg, dict):
+            raise HTTPException(status_code=422, detail="El cuerpo debe contener la configuración del canal.")
+
+        cfg_data = copy.deepcopy(raw_cfg)
+        cfg_data["channel_id"] = clean_slug
+        try:
+            validated = ChannelConfig.model_validate(cfg_data)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=_serialize_validation_errors(exc)) from exc
+
+        yaml_text = _dump_channel_yaml(validated)
+        _atomic_write_text(yaml_text, target)
+        return {
+            "slug": clean_slug,
+            "filename": target.name,
+            "config": validated.model_dump(mode="json"),
+            "raw_yaml": yaml_text,
+        }
+
+    @api.post("/api/channels/{slug}/clone", status_code=201)
+    def clone_channel_endpoint(slug: str, payload: CloneChannelRequest) -> dict[str, Any]:
+        src_slug = _validate_channel_slug(slug)
+        src_path = channels_root / f"{src_slug}.yaml"
+        if not src_path.is_file():
+            raise HTTPException(status_code=404, detail=f"Canal origen no encontrado: {src_slug}")
+
+        new_slug = _validate_channel_slug(payload.new_slug)
+        dst_path = channels_root / f"{new_slug}.yaml"
+        if dst_path.exists():
+            raise HTTPException(
+                status_code=409,
+                detail=f"El canal destino `{new_slug}` ya existe.",
+            )
+
+        src_cfg, _ = load_channel_config(src_path, channels_dir=channels_root)
+        cloned_data = copy.deepcopy(src_cfg.model_dump(mode="python"))
+        cloned_data["channel_id"] = new_slug
+        if payload.new_name and payload.new_name.strip():
+            cloned_data["name"] = payload.new_name.strip()
+        else:
+            cloned_data["name"] = f"{src_cfg.name} (Copia)"
+
+        try:
+            validated = ChannelConfig.model_validate(cloned_data)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=_serialize_validation_errors(exc)) from exc
+
+        yaml_text = _dump_channel_yaml(validated)
+        _atomic_write_text(yaml_text, dst_path)
+        return {
+            "slug": new_slug,
+            "filename": dst_path.name,
+            "config": validated.model_dump(mode="json"),
+            "raw_yaml": yaml_text,
+        }
+
+    @api.delete("/api/channels/{slug}")
+    def delete_channel_endpoint(slug: str) -> dict[str, Any]:
+        clean_slug = _validate_channel_slug(slug)
+        target = channels_root / f"{clean_slug}.yaml"
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail=f"Canal no encontrado: {clean_slug}")
+
+        existing_yamls = [p for p in channels_root.glob("*.yaml") if p.is_file()]
+        if len(existing_yamls) <= 1:
+            raise HTTPException(
+                status_code=400,
+                detail="No se puede eliminar el último canal restante del proyecto.",
+            )
+
+        target.unlink()
+        return {"deleted": True, "slug": clean_slug}
+
+    # -----------------------------------------------------------------------
+    # Fase E — Editor de Prompts (`prompts/*.md`)
+    # -----------------------------------------------------------------------
+
+    @api.get("/api/prompts")
+    def list_prompts_endpoint() -> dict[str, Any]:
+        items: list[dict[str, Any]] = []
+        if prompts_root.is_dir():
+            base_resolved = prompts_root.resolve()
+            for md_path in sorted(prompts_root.rglob("*.md")):
+                if not md_path.is_file():
+                    continue
+                rel_posix = md_path.resolve().relative_to(base_resolved).as_posix()
+                st = md_path.stat()
+                items.append(
+                    {
+                        "path": rel_posix,
+                        "name": md_path.name,
+                        "size_bytes": st.st_size,
+                        "updated_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+                    }
+                )
+        return {"prompts": items}
+
+    @api.get("/api/prompts/{prompt_path:path}")
+    def get_prompt_endpoint(prompt_path: str) -> dict[str, Any]:
+        target, rel_posix = _resolve_safe_prompt_path(prompts_root, prompt_path)
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail=f"Prompt no encontrado: {rel_posix}")
+        content = target.read_text(encoding="utf-8")
+        st = target.stat()
+        return {
+            "path": rel_posix,
+            "name": target.name,
+            "content": content,
+            "variables": _extract_prompt_variables(content),
+            "size_bytes": st.st_size,
+            "updated_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+        }
+
+    @api.put("/api/prompts/{prompt_path:path}")
+    def update_prompt_endpoint(prompt_path: str, payload: UpdatePromptRequest) -> dict[str, Any]:
+        target, rel_posix = _resolve_safe_prompt_path(prompts_root, prompt_path)
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail=f"Prompt no encontrado: {rel_posix}")
+
+        if not payload.content or not payload.content.strip():
+            raise HTTPException(
+                status_code=422,
+                detail=[
+                    {
+                        "loc": ["body", "content"],
+                        "msg": "El contenido del prompt no puede estar vacío.",
+                        "type": "value_error",
+                    }
+                ],
+            )
+
+        normalized = payload.content.replace("\r\n", "\n").replace("\r", "\n")
+        _atomic_write_text(normalized, target)
+        st = target.stat()
+        return {
+            "path": rel_posix,
+            "name": target.name,
+            "content": normalized,
+            "variables": _extract_prompt_variables(normalized),
+            "size_bytes": st.st_size,
+            "updated_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+        }
+
+    # -----------------------------------------------------------------------
+    # Fase E — Armador Visual de Batch (`queues/*.yaml` + StudioWorker)
+    # -----------------------------------------------------------------------
+
+    @api.get("/api/batches")
+    def list_batches_endpoint() -> dict[str, Any]:
+        logger = get_logger(__name__)
+        items: list[dict[str, Any]] = []
+        if queues_root.is_dir():
+            for yaml_path in sorted(queues_root.glob("*.yaml")):
+                if not yaml_path.is_file():
+                    continue
+                try:
+                    parsed = load_batch_queue(yaml_path)
+                    st = yaml_path.stat()
+                    items.append(
+                        {
+                            "name": yaml_path.stem,
+                            "filename": yaml_path.name,
+                            "items": [entry.model_dump(mode="json") for entry in parsed],
+                            "total_jobs": sum(entry.count for entry in parsed),
+                            "updated_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+                        }
+                    )
+                except Exception as exc:
+                    logger.warning("Plantilla batch inválida omitida (%s): %s", yaml_path.name, exc)
+        return {"batches": items}
+
+    @api.post("/api/batches/save", status_code=201)
+    def save_batch_template_endpoint(payload: SaveBatchRequest) -> dict[str, Any]:
+        clean_name = _validate_batch_name(payload.name)
+        entries = payload.batch.items if isinstance(payload.batch, BatchConfigPayload) else payload.batch
+        if not entries:
+            raise HTTPException(
+                status_code=422,
+                detail=[{"loc": ["body", "batch"], "msg": "El lote debe contener al menos un ítem."}],
+            )
+
+        serialized = [entry.model_dump(mode="json") for entry in entries]
+        yaml_text = yaml.safe_dump(serialized, sort_keys=False, allow_unicode=True, default_flow_style=False)
+        target = queues_root / f"{clean_name}.yaml"
+        _atomic_write_text(yaml_text, target)
+
+        return {
+            "name": clean_name,
+            "filename": target.name,
+            "items": serialized,
+            "total_jobs": sum(entry.count for entry in entries),
+        }
+
+    @api.post("/api/batches/run", status_code=201)
+    async def run_batch_endpoint(payload: RunBatchRequest) -> dict[str, Any]:
+        saved_as_filename: str | None = None
+        if payload.save_as and payload.save_as.strip():
+            clean_save_name = _validate_batch_name(payload.save_as)
+        else:
+            clean_save_name = None
+
+        # 1. Pre-validar todos los ítems contra ChannelConfig y JobRunConfig antes de crear/encolar
+        prepared_entries: list[tuple[CreateJobRequest, ChannelConfig, dict[str, Any], float | None, int | None, int]] = []
+        queue_template_items: list[BatchQueueItem] = []
+
+        for idx, item in enumerate(payload.items):
+            base_slug = item.base_channel.strip()
+            if not base_slug or "/" in base_slug or "\\" in base_slug or ".." in base_slug:
+                raise HTTPException(
+                    status_code=422,
+                    detail=[
+                        {
+                            "loc": ["body", "items", idx, "base_channel"],
+                            "msg": "Nombre de canal base inválido.",
+                            "type": "value_error",
+                        }
+                    ],
+                )
+            try:
+                base_cfg, _ = load_channel_config(base_slug, channels_dir=channels_root)
+            except FileNotFoundError as exc:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Canal base no encontrado en ítem #{idx + 1}: {base_slug}",
+                ) from exc
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=_serialize_validation_errors(exc)) from exc
+
+            create_req = CreateJobRequest(
+                base_channel=base_cfg.channel_id,
+                source_mode=item.source_mode,
+                custom_topic=item.custom_topic,
+                custom_tone=item.custom_tone,
+                target_duration_minutes=item.target_duration_minutes,
+                target_words=item.target_words,
+                pinned_reddit_post_id=item.pinned_reddit_post_id,
+                pinned_reddit_post=item.pinned_reddit_post,
+                overrides=item.overrides,
+                test_mode=item.test_mode,
+                pause_after_script=item.pause_after_script,
+            )
+            resolved_dict, recorded_overrides, target_duration_minutes, target_words = _apply_channel_overrides(
+                base_cfg,
+                create_req,
+            )
+            try:
+                resolved_cfg = ChannelConfig.model_validate(resolved_dict)
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=_serialize_validation_errors(exc)) from exc
+
+            prepared_entries.append(
+                (
+                    create_req,
+                    resolved_cfg,
+                    recorded_overrides,
+                    target_duration_minutes,
+                    target_words,
+                    item.count,
+                )
+            )
+            queue_template_items.append(
+                BatchQueueItem(
+                    channel=base_cfg.channel_id,
+                    count=item.count,
+                    test_mode=item.test_mode,
+                )
+            )
+
+        # 2. Guardar plantilla YAML si se indicó `save_as`
+        if clean_save_name is not None:
+            serialized = [entry.model_dump(mode="json") for entry in queue_template_items]
+            yaml_text = yaml.safe_dump(serialized, sort_keys=False, allow_unicode=True, default_flow_style=False)
+            target_queue = queues_root / f"{clean_save_name}.yaml"
+            _atomic_write_text(yaml_text, target_queue)
+            saved_as_filename = target_queue.name
+
+        # 3. Crear todos los 00_job_config.json y encolarlos secuencialmente bajo un `batch_id` común
+        batch_id = f"batch_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        jobs_to_enqueue: list[tuple[str, str, bool, bool]] = []
+
+        for (
+            create_req,
+            resolved_cfg,
+            recorded_overrides,
+            target_duration_minutes,
+            target_words,
+            count,
+        ) in prepared_entries:
+            for _ in range(count):
+                job_id = _next_unique_job_id(runs_root, db_path=db_path)
+                try:
+                    job_run_config = JobRunConfig(
+                        job_id=job_id,
+                        base_channel=create_req.base_channel,
+                        resolved_channel_config=resolved_cfg,
+                        overrides=recorded_overrides,
+                        source_mode=create_req.source_mode,
+                        custom_topic=_clean_optional_str(create_req.custom_topic),
+                        custom_tone=_clean_optional_str(create_req.custom_tone),
+                        target_duration_minutes=target_duration_minutes,
+                        target_words=target_words,
+                        pinned_reddit_post_id=_clean_optional_str(create_req.pinned_reddit_post_id),
+                        pinned_reddit_post=create_req.pinned_reddit_post,
+                        test_mode=create_req.test_mode,
+                        pause_after_script=create_req.pause_after_script,
+                    )
+                except ValidationError as exc:
+                    raise HTTPException(status_code=422, detail=_serialize_validation_errors(exc)) from exc
+
+                save_json_model(job_run_config, runs_root / job_id / JOB_CONFIG_FILENAME)
+                jobs_to_enqueue.append(
+                    (
+                        job_id,
+                        resolved_cfg.channel_id,
+                        create_req.test_mode,
+                        create_req.pause_after_script,
+                    )
+                )
+
+        created_job_ids = [item[0] for item in jobs_to_enqueue]
+        studio_worker.register_batch(
+            batch_id,
+            job_ids=created_job_ids,
+            max_cost_usd=payload.max_cost_usd,
+            name=clean_save_name,
+        )
+
+        for job_id, channel_id, test_mode, pause_after_script in jobs_to_enqueue:
+            await studio_worker.enqueue(
+                job_id=job_id,
+                channel_id=channel_id,
+                test_mode=test_mode,
+                pause_after_script=pause_after_script,
+                batch_id=batch_id,
+            )
+
+        return {
+            "batch_id": batch_id,
+            "status": "queued",
+            "max_cost_usd": payload.max_cost_usd,
+            "job_ids": created_job_ids,
+            "saved_as": saved_as_filename,
+        }
+
+    @api.get("/api/queue")
+    def get_queue_status() -> dict[str, Any]:
+        return studio_worker.get_queue_snapshot()
+
+    @api.post("/api/queue/pause")
+    def pause_worker_queue() -> dict[str, Any]:
+        return studio_worker.pause_queue()
+
+    @api.post("/api/queue/resume")
+    def resume_worker_queue() -> dict[str, Any]:
+        return studio_worker.resume_queue()
+
+    @api.post("/api/queue/{job_id}/cancel")
+    async def cancel_worker_job(job_id: str) -> dict[str, Any]:
+        safe_id = _validate_job_id(job_id)
+        result = await studio_worker.cancel_job(safe_id)
+        if not result["cancelled"]:
+            if get_job(safe_id, db_path=db_path) is None:
+                raise HTTPException(status_code=404, detail=f"Job no encontrado: {safe_id}")
+            raise HTTPException(
+                status_code=409,
+                detail=f"El job `{safe_id}` no está en cola ni en ejecución.",
+            )
+        return result
+
+    @api.get("/api/jobs/{job_id}/events")
+    async def stream_job_events(job_id: str, request: Request) -> StreamingResponse:
+        safe_id = _validate_job_id(job_id)
+        initial_state = studio_worker.get_job_state(safe_id)
+        if initial_state is None:
+            raise HTTPException(status_code=404, detail=f"Job no encontrado: {safe_id}")
+
+        async def _event_generator() -> AsyncIterator[str]:
+            sub = studio_worker.subscribe(safe_id)
+            try:
+                state_now = studio_worker.get_job_state(safe_id) or initial_state
+                yield _format_sse_event("status", state_now)
+
+                for log_entry in studio_worker.get_job_logs(safe_id):
+                    yield _format_sse_event("log", log_entry)
+
+                if (
+                    not studio_worker.is_job_active_or_queued(safe_id)
+                    and str(state_now.get("status") or "") in TERMINAL_JOB_STATUSES
+                ):
+                    if state_now.get("status") == "failed":
+                        yield _format_sse_event("error", state_now)
+                    yield _format_sse_event("done", state_now)
+                    return
+
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        evt = await asyncio.wait_for(
+                            sub.get(),
+                            timeout=studio_worker.heartbeat_interval_sec,
+                        )
+                    except asyncio.TimeoutError:
+                        yield ": heartbeat\n\n"
+                        continue
+
+                    event_type = str(evt.get("event") or "log")
+                    event_data = evt.get("data") if isinstance(evt.get("data"), dict) else {}
+                    yield _format_sse_event(event_type, event_data)
+                    if event_type == "done":
+                        break
+            finally:
+                studio_worker.unsubscribe(safe_id, sub)
+
+        return StreamingResponse(
+            _event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     @api.get("/api/experiments")
     def get_experiments() -> dict[str, Any]:
         return build_experiments_summary(
@@ -382,7 +2372,395 @@ def create_app(
         if thumb_path is None:
             raise HTTPException(status_code=404, detail="Miniatura `06_thumbnail.png` no encontrada.")
         media_type = "image/jpeg" if thumb_path.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
-        return FileResponse(path=thumb_path, media_type=media_type, filename=thumb_path.name)
+        return FileResponse(
+            path=thumb_path,
+            media_type=media_type,
+            filename=thumb_path.name,
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @api.get("/api/jobs/{job_id}/files/{file_path:path}")
+    def get_job_image_file(job_id: str, file_path: str) -> FileResponse:
+        job_row = _get_job_or_404(job_id)
+        safe_id = str(job_row["job_id"])
+        target = _resolve_safe_job_image(runs_root / safe_id, file_path)
+        return FileResponse(
+            path=target,
+            media_type=_guess_media_type(target, "image/png"),
+            filename=target.name,
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @api.get("/api/jobs/{job_id}/scenes-media")
+    def list_job_scenes_media(job_id: str) -> dict[str, Any]:
+        job_row = _get_job_or_404(job_id)
+        safe_id = str(job_row["job_id"])
+        run_dir = runs_root / safe_id
+
+        script = _try_load_model(ScriptDocument, run_dir / SCRIPT_FILENAME)
+        prompts_by_scene: dict[int, str] = {}
+        if script is not None:
+            prompts_by_scene = {scene.scene_id: scene.visual_prompt for scene in script.scenes}
+
+        items: list[dict[str, Any]] = []
+
+        scenes_dir = run_dir / "scenes"
+        if scenes_dir.is_dir():
+            for img_path in sorted(scenes_dir.iterdir()):
+                if not img_path.is_file() or img_path.name.startswith("."):
+                    continue
+                if img_path.suffix.lower() not in THUMB_IMAGE_EXTENSIONS:
+                    continue
+                match = SCENE_FILENAME_RE.search(img_path.stem)
+                scene_index = int(match.group(1)) if match else None
+                rel_path = f"scenes/{img_path.name}"
+                items.append(
+                    {
+                        "id": img_path.stem,
+                        "source": "scene",
+                        "filename": img_path.name,
+                        "relative_path": rel_path,
+                        "url": f"/api/jobs/{safe_id}/files/{rel_path}",
+                        "scene_index": scene_index,
+                        "visual_prompt": prompts_by_scene.get(scene_index) if scene_index is not None else None,
+                    }
+                )
+
+        thumb_bg = run_dir / "06_thumbnail_bg.png"
+        if thumb_bg.is_file() and thumb_bg.stat().st_size > 0:
+            items.append(
+                {
+                    "id": "06_thumbnail_bg",
+                    "source": "generated",
+                    "filename": thumb_bg.name,
+                    "relative_path": thumb_bg.name,
+                    "url": f"/api/jobs/{safe_id}/files/{thumb_bg.name}",
+                    "scene_index": None,
+                    "visual_prompt": "Fondo dedicado generado en empaquetado",
+                }
+            )
+
+        thumb_assets_dir = run_dir / "thumb_assets"
+        if thumb_assets_dir.is_dir():
+            for img_path in sorted(thumb_assets_dir.iterdir()):
+                if not img_path.is_file() or img_path.name.startswith("."):
+                    continue
+                if img_path.suffix.lower() not in THUMB_IMAGE_EXTENSIONS:
+                    continue
+                source: Literal["uploaded", "generated"] = (
+                    "generated" if img_path.stem.startswith("gen_") else "uploaded"
+                )
+                rel_path = f"thumb_assets/{img_path.name}"
+                items.append(
+                    {
+                        "id": img_path.stem,
+                        "source": source,
+                        "filename": img_path.name,
+                        "relative_path": rel_path,
+                        "url": f"/api/jobs/{safe_id}/files/{rel_path}",
+                        "scene_index": None,
+                        "visual_prompt": None,
+                    }
+                )
+
+        return {"job_id": safe_id, "items": items}
+
+    @api.post("/api/jobs/{job_id}/thumbnail/upload-bg", status_code=201)
+    async def upload_thumbnail_background(
+        job_id: str,
+        file: UploadFile = File(...),
+    ) -> dict[str, Any]:
+        job_row = _get_job_or_404(job_id)
+        safe_id = str(job_row["job_id"])
+        run_dir = runs_root / safe_id
+
+        raw_filename = file.filename or ""
+        if ".." in raw_filename or "/" in raw_filename or "\\" in raw_filename or "\x00" in raw_filename:
+            raise HTTPException(status_code=403, detail="Nombre de archivo inválido (path traversal no permitido).")
+
+        content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
+        if content_type and content_type not in ALLOWED_UPLOAD_CONTENT_TYPES:
+            raise HTTPException(
+                status_code=400,
+                detail="Formato no soportado. Subí una imagen PNG, JPEG o WebP.",
+            )
+
+        data = await file.read(MAX_THUMB_UPLOAD_BYTES + 1)
+        if not data:
+            raise HTTPException(status_code=400, detail="El archivo subido está vacío.")
+        if len(data) > MAX_THUMB_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="La imagen supera el límite máximo permitido de 15 MB.",
+            )
+
+        try:
+            with Image.open(io.BytesIO(data)) as img:
+                img.verify()
+                detected_fmt = (img.format or "").upper()
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="El archivo subido no es una imagen válida (PNG, JPEG o WebP).",
+            ) from exc
+
+        ext = ALLOWED_PIL_FORMATS.get(detected_fmt)
+        if ext is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Formato de imagen no permitido: {detected_fmt or 'desconocido'}.",
+            )
+
+        ts_ms = int(time.time() * 1000)
+        filename = f"upload_{ts_ms}_{uuid.uuid4().hex[:6]}.{ext}"
+        rel_path = f"thumb_assets/{filename}"
+        target_path = run_dir / rel_path
+        _atomic_copy_bytes(data, target_path)
+
+        return {
+            "id": target_path.stem,
+            "source": "uploaded",
+            "filename": filename,
+            "relative_path": rel_path,
+            "url": f"/api/jobs/{safe_id}/files/{rel_path}?t={ts_ms}",
+            "scene_index": None,
+            "visual_prompt": None,
+        }
+
+    @api.post("/api/jobs/{job_id}/thumbnail/generate-bg", status_code=201)
+    def generate_thumbnail_background(
+        job_id: str,
+        payload: ThumbnailGenerateBgRequest,
+    ) -> dict[str, Any]:
+        job_row = _get_job_or_404(job_id)
+        safe_id = str(job_row["job_id"])
+        run_dir = runs_root / safe_id
+
+        full_prompt = payload.prompt.strip()
+        if payload.style and payload.style.strip():
+            full_prompt = f"{full_prompt}, style: {payload.style.strip()}"
+
+        channel_cfg: ChannelConfig | None = None
+        try:
+            channel_cfg, _ = load_effective_channel_config(
+                run_dir,
+                str(job_row["channel_id"]),
+                channels_dir=channels_root,
+            )
+        except Exception:
+            channel_cfg = None
+
+        if bool(job_row.get("test_mode")):
+            provider = MockPlaceholderImageProvider()
+        else:
+            provider = build_image_provider(channel_cfg, fallback_to_mock=True)
+
+        ts_ms = int(time.time() * 1000)
+        filename = f"gen_{ts_ms}_{uuid.uuid4().hex[:6]}.png"
+        rel_path = f"thumb_assets/{filename}"
+        target_path = run_dir / rel_path
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+
+        try:
+            saved_path, cost_usd = provider.generate(
+                full_prompt,
+                target_path,
+                width=THUMBNAIL_WIDTH,
+                height=THUMBNAIL_HEIGHT,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"No se pudo generar el fondo de miniatura: {exc}",
+            ) from exc
+
+        cost_val = round(float(cost_usd), 8)
+        if cost_val > 0:
+            prev_cost = float(job_row.get("estimated_cost_usd") or 0.0)
+            update_job_stage(
+                safe_id,
+                estimated_cost_usd=round(prev_cost + cost_val, 8),
+                db_path=db_path,
+            )
+
+        rel_saved = saved_path.resolve().relative_to(run_dir.resolve()).as_posix()
+        return {
+            "id": saved_path.stem,
+            "source": "generated",
+            "filename": saved_path.name,
+            "relative_path": rel_saved,
+            "url": f"/api/jobs/{safe_id}/files/{rel_saved}?t={ts_ms}",
+            "prompt": full_prompt,
+            "cost_usd": cost_val,
+            "scene_index": None,
+            "visual_prompt": full_prompt,
+        }
+
+    @api.post("/api/jobs/{job_id}/thumbnail/render")
+    def render_thumbnail_studio(
+        job_id: str,
+        payload: ThumbnailRenderRequest,
+    ) -> dict[str, Any]:
+        job_row = _get_job_or_404(job_id)
+        safe_id = str(job_row["job_id"])
+        run_dir = runs_root / safe_id
+        thumbs_dir = templates_root / "thumbnails"
+
+        if ".." in payload.template_id or "/" in payload.template_id or "\\" in payload.template_id:
+            raise HTTPException(status_code=403, detail="Identificador de plantilla inválido.")
+
+        try:
+            primary_tpl = resolve_template_path(payload.template_id, thumbs_dir)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        bg_abs, bg_rel = _resolve_safe_background_path(
+            payload.background_path,
+            run_dir=run_dir,
+            job_id=safe_id,
+            assets_root=assets_root,
+        )
+
+        variants_dir = run_dir / "thumb_variants"
+        variants_dir.mkdir(parents=True, exist_ok=True)
+        ts_ms = int(time.time() * 1000)
+        batch_token = uuid.uuid4().hex[:6]
+
+        specs: list[ThumbnailVariantRequest] = []
+        if payload.variants == 1:
+            specs.append(
+                ThumbnailVariantRequest(
+                    template_id=primary_tpl.stem,
+                    hook_text=payload.hook_text,
+                    subtitle_badge=payload.subtitle_badge.strip(),
+                    accent_color=payload.accent_color.upper(),
+                    background_path=bg_abs,
+                    output_path=variants_dir / f"preview_{ts_ms}_{batch_token}.png",
+                    label="Vista previa",
+                )
+            )
+        else:
+            alt_accent = _pick_alternate_accent(payload.accent_color)
+            alt_tpl_id = _pick_alternate_template_id(primary_tpl.stem, thumbs_dir)
+            specs.append(
+                ThumbnailVariantRequest(
+                    template_id=primary_tpl.stem,
+                    hook_text=payload.hook_text,
+                    subtitle_badge=payload.subtitle_badge.strip(),
+                    accent_color=payload.accent_color.upper(),
+                    background_path=bg_abs,
+                    output_path=variants_dir / f"preview_{ts_ms}_{batch_token}_a.png",
+                    label="A · Configuración elegida",
+                )
+            )
+            specs.append(
+                ThumbnailVariantRequest(
+                    template_id=primary_tpl.stem,
+                    hook_text=payload.hook_text,
+                    subtitle_badge=payload.subtitle_badge.strip(),
+                    accent_color=alt_accent,
+                    background_path=bg_abs,
+                    output_path=variants_dir / f"preview_{ts_ms}_{batch_token}_b.png",
+                    extra_css=(
+                        ".bg-image { filter: contrast(1.32) saturate(1.2) brightness(0.72) !important; "
+                        "transform: scale(1.10) !important; }"
+                    ),
+                    label=f"B · Alto contraste ({alt_accent})",
+                )
+            )
+            if payload.variants >= 3:
+                specs.append(
+                    ThumbnailVariantRequest(
+                        template_id=alt_tpl_id,
+                        hook_text=payload.hook_text,
+                        subtitle_badge=payload.subtitle_badge.strip(),
+                        accent_color=payload.accent_color.upper(),
+                        background_path=bg_abs,
+                        output_path=variants_dir / f"preview_{ts_ms}_{batch_token}_c.png",
+                        label=f"C · Plantilla {_template_label(alt_tpl_id)}",
+                    )
+                )
+
+        try:
+            rendered_results = render_thumbnail_variants(specs, templates_dir=thumbs_dir)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Error al renderizar miniatura con Playwright: {exc}",
+            ) from exc
+
+        variant_items: list[dict[str, Any]] = []
+        for spec, res in zip(specs, rendered_results):
+            rel_out = res.output_path.resolve().relative_to(run_dir.resolve()).as_posix()
+            variant_items.append(
+                {
+                    "id": res.output_path.stem,
+                    "label": spec.label,
+                    "path": rel_out,
+                    "url": f"/api/jobs/{safe_id}/files/{rel_out}?t={ts_ms}",
+                    "template_id": Path(res.template_name).stem,
+                    "hook_text": spec.hook_text,
+                    "subtitle_badge": spec.subtitle_badge,
+                    "accent_color": spec.accent_color,
+                    "background_path": bg_rel,
+                }
+            )
+
+        return {"job_id": safe_id, "variants": variant_items}
+
+    @api.post("/api/jobs/{job_id}/thumbnail/select")
+    def select_official_thumbnail(
+        job_id: str,
+        payload: ThumbnailSelectRequest,
+    ) -> dict[str, Any]:
+        job_row = _get_job_or_404(job_id)
+        safe_id = str(job_row["job_id"])
+        run_dir = runs_root / safe_id
+
+        variant_file = _resolve_safe_job_image(run_dir, payload.variant_path)
+        _, bg_rel = _resolve_safe_background_path(
+            payload.background_path,
+            run_dir=run_dir,
+            job_id=safe_id,
+            assets_root=assets_root,
+        )
+
+        target_thumb = run_dir / THUMBNAIL_PNG_FILENAME
+        variant_bytes = variant_file.read_bytes()
+        _atomic_copy_bytes(variant_bytes, target_thumb)
+
+        stale_jpg = run_dir / THUMBNAIL_JPG_FILENAME
+        if stale_jpg.is_file():
+            stale_jpg.unlink(missing_ok=True)
+
+        metadata_path = run_dir / METADATA_FILENAME
+        if metadata_path.is_file():
+            try:
+                current_meta = load_json_model(MetadataDocument, metadata_path)
+                updated_meta = current_meta.model_copy(
+                    update={
+                        "thumbnail_hook": payload.hook_text,
+                        "thumbnail_path": str(target_thumb),
+                        "thumbnail_params": ThumbnailParams(
+                            template_id=Path(payload.template_id).stem,
+                            subtitle_badge=payload.subtitle_badge.strip(),
+                            accent_color=payload.accent_color.upper(),
+                            background_path=bg_rel,
+                        ),
+                    }
+                )
+                save_json_model(updated_meta, metadata_path)
+            except ValidationError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"`06_metadata.json` existente es inválido: {exc}",
+                ) from exc
+
+        ts_ms = int(time.time() * 1000)
+        return {
+            "status": "ok",
+            "thumbnail_url": f"/api/jobs/{safe_id}/media/thumbnail?t={ts_ms}",
+        }
 
     @api.post("/api/jobs/{job_id}/rerun/{stage}", status_code=202)
     def rerun_stage(
@@ -459,6 +2837,9 @@ def create_app(
 
         if payload.description is not None:
             updated_data["description"] = payload.description.strip()
+
+        if payload.tags is not None:
+            updated_data["tags"] = [t.strip() for t in payload.tags if t.strip()]
 
         if payload.chapters is not None:
             updated_data["chapters"] = [ch.model_dump() for ch in payload.chapters]

@@ -22,7 +22,7 @@ from src.thumbnails import (
     THUMBNAIL_FILENAME,
     generate_thumbnail,
 )
-from src.utils import get_logger, load_channel_config
+from src.utils import get_logger, load_effective_channel_config
 
 SCRIPT_FILENAME = "02_script.json"
 AUDIO_MANIFEST_FILENAME = "03_audio_manifest.json"
@@ -71,7 +71,10 @@ def run_package_stage(
         )
 
     script = load_json_model(ScriptDocument, script_path)
-    resolved_channel = channel_cfg or load_channel_config(script.channel_id, channels_dir=channels_dir)[0]
+    resolved_channel = (
+        channel_cfg
+        or load_effective_channel_config(run_dir, script.channel_id, channels_dir=channels_dir)[0]
+    )
 
     existing_job = get_job(job_id, db_path=db_path)
     if existing_job is None:

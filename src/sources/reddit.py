@@ -33,6 +33,7 @@ DEFAULT_REQUEST_DELAY_SEC = 1.5
 DEFAULT_LIMIT = 50
 TEST_MODE_MAX_MIN_WORDS = 80
 VALID_TIME_FILTERS = {"hour", "day", "week", "month", "year", "all"}
+VALID_SORTS = {"hot", "top", "new"}
 VALID_MODES = {"json_public", "praw"}
 DELETED_MARKERS = {"", "[deleted]", "[removed]"}
 
@@ -92,6 +93,7 @@ class _RawRedditPost:
     is_self: bool
     stickied: bool
     created_utc: float | None
+    author: str = "[unknown]"
 
 
 def clean_reddit_text(text: str) -> str:
@@ -167,6 +169,7 @@ def _normalize_post_from_json(data: dict[str, Any], fallback_subreddit: str) -> 
     url = f"https://www.reddit.com{permalink}" if permalink else str(data.get("url") or "").strip()
     subreddit = str(data.get("subreddit") or fallback_subreddit).strip()
     created_raw = data.get("created_utc")
+    author = str(data.get("author") or "[unknown]").strip() or "[unknown]"
     return _RawRedditPost(
         source_id=fullname,
         subreddit=subreddit,
@@ -177,12 +180,14 @@ def _normalize_post_from_json(data: dict[str, Any], fallback_subreddit: str) -> 
         is_self=bool(data.get("is_self", False)),
         stickied=bool(data.get("stickied", False)),
         created_utc=float(created_raw) if created_raw is not None else None,
+        author=author,
     )
 
 
 def _fetch_subreddit_json_public(
     subreddit: str,
     *,
+    sort: str = "top",
     time_filter: str,
     limit: int,
     user_agent: str,
@@ -192,7 +197,13 @@ def _fetch_subreddit_json_public(
     max_retries: int = 3,
 ) -> list[_RawRedditPost]:
     logger = get_logger(__name__)
-    url = f"https://www.reddit.com/r/{subreddit}/top.json?t={time_filter}&limit={limit}"
+    resolved_sort = sort.strip().lower()
+    if resolved_sort not in VALID_SORTS:
+        raise ValueError(f"`sort` inválido: {sort!r}. Use uno de {sorted(VALID_SORTS)}.")
+    if resolved_sort == "top":
+        url = f"https://www.reddit.com/r/{subreddit}/top.json?t={time_filter}&limit={limit}"
+    else:
+        url = f"https://www.reddit.com/r/{subreddit}/{resolved_sort}.json?limit={limit}"
     headers = {"User-Agent": user_agent, "Accept": "application/json"}
 
     owns_client = client is None
@@ -238,6 +249,7 @@ def _fetch_subreddit_json_public(
 def _fetch_subreddit_praw(
     subreddit: str,
     *,
+    sort: str = "top",
     time_filter: str,
     limit: int,
     user_agent: str,
@@ -254,15 +266,29 @@ def _fetch_subreddit_praw(
             "El modo `praw` requiere instalar el paquete opcional `praw` (ej. `uv add praw`)."
         ) from exc
 
+    resolved_sort = sort.strip().lower()
+    if resolved_sort not in VALID_SORTS:
+        raise ValueError(f"`sort` inválido: {sort!r}. Use uno de {sorted(VALID_SORTS)}.")
+
     reddit = praw.Reddit(
         client_id=client_id,
         client_secret=client_secret,
         user_agent=user_agent,
     )
+    sub = reddit.subreddit(subreddit)
+    if resolved_sort == "top":
+        listing = sub.top(time_filter=time_filter, limit=limit)
+    elif resolved_sort == "hot":
+        listing = sub.hot(limit=limit)
+    else:
+        listing = sub.new(limit=limit)
+
     posts: list[_RawRedditPost] = []
-    for submission in reddit.subreddit(subreddit).top(time_filter=time_filter, limit=limit):
+    for submission in listing:
         permalink = getattr(submission, "permalink", "") or ""
         url = f"https://www.reddit.com{permalink}" if permalink else (getattr(submission, "url", "") or "")
+        author_obj = getattr(submission, "author", None)
+        author_name = str(getattr(author_obj, "name", author_obj) or "[unknown]").strip() or "[unknown]"
         posts.append(
             _RawRedditPost(
                 source_id=str(getattr(submission, "name", "") or f"t3_{submission.id}"),
@@ -274,6 +300,7 @@ def _fetch_subreddit_praw(
                 is_self=bool(getattr(submission, "is_self", False)),
                 stickied=bool(getattr(submission, "stickied", False)),
                 created_utc=float(submission.created_utc) if getattr(submission, "created_utc", None) is not None else None,
+                author=author_name,
             )
         )
     return posts
@@ -377,3 +404,195 @@ def fetch_next_reddit_story(
         f"No se encontró ninguna historia elegible en Reddit para `{channel_cfg.channel_id}` "
         f"(subreddits={channel_cfg.source.subreddits}, min_score={min_score}, min_words={min_words})."
     )
+
+
+def build_source_from_pinned_post(
+    post: dict[str, Any],
+    *,
+    fallback_post_id: str | None = None,
+    fallback_subreddit: str | None = None,
+) -> SourceStory:
+    """Construye un `SourceDocument` validado desde el snapshot `pinned_reddit_post`."""
+    raw_id = str(post.get("id") or post.get("source_id") or fallback_post_id or "").strip()
+    if not raw_id:
+        raise ValueError("`pinned_reddit_post` requiere un identificador `id` válido.")
+    source_id = raw_id if raw_id.startswith("t3_") else f"t3_{raw_id}"
+    bare_id = source_id.removeprefix("t3_")
+
+    subreddit = str(post.get("subreddit") or fallback_subreddit or "reddit").strip().removeprefix("r/").strip()
+    if not subreddit:
+        subreddit = "reddit"
+
+    cleaned_title = html.unescape(str(post.get("title") or "")).strip()
+    cleaned_text = clean_reddit_text(str(post.get("selftext") or ""))
+    if not cleaned_title or not cleaned_text:
+        raise ValueError("`pinned_reddit_post` debe incluir `title` y `selftext` no vacíos.")
+
+    url = str(post.get("url") or "").strip()
+    if not url:
+        url = f"https://www.reddit.com/r/{subreddit}/comments/{bare_id}/"
+
+    raw_score = post.get("score")
+    score = int(raw_score) if raw_score is not None else None
+
+    return SourceDocument(
+        source_type="reddit",
+        source_id=source_id,
+        url=url,
+        title=cleaned_title,
+        raw_text=cleaned_text,
+        subreddit=subreddit,
+        score=score,
+        fetched_at=datetime.now(timezone.utc),
+    )
+
+
+def fetch_reddit_story_by_id(
+    post_id: str,
+    channel_cfg: ChannelConfig,
+    *,
+    client: httpx.Client | None = None,
+) -> SourceStory:
+    """Obtiene un post específico de Reddit por su ID (`abc123` o `t3_abc123`)."""
+    load_dotenv()
+    cleaned_id = post_id.strip()
+    if not cleaned_id:
+        raise ValueError("`post_id` no puede estar vacío.")
+    bare_id = cleaned_id.removeprefix("t3_")
+    user_agent = os.getenv("REDDIT_USER_AGENT", "").strip() or DEFAULT_USER_AGENT
+    url = f"https://www.reddit.com/comments/{bare_id}.json"
+    headers = {"User-Agent": user_agent, "Accept": "application/json"}
+
+    owns_client = client is None
+    http = client or httpx.Client(timeout=30.0, follow_redirects=True)
+    try:
+        response = http.get(url, headers=headers)
+        response.raise_for_status()
+        payload = response.json()
+    finally:
+        if owns_client:
+            http.close()
+
+    post_data: dict[str, Any] | None = None
+    if isinstance(payload, list) and payload:
+        first_listing = payload[0]
+        if isinstance(first_listing, dict):
+            children = first_listing.get("data", {}).get("children", [])
+            if children and isinstance(children[0], dict):
+                candidate = children[0].get("data")
+                if isinstance(candidate, dict):
+                    post_data = candidate
+
+    if post_data is None:
+        raise NoEligibleStoryError(f"No se pudo obtener el post de Reddit `{post_id}`.")
+
+    fallback_sub = channel_cfg.source.subreddits[0] if channel_cfg.source.subreddits else "reddit"
+    normalized = _normalize_post_from_json(post_data, fallback_sub)
+    return build_source_from_pinned_post(
+        {
+            "id": normalized.source_id or bare_id,
+            "subreddit": normalized.subreddit,
+            "title": normalized.title,
+            "selftext": normalized.selftext,
+            "score": normalized.score,
+            "url": normalized.url,
+        },
+        fallback_post_id=cleaned_id,
+        fallback_subreddit=fallback_sub,
+    )
+
+
+_SUBREDDIT_NAME_RE = re.compile(r"^[A-Za-z0-9_]{2,32}$")
+
+
+def search_reddit_posts(
+    subreddit: str,
+    *,
+    sort: str = "top",
+    time_filter: str = "week",
+    limit: int = 15,
+    min_words: int = 0,
+    mode: str | None = None,
+    client: httpx.Client | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    delay_sec: float | None = None,
+) -> list[dict[str, Any]]:
+    """Busca posts de texto en un subreddit para el explorador del Studio."""
+    cleaned_sub = subreddit.strip().removeprefix("r/").removeprefix("/r/").strip("/")
+    if not cleaned_sub or not _SUBREDDIT_NAME_RE.match(cleaned_sub):
+        raise ValueError(f"Subreddit inválido: {subreddit!r}.")
+
+    resolved_sort = sort.strip().lower()
+    if resolved_sort not in VALID_SORTS:
+        raise ValueError(f"`sort` inválido: {sort!r}. Use uno de {sorted(VALID_SORTS)}.")
+
+    resolved_time_filter = _resolve_time_filter(time_filter)
+    resolved_limit = max(1, min(int(limit), 50))
+    resolved_min_words = max(0, int(min_words))
+
+    load_dotenv()
+    resolved_mode = _resolve_mode(mode)
+    resolved_delay = _resolve_delay(delay_sec)
+    user_agent = os.getenv("REDDIT_USER_AGENT", "").strip() or DEFAULT_USER_AGENT
+    fetch_limit = min(max(resolved_limit * 2, 25), 100)
+
+    if resolved_mode == "json_public":
+        raw_posts = _fetch_subreddit_json_public(
+            cleaned_sub,
+            sort=resolved_sort,
+            time_filter=resolved_time_filter,
+            limit=fetch_limit,
+            user_agent=user_agent,
+            client=client,
+            sleep_fn=sleep_fn,
+            delay_sec=resolved_delay,
+        )
+    else:
+        raw_posts = _fetch_subreddit_praw(
+            cleaned_sub,
+            sort=resolved_sort,
+            time_filter=resolved_time_filter,
+            limit=fetch_limit,
+            user_agent=user_agent,
+        )
+
+    results: list[dict[str, Any]] = []
+    for post in raw_posts:
+        if not post.is_self or post.stickied or not post.source_id:
+            continue
+        if post.selftext.strip().lower() in DELETED_MARKERS:
+            continue
+        if post.title.strip().lower() in DELETED_MARKERS:
+            continue
+
+        cleaned_title = html.unescape(post.title).strip()
+        cleaned_text = clean_reddit_text(post.selftext)
+        if not cleaned_title or not cleaned_text:
+            continue
+
+        word_count = len(cleaned_text.split())
+        if word_count < resolved_min_words:
+            continue
+
+        bare_id = post.source_id.removeprefix("t3_")
+        url = post.url or f"https://www.reddit.com/r/{post.subreddit}/comments/{bare_id}/"
+        preview_text = cleaned_text[:300]
+
+        results.append(
+            {
+                "id": post.source_id,
+                "subreddit": post.subreddit,
+                "title": cleaned_title,
+                "author": post.author or "[unknown]",
+                "score": post.score,
+                "word_count": word_count,
+                "created_utc": post.created_utc,
+                "preview_text": preview_text,
+                "selftext": cleaned_text,
+                "url": url,
+            }
+        )
+        if len(results) >= resolved_limit:
+            break
+
+    return results

@@ -5,11 +5,13 @@ Cualquier modificación en este archivo debe actualizar CONTRACTS.md en el mismo
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
+import os
+import tempfile
 from pathlib import Path
-from typing import Annotated, Literal, TypeVar
+from typing import Annotated, Any, Literal, TypeVar
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -18,6 +20,7 @@ HEX_COLOR_PATTERN = r"^#[0-9A-Fa-f]{6}$"
 CHANNEL_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]*$"
 
 SourceType = Literal["reddit", "original"]
+JobSourceMode = Literal["channel_default", "original", "reddit"]
 VisualMode = Literal["scenes", "atmosphere"]
 TTSProviderType = Literal["edge", "kokoro", "elevenlabs", "openai"]
 
@@ -204,6 +207,15 @@ class Chapter(StrictModel):
     title: NonBlankStr
 
 
+class ThumbnailParams(StrictModel):
+    """Parámetros interactivos usados para renderizar la miniatura en Thumbnail Studio."""
+
+    template_id: NonBlankStr
+    subtitle_badge: str = ""
+    accent_color: HexColorStr
+    background_path: NonBlankStr
+
+
 class MetadataDocument(StrictModel):
     """Contrato de `runs/{job_id}/06_metadata.json`."""
 
@@ -214,6 +226,7 @@ class MetadataDocument(StrictModel):
     tags: list[NonBlankStr] = Field(default_factory=list)
     thumbnail_hook: NonBlankStr | None = None
     thumbnail_path: NonBlankStr
+    thumbnail_params: ThumbnailParams | None = None
     youtube_video_id: NonBlankStr | None = None
 
     @model_validator(mode="after")
@@ -333,15 +346,80 @@ class ChannelConfig(StrictModel):
 
 
 # ---------------------------------------------------------------------------
+# 00_job_config.json
+# ---------------------------------------------------------------------------
+
+
+def _utc_now_iso_str() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class JobRunConfig(StrictModel):
+    """Contrato de `runs/{job_id}/00_job_config.json` con overrides por corrida."""
+
+    job_id: NonBlankStr
+    base_channel: NonBlankStr
+    resolved_channel_config: ChannelConfig
+    overrides: dict[str, Any] = Field(default_factory=dict)
+    source_mode: JobSourceMode = "channel_default"
+    custom_topic: NonBlankStr | None = None
+    custom_tone: NonBlankStr | None = None
+    target_duration_minutes: float | None = Field(default=None, gt=0)
+    target_words: int | None = Field(default=None, ge=1)
+    pinned_reddit_post_id: NonBlankStr | None = None
+    pinned_reddit_post: dict[str, Any] | None = None
+    test_mode: bool = False
+    pause_after_script: bool = False
+    created_at: NonBlankStr = Field(default_factory=_utc_now_iso_str)
+
+    @field_validator("created_at")
+    @classmethod
+    def _validate_created_at_iso(cls, value: str) -> str:
+        raw = value.strip()
+        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        try:
+            datetime.fromisoformat(normalized)
+        except ValueError as exc:
+            raise ValueError("`created_at` debe ser una fecha/hora válida en formato ISO-8601.") from exc
+        return raw
+
+    @field_validator("pinned_reddit_post")
+    @classmethod
+    def _validate_pinned_reddit_post(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        title = value.get("title")
+        selftext = value.get("selftext")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("`pinned_reddit_post.title` debe ser una cadena no vacía.")
+        if not isinstance(selftext, str) or not selftext.strip():
+            raise ValueError("`pinned_reddit_post.selftext` debe ser una cadena no vacía.")
+        return value
+
+
+# ---------------------------------------------------------------------------
 # Helpers de persistencia JSON
 # ---------------------------------------------------------------------------
 
 
 def save_json_model(model: BaseModel, path: str | Path) -> Path:
-    """Guarda un modelo Pydantic como JSON UTF-8 formateado."""
+    """Guarda un modelo Pydantic como JSON UTF-8 formateado de forma atómica."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(f"{model.model_dump_json(indent=2)}\n", encoding="utf-8")
+    payload = f"{model.model_dump_json(indent=2)}\n"
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
     return target
 
 

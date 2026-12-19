@@ -36,7 +36,7 @@ from src.providers.image import (
     parse_resolution,
 )
 from src.subtitles import SUBTITLES_FILENAME
-from src.utils import get_logger, load_channel_config, run_cmd
+from src.utils import get_logger, load_effective_channel_config, run_cmd
 from src.video_render import (
     DEFAULT_LOOPS_DIR,
     TMP_CLIPS_DIRNAME,
@@ -263,7 +263,11 @@ def run_video_stage(
 
     resolved_channel = channel_cfg
     if resolved_channel is None:
-        resolved_channel, _ = load_channel_config(script.channel_id, channels_dir=channels_dir)
+        resolved_channel, _ = load_effective_channel_config(
+            run_dir,
+            script.channel_id,
+            channels_dir=channels_dir,
+        )
 
     final_video_path = run_dir / FINAL_VIDEO_FILENAME
     video_manifest_path = run_dir / VIDEO_MANIFEST_FILENAME

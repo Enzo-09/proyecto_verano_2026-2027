@@ -7,12 +7,17 @@ import {
   uploadJobToYouTube,
 } from "../api";
 import type { BackgroundTask, Chapter, JobDetailResponse } from "../types";
+import { ScriptScenesTab } from "./ScriptScenesTab";
 import { StageBadge } from "./StageBadge";
 
 interface JobDetailProps {
   jobId: string;
   onBack: () => void;
+  onOpenThumbnailStudio?: (jobId: string) => void;
+  onNavigateToMonitor?: (jobId: string) => void;
 }
+
+type InspectorTab = "script" | "media";
 
 function formatSecToTimestamp(sec: number): string {
   const safe = Math.max(0, Math.floor(sec));
@@ -25,15 +30,23 @@ function formatSecToTimestamp(sec: number): string {
   return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
 }
 
-export function JobDetail({ jobId, onBack }: JobDetailProps) {
+export function JobDetail({
+  jobId,
+  onBack,
+  onOpenThumbnailStudio,
+  onNavigateToMonitor,
+}: JobDetailProps) {
   const [detail, setDetail] = useState<JobDetailResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<InspectorTab>("script");
+  const [initialTabResolved, setInitialTabResolved] = useState<boolean>(false);
 
   // Estado editable de metadatos
   const [selectedTitleIdx, setSelectedTitleIdx] = useState<number>(0);
   const [titleOptions, setTitleOptions] = useState<string[]>([]);
   const [description, setDescription] = useState<string>("");
+  const [tagsText, setTagsText] = useState<string>("");
   const [chapters, setChapters] = useState<Chapter[]>([]);
   const [savingMeta, setSavingMeta] = useState<boolean>(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
@@ -48,6 +61,7 @@ export function JobDetail({ jobId, onBack }: JobDetailProps) {
       setSelectedTitleIdx(data.metadata.selected_title_index);
       setTitleOptions(data.metadata.title_options);
       setDescription(data.metadata.description);
+      setTagsText((data.metadata.tags ?? []).join(", "));
       setChapters(data.metadata.chapters);
     }
   }, []);
@@ -58,13 +72,25 @@ export function JobDetail({ jobId, onBack }: JobDetailProps) {
       setDetail(data);
       setActiveTask(data.active_task);
       syncMetadataForm(data);
+      if (!initialTabResolved) {
+        if (data.job.status === "paused_after_script" || !data.media.video_url) {
+          setActiveTab("script");
+        } else {
+          setActiveTab("media");
+        }
+        setInitialTabResolved(true);
+      }
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
-  }, [jobId, syncMetadataForm]);
+  }, [jobId, syncMetadataForm, initialTabResolved]);
+
+  useEffect(() => {
+    setInitialTabResolved(false);
+  }, [jobId]);
 
   useEffect(() => {
     setLoading(true);
@@ -101,13 +127,19 @@ export function JobDetail({ jobId, onBack }: JobDetailProps) {
     setSaveMessage(null);
     setActionError(null);
     try {
+      const parsedTags = tagsText
+        .split(",")
+        .map((t) => t.trim())
+        .filter((t) => t.length > 0);
       const updated = await patchJobMetadata(jobId, {
         selected_title_index: selectedTitleIdx,
         title_options: titleOptions,
         description,
+        tags: parsedTags,
         chapters,
       });
       setDetail((prev) => (prev ? { ...prev, metadata: updated } : prev));
+      setTagsText((updated.tags ?? []).join(", "));
       setSaveMessage("Metadatos guardados en 06_metadata.json.");
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -253,8 +285,62 @@ export function JobDetail({ jobId, onBack }: JobDetailProps) {
         </div>
       </div>
 
-      {/* Estado de tarea background */}
-      {activeTask && (
+      {/* Selector de pestañas del Inspector */}
+      <div className="flex items-center gap-2 border-b border-zinc-800 pb-2">
+        <button
+          type="button"
+          onClick={() => setActiveTab("script")}
+          className={`flex items-center gap-2 rounded-md px-4 py-2 text-xs font-semibold transition-colors ${
+            activeTab === "script"
+              ? "bg-indigo-600 text-white shadow-sm"
+              : "bg-zinc-900/70 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+          }`}
+        >
+          <span>Guión y Escenas</span>
+          {detail.script && (
+            <span
+              className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
+                activeTab === "script"
+                  ? "bg-indigo-500/40 text-indigo-100"
+                  : "bg-zinc-800 text-zinc-300"
+              }`}
+            >
+              {detail.script.scenes.length}
+            </span>
+          )}
+          {job.status === "paused_after_script" && (
+            <span className="rounded-full bg-amber-400/20 border border-amber-400/50 px-1.5 py-0.5 text-[10px] text-amber-200">
+              Pausado
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab("media")}
+          className={`flex items-center gap-2 rounded-md px-4 py-2 text-xs font-semibold transition-colors ${
+            activeTab === "media"
+              ? "bg-indigo-600 text-white shadow-sm"
+              : "bg-zinc-900/70 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+          }`}
+        >
+          <span>Video, Metadatos y Subida</span>
+        </button>
+      </div>
+
+      {activeTab === "script" ? (
+        <ScriptScenesTab
+          jobId={job.job_id}
+          jobStatus={job.status}
+          hasVideo={Boolean(videoSrc)}
+          hasAudio={Boolean(audioSrc || audio_manifest)}
+          onNavigateToMonitor={onNavigateToMonitor}
+          onJobUpdated={() => void loadDetail()}
+        />
+      ) : (
+        <>
+          {/* Estado de tarea background */}
+          {activeTask && (
         <div
           className={`flex items-center justify-between rounded-lg border px-4 py-2.5 text-xs ${
             activeTask.status === "running"
@@ -367,14 +453,25 @@ export function JobDetail({ jobId, onBack }: JobDetailProps) {
 
           {/* Vista de miniatura */}
           <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
-            <div className="mb-2 flex items-center justify-between">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                Miniatura (1280×720)
-              </h3>
-              {metadata?.thumbnail_hook && (
-                <span className="font-mono text-xs text-zinc-400">
-                  Hook: {metadata.thumbnail_hook}
-                </span>
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                  Miniatura (1280×720)
+                </h3>
+                {metadata?.thumbnail_hook && (
+                  <span className="font-mono text-xs text-zinc-400">
+                    Hook: {metadata.thumbnail_hook}
+                  </span>
+                )}
+              </div>
+              {onOpenThumbnailStudio && (
+                <button
+                  type="button"
+                  onClick={() => onOpenThumbnailStudio(job.job_id)}
+                  className="rounded border border-indigo-500/50 bg-indigo-500/15 px-2.5 py-1 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/25"
+                >
+                  Editar en Thumbnail Studio
+                </button>
               )}
             </div>
             {thumbSrc ? (
@@ -467,6 +564,20 @@ export function JobDetail({ jobId, onBack }: JobDetailProps) {
                   />
                 </div>
 
+                {/* Tags */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-zinc-300">
+                    Tags (separados por coma)
+                  </label>
+                  <input
+                    type="text"
+                    value={tagsText}
+                    onChange={(e) => setTagsText(e.target.value)}
+                    placeholder="storytelling, mystery, audiobook"
+                    className="w-full rounded border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+
                 {/* Capítulos */}
                 <div className="space-y-2">
                   <label className="block text-xs font-medium text-zinc-300">
@@ -518,6 +629,8 @@ export function JobDetail({ jobId, onBack }: JobDetailProps) {
           )}
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 }

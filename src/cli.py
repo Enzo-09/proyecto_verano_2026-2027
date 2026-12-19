@@ -6,15 +6,15 @@ import importlib
 import shutil
 import sys
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 from dotenv import load_dotenv
 from rich.markup import escape
 from rich.table import Table
 
-from src.db import init_db
-from src.utils import console, load_channel_config, run_cmd
+from src.db import init_db, update_job_stage
+from src.utils import console, load_channel_config, load_effective_channel_config, run_cmd
 
 app = typer.Typer(
     name="yt-story-lab",
@@ -167,7 +167,10 @@ def script(
     """Etapa 01: obtiene o genera la historia y produce `02_script.json`."""
     eff_test, eff_force = _resolve_flags(ctx, test_mode, force)
     try:
-        channel_cfg, _ = load_channel_config(channel)
+        run_dir = Path("runs") / job_id if job_id else None
+        channel_cfg, job_run_cfg = load_effective_channel_config(run_dir, channel)
+        if job_run_cfg is not None:
+            eff_test = bool(eff_test or job_run_cfg.test_mode)
         stage_mod = importlib.import_module("src.stages.01_script")
         result = stage_mod.run_script_stage(
             channel_cfg,
@@ -210,7 +213,11 @@ def audio(
         console.print("[bold red]Error en etapa `audio`:[/bold red] debés indicar `--job <job_id>`.")
         raise typer.Exit(code=1)
     try:
-        channel_cfg = load_channel_config(channel)[0] if channel else None
+        channel_cfg = (
+            load_effective_channel_config(Path("runs") / job_id, channel)[0]
+            if channel
+            else None
+        )
         stage_mod = importlib.import_module("src.stages.02_audio")
         result = stage_mod.run_audio_stage(
             job_id,
@@ -256,7 +263,11 @@ def video(
         console.print("[bold red]Error en etapa `video`:[/bold red] debés indicar `--job <job_id>`.")
         raise typer.Exit(code=1)
     try:
-        channel_cfg = load_channel_config(channel)[0] if channel else None
+        channel_cfg = (
+            load_effective_channel_config(Path("runs") / job_id, channel)[0]
+            if channel
+            else None
+        )
         stage_mod = importlib.import_module("src.stages.03_video")
         result = stage_mod.run_video_stage(
             job_id,
@@ -302,7 +313,11 @@ def package(
         console.print("[bold red]Error en etapa `package`:[/bold red] debés indicar `--job <job_id>`.")
         raise typer.Exit(code=1)
     try:
-        channel_cfg = load_channel_config(channel)[0] if channel else None
+        channel_cfg = (
+            load_effective_channel_config(Path("runs") / job_id, channel)[0]
+            if channel
+            else None
+        )
         stage_mod = importlib.import_module("src.stages.04_package")
         result = stage_mod.run_package_stage(
             job_id,
@@ -424,6 +439,24 @@ def run(
     job_id: JobIdOption = None,
     test_mode: TestModeOption = False,
     force: ForceOption = False,
+    stop_after: Annotated[
+        Literal["script", "audio", "video", "package"] | None,
+        typer.Option("--stop-after", help="Detiene el pipeline al completar la etapa indicada (ej. `script`)."),
+    ] = None,
+    pause_after_script: Annotated[
+        bool,
+        typer.Option(
+            "--pause-after-script",
+            help="Ejecuta hasta `02_script.json`, marca `paused_after_script` en SQLite y termina con exit 0.",
+        ),
+    ] = False,
+    from_stage: Annotated[
+        Literal["script", "audio", "video", "package"] | None,
+        typer.Option(
+            "--from-stage",
+            help="Retoma desde una etapa específica (`audio`, `video`, `package`) sobre un `--job-id` existente.",
+        ),
+    ] = None,
     do_upload: Annotated[
         bool,
         typer.Option("--upload", help="Sube el video final como PRIVADO a YouTube al terminar el empaquetado."),
@@ -439,38 +472,84 @@ def run(
 ) -> None:
     """Ejecuta el pipeline completo (`01_script -> 02_audio -> 03_video -> 04_package`)."""
     eff_test, eff_force = _resolve_flags(ctx, test_mode, force)
+    if from_stage in {"audio", "video", "package"} and not job_id:
+        console.print(
+            "[bold red]Error en `run`:[/bold red] debés indicar `--job-id <job_id>` al usar `--from-stage`."
+        )
+        raise typer.Exit(code=1)
+
     try:
-        channel_cfg, _ = load_channel_config(channel)
+        run_dir = Path("runs") / job_id if job_id else None
+        channel_cfg, job_run_cfg = load_effective_channel_config(run_dir, channel)
+        if job_run_cfg is not None:
+            eff_test = bool(eff_test or job_run_cfg.test_mode)
+
+        effective_stop_after = stop_after
+        if pause_after_script or (
+            job_run_cfg is not None
+            and job_run_cfg.pause_after_script
+            and from_stage is None
+            and effective_stop_after is None
+        ):
+            effective_stop_after = "script"
+
+        stage_order = ("script", "audio", "video", "package")
+        start_idx = stage_order.index(from_stage) if from_stage else 0
 
         script_mod = importlib.import_module("src.stages.01_script")
         audio_mod = importlib.import_module("src.stages.02_audio")
         video_mod = importlib.import_module("src.stages.03_video")
         package_mod = importlib.import_module("src.stages.04_package")
 
-        console.print(f"[bold]1/4 Etapa script[/bold] (canal={channel_cfg.channel_id}, test_mode={eff_test})")
-        script_res = script_mod.run_script_stage(
-            channel_cfg,
-            job_id=job_id,
-            test_mode=eff_test,
-            force=eff_force,
-        )
-        active_job_id = script_res.job_id
+        active_job_id = job_id
 
-        console.print(f"[bold]2/4 Etapa audio[/bold] (job={active_job_id})")
-        audio_mod.run_audio_stage(
-            active_job_id,
-            channel_cfg=channel_cfg,
-            test_mode=eff_test,
-            force=eff_force,
-        )
+        if start_idx <= 0:
+            console.print(f"[bold]1/4 Etapa script[/bold] (canal={channel_cfg.channel_id}, test_mode={eff_test})")
+            script_res = script_mod.run_script_stage(
+                channel_cfg,
+                job_id=job_id,
+                test_mode=eff_test,
+                force=eff_force,
+            )
+            active_job_id = script_res.job_id
+            if effective_stop_after == "script":
+                update_job_stage(
+                    active_job_id,
+                    status="paused_after_script",
+                    current_stage="01_script",
+                    clear_error=True,
+                )
+                console.print(
+                    f"[bold yellow]Pipeline pausado tras etapa script:[/bold yellow] "
+                    f"job={active_job_id}, estado=paused_after_script, guion={script_res.script_path}"
+                )
+                return
 
-        console.print(f"[bold]3/4 Etapa video[/bold] (job={active_job_id})")
-        video_mod.run_video_stage(
-            active_job_id,
-            channel_cfg=channel_cfg,
-            test_mode=eff_test,
-            force=eff_force,
-        )
+        assert active_job_id is not None
+
+        if start_idx <= 1:
+            console.print(f"[bold]2/4 Etapa audio[/bold] (job={active_job_id})")
+            audio_mod.run_audio_stage(
+                active_job_id,
+                channel_cfg=channel_cfg,
+                test_mode=eff_test,
+                force=eff_force,
+            )
+            if effective_stop_after == "audio":
+                console.print(f"[bold yellow]Pipeline detenido tras etapa audio:[/bold yellow] job={active_job_id}")
+                return
+
+        if start_idx <= 2:
+            console.print(f"[bold]3/4 Etapa video[/bold] (job={active_job_id})")
+            video_mod.run_video_stage(
+                active_job_id,
+                channel_cfg=channel_cfg,
+                test_mode=eff_test,
+                force=eff_force,
+            )
+            if effective_stop_after == "video":
+                console.print(f"[bold yellow]Pipeline detenido tras etapa video:[/bold yellow] job={active_job_id}")
+                return
 
         console.print(f"[bold]4/4 Etapa package[/bold] (job={active_job_id})")
         package_res = package_mod.run_package_stage(

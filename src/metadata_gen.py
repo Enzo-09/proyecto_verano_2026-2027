@@ -29,7 +29,7 @@ from src.models import (
     save_json_model,
 )
 from src.providers.llm import LLMProvider, OpenAICompatibleLLM
-from src.utils import get_logger, load_channel_config
+from src.utils import get_logger, load_effective_channel_config
 
 SCRIPT_FILENAME = "02_script.json"
 AUDIO_MANIFEST_FILENAME = "03_audio_manifest.json"
@@ -384,7 +384,10 @@ def generate_metadata(
 
     script = load_json_model(ScriptDocument, script_path)
     audio_manifest = load_json_model(AudioManifest, audio_manifest_path)
-    resolved_channel = channel_cfg or load_channel_config(script.channel_id, channels_dir=channels_dir)[0]
+    resolved_channel = (
+        channel_cfg
+        or load_effective_channel_config(run_dir, script.channel_id, channels_dir=channels_dir)[0]
+    )
 
     chapters = compute_chapters(script, audio_manifest, auto_interval_sec=auto_interval_sec)
     chapters_block = format_chapters_block(chapters)

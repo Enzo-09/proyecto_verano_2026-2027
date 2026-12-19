@@ -23,6 +23,7 @@ credentials/*
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.cache/
 
 # Frontend web (Vite + React)
 web/node_modules/
