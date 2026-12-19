@@ -306,11 +306,30 @@ def package(
     ] = None,
     test_mode: TestModeOption = False,
     force: ForceOption = False,
+    only_metadata: Annotated[
+        bool,
+        typer.Option(
+            "--only-metadata",
+            help="Ejecuta solo la generación de metadatos/hooks vía LLM (carril GPU) sin renderizar miniaturas.",
+        ),
+    ] = False,
+    only_thumbnails: Annotated[
+        bool,
+        typer.Option(
+            "--only-thumbnails",
+            help="Ejecuta solo el renderizado de miniaturas en Playwright (requiere `06_metadata.json`).",
+        ),
+    ] = False,
 ) -> None:
     """Etapa 04: genera `06_metadata.json` y `06_thumbnail.png`."""
     eff_test, eff_force = _resolve_flags(ctx, test_mode, force)
     if not job_id:
         console.print("[bold red]Error en etapa `package`:[/bold red] debés indicar `--job <job_id>`.")
+        raise typer.Exit(code=1)
+    if only_metadata and only_thumbnails:
+        console.print(
+            "[bold red]Error en etapa `package`:[/bold red] no podés usar `--only-metadata` y `--only-thumbnails` a la vez."
+        )
         raise typer.Exit(code=1)
     try:
         channel_cfg = (
@@ -324,10 +343,26 @@ def package(
             channel_cfg=channel_cfg,
             test_mode=eff_test,
             force=eff_force,
+            only_metadata=only_metadata,
+            only_thumbnails=only_thumbnails,
         )
     except Exception as exc:
         console.print(f"[bold red]Error en etapa `package`:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
+
+    if only_metadata:
+        if result.skipped:
+            console.print(
+                f"[bold cyan]Omitido (metadata ya existe y es válido):[/bold cyan] {result.metadata_path} "
+                f"(job={result.job_id})"
+            )
+        else:
+            console.print(
+                f"[bold green]Metadata generada:[/bold green] {result.metadata_path} "
+                f"(job={result.job_id}, títulos={len(result.metadata.title_options)}, "
+                f"costo=${result.total_cost_usd:.6f})"
+            )
+        return
 
     if result.skipped:
         console.print(

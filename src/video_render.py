@@ -12,6 +12,7 @@ Todas las invocaciones a `ffmpeg` y `ffprobe` pasan por `run_cmd()` de `src/util
 
 from __future__ import annotations
 
+import os
 import random
 import tempfile
 import uuid
@@ -61,9 +62,15 @@ def get_encoder_args(encoder: str) -> list[str]:
 def detect_video_encoder(*, logger: Any = None) -> str:
     """Detecta si `h264_nvenc` funciona realmente con un render dummy de 1 frame.
 
+    Si `VIDEO_ENCODER` está definido en el entorno (`libx264` o `h264_nvenc`), lo respeta
+    directamente (por ejemplo para evitar colisión de VRAM con modelos Ollama >= 8B).
     Si falla (sin GPU NVIDIA, driver ausente o FFmpeg sin NVENC), retorna `libx264`.
     """
     log = logger or get_logger(__name__)
+    env_encoder = (os.getenv("VIDEO_ENCODER") or "").strip().lower()
+    if env_encoder in {"libx264", "h264_nvenc"}:
+        log.info("Encoder forzado por entorno (VIDEO_ENCODER): %s", env_encoder)
+        return env_encoder
     cmd = [
         "ffmpeg",
         "-y",

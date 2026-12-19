@@ -104,6 +104,18 @@ def _load_audio_16k_mono(wav_path: Path, *, logger: Any = None) -> np.ndarray:
     return audio
 
 
+def _detect_whisper_cpu_threads() -> int:
+    raw = (os.getenv("WHISPER_CPU_THREADS") or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return 0
+
+
 def _run_whisper_transcribe(
     fw_mod: Any,
     model_size: str,
@@ -111,8 +123,13 @@ def _run_whisper_transcribe(
     compute_type: str,
     audio_array: np.ndarray,
     whisper_lang: str,
+    *,
+    cpu_threads: int = 0,
 ) -> list[Any]:
-    model = fw_mod.WhisperModel(model_size, device=device, compute_type=compute_type)
+    kwargs: dict[str, Any] = {"device": device, "compute_type": compute_type}
+    if device == "cpu" and cpu_threads > 0:
+        kwargs["cpu_threads"] = cpu_threads
+    model = fw_mod.WhisperModel(model_size, **kwargs)
     segments, _info = model.transcribe(
         audio_array,
         language=whisper_lang,
@@ -153,16 +170,24 @@ def align_audio_with_whisper(
 
     resolved_model = _select_whisper_model(test_mode, model_name=model_name)
     device, compute_type = _detect_whisper_device()
+    cpu_threads = _detect_whisper_cpu_threads()
     logger.info(
-        "Cargando faster-whisper (model=%s, device=%s, compute_type=%s)...",
+        "Cargando faster-whisper (model=%s, device=%s, compute_type=%s, cpu_threads=%s)...",
         resolved_model,
         device,
         compute_type,
+        cpu_threads if (device == "cpu" and cpu_threads > 0) else "auto",
     )
 
     try:
         segments = _run_whisper_transcribe(
-            fw_mod, resolved_model, device, compute_type, audio_array, whisper_lang
+            fw_mod,
+            resolved_model,
+            device,
+            compute_type,
+            audio_array,
+            whisper_lang,
+            cpu_threads=cpu_threads,
         )
     except Exception as exc:
         if device == "cuda":
@@ -171,7 +196,13 @@ def align_audio_with_whisper(
                 exc,
             )
             segments = _run_whisper_transcribe(
-                fw_mod, resolved_model, "cpu", "int8", audio_array, whisper_lang
+                fw_mod,
+                resolved_model,
+                "cpu",
+                "int8",
+                audio_array,
+                whisper_lang,
+                cpu_threads=cpu_threads,
             )
         else:
             raise

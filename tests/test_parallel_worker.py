@@ -1,0 +1,575 @@
+"""Tests de Fase 4 — Worker paralelo por carriles, SQLite WAL + job_queue, Round-Robin y guardrails de hardware."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from src.db import (
+    _connect,
+    create_job,
+    enqueue_job_queue_item,
+    get_job,
+    get_job_queue_item,
+    init_db,
+    recover_interrupted_queue_items,
+    update_job_stage,
+)
+from src.models import (
+    AudioManifest,
+    ChannelConfig,
+    Scene,
+    SceneTiming,
+    ScriptDocument,
+    save_json_model,
+)
+from src.providers.llm import (
+    LLMProvider,
+    LLMResponse,
+    SAFE_PARALLEL_OLLAMA_MODEL,
+    is_large_ollama_model,
+)
+from src.web.worker import (
+    LANE_AUDIO,
+    LANE_GPU,
+    LANE_PACKAGE,
+    LANE_RENDER,
+    StudioWorker,
+    detect_mixed_ollama_models,
+    interleave_round_robin,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _write_mock_stage_script(path: Path) -> Path:
+    path.write_text(
+        (
+            "import json, os, sys, time\n"
+            "job_id, stage, timeline_path, sleep_sec = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])\n"
+            "pid_file = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else None\n"
+            "if pid_file:\n"
+            "    with open(pid_file, 'w', encoding='utf-8') as pf:\n"
+            "        pf.write(str(os.getpid()))\n"
+            "print(f'stage={stage} start job={job_id}', flush=True)\n"
+            "with open(timeline_path, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({\n"
+            "        'job_id': job_id,\n"
+            "        'stage': stage,\n"
+            "        'event': 'start',\n"
+            "        't': time.monotonic(),\n"
+            "        'whisper_device': os.getenv('WHISPER_DEVICE'),\n"
+            "        'whisper_compute': os.getenv('WHISPER_COMPUTE_TYPE'),\n"
+            "        'whisper_threads': os.getenv('WHISPER_CPU_THREADS'),\n"
+            "        'video_encoder': os.getenv('VIDEO_ENCODER'),\n"
+            "    }) + '\\n')\n"
+            "time.sleep(sleep_sec)\n"
+            "with open(timeline_path, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({\n"
+            "        'job_id': job_id,\n"
+            "        'stage': stage,\n"
+            "        'event': 'end',\n"
+            "        't': time.monotonic(),\n"
+            "    }) + '\\n')\n"
+            "print(f'stage={stage} done job={job_id}', flush=True)\n"
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _load_timeline(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _intervals_overlap(a_start: float, a_end: float, b_start: float, b_end: float) -> bool:
+    return min(a_end, b_end) > max(a_start, b_start)
+
+
+def test_sqlite_wal_busy_timeout_and_crash_recovery(tmp_path: Path) -> None:
+    db_path = tmp_path / "parallel.db"
+    runs_dir = tmp_path / "runs"
+    timeline = tmp_path / "timeline.jsonl"
+    mock_script = _write_mock_stage_script(tmp_path / "mock_stage.py")
+
+    init_db(db_path)
+
+    # 1. Verificar PRAGMA journal_mode=WAL y busy_timeout=5000
+    with _connect(db_path) as conn:
+        journal_mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+        busy_timeout = int(conn.execute("PRAGMA busy_timeout;").fetchone()[0])
+    assert journal_mode == "wal"
+    assert busy_timeout == 5000
+
+    # 2. Simular un job interrumpido que quedó en status="running" en `job_queue` y `jobs`
+    create_job("crashed_job_1", "demo_en", status="running", current_stage="02_audio", db_path=db_path)
+    enqueue_job_queue_item(
+        "crashed_job_1",
+        "demo_en",
+        stage_next="audio",
+        status="running",
+        priority=0,
+        db_path=db_path,
+    )
+
+    # Verificar función de recuperación directa
+    recovered = recover_interrupted_queue_items(db_path=db_path)
+    assert [r["job_id"] for r in recovered] == ["crashed_job_1"]
+    assert recovered[0]["status"] == "queued"
+    assert get_job("crashed_job_1", db_path=db_path)["status"] == "queued"
+
+    # Volver a simular crash para probar recuperación automática dentro de `StudioWorker.start()`
+    enqueue_job_queue_item(
+        "crashed_job_1",
+        "demo_en",
+        stage_next="audio",
+        status="running",
+        priority=0,
+        db_path=db_path,
+    )
+    update_job_stage("crashed_job_1", status="running", db_path=db_path)
+
+    async def _run() -> None:
+        worker = StudioWorker(runs_dir=runs_dir, channels_dir=REPO_ROOT / "channels", db_path=db_path)
+
+        def _stage_cmd(stage: str, *, job_id: str, **_kwargs: Any) -> list[str]:
+            return [sys.executable, str(mock_script), job_id, stage, str(timeline), "0.05"]
+
+        worker.build_stage_command = _stage_cmd  # type: ignore[method-assign]
+        await worker.start()
+        try:
+            assert worker.recovered_job_ids == ["crashed_job_1"]
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                row = get_job("crashed_job_1", db_path=db_path)
+                if row and row["status"] == "completed":
+                    break
+                await asyncio.sleep(0.05)
+
+            assert get_job("crashed_job_1", db_path=db_path)["status"] == "completed"
+            q_item = get_job_queue_item("crashed_job_1", db_path=db_path)
+            assert q_item is not None and q_item["status"] == "completed"
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+
+    # Debe haber retomado desde `audio` (sin volver a ejecutar `script`)
+    events = _load_timeline(timeline)
+    executed_stages = [e["stage"] for e in events if e["event"] == "start"]
+    assert executed_stages == ["audio", "video", "package_metadata", "package_thumbnails"]
+
+
+def test_lane_semaphores_gpu_exclusive_while_audio_and_render_parallel(tmp_path: Path) -> None:
+    db_path = tmp_path / "lanes.db"
+    runs_dir = tmp_path / "runs"
+    timeline = tmp_path / "timeline.jsonl"
+    mock_script = _write_mock_stage_script(tmp_path / "mock_stage.py")
+
+    async def _run() -> None:
+        worker = StudioWorker(
+            runs_dir=runs_dir,
+            channels_dir=REPO_ROOT / "channels",
+            db_path=db_path,
+            gpu_slots=1,
+            audio_slots=1,
+            render_slots=1,
+            package_slots=1,
+        )
+
+        # Cada etapa dura ~0.35s para observar solapamiento real entre carriles y exclusión en GPU
+        def _stage_cmd(stage: str, *, job_id: str, **_kwargs: Any) -> list[str]:
+            dur = "0.35" if stage in {"script", "audio", "video", "package_metadata"} else "0.05"
+            return [sys.executable, str(mock_script), job_id, stage, str(timeline), dur]
+
+        worker.build_stage_command = _stage_cmd  # type: ignore[method-assign]
+        await worker.start()
+        try:
+            # Pausamos para encolar todos a la vez y soltarlos simultáneamente
+            worker.pause_queue()
+            await worker.enqueue(job_id="job_gpu_script", channel_id="demo_en", from_stage="script")
+            await worker.enqueue(job_id="job_gpu_meta", channel_id="demo_en", from_stage="package")
+            await worker.enqueue(job_id="job_audio_lane", channel_id="demo_en", from_stage="audio")
+            await worker.enqueue(job_id="job_render_lane", channel_id="demo_en", from_stage="video")
+            worker.resume_queue()
+
+            # Verificar snapshot de carriles mientras están corriendo
+            await asyncio.sleep(0.15)
+            snap = worker.get_queue_snapshot()
+            lane_ids = [lane["lane_id"] for lane in snap["lanes"]]
+            assert lane_ids == [LANE_GPU, LANE_AUDIO, LANE_RENDER, LANE_PACKAGE]
+            assert len(snap["active_jobs"]) >= 2
+
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                s = worker.get_queue_snapshot()
+                if not s["active_jobs"] and not s["queued_jobs"]:
+                    break
+                await asyncio.sleep(0.05)
+
+            for jid in ("job_gpu_script", "job_gpu_meta", "job_audio_lane", "job_render_lane"):
+                assert get_job(jid, db_path=db_path)["status"] == "completed"
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+
+    events = _load_timeline(timeline)
+    starts = {(e["job_id"], e["stage"]): e for e in events if e["event"] == "start"}
+    ends = {(e["job_id"], e["stage"]): e for e in events if e["event"] == "end"}
+
+    # 1. EXCLUSIÓN ESTRICTA EN GPU: `01_script` y `04_package --only-metadata` NUNCA se solapan
+    gpu_intervals = [
+        (starts[(jid, st)]["t"], ends[(jid, st)]["t"], jid, st)
+        for (jid, st) in starts
+        if st in {"script", "package_metadata"}
+    ]
+    for i in range(len(gpu_intervals)):
+        for j in range(i + 1, len(gpu_intervals)):
+            a_s, a_e, a_id, a_st = gpu_intervals[i]
+            b_s, b_e, b_id, b_st = gpu_intervals[j]
+            assert not _intervals_overlap(a_s, a_e, b_s, b_e), (
+                f"Colisión GPU detectada entre {a_id}:{a_st} y {b_id}:{b_st}"
+            )
+
+    # 2. PARALELISMO REAL: `audio` y `video` corrieron en paralelo con GPU (`package_metadata` o `script`)
+    audio_s, audio_e = starts[("job_audio_lane", "audio")]["t"], ends[("job_audio_lane", "audio")]["t"]
+    video_s, video_e = starts[("job_render_lane", "video")]["t"], ends[("job_render_lane", "video")]["t"]
+    assert _intervals_overlap(audio_s, audio_e, video_s, video_e), (
+        "02_audio y 03_video deberían correr en paralelo en carriles separados."
+    )
+
+    # 3. faster-whisper forzado a cpu / int8 / 8 hilos en modo paralelo
+    audio_start_evt = starts[("job_audio_lane", "audio")]
+    assert audio_start_evt["whisper_device"] == "cpu"
+    assert audio_start_evt["whisper_compute"] == "int8"
+    assert audio_start_evt["whisper_threads"] == "8"
+
+
+def test_round_robin_three_channels_scheduling(tmp_path: Path) -> None:
+    # 1. Test unitario del algoritmo Round-Robin
+    raw = [
+        {"job_id": "a1", "channel_id": "scifi_hfy_en"},
+        {"job_id": "a2", "channel_id": "scifi_hfy_en"},
+        {"job_id": "b1", "channel_id": "horror_nosleep_en"},
+        {"job_id": "b2", "channel_id": "horror_nosleep_en"},
+        {"job_id": "c1", "channel_id": "misterio_es"},
+        {"job_id": "c2", "channel_id": "misterio_es"},
+    ]
+    interleaved = interleave_round_robin(raw, key=lambda x: x["channel_id"])
+    assert [x["job_id"] for x in interleaved] == ["a1", "b1", "c1", "a2", "b2", "c2"]
+
+    # 2. Test integrado en `StudioWorker.enqueue_batch(..., round_robin=True)`
+    db_path = tmp_path / "rr.db"
+    runs_dir = tmp_path / "runs"
+    timeline = tmp_path / "timeline.jsonl"
+    mock_script = _write_mock_stage_script(tmp_path / "mock_stage.py")
+
+    async def _run() -> None:
+        worker = StudioWorker(runs_dir=runs_dir, channels_dir=REPO_ROOT / "channels", db_path=db_path)
+
+        def _stage_cmd(stage: str, *, job_id: str, **_kwargs: Any) -> list[str]:
+            return [sys.executable, str(mock_script), job_id, stage, str(timeline), "0.04"]
+
+        worker.build_stage_command = _stage_cmd  # type: ignore[method-assign]
+        await worker.start()
+        try:
+            worker.pause_queue()
+            await worker.enqueue_batch(
+                [
+                    {"job_id": "rr_ch1_1", "channel_id": "scifi_hfy_en", "pause_after_script": True},
+                    {"job_id": "rr_ch1_2", "channel_id": "scifi_hfy_en", "pause_after_script": True},
+                    {"job_id": "rr_ch2_1", "channel_id": "horror_nosleep_en", "pause_after_script": True},
+                    {"job_id": "rr_ch2_2", "channel_id": "horror_nosleep_en", "pause_after_script": True},
+                    {"job_id": "rr_ch3_1", "channel_id": "misterio_es", "pause_after_script": True},
+                    {"job_id": "rr_ch3_2", "channel_id": "misterio_es", "pause_after_script": True},
+                ],
+                batch_id="batch_rr_test",
+                round_robin=True,
+            )
+            worker.resume_queue()
+
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                s = worker.get_queue_snapshot()
+                if not s["active_jobs"] and not s["queued_jobs"]:
+                    break
+                await asyncio.sleep(0.05)
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+
+    events = _load_timeline(timeline)
+    script_order = [e["job_id"] for e in events if e["event"] == "start" and e["stage"] == "script"]
+    assert script_order == [
+        "rr_ch1_1",
+        "rr_ch2_1",
+        "rr_ch3_1",
+        "rr_ch1_2",
+        "rr_ch2_2",
+        "rr_ch3_2",
+    ]
+
+
+def test_cancel_one_lane_does_not_kill_parallel_job(tmp_path: Path) -> None:
+    db_path = tmp_path / "cancel.db"
+    runs_dir = tmp_path / "runs"
+    timeline = tmp_path / "timeline.jsonl"
+    pid_file = tmp_path / "gpu_job.pid"
+    mock_script = _write_mock_stage_script(tmp_path / "mock_stage.py")
+
+    async def _run() -> None:
+        worker = StudioWorker(
+            runs_dir=runs_dir,
+            channels_dir=REPO_ROOT / "channels",
+            db_path=db_path,
+            grace_kill_timeout_sec=0.5,
+        )
+
+        def _stage_cmd(stage: str, *, job_id: str, **_kwargs: Any) -> list[str]:
+            if job_id == "long_gpu_job":
+                return [sys.executable, str(mock_script), job_id, stage, str(timeline), "30.0", str(pid_file)]
+            return [sys.executable, str(mock_script), job_id, stage, str(timeline), "0.15"]
+
+        worker.build_stage_command = _stage_cmd  # type: ignore[method-assign]
+        await worker.start()
+        try:
+            await worker.enqueue(job_id="long_gpu_job", channel_id="demo_en", from_stage="script")
+            await worker.enqueue(job_id="fast_audio_job", channel_id="demo_en", from_stage="package_thumbnails")
+
+            deadline = time.monotonic() + 5.0
+            while not pid_file.is_file() and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            assert pid_file.is_file()
+            gpu_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+            res = await worker.cancel_job("long_gpu_job")
+            assert res == {"job_id": "long_gpu_job", "cancelled": True, "was_state": "running"}
+
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                s = worker.get_queue_snapshot()
+                if not s["active_jobs"] and not s["queued_jobs"]:
+                    break
+                await asyncio.sleep(0.05)
+
+            assert get_job("long_gpu_job", db_path=db_path)["status"] == "cancelled"
+            assert get_job("fast_audio_job", db_path=db_path)["status"] == "completed"
+
+            with pytest.raises(ProcessLookupError):
+                os.kill(gpu_pid, 0)
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+
+
+def test_hardware_guardrails_large_ollama_9b_and_mixed_models(tmp_path: Path) -> None:
+    # 1. Detección de modelos grandes >= 8B
+    assert is_large_ollama_model("qwen3.5:9b") is True
+    assert is_large_ollama_model("llama3.1:8b") is True
+    assert is_large_ollama_model("qwen2.5:14b") is True
+    assert is_large_ollama_model("qwen2.5:7b") is False
+    assert is_large_ollama_model("gemma2:2b") is False
+
+    # 2. Advertencias de model thrashing y protección 9b + nvenc
+    warnings = detect_mixed_ollama_models({"ch1": "qwen2.5:7b", "ch2": "qwen3.5:9b"})
+    assert any(SAFE_PARALLEL_OLLAMA_MODEL in w for w in warnings)
+    assert any("libx264" in w for w in warnings)
+
+    # 3. Verificar que con un modelo 9b activo en GPU, el carril Render recibe VIDEO_ENCODER=libx264
+    db_path = tmp_path / "guard.db"
+    runs_dir = tmp_path / "runs"
+    channels_dir = tmp_path / "channels"
+    channels_dir.mkdir(parents=True, exist_ok=True)
+    timeline = tmp_path / "timeline.jsonl"
+    mock_script = _write_mock_stage_script(tmp_path / "mock_stage.py")
+
+    # Crear canal con modelo grande qwen3.5:9b
+    demo_yaml = (REPO_ROOT / "channels" / "demo_en.yaml").read_text(encoding="utf-8")
+    large_yaml = demo_yaml.replace("channel_id: demo_en", "channel_id: large_9b").replace(
+        "model: null", "model: qwen3.5:9b"
+    )
+    if "model: qwen3.5:9b" not in large_yaml:
+        large_yaml = large_yaml.replace("provider: openai_compatible", "provider: openai_compatible\n  model: qwen3.5:9b")
+    (channels_dir / "large_9b.yaml").write_text(large_yaml, encoding="utf-8")
+    (channels_dir / "demo_en.yaml").write_text(demo_yaml, encoding="utf-8")
+
+    async def _run() -> None:
+        worker = StudioWorker(runs_dir=runs_dir, channels_dir=channels_dir, db_path=db_path)
+
+        def _stage_cmd(stage: str, *, job_id: str, **_kwargs: Any) -> list[str]:
+            dur = "0.4" if stage == "script" else "0.1"
+            return [sys.executable, str(mock_script), job_id, stage, str(timeline), dur]
+
+        worker.build_stage_command = _stage_cmd  # type: ignore[method-assign]
+        await worker.start()
+        try:
+            # Arrancar job 9b en GPU primero
+            await worker.enqueue(
+                job_id="job_9b_gpu",
+                channel_id="large_9b",
+                from_stage="script",
+                pause_after_script=True,
+            )
+            await asyncio.sleep(0.1)
+            # Mientras corre 9b en GPU, lanzar render en carril Render
+            await worker.enqueue(
+                job_id="job_render_fallback",
+                channel_id="demo_en",
+                from_stage="video",
+            )
+
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                s = worker.get_queue_snapshot()
+                if not s["active_jobs"] and not s["queued_jobs"]:
+                    break
+                await asyncio.sleep(0.05)
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run())
+
+    events = _load_timeline(timeline)
+    video_evt = next(e for e in events if e["job_id"] == "job_render_fallback" and e["stage"] == "video" and e["event"] == "start")
+    assert video_evt["video_encoder"] == "libx264"
+
+
+class _StubMetadataLLM(LLMProvider):
+    def generate(
+        self,
+        system: str,
+        prompt: str,
+        json_schema: type[Any] | None = None,
+        temperature: float = 0.7,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        assert json_schema is not None
+        payload = {
+            "title_options": [
+                "The Signal Under the Ice",
+                "Nobody Answered the Distress Call",
+                "What We Found Below Station Nine",
+                "The Last Transmission From Sector Four",
+                "Why the Radar Never Turned Off",
+            ],
+            "description": "A tense sci-fi mystery story.",
+            "tags": ["scifi", "mystery", "story"],
+            "thumbnail_hooks": ["IT WOKE UP", "DO NOT ANSWER", "BELOW THE ICE"],
+            "thumbnail_hook": "IT WOKE UP",
+        }
+        return LLMResponse(
+            content=json_schema.model_validate(payload),
+            input_tokens=100,
+            output_tokens=80,
+            model="qwen2.5:7b",
+            estimated_cost_usd=0.0,
+        )
+
+
+def test_stage_04_split_only_metadata_and_only_thumbnails(tmp_path: Path) -> None:
+    package_mod = importlib.import_module("src.stages.04_package")
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "pkg.db"
+    job_id = "20261219_001"
+    run_dir = runs_dir / job_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    channel_cfg = ChannelConfig.model_validate(
+        {
+            "channel_id": "demo_en",
+            "name": "Demo EN",
+            "language": "en",
+            "niche": "sci-fi mystery",
+            "source": {"type": "original"},
+            "llm": {"provider": "openai_compatible", "model": "qwen2.5:7b"},
+            "tts": {"provider": "kokoro", "voice": "am_michael"},
+            "audio": {"ambient_track": None},
+            "visual": {
+                "mode": "scenes",
+                "resolution": "1280x720",
+                "fps": 30,
+                "enable_subtitles": False,
+                "image_provider": "mock",
+            },
+            "packaging": {
+                "thumbnail_template": "scifi_cinematic.html",
+                "brand_colors": ["#22D3EE", "#0F172A"],
+                "default_tags": ["story"],
+            },
+        }
+    )
+
+    script = ScriptDocument(
+        job_id=job_id,
+        channel_id="demo_en",
+        title="The Signal Under the Ice",
+        language="en",
+        target_duration_sec=35,
+        scenes=[
+            Scene(
+                scene_id=1,
+                chapter_title="Discovery",
+                narration_text="The sonar ping returned from four miles beneath the ice sheet.",
+                visual_prompt="Dark arctic research station under aurora, cinematic",
+                mood="mysterious",
+                pause_after_ms=400,
+            )
+        ],
+    )
+    save_json_model(script, run_dir / "02_script.json")
+
+    audio_manifest = AudioManifest(
+        voice_clean_path=str(run_dir / "03_voice_clean.wav"),
+        master_audio_path=str(run_dir / "03_master.wav"),
+        duration_sec=35.0,
+        lufs_measured=-16.0,
+        scene_timings=[SceneTiming(scene_id=1, start_ms=0, end_ms=35000)],
+    )
+    save_json_model(audio_manifest, run_dir / "03_audio_manifest.json")
+
+    # Paso 1 (GPU lane): solo metadata LLM
+    res_meta = package_mod.run_package_stage(
+        job_id,
+        channel_cfg=channel_cfg,
+        test_mode=True,
+        only_metadata=True,
+        runs_dir=runs_dir,
+        prompts_dir=REPO_ROOT / "prompts",
+        templates_dir=REPO_ROOT / "templates" / "thumbnails",
+        db_path=db_path,
+        llm=_StubMetadataLLM(),
+    )
+    assert res_meta.metadata_path.is_file()
+    assert res_meta.thumbnail_skipped is True
+    assert not (run_dir / "06_thumbnail.png").exists()
+    assert get_job(job_id, db_path=db_path)["current_stage"] == "04_package_metadata"
+
+    # Paso 2 (Package lane): solo miniaturas Playwright (sin LLM)
+    res_thumbs = package_mod.run_package_stage(
+        job_id,
+        channel_cfg=channel_cfg,
+        test_mode=True,
+        only_thumbnails=True,
+        runs_dir=runs_dir,
+        prompts_dir=REPO_ROOT / "prompts",
+        templates_dir=REPO_ROOT / "templates" / "thumbnails",
+        db_path=db_path,
+        llm=None,
+    )
+    assert res_thumbs.metadata_skipped is True
+    assert res_thumbs.thumbnail_path.is_file()
+    assert len(res_thumbs.metadata.thumbnail_variants) == 3
+    assert get_job(job_id, db_path=db_path)["status"] == "completed"

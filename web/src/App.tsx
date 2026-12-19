@@ -1,24 +1,47 @@
 import { useCallback, useEffect, useState } from "react";
-import { fetchJobs, fetchQueueStatus } from "./api";
+import { fetchCatalog, fetchJobs, fetchQueueStatus } from "./api";
 import { ChannelsPromptsAssetsView } from "./components/ChannelsPromptsAssetsView";
 import { ExperimentsView } from "./components/ExperimentsView";
 import { JobDetail } from "./components/JobDetail";
 import { JobsTable } from "./components/JobsTable";
+import {
+  DEFAULT_BOARD_CHANNELS,
+  MultiChannelLauncher,
+  loadStoredBoardChannels,
+  saveStoredBoardChannels,
+} from "./components/MultiChannelLauncher";
+import { PublishBoardView } from "./components/PublishBoardView";
 import { QueueMonitorView } from "./components/QueueMonitorView";
 import { ThumbnailStudioView } from "./components/ThumbnailStudioView";
 import { VideoCreatorView } from "./components/VideoCreatorView";
-import type { JobListItem, QueueSnapshotResponse } from "./types";
+import type {
+  CatalogChannelItem,
+  JobListItem,
+  QueueSnapshotResponse,
+} from "./types";
 
-type ActiveModule =
+type PrimaryArea = "board" | "studio";
+type StudioSubTab =
+  | "thumbnails"
+  | "inspector"
   | "creator"
   | "queue"
-  | "jobs"
-  | "thumbnails"
   | "channels"
   | "experiments";
 
+const STUDIO_SUBTABS: Array<{ id: StudioSubTab; label: string }> = [
+  { id: "thumbnails", label: "Thumbnail Studio" },
+  { id: "inspector", label: "Inspector de Guión / Jobs" },
+  { id: "creator", label: "Creador Avanzado" },
+  { id: "queue", label: "Cola y Lotes" },
+  { id: "channels", label: "Canales, Prompts y Assets" },
+  { id: "experiments", label: "Experimentos" },
+];
+
 export function App() {
-  const [activeModule, setActiveModule] = useState<ActiveModule>("creator");
+  const [primaryArea, setPrimaryArea] = useState<PrimaryArea>("board");
+  const [studioTab, setStudioTab] = useState<StudioSubTab>("thumbnails");
+
   const [jobs, setJobs] = useState<JobListItem[]>([]);
   const [jobsLoading, setJobsLoading] = useState<boolean>(true);
   const [jobsError, setJobsError] = useState<string | null>(null);
@@ -27,6 +50,12 @@ export function App() {
   const [queue, setQueue] = useState<QueueSnapshotResponse | null>(null);
   const [focusedMonitorJobId, setFocusedMonitorJobId] = useState<string | null>(null);
   const [thumbnailStudioJobId, setThumbnailStudioJobId] = useState<string | null>(null);
+
+  const [channels, setChannels] = useState<CatalogChannelItem[]>([]);
+  const [selectedChannels, setSelectedChannels] = useState<[string, string, string]>(
+    DEFAULT_BOARD_CHANNELS,
+  );
+  const [launcherOpen, setLauncherOpen] = useState<boolean>(false);
 
   const loadJobs = useCallback(async () => {
     setJobsLoading(true);
@@ -50,12 +79,24 @@ export function App() {
     }
   }, []);
 
+  const loadCatalogChannels = useCallback(async () => {
+    try {
+      const cat = await fetchCatalog();
+      setChannels(cat.channels);
+      const slugs = cat.channels.map((c) => c.slug);
+      setSelectedChannels(loadStoredBoardChannels(slugs));
+    } catch {
+      setSelectedChannels(loadStoredBoardChannels([]));
+    }
+  }, []);
+
   useEffect(() => {
     void loadJobs();
     void loadQueue();
-  }, [loadJobs, loadQueue]);
+    void loadCatalogChannels();
+  }, [loadJobs, loadQueue, loadCatalogChannels]);
 
-  // Poll queue status every 3s for live sidebar badge and monitor updates
+  // Poll queue status every 3s for live badge & monitor bar
   useEffect(() => {
     const interval = window.setInterval(() => {
       void loadQueue();
@@ -63,21 +104,51 @@ export function App() {
     return () => window.clearInterval(interval);
   }, [loadQueue]);
 
+  // Refresh jobs periodically when worker is busy so cards appear in real time
+  useEffect(() => {
+    if (!queue?.active_job) return;
+    const interval = window.setInterval(() => {
+      void loadJobs();
+    }, 6000);
+    return () => window.clearInterval(interval);
+  }, [queue?.active_job, loadJobs]);
+
+  const handleSelectedChannelsChange = useCallback(
+    (next: [string, string, string]) => {
+      setSelectedChannels(next);
+      saveStoredBoardChannels(next);
+    },
+    [],
+  );
+
   const handleJobCreated = (jobId: string) => {
     setFocusedMonitorJobId(jobId);
-    setActiveModule("queue");
+    setPrimaryArea("board");
+    void loadQueue();
+    void loadJobs();
+  };
+
+  const handleBatchCreated = (_batchId: string, jobIds: string[]) => {
+    if (jobIds[0]) setFocusedMonitorJobId(jobIds[0]);
     void loadQueue();
     void loadJobs();
   };
 
   const handleOpenInspector = (jobId: string) => {
     setSelectedJobId(jobId);
-    setActiveModule("jobs");
+    setStudioTab("inspector");
+    setPrimaryArea("studio");
   };
 
   const handleOpenThumbnailStudio = (jobId: string) => {
     setThumbnailStudioJobId(jobId);
-    setActiveModule("thumbnails");
+    setStudioTab("thumbnails");
+    setPrimaryArea("studio");
+  };
+
+  const handleOpenAdvancedCreator = () => {
+    setStudioTab("creator");
+    setPrimaryArea("studio");
   };
 
   const handleBackToJobs = () => {
@@ -88,185 +159,160 @@ export function App() {
   const runningCount = queue?.active_job ? 1 : 0;
   const queuedCount = queue?.queued_jobs?.length ?? 0;
 
-  const navItems: Array<{
-    id: ActiveModule;
-    label: string;
-    subtitle: string;
-    badge?: string;
-    badgeActive?: boolean;
-    phaseTag?: string;
-  }> = [
-    {
-      id: "creator",
-      label: "Nuevo Video",
-      subtitle: "Creador con overrides",
-    },
-    {
-      id: "queue",
-      label: "Cola y Monitor",
-      subtitle: "Logs en vivo (SSE)",
-      badge:
-        runningCount > 0
-          ? queuedCount > 0
-            ? `1 + ${queuedCount}`
-            : "1 activo"
-          : queuedCount > 0
-            ? `${queuedCount} en cola`
-            : undefined,
-      badgeActive: runningCount > 0,
-    },
-    {
-      id: "jobs",
-      label: "Jobs / Inspector",
-      subtitle: "Revisión, MP4 y subida",
-      badge: jobs.length > 0 ? String(jobs.length) : undefined,
-    },
-    {
-      id: "thumbnails",
-      label: "Thumbnail Studio",
-      subtitle: "Editor visual 1280×720",
-    },
-    {
-      id: "channels",
-      label: "Canales y Prompts",
-      subtitle: "YAML, prompts y assets",
-    },
-  ];
-
   return (
-    <div className="flex min-h-screen bg-zinc-950 text-zinc-100">
-      {/* Barra lateral persistente */}
-      <aside className="flex w-64 shrink-0 flex-col border-r border-zinc-800/90 bg-zinc-950">
-        <div className="border-b border-zinc-800/90 px-4 py-4">
-          <button
-            type="button"
-            onClick={() => {
-              setActiveModule("creator");
-              setSelectedJobId(null);
-            }}
-            className="flex items-center gap-2.5 text-left"
-          >
-            <span className="flex h-8 w-8 items-center justify-center rounded-md bg-indigo-600 font-mono text-xs font-bold text-white">
-              YT
-            </span>
-            <div>
-              <h1 className="text-sm font-semibold tracking-tight text-zinc-100">
-                yt-story-lab
-              </h1>
-              <p className="text-[11px] text-zinc-500">Studio Local · 127.0.0.1</p>
-            </div>
-          </button>
-        </div>
-
-        <nav className="flex-1 space-y-1 p-3">
-          <p className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-            Producción
-          </p>
-          {navItems.map((item) => {
-            const isActive = activeModule === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  setActiveModule(item.id);
-                  if (item.id !== "jobs") {
-                    setSelectedJobId(null);
-                  }
-                }}
-                className={`flex w-full items-center justify-between gap-2 rounded-md px-3 py-2 text-left transition-colors ${
-                  isActive
-                    ? "bg-zinc-800/90 text-zinc-100"
-                    : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
-                }`}
-              >
-                <div className="min-w-0">
-                  <div className="text-xs font-medium">{item.label}</div>
-                  <div className="truncate text-[10px] text-zinc-500">{item.subtitle}</div>
-                </div>
-                {item.badge && (
-                  <span
-                    className={`shrink-0 rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold ${
-                      item.badgeActive
-                        ? "bg-amber-500/20 text-amber-300 border border-amber-500/40 animate-pulse"
-                        : "bg-zinc-800 text-zinc-300 border border-zinc-700"
-                    }`}
-                  >
-                    {item.badge}
-                  </span>
-                )}
-                {!item.badge && item.phaseTag && (
-                  <span className="shrink-0 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[9px] text-zinc-500">
-                    {item.phaseTag}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-
-          <div className="pt-4">
-            <p className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-              Analítica
-            </p>
+    <div className="min-h-screen bg-zinc-950 text-zinc-100">
+      {/* Header compacto de 2 áreas: Tablero | Ajustes y Estudio */}
+      <header className="sticky top-0 z-30 border-b border-zinc-800/90 bg-zinc-950/95 backdrop-blur-md">
+        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-5 py-2.5">
+          {/* Branding + Navegación principal de 2 áreas */}
+          <div className="flex items-center gap-5">
             <button
               type="button"
-              onClick={() => {
-                setActiveModule("experiments");
-                setSelectedJobId(null);
-              }}
-              className={`flex w-full items-center justify-between gap-2 rounded-md px-3 py-2 text-left transition-colors ${
-                activeModule === "experiments"
-                  ? "bg-zinc-800/90 text-zinc-100"
-                  : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
-              }`}
+              onClick={() => setPrimaryArea("board")}
+              className="flex items-center gap-2 text-left"
             >
-              <div className="min-w-0">
-                <div className="text-xs font-medium">Experimentos</div>
-                <div className="truncate text-[10px] text-zinc-500">
-                  YouTube Analytics (CTR/Ret)
-                </div>
+              <span className="flex h-7 w-7 items-center justify-center rounded-md bg-indigo-600 font-mono text-xs font-bold text-white">
+                YT
+              </span>
+              <div className="leading-tight">
+                <span className="block text-sm font-semibold tracking-tight text-zinc-100">
+                  yt-story-lab
+                </span>
+                <span className="block text-[10px] text-zinc-500">
+                  Studio v2 · 127.0.0.1
+                </span>
               </div>
             </button>
-          </div>
-        </nav>
 
-        <div className="border-t border-zinc-800/90 px-4 py-3 text-[11px] text-zinc-500 flex items-center justify-between">
-          <span className="font-mono">LOCAL ONLY</span>
-          <span
-            className={`inline-flex items-center gap-1.5 font-mono text-[10px] ${
-              runningCount > 0 ? "text-amber-300" : "text-emerald-400"
-            }`}
-          >
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                runningCount > 0 ? "bg-amber-400 animate-pulse" : "bg-emerald-400"
-              }`}
-            />
-            {queue?.worker_status ?? "idle"}
-          </span>
+            <nav className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900/70 p-1">
+              <button
+                type="button"
+                onClick={() => setPrimaryArea("board")}
+                className={`rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                  primaryArea === "board"
+                    ? "bg-indigo-600 text-white shadow-xs"
+                    : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                }`}
+              >
+                Tablero
+              </button>
+              <button
+                type="button"
+                onClick={() => setPrimaryArea("studio")}
+                className={`rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                  primaryArea === "studio"
+                    ? "bg-indigo-600 text-white shadow-xs"
+                    : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                }`}
+              >
+                Ajustes y Estudio
+              </button>
+            </nav>
+          </div>
+
+          {/* Estado compacto del worker en header */}
+          <div className="flex items-center gap-3 text-[11px]">
+            {(runningCount > 0 || queuedCount > 0) && (
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${
+                  runningCount > 0
+                    ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                    : "border-indigo-500/40 bg-indigo-500/15 text-indigo-300"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    runningCount > 0 ? "bg-amber-400 animate-pulse" : "bg-indigo-400"
+                  }`}
+                />
+                {runningCount > 0
+                  ? queuedCount > 0
+                    ? `1 activo + ${queuedCount} en cola`
+                    : "1 activo"
+                  : `${queuedCount} en cola`}
+              </span>
+            )}
+            <span className="hidden sm:inline-flex items-center gap-1.5 font-mono text-[10px] text-zinc-500">
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  runningCount > 0 ? "bg-amber-400 animate-pulse" : "bg-emerald-400"
+                }`}
+              />
+              {queue?.worker_status ?? "idle"} · LOCAL
+            </span>
+          </div>
         </div>
-      </aside>
+
+        {/* Sub-tabs limpias cuando está en "Ajustes y Estudio" */}
+        {primaryArea === "studio" && (
+          <div className="border-t border-zinc-800/80 bg-zinc-900/40">
+            <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-2 overflow-x-auto px-5 py-2">
+              <div className="flex items-center gap-1">
+                {STUDIO_SUBTABS.map((tab) => {
+                  const active = studioTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => {
+                        setStudioTab(tab.id);
+                        if (tab.id !== "inspector") {
+                          setSelectedJobId(null);
+                        }
+                      }}
+                      className={`shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                        active
+                          ? "bg-zinc-800 text-zinc-100 border border-zinc-700"
+                          : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200 border border-transparent"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setPrimaryArea("board")}
+                className="shrink-0 rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-100"
+              >
+                ← Volver al Tablero
+              </button>
+            </div>
+          </div>
+        )}
+      </header>
 
       {/* Contenido principal */}
-      <div className="flex-1 min-w-0">
+      {primaryArea === "board" ? (
+        <main className="mx-auto max-w-[1600px] px-5 py-4">
+          <PublishBoardView
+            jobs={jobs}
+            jobsLoading={jobsLoading}
+            queue={queue}
+            channels={channels}
+            selectedChannels={selectedChannels}
+            onSelectedChannelsChange={handleSelectedChannelsChange}
+            onRefreshJobs={loadJobs}
+            onRefreshQueue={loadQueue}
+            onOpenLauncher={() => setLauncherOpen(true)}
+            onOpenThumbnailStudio={handleOpenThumbnailStudio}
+            onOpenInspector={handleOpenInspector}
+          />
+        </main>
+      ) : (
         <main className="mx-auto max-w-6xl px-6 py-6">
-          {activeModule === "creator" && (
-            <VideoCreatorView onJobCreated={handleJobCreated} />
-          )}
-
-          {activeModule === "queue" && (
-            <QueueMonitorView
-              queue={queue}
+          {studioTab === "thumbnails" && (
+            <ThumbnailStudioView
               jobs={jobs}
-              focusedJobId={focusedMonitorJobId}
-              onSelectFocusedJob={setFocusedMonitorJobId}
-              onRefreshQueue={loadQueue}
-              onRefreshJobs={loadJobs}
-              onOpenInspector={handleOpenInspector}
+              initialJobId={thumbnailStudioJobId}
+              onJobChange={setThumbnailStudioJobId}
+              onThumbnailSaved={() => void loadJobs()}
             />
           )}
 
-          {activeModule === "jobs" &&
+          {studioTab === "inspector" &&
             (selectedJobId ? (
               <JobDetail
                 jobId={selectedJobId}
@@ -284,20 +330,38 @@ export function App() {
               />
             ))}
 
-          {activeModule === "thumbnails" && (
-            <ThumbnailStudioView
+          {studioTab === "creator" && (
+            <VideoCreatorView onJobCreated={handleJobCreated} />
+          )}
+
+          {studioTab === "queue" && (
+            <QueueMonitorView
+              queue={queue}
               jobs={jobs}
-              initialJobId={thumbnailStudioJobId}
-              onJobChange={setThumbnailStudioJobId}
-              onThumbnailSaved={() => void loadJobs()}
+              focusedJobId={focusedMonitorJobId}
+              onSelectFocusedJob={setFocusedMonitorJobId}
+              onRefreshQueue={loadQueue}
+              onRefreshJobs={loadJobs}
+              onOpenInspector={handleOpenInspector}
             />
           )}
 
-          {activeModule === "channels" && <ChannelsPromptsAssetsView />}
+          {studioTab === "channels" && <ChannelsPromptsAssetsView />}
 
-          {activeModule === "experiments" && <ExperimentsView />}
+          {studioTab === "experiments" && <ExperimentsView />}
         </main>
-      </div>
+      )}
+
+      {/* Drawer lateral "+ Generar Lote" */}
+      <MultiChannelLauncher
+        open={launcherOpen}
+        channels={channels}
+        selectedChannels={selectedChannels}
+        onSelectedChannelsChange={handleSelectedChannelsChange}
+        onClose={() => setLauncherOpen(false)}
+        onBatchCreated={handleBatchCreated}
+        onOpenAdvancedCreator={handleOpenAdvancedCreator}
+      />
     </div>
   );
 }

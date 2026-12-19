@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from src.db import create_job, get_job, init_db, update_job_stage
-from src.metadata_gen import generate_metadata
+from src.metadata_gen import METADATA_FILENAME, generate_metadata
 from src.models import ChannelConfig, MetadataDocument, ScriptDocument, load_json_model, save_json_model
 from src.providers.image import ImageProvider
 from src.providers.llm import LLMProvider
@@ -49,6 +49,8 @@ def run_package_stage(
     channel_cfg: ChannelConfig | None = None,
     test_mode: bool = False,
     force: bool = False,
+    only_metadata: bool = False,
+    only_thumbnails: bool = False,
     runs_dir: str | Path = "runs",
     channels_dir: str | Path = "channels",
     prompts_dir: str | Path = "prompts",
@@ -58,7 +60,16 @@ def run_package_stage(
     llm: LLMProvider | None = None,
     image_provider: ImageProvider | None = None,
 ) -> PackageStageResult:
-    """Ejecuta la etapa 04 para `job_id` produciendo `06_metadata.json`, 3 variantes y `06_thumbnail.png`."""
+    """Ejecuta la etapa 04 para `job_id` produciendo `06_metadata.json`, 3 variantes y `06_thumbnail.png`.
+
+    Flags opcionales para pipelining por carriles:
+    - `only_metadata=True`: ejecuta solo el paso LLM (`06_metadata.json`, carril GPU).
+    - `only_thumbnails=True`: ejecuta solo el render de miniaturas en Playwright (carril Package),
+      requiriendo `06_metadata.json` previo.
+    """
+    if only_metadata and only_thumbnails:
+        raise ValueError("No podés combinar `only_metadata=True` y `only_thumbnails=True` simultáneamente.")
+
     logger = get_logger(__name__)
     init_db(db_path)
 
@@ -78,13 +89,19 @@ def run_package_stage(
         or load_effective_channel_config(run_dir, script.channel_id, channels_dir=channels_dir)[0]
     )
 
+    stage_label = (
+        "04_package_metadata"
+        if only_metadata
+        else ("04_package_thumbnails" if only_thumbnails else "04_package")
+    )
+
     existing_job = get_job(job_id, db_path=db_path)
     if existing_job is None:
         create_job(
             job_id,
             resolved_channel.channel_id,
             status="running",
-            current_stage="04_package",
+            current_stage=stage_label,
             test_mode=test_mode,
             db_path=db_path,
         )
@@ -92,30 +109,71 @@ def run_package_stage(
         update_job_stage(
             job_id,
             status="running",
-            current_stage="04_package",
+            current_stage=stage_label,
             clear_error=True,
             db_path=db_path,
         )
 
     try:
-        meta_result = generate_metadata(
-            job_id,
-            channel_cfg=resolved_channel,
-            force=force,
-            test_mode=test_mode,
-            runs_dir=runs_dir,
-            channels_dir=channels_dir,
-            prompts_dir=prompts_dir,
-            db_path=db_path,
-            llm=llm,
-            thumbnail_path=run_dir / THUMBNAIL_FILENAME,
-        )
+        metadata_path = run_dir / METADATA_FILENAME
+        metadata_skipped = True
+        metadata_cost_usd = 0.0
+
+        if only_thumbnails:
+            if not metadata_path.is_file():
+                raise FileNotFoundError(
+                    f"Metadatos no encontrados: {metadata_path}. Ejecutá primero `package --only-metadata`."
+                )
+            base_metadata = load_json_model(MetadataDocument, metadata_path)
+        else:
+            meta_result = generate_metadata(
+                job_id,
+                channel_cfg=resolved_channel,
+                force=force,
+                test_mode=test_mode,
+                runs_dir=runs_dir,
+                channels_dir=channels_dir,
+                prompts_dir=prompts_dir,
+                db_path=db_path,
+                llm=llm,
+                thumbnail_path=run_dir / THUMBNAIL_FILENAME,
+            )
+            base_metadata = meta_result.metadata
+            metadata_path = meta_result.metadata_path
+            metadata_skipped = meta_result.skipped
+            metadata_cost_usd = meta_result.estimated_cost_usd
+
+        if only_metadata:
+            update_job_stage(
+                job_id,
+                status="running",
+                current_stage="04_package_metadata",
+                clear_error=True,
+                db_path=db_path,
+            )
+            logger.info(
+                "Etapa 04 (solo metadata LLM) %s: job=%s, metadata=%s, costo=$%.6f",
+                "omitida (idempotencia)" if metadata_skipped else "completada",
+                job_id,
+                metadata_path,
+                metadata_cost_usd,
+            )
+            return PackageStageResult(
+                job_id=job_id,
+                metadata=base_metadata,
+                metadata_path=metadata_path,
+                thumbnail_path=run_dir / THUMBNAIL_FILENAME,
+                metadata_skipped=metadata_skipped,
+                thumbnail_skipped=True,
+                skipped=metadata_skipped,
+                total_cost_usd=round(metadata_cost_usd, 8),
+            )
 
         variants_result = generate_thumbnail_variants_for_job(
             job_id,
             channel_cfg=resolved_channel,
-            hooks=meta_result.metadata.thumbnail_hooks or None,
-            existing_variants=meta_result.metadata.thumbnail_variants or None,
+            hooks=base_metadata.thumbnail_hooks or None,
+            existing_variants=base_metadata.thumbnail_variants or None,
             force=force,
             test_mode=test_mode,
             runs_dir=runs_dir,
@@ -125,7 +183,7 @@ def run_package_stage(
             image_provider=image_provider,
         )
 
-        final_metadata = meta_result.metadata
+        final_metadata = base_metadata
         selected_idx = (
             final_metadata.selected_thumbnail_index
             if variants_result.skipped and final_metadata.selected_thumbnail_index < len(variants_result.variants)
@@ -147,7 +205,7 @@ def run_package_stage(
             updates["thumbnail_hook"] = synced_hook
         if updates:
             final_metadata = final_metadata.model_copy(update=updates)
-            save_json_model(final_metadata, meta_result.metadata_path)
+            save_json_model(final_metadata, metadata_path)
 
         if variants_result.image_cost_usd > 0:
             current_job = get_job(job_id, db_path=db_path)
@@ -166,13 +224,13 @@ def run_package_stage(
             db_path=db_path,
         )
 
-        skipped = meta_result.skipped and variants_result.skipped
-        total_cost = round(meta_result.estimated_cost_usd + variants_result.image_cost_usd, 8)
+        skipped = (variants_result.skipped if only_thumbnails else (metadata_skipped and variants_result.skipped))
+        total_cost = round(metadata_cost_usd + variants_result.image_cost_usd, 8)
         logger.info(
             "Etapa 04 %s: job=%s, metadata=%s, miniatura=%s, variantes=%d, costo=$%.6f",
             "omitida (idempotencia)" if skipped else "completada",
             job_id,
-            meta_result.metadata_path,
+            metadata_path,
             variants_result.thumbnail_path,
             len(variants_result.variants),
             total_cost,
@@ -180,9 +238,9 @@ def run_package_stage(
         return PackageStageResult(
             job_id=job_id,
             metadata=final_metadata,
-            metadata_path=meta_result.metadata_path,
+            metadata_path=metadata_path,
             thumbnail_path=variants_result.thumbnail_path,
-            metadata_skipped=meta_result.skipped,
+            metadata_skipped=metadata_skipped,
             thumbnail_skipped=variants_result.skipped,
             skipped=skipped,
             total_cost_usd=total_cost,
@@ -191,7 +249,7 @@ def run_package_stage(
         update_job_stage(
             job_id,
             status="failed",
-            current_stage="04_package",
+            current_stage=stage_label,
             error_message=str(exc),
             db_path=db_path,
         )

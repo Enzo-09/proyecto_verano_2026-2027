@@ -42,6 +42,72 @@ _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
 _THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0"}
+_MODEL_PARAM_SIZE_RE = re.compile(r"(?:^|[:_\-/])(\d+(?:\.\d+)?)\s*b(?=$|[^a-z0-9])", re.IGNORECASE)
+
+SAFE_PARALLEL_OLLAMA_MODEL = "qwen2.5:7b"
+LARGE_OLLAMA_PARAMS_B = 8.0
+
+
+def parse_model_size_billions(model: str | None) -> float | None:
+    """Extrae el tamaño aproximado en miles de millones de parámetros (ej. `9b` -> `9.0`)."""
+    if not model:
+        return None
+    match = _MODEL_PARAM_SIZE_RE.search(model.strip())
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
+
+
+def is_large_ollama_model(model: str | None) -> bool:
+    """Devuelve True si el modelo parece >= 8B (ej. `qwen3.5:9b`, `llama3.1:8b`, `14b`)."""
+    size_b = parse_model_size_billions(model)
+    return size_b is not None and size_b >= LARGE_OLLAMA_PARAMS_B
+
+
+def unload_ollama_model(
+    model: str | None = None,
+    *,
+    base_url: str | None = None,
+    timeout: float = 5.0,
+) -> bool:
+    """Envía `keep_alive: 0` a Ollama para descargar el LLM de VRAM antes de usar generación local de imágenes."""
+    load_dotenv()
+    resolved_base = (base_url if base_url is not None else os.getenv("LLM_BASE_URL")) or ""
+    if not _is_local_base_url(resolved_base):
+        return False
+
+    resolved_model = (model or os.getenv("LLM_DEFAULT_MODEL") or "").strip()
+    if not resolved_model:
+        return False
+
+    parsed = urlparse(resolved_base)
+    root_url = f"{parsed.scheme}://{parsed.netloc}"
+    endpoint = f"{root_url}/api/generate"
+    logger = get_logger(__name__)
+    try:
+        import httpx
+
+        resp = httpx.post(
+            endpoint,
+            json={"model": resolved_model, "prompt": "", "keep_alive": 0, "stream": False},
+            timeout=timeout,
+        )
+        ok = 200 <= resp.status_code < 300
+        if ok:
+            logger.info("Ollama VRAM liberada (`keep_alive: 0`) para modelo=%s", resolved_model)
+        else:
+            logger.warning(
+                "Ollama respondió HTTP %d al intentar descargar modelo=%s (`keep_alive: 0`).",
+                resp.status_code,
+                resolved_model,
+            )
+        return ok
+    except Exception as exc:
+        logger.debug("No se pudo enviar `keep_alive: 0` a Ollama (%s): %s", endpoint, exc)
+        return False
 
 
 class LLMJSONError(ValueError):

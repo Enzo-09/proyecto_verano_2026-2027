@@ -658,13 +658,16 @@ def test_api_queue_and_sse_events_streaming(tmp_path: Path) -> None:
                 q_resp = await client.get("/api/queue")
                 assert q_resp.status_code == 200
                 q_data = q_resp.json()
-                assert set(q_data.keys()) == {
+                assert {
                     "worker_status",
                     "queue_paused",
                     "active_job",
+                    "active_jobs",
+                    "lanes",
                     "queued_jobs",
                     "recent_jobs",
-                }
+                }.issubset(q_data.keys())
+                assert [lane["lane_id"] for lane in q_data["lanes"]] == ["gpu", "audio", "render", "package"]
 
                 p_resp = await client.post("/api/queue/pause")
                 assert p_resp.status_code == 200 and p_resp.json()["queue_paused"] is True

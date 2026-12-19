@@ -83,7 +83,11 @@ from src.utils import (
     load_effective_channel_config,
 )
 from src.web.upload_manager import UploadManager
-from src.web.worker import TERMINAL_JOB_STATUSES, StudioWorker
+from src.web.worker import (
+    TERMINAL_JOB_STATUSES,
+    StudioWorker,
+    detect_mixed_ollama_models,
+)
 from src.youtube_uploader import (
     DEFAULT_CREDENTIALS_DIR,
     DEFAULT_OAUTH_FLOW_TIMEOUT_SEC,
@@ -464,11 +468,12 @@ class BatchRunItemRequest(StrictModel):
 
 
 class RunBatchRequest(StrictModel):
-    """Payload para lanzar un lote secuencial en `StudioWorker` con tope de costo."""
+    """Payload para lanzar un lote en `StudioWorker` con tope de costo y Round-Robin opcional."""
 
     items: list[BatchRunItemRequest] = Field(min_length=1)
     max_cost_usd: float | None = Field(default=None, ge=0.0)
     save_as: str | None = None
+    round_robin: bool = False
 
 
 def _atomic_write_text(text: str, target: Path) -> Path:
@@ -1196,7 +1201,11 @@ def create_app(
     tasks = BackgroundTaskRegistry()
     oauth_flows = OAuthFlowRegistry()
     gpu_image_lock = threading.Lock()
-    studio_worker = worker or StudioWorker(runs_dir=runs_root, db_path=db_path)
+    studio_worker = worker or StudioWorker(
+        runs_dir=runs_root,
+        channels_dir=channels_root,
+        db_path=db_path,
+    )
     upload_mgr = upload_manager or UploadManager(
         runs_dir=runs_root,
         credentials_dir=credentials_root,
@@ -1280,10 +1289,37 @@ def create_app(
             active_task=active_task,
         )
 
+        thumb_version: int | None = None
+        if thumb_file is not None and thumb_file.is_file():
+            thumb_version = int(thumb_file.stat().st_mtime * 1000)
+
+        thumbnail_variants_payload: list[dict[str, Any]] = []
+        if metadata is not None and metadata.thumbnail_variants:
+            for variant in metadata.thumbnail_variants:
+                rel_vpath = variant.path.replace("\\", "/").lstrip("/")
+                v_file = run_dir / rel_vpath
+                v_ver = int(v_file.stat().st_mtime * 1000) if v_file.is_file() else thumb_version
+                v_url = f"/api/jobs/{job_id}/files/{rel_vpath}"
+                if v_ver is not None:
+                    v_url = f"{v_url}?v={v_ver}"
+                thumbnail_variants_payload.append(
+                    {
+                        "index": variant.index,
+                        "label": variant.label,
+                        "path": rel_vpath,
+                        "url": v_url,
+                        "hook_text": variant.hook_text,
+                        "template_id": variant.template_id,
+                        "accent_color": variant.accent_color,
+                    }
+                )
+
         return {
             "job_id": job_id,
             "channel_id": job_row["channel_id"],
             "title": title,
+            "title_options": list(metadata.title_options) if metadata is not None else [],
+            "selected_title_index": metadata.selected_title_index if metadata is not None else 0,
             "status": job_row["status"],
             "current_stage": job_row["current_stage"],
             "test_mode": bool(job_row["test_mode"]),
@@ -1294,6 +1330,11 @@ def create_app(
             "error_message": job_row.get("error_message"),
             "youtube_video_id": youtube_video_id,
             "thumbnail_url": f"/api/jobs/{job_id}/media/thumbnail" if thumb_file is not None else None,
+            "thumbnail_version": thumb_version,
+            "thumbnail_hook": metadata.thumbnail_hook if metadata is not None else None,
+            "thumbnail_variants": thumbnail_variants_payload,
+            "selected_thumbnail_index": metadata.selected_thumbnail_index if metadata is not None else 0,
+            "video_url": f"/api/jobs/{job_id}/media/video" if video_file.is_file() else None,
             "stages": stages,
             "active_task": active_task,
         }
@@ -2432,9 +2473,11 @@ def create_app(
             _atomic_write_text(yaml_text, target_queue)
             saved_as_filename = target_queue.name
 
-        # 3. Crear todos los 00_job_config.json y encolarlos secuencialmente bajo un `batch_id` común
+        # 3. Crear todos los 00_job_config.json y encolarlos bajo un `batch_id` común (con Round-Robin opcional)
         batch_id = f"batch_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-        jobs_to_enqueue: list[tuple[str, str, bool, bool]] = []
+        batch_items_to_enqueue: list[dict[str, Any]] = []
+        models_by_channel: dict[str, str] = {}
+        default_env_model = (os.getenv("LLM_DEFAULT_MODEL") or "").strip()
 
         for (
             create_req,
@@ -2444,6 +2487,10 @@ def create_app(
             target_words,
             count,
         ) in prepared_entries:
+            eff_model = (resolved_cfg.llm.model or default_env_model or "").strip()
+            if eff_model:
+                models_by_channel[resolved_cfg.channel_id] = eff_model
+
             for _ in range(count):
                 job_id = _next_unique_job_id(runs_root, db_path=db_path)
                 try:
@@ -2466,38 +2513,39 @@ def create_app(
                     raise HTTPException(status_code=422, detail=_serialize_validation_errors(exc)) from exc
 
                 save_json_model(job_run_config, runs_root / job_id / JOB_CONFIG_FILENAME)
-                jobs_to_enqueue.append(
-                    (
-                        job_id,
-                        resolved_cfg.channel_id,
-                        create_req.test_mode,
-                        create_req.pause_after_script,
-                    )
+                batch_items_to_enqueue.append(
+                    {
+                        "job_id": job_id,
+                        "channel_id": resolved_cfg.channel_id,
+                        "test_mode": create_req.test_mode,
+                        "pause_after_script": create_req.pause_after_script,
+                    }
                 )
 
-        created_job_ids = [item[0] for item in jobs_to_enqueue]
-        studio_worker.register_batch(
-            batch_id,
-            job_ids=created_job_ids,
+        batch_warnings = detect_mixed_ollama_models(models_by_channel)
+        if batch_warnings:
+            logger = get_logger(__name__)
+            for warn_msg in batch_warnings:
+                logger.warning("Batch %s: %s", batch_id, warn_msg)
+
+        enqueued_summaries = await studio_worker.enqueue_batch(
+            batch_items_to_enqueue,
+            batch_id=batch_id,
             max_cost_usd=payload.max_cost_usd,
             name=clean_save_name,
+            round_robin=payload.round_robin,
+            warnings=batch_warnings,
         )
-
-        for job_id, channel_id, test_mode, pause_after_script in jobs_to_enqueue:
-            await studio_worker.enqueue(
-                job_id=job_id,
-                channel_id=channel_id,
-                test_mode=test_mode,
-                pause_after_script=pause_after_script,
-                batch_id=batch_id,
-            )
+        created_job_ids = [str(item["job_id"]) for item in enqueued_summaries]
 
         return {
             "batch_id": batch_id,
             "status": "queued",
             "max_cost_usd": payload.max_cost_usd,
+            "round_robin": payload.round_robin,
             "job_ids": created_job_ids,
             "saved_as": saved_as_filename,
+            "warnings": batch_warnings,
         }
 
     @api.get("/api/queue")

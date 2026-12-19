@@ -2,10 +2,13 @@ import type {
   BackgroundTask,
   BatchQueueItemSpec,
   BatchTemplateItem,
+  BatchUploadPayload,
+  BatchUploadResponse,
   CatalogLoopItem,
   CatalogMusicItem,
   ChannelConfig,
   ChannelRecord,
+  ChannelsAuthStatusResponse,
   CreateJobPayload,
   CreateJobResponse,
   ExperimentsResponse,
@@ -27,13 +30,16 @@ import type {
   ScenesMediaResponse,
   ScriptPatchPayload,
   ScriptPatchResponse,
+  StartChannelAuthResponse,
   StudioCatalogResponse,
   TTSPreviewResponse,
   ThumbnailGenerateBgResponse,
+  ThumbnailPickResponse,
   ThumbnailRenderPayload,
   ThumbnailRenderResponse,
   ThumbnailSelectPayload,
   ThumbnailSelectResponse,
+  UploadsStatusResponse,
   ValidationIssue,
 } from "./types";
 
@@ -467,4 +473,45 @@ export async function runBatch(payload: RunBatchPayload): Promise<RunBatchRespon
     method: "POST",
     body: JSON.stringify(payload),
   });
+}
+
+// ---------------------------------------------------------------------------
+// Studio v2 — Pick 1-Clic, OAuth Multi-Canal y Subidas Concurrentes en Lote
+// ---------------------------------------------------------------------------
+
+export async function pickThumbnailVariant(
+  jobId: string,
+  variantIndex: 0 | 1 | 2,
+): Promise<ThumbnailPickResponse> {
+  return requestJson<ThumbnailPickResponse>(
+    `/api/jobs/${encodeURIComponent(jobId)}/thumbnail/pick`,
+    {
+      method: "POST",
+      body: JSON.stringify({ variant_index: variantIndex }),
+    },
+  );
+}
+
+export async function fetchChannelsAuthStatus(): Promise<ChannelsAuthStatusResponse> {
+  return requestJson<ChannelsAuthStatusResponse>("/api/channels/auth-status");
+}
+
+export async function startChannelOAuth(slug: string): Promise<StartChannelAuthResponse> {
+  return requestJson<StartChannelAuthResponse>(
+    `/api/channels/${encodeURIComponent(slug)}/auth/start`,
+    { method: "POST" },
+  );
+}
+
+export async function enqueueBatchUploads(
+  payload: BatchUploadPayload,
+): Promise<BatchUploadResponse> {
+  return requestJson<BatchUploadResponse>("/api/uploads/batch", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchUploadsStatus(): Promise<UploadsStatusResponse> {
+  return requestJson<UploadsStatusResponse>("/api/uploads/status");
 }

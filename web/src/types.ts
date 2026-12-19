@@ -18,10 +18,22 @@ export interface BackgroundTask {
   error: string | null;
 }
 
+export interface JobThumbnailVariant {
+  index: number;
+  label: string;
+  path: string;
+  url: string;
+  hook_text: string;
+  template_id: string;
+  accent_color: string;
+}
+
 export interface JobListItem {
   job_id: string;
   channel_id: string;
   title: string | null;
+  title_options?: string[];
+  selected_title_index?: number;
   status: string;
   current_stage: string | null;
   test_mode: boolean;
@@ -32,6 +44,11 @@ export interface JobListItem {
   error_message: string | null;
   youtube_video_id: string | null;
   thumbnail_url: string | null;
+  thumbnail_version?: number | null;
+  thumbnail_hook?: string | null;
+  thumbnail_variants?: JobThumbnailVariant[];
+  selected_thumbnail_index?: number;
+  video_url?: string | null;
   stages: StageStatusMap;
   active_task: BackgroundTask | null;
 }
@@ -48,6 +65,16 @@ export interface ThumbnailParams {
   background_path: string;
 }
 
+export interface ThumbnailVariantMeta {
+  index: number;
+  label: string;
+  path: string;
+  hook_text: string;
+  template_id: string;
+  accent_color: string;
+  background_path?: string | null;
+}
+
 export interface MetadataDocument {
   title_options: string[];
   selected_title_index: number;
@@ -55,8 +82,11 @@ export interface MetadataDocument {
   chapters: Chapter[];
   tags: string[];
   thumbnail_hook: string | null;
+  thumbnail_hooks?: string[];
   thumbnail_path: string;
   thumbnail_params?: ThumbnailParams | null;
+  thumbnail_variants?: ThumbnailVariantMeta[];
+  selected_thumbnail_index?: number;
   youtube_video_id: string | null;
 }
 
@@ -297,6 +327,8 @@ export interface WorkerJobSummary {
   channel_id: string;
   status: string;
   stage: string | null;
+  lane?: string | null;
+  priority?: number;
   progress_pct?: number;
   test_mode?: boolean;
   enqueued_at?: string;
@@ -317,20 +349,35 @@ export interface WorkerBatchSummary {
   failed_jobs: number;
   stopped_by_budget: boolean;
   cancelled_due_to_budget: string[];
+  round_robin?: boolean;
+  warnings?: string[];
   created_at: string;
+}
+
+export interface WorkerLaneSnapshot {
+  lane_id: string;
+  label: string;
+  slots?: number;
+  status: "idle" | "busy" | "paused" | string;
+  active_job: WorkerJobSummary | null;
+  active_jobs?: WorkerJobSummary[];
+  queued_count?: number;
 }
 
 export interface QueueSnapshotResponse {
   worker_status: "idle" | "busy" | "paused" | "stopped" | string;
   queue_paused: boolean;
   active_job: WorkerJobSummary | null;
+  active_jobs?: WorkerJobSummary[];
   queued_jobs: WorkerJobSummary[];
   recent_jobs: WorkerJobSummary[];
   batches?: WorkerBatchSummary[];
+  lanes?: WorkerLaneSnapshot[];
 }
 
 export interface WorkerLogEntry {
   job_id: string;
+  lane?: string | null;
   stream: "stdout" | "stderr" | string;
   line: string;
   timestamp: string | null;
@@ -534,12 +581,145 @@ export interface RunBatchPayload {
   items: BatchRunItemPayload[];
   max_cost_usd?: number | null;
   save_as?: string | null;
+  round_robin?: boolean;
 }
 
 export interface RunBatchResponse {
   batch_id: string;
   status: string;
   max_cost_usd: number | null;
+  round_robin?: boolean;
   job_ids: string[];
   saved_as: string | null;
+  warnings?: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Studio v2 — Pick 1-Clic, OAuth Multi-Canal, Cuota Diaria y Subida en Lote
+// ---------------------------------------------------------------------------
+
+export interface ThumbnailPickResponse {
+  selected_thumbnail_index: number;
+  thumbnail_hook: string;
+  thumbnail_version: number;
+}
+
+export interface ChannelOAuthFlowState {
+  flow_id: string;
+  channel_id: string;
+  status: "running" | "completed" | "failed" | "timeout" | string;
+  timeout_sec: number;
+  started_at: string;
+  finished_at: string | null;
+  error: string | null;
+}
+
+export type ChannelOAuthStatusKind =
+  | "connected"
+  | "expired"
+  | "needs_auth"
+  | "missing_client_secret"
+  | "error"
+  | string;
+
+export interface ChannelAuthStatusItem {
+  channel_id: string;
+  display_name: string;
+  has_client_secret: boolean;
+  has_token: boolean;
+  status: ChannelOAuthStatusKind;
+  error: string | null;
+  gcp_project_key: string | null;
+  uploads_today: number;
+  channel_uploads_today: number;
+  quota_units_today: number;
+  daily_limit_estimate: number;
+  remaining_today: number;
+  shared_quota_channels: string[];
+  auth_flow: ChannelOAuthFlowState | null;
+}
+
+export interface ProjectQuotaSummary {
+  gcp_project_key: string;
+  channels: string[];
+  shared: boolean;
+  uploads_today: number;
+  quota_units_today: number;
+  daily_limit_estimate: number;
+  daily_quota_limit: number;
+  remaining_today: number;
+}
+
+export interface ChannelsAuthStatusResponse {
+  date_utc: string;
+  channels: ChannelAuthStatusItem[];
+  projects: ProjectQuotaSummary[];
+}
+
+export interface StartChannelAuthResponse {
+  channel_id: string;
+  status: string;
+  timeout_sec: number;
+  flow: ChannelOAuthFlowState;
+}
+
+export interface BatchUploadItemPayload {
+  job_id: string;
+  title?: string;
+  title_index?: number;
+  thumbnail_variant_index?: number;
+}
+
+export interface BatchUploadPayload {
+  items: BatchUploadItemPayload[];
+  dry_run?: boolean;
+}
+
+export interface UploadQueueItemSnapshot {
+  upload_id: string;
+  job_id: string;
+  channel_id: string;
+  status: "queued" | "uploading" | "done" | "error" | string;
+  dry_run: boolean;
+  privacy_status: string;
+  title: string | null;
+  title_index: number | null;
+  thumbnail_variant_index: number | null;
+  video_id: string | null;
+  error: string | null;
+  enqueued_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface BatchUploadResponse {
+  enqueued: UploadQueueItemSnapshot[];
+  count: number;
+  dry_run: boolean;
+  privacy_status: string;
+}
+
+export interface ChannelQuotaInfo {
+  channel_id: string;
+  display_name: string;
+  gcp_project_key: string | null;
+  uploads_today: number;
+  channel_uploads_today: number;
+  quota_units_today: number;
+  daily_limit_estimate: number;
+  daily_quota_limit: number;
+  remaining_today: number;
+  shared_quota_channels: string[];
+}
+
+export interface UploadsStatusResponse {
+  max_concurrent_uploads: number;
+  active: UploadQueueItemSnapshot[];
+  queued: UploadQueueItemSnapshot[];
+  history: UploadQueueItemSnapshot[];
+  quota_summary?: {
+    date_utc: string;
+    channels: Record<string, ChannelQuotaInfo>;
+    projects: ProjectQuotaSummary[];
+  };
 }

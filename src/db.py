@@ -64,6 +64,22 @@ CREATE INDEX IF NOT EXISTS idx_upload_logs_channel_date
 
 CREATE INDEX IF NOT EXISTS idx_upload_logs_project_date
     ON upload_logs (gcp_project_key, uploaded_at);
+
+CREATE TABLE IF NOT EXISTS job_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL UNIQUE,
+    channel_slug TEXT NOT NULL,
+    batch_id TEXT,
+    priority INTEGER NOT NULL DEFAULT 0,
+    stage_next TEXT NOT NULL DEFAULT 'script',
+    status TEXT NOT NULL DEFAULT 'queued',
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_job_queue_status_priority
+    ON job_queue (status, priority, id);
 """
 
 
@@ -84,8 +100,10 @@ def _connect(db_path: str | Path | None = None) -> Iterator[sqlite3.Connection]:
     resolved = get_db_path(db_path)
     if resolved.parent != Path("."):
         resolved.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(resolved)
+    conn = sqlite3.connect(resolved, timeout=5.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
     try:
         yield conn
         conn.commit()
@@ -508,3 +526,179 @@ def list_upload_logs(
             params,
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+# ---------------------------------------------------------------------------
+# Cola persistente de trabajos (`job_queue`) y recuperación ante reinicios
+# ---------------------------------------------------------------------------
+
+
+def enqueue_job_queue_item(
+    job_id: str,
+    channel_slug: str,
+    *,
+    batch_id: str | None = None,
+    priority: int = 0,
+    stage_next: str = "script",
+    status: str = "queued",
+    error: str | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Inserta o actualiza un ítem en la tabla persistente `job_queue`."""
+    now = _utc_now_iso()
+    with _connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO job_queue (
+                job_id,
+                channel_slug,
+                batch_id,
+                priority,
+                stage_next,
+                status,
+                error,
+                created_at,
+                updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(job_id) DO UPDATE SET
+                channel_slug = excluded.channel_slug,
+                batch_id = excluded.batch_id,
+                priority = excluded.priority,
+                stage_next = excluded.stage_next,
+                status = excluded.status,
+                error = excluded.error,
+                updated_at = excluded.updated_at
+            """,
+            (
+                job_id,
+                channel_slug,
+                batch_id,
+                int(priority),
+                stage_next,
+                status,
+                error,
+                now,
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM job_queue WHERE job_id = ?", (job_id,)).fetchone()
+    assert row is not None
+    return dict(row)
+
+
+def get_job_queue_item(
+    job_id: str,
+    *,
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Obtiene un ítem de `job_queue` por `job_id`, o `None` si no existe."""
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT * FROM job_queue WHERE job_id = ?", (job_id,)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def update_job_queue_item(
+    job_id: str,
+    *,
+    stage_next: str | None = None,
+    status: str | None = None,
+    error: str | None = None,
+    clear_error: bool = False,
+    priority: int | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Actualiza campos de un ítem existente en `job_queue`; devuelve `None` si no existe."""
+    updates: dict[str, Any] = {"updated_at": _utc_now_iso()}
+    if stage_next is not None:
+        updates["stage_next"] = stage_next
+    if status is not None:
+        updates["status"] = status
+    if priority is not None:
+        updates["priority"] = int(priority)
+    if clear_error:
+        updates["error"] = None
+    elif error is not None:
+        updates["error"] = error
+
+    assignments = ", ".join(f"{column} = ?" for column in updates)
+    values = list(updates.values()) + [job_id]
+
+    with _connect(db_path) as conn:
+        cursor = conn.execute(f"UPDATE job_queue SET {assignments} WHERE job_id = ?", values)
+        if cursor.rowcount == 0:
+            return None
+        row = conn.execute("SELECT * FROM job_queue WHERE job_id = ?", (job_id,)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def list_job_queue_items(
+    *,
+    statuses: list[str] | tuple[str, ...] | None = None,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Lista ítems de `job_queue` ordenados por `priority ASC, id ASC`."""
+    with _connect(db_path) as conn:
+        if statuses:
+            placeholders = ", ".join("?" for _ in statuses)
+            rows = conn.execute(
+                f"""
+                SELECT * FROM job_queue
+                WHERE status IN ({placeholders})
+                ORDER BY priority ASC, id ASC
+                """,
+                list(statuses),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM job_queue
+                ORDER BY priority ASC, id ASC
+                """
+            ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def recover_interrupted_queue_items(
+    *,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Recupera ítems que quedaron en `status='running'` tras un cierre inesperado -> `queued`."""
+    now = _utc_now_iso()
+    with _connect(db_path) as conn:
+        running_rows = conn.execute(
+            """
+            SELECT * FROM job_queue
+            WHERE status = 'running'
+            ORDER BY priority ASC, id ASC
+            """
+        ).fetchall()
+        if not running_rows:
+            return []
+
+        recovered_ids = [str(row["job_id"]) for row in running_rows]
+        placeholders = ", ".join("?" for _ in recovered_ids)
+        conn.execute(
+            f"""
+            UPDATE job_queue
+            SET status = 'queued', updated_at = ?
+            WHERE job_id IN ({placeholders})
+            """,
+            [now, *recovered_ids],
+        )
+        conn.execute(
+            f"""
+            UPDATE jobs
+            SET status = 'queued', updated_at = ?
+            WHERE job_id IN ({placeholders}) AND status = 'running'
+            """,
+            [now, *recovered_ids],
+        )
+        refreshed = conn.execute(
+            f"""
+            SELECT * FROM job_queue
+            WHERE job_id IN ({placeholders})
+            ORDER BY priority ASC, id ASC
+            """,
+            recovered_ids,
+        ).fetchall()
+    return [dict(row) for row in refreshed]
