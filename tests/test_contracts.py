@@ -296,3 +296,47 @@ def test_visual_config_loop_asset_and_contracts_sync() -> None:
     contracts_text = (REPO_ROOT / "CONTRACTS.md").read_text(encoding="utf-8")
     assert "`loop_asset`" in contracts_text
     assert "### `VisualConfig`" in contracts_text
+
+
+def test_audio_and_tts_profile_configs_and_channel_yamls() -> None:
+    # Validación de rangos inválidos en TTSConfig
+    with pytest.raises(ValidationError):
+        TTSConfig(provider="edge", voice="en-US-AndrewMultilingualNeural", sentence_pause_ms_range=(1500, 1000))
+    with pytest.raises(ValidationError):
+        TTSConfig(provider="edge", voice="en-US-AndrewMultilingualNeural", paragraph_pause_ms_range=(-10, 2000))
+
+    # Sleep History channel YAML
+    sleep_raw = yaml.safe_load((REPO_ROOT / "channels" / "scifi_hfy_en.yaml").read_text(encoding="utf-8"))
+    sleep_cfg = ChannelConfig.model_validate(sleep_raw)
+    assert sleep_cfg.channel_mode == "sleep_history"
+    assert 0.86 <= sleep_cfg.tts.speed <= 0.90
+    assert sleep_cfg.tts.pacing_profile == "sleep_history"
+    assert sleep_cfg.tts.sentence_pause_ms_range == (1000, 1400)
+    assert sleep_cfg.tts.paragraph_pause_ms_range == (2000, 2800)
+    assert sleep_cfg.audio.voice_postprocess_profile == "sleep_warm"
+    assert -30.0 <= sleep_cfg.audio.effective_music_gain_db <= -26.0
+    assert sleep_cfg.audio.flatten_music_dynamics is True
+    assert sleep_cfg.audio.ambient_bed_track is not None
+
+    # Documentary channel YAML
+    doc_raw = yaml.safe_load((REPO_ROOT / "channels" / "horror_nosleep_en.yaml").read_text(encoding="utf-8"))
+    doc_cfg = ChannelConfig.model_validate(doc_raw)
+    assert doc_cfg.channel_mode == "archive_documentary"
+    assert 0.97 <= doc_cfg.tts.speed <= 1.0
+    assert doc_cfg.tts.pacing_profile == "archive_documentary"
+    assert doc_cfg.audio.voice_postprocess_profile == "documentary_clear"
+    assert -22.0 <= doc_cfg.audio.effective_music_gain_db <= -18.0
+    assert doc_cfg.audio.enable_ducking is True
+
+    # Sincronización con CONTRACTS.md
+    contracts_text = (REPO_ROOT / "CONTRACTS.md").read_text(encoding="utf-8")
+    for token in (
+        "`pacing_profile`",
+        "`sentence_pause_ms_range`",
+        "`paragraph_pause_ms_range`",
+        "`voice_postprocess_profile`",
+        "`flatten_music_dynamics`",
+        "`ambient_bed_track`",
+        "`ambient_bed_db`",
+    ):
+        assert token in contracts_text

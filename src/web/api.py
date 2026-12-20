@@ -817,6 +817,7 @@ _FLAT_OVERRIDE_MAP: dict[str, tuple[str, ...]] = {
     "tts_provider": ("tts", "provider"),
     "tts_voice": ("tts", "voice"),
     "tts_speed": ("tts", "speed"),
+    "tts_pacing_profile": ("tts", "pacing_profile"),
     "visual_mode": ("visual", "mode"),
     "enable_subtitles": ("visual", "enable_subtitles"),
     "burn_subtitles": ("visual", "burn_subtitles"),
@@ -834,6 +835,11 @@ _FLAT_OVERRIDE_MAP: dict[str, tuple[str, ...]] = {
     "target_voice_lufs": ("audio", "target_voice_lufs"),
     "music_gain_db_under_voice": ("audio", "music_gain_db_under_voice"),
     "enable_ducking": ("audio", "enable_ducking"),
+    "voice_postprocess_profile": ("audio", "voice_postprocess_profile"),
+    "flatten_music_dynamics": ("audio", "flatten_music_dynamics"),
+    "ambient_bed_track": ("audio", "ambient_bed_track"),
+    "ambient_bed_db": ("audio", "ambient_bed_db"),
+    "music_style_hint": ("audio", "music_style_hint"),
     "thumbnail_template": ("packaging", "thumbnail_template"),
 }
 

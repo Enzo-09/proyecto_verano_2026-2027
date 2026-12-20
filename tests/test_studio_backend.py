@@ -36,6 +36,7 @@ from src.models import (
     FactSheet,
     FactSheetDate,
     FactSheetEntity,
+    HistoricalCard,
     JobRunConfig,
     Scene,
     ScriptBlueprint,
@@ -203,6 +204,14 @@ def test_stage_01_injects_custom_topic_and_tone_from_job_config(tmp_path: Path) 
     )
     save_json_model(job_run, runs_dir / job_id / JOB_CONFIG_FILENAME)
 
+    card = HistoricalCard(
+        exact_period="1924",
+        thumbnail_date_label="1924",
+        specific_location="Manhattan subway tunnel, New York",
+        verifiable_facts=["The platform opened in 1904 and was sealed in 1924."],
+        period_material_vocabulary=["brass gas lamps", "ceramic subway tiles", "wooden benches"],
+        anachronisms_to_avoid=["LED screen", "smartphone"],
+    )
     blueprint = ScriptBlueprint(
         working_topic="Platform 1924",
         era_and_setting="Subway tunnel beneath Manhattan, 1924",
@@ -241,6 +250,7 @@ def test_stage_01_injects_custom_topic_and_tone_from_job_config(tmp_path: Path) 
     qa_pass = ScriptQAReport(passed=True, severity="none", issues=[], blocks_to_regenerate=[])
     fake_llm = FakeLLM(
         [
+            LLMResponse(content=card, input_tokens=25, output_tokens=25, model="mock", estimated_cost_usd=0.0005),
             LLMResponse(content=blueprint, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.001),
             LLMResponse(content=block_out, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.001),
             LLMResponse(content=qa_pass, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.001),
@@ -258,9 +268,9 @@ def test_stage_01_injects_custom_topic_and_tone_from_job_config(tmp_path: Path) 
     )
 
     assert result.skipped is False
-    assert len(fake_llm.calls) == 3
-    outline_system = str(fake_llm.calls[0]["system"])
-    block_prompt = str(fake_llm.calls[1]["prompt"])
+    assert len(fake_llm.calls) == 4
+    outline_system = str(fake_llm.calls[1]["system"])
+    block_prompt = str(fake_llm.calls[2]["prompt"])
     assert "A subway train that stops at a station built in 1924" in outline_system
     assert "melancholic noir suspense" in outline_system
     assert "melancholic noir suspense" in block_prompt

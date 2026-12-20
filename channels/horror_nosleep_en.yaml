@@ -25,14 +25,29 @@ llm:
 tts:
   provider: edge
   voice: en-US-ChristopherNeural
-  speed: 0.96
+  speed: 0.98
+  pacing_profile: archive_documentary
+  sentence_pause_ms_range:
+  - 420
+  - 680
+  paragraph_pause_ms_range:
+  - 900
+  - 1350
+  scene_pause_ms_range:
+  - 900
+  - 1400
 audio:
   ambient_track: assets/music/silent_partner_-_court_and_page.mp3
-  ambient_db: -30.0
+  ambient_db: -20.0
   target_lufs: -15.0
   target_voice_lufs: -15.0
-  music_gain_db_under_voice: -30.0
+  music_gain_db_under_voice: -20.0
   enable_ducking: true
+  voice_postprocess_profile: documentary_clear
+  flatten_music_dynamics: false
+  ambient_bed_track: null
+  ambient_bed_db: -34.0
+  music_style_hint: sober_mystery_tension_minimal
 visual:
   mode: atmosphere
   resolution: 1920x1080

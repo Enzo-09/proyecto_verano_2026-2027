@@ -17,6 +17,7 @@ orígenes procesados en SQLite y acumulación de tokens/costo en el job.
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
@@ -33,6 +34,7 @@ from src.models import (
     BlocksProgressDocument,
     ChannelConfig,
     GeneratedBlockRecord,
+    HistoricalCard,
     JobRunConfig,
     Scene,
     ScriptBlueprint,
@@ -52,11 +54,13 @@ from src.sources.reddit import (
 from src.utils import generate_job_id, get_logger, load_effective_channel_config
 
 SOURCE_FILENAME = "01_source.json"
+HISTORICAL_CARD_FILENAME = "02a_historical_card.json"
 BLUEPRINT_FILENAME = "02a_blueprint.json"
 BLOCKS_PROGRESS_FILENAME = "02a_blocks_progress.json"
 SCRIPT_QA_FILENAME = "02b_script_qa.json"
 SCRIPT_FILENAME = "02_script.json"
 
+PROMPT_FACT_CHECK = "01_fact_check.md"
 PROMPT_OUTLINE = "01a_outline.md"
 PROMPT_BLOCK_WRITER = "01b_block_writer.md"
 PROMPT_SCRIPT_QA = "01c_script_qa.md"
@@ -73,11 +77,26 @@ LAST_BLOCK_TAIL_WORDS = 120
 OVERLAP_PREV_TAIL_WORDS = 150
 OVERLAP_CURR_HEAD_WORDS = 100
 OVERLAP_NGRAM_SIZE = 5
+SENTENCE_SIMILARITY_THRESHOLD = 0.78
+MIN_SENTENCE_WORDS_FOR_DEDUP = 5
 DEFAULT_SCRIPT_OLLAMA_NUM_CTX = 16384
 
 BANNED_CLICHE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(pattern, re.IGNORECASE)
     for pattern in (
+        r"\bdrawing us closer to the truth\b",
+        r"\bcloser to the truth of what happened\b",
+        r"\bthat fateful day\b",
+        r"\baquel fat[ií]dico d[ií]a\b",
+        r"\bleaving historians and scholars to wonder\b",
+        r"\bhistorians and scholars\b",
+        r"\bdejando a historiadores y acad[eé]micos\b",
+        r"\bremains a mystery to this day\b",
+        r"\bsigue siendo un misterio hasta hoy\b",
+        r"\bonly time will tell\b",
+        r"\bshrouded in mystery\b",
+        r"\benvuelto en misterio\b",
+        r"\betched in history\b",
         r"\bscent of decay\b",
         r"\bancient decay\b",
         r"\bthick with the scent of\b",
@@ -101,7 +120,27 @@ BANNED_CLICHE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     )
 )
 
+SLEEP_BANNED_META_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"\bhistorians\s+(?:debate|suggest|suggesting|believe|argue|note|agree|disagree|speculate)\b",
+        r"\bsome\s+sources\s+(?:suggest|suggesting|claim|claiming|state|stating|indicate|indicating)\b",
+        r"\bremains?\s+unclear\b",
+        r"\bscholars\s+(?:debate|suggest|believe|argue|wonder|speculate)\b",
+        r"\bit\s+is\s+(?:widely\s+)?believed\s+that\b",
+        r"\baccording\s+to\s+(?:historians|scholars|some\s+sources|modern\s+historians)\b",
+        r"\barchaeological\s+evidence\s+suggests?\b",
+        r"\bmodern\s+historians\b",
+        r"\blos\s+historiadores\s+(?:debaten|sugieren|creen|especulan)\b",
+        r"\balgunas\s+fuentes\s+(?:sugieren|indican|afirman)\b",
+        r"\bsigue\s+sin\s+estar\s+claro\b",
+        r"\bpermanece\s+incierto\b",
+    )
+)
+
 _WORD_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
+_DIRECT_QUOTE_RE = re.compile(r'["“«]([^"”»]{8,240})["”»]')
 
 _PURPOSE_MOOD_MAP: dict[tuple[str, str], str] = {
     ("calm_sleep", "hook_paradox"): "calm",
@@ -133,6 +172,7 @@ class ScriptStageResult:
     estimated_cost_usd: float
     blueprint_path: Path | None = None
     qa_report_path: Path | None = None
+    historical_card_path: Path | None = None
 
 
 def _render_prompt(prompts_dir: Path, filename: str, **variables: object) -> str:
@@ -161,6 +201,15 @@ def _try_load_valid_source(source_path: Path) -> SourceDocument | None:
         return None
     try:
         return load_json_model(SourceDocument, source_path)
+    except ValidationError:
+        return None
+
+
+def _try_load_valid_historical_card(card_path: Path) -> HistoricalCard | None:
+    if not card_path.is_file():
+        return None
+    try:
+        return load_json_model(HistoricalCard, card_path)
     except ValidationError:
         return None
 
@@ -350,8 +399,212 @@ def detect_ngram_overlaps(
     return overlaps
 
 
-def run_deterministic_qa(blocks: list[GeneratedBlockRecord]) -> list[ScriptQAIssue]:
-    """Ejecuta validaciones deterministas de clichés prohibidos y solapamiento entre bloques."""
+def detect_sleep_meta_phrases(text: str) -> list[str]:
+    """Detecta frases meta-históricas o de ensayo académico prohibidas en modo `sleep_history`."""
+    matches: list[str] = []
+    seen: set[str] = set()
+    for pattern in SLEEP_BANNED_META_PATTERNS:
+        for match in pattern.finditer(text):
+            matched_str = match.group(0).strip()
+            key = matched_str.lower()
+            if key and key not in seen:
+                seen.add(key)
+                matches.append(matched_str)
+    return matches
+
+
+def detect_anachronisms(text: str, anachronisms_to_avoid: list[str]) -> list[str]:
+    """Detecta menciones literales (case-insensitive) de anacronismos prohibidos."""
+    matches: list[str] = []
+    seen: set[str] = set()
+    for item in anachronisms_to_avoid:
+        cleaned = item.strip()
+        if len(cleaned) < 3:
+            continue
+        pattern = re.compile(r"(?<!\w)" + re.escape(cleaned) + r"(?!\w)", re.IGNORECASE)
+        if pattern.search(text):
+            key = cleaned.lower()
+            if key not in seen:
+                seen.add(key)
+                matches.append(cleaned)
+    return matches
+
+
+def _split_sentences(text: str) -> list[str]:
+    """Divide texto en oraciones preservando signos de puntuación finales."""
+    sentences: list[str] = []
+    for paragraph in text.splitlines():
+        para = paragraph.strip()
+        if not para:
+            continue
+        for part in _SENTENCE_SPLIT_RE.split(para):
+            cleaned = part.strip()
+            if cleaned:
+                sentences.append(cleaned)
+    return sentences
+
+
+def _normalize_sentence(sentence: str) -> str:
+    """Normaliza una oración a tokens alfanuméricos en minúscula para comparar similitud."""
+    return " ".join(_WORD_TOKEN_RE.findall(sentence.lower()))
+
+
+def sentence_similarity(sentence_a: str, sentence_b: str) -> float:
+    """Calcula el ratio de similitud (0.0–1.0) entre dos oraciones normalizadas."""
+    norm_a = _normalize_sentence(sentence_a)
+    norm_b = _normalize_sentence(sentence_b)
+    if not norm_a or not norm_b:
+        return 0.0
+    if norm_a == norm_b:
+        return 1.0
+    return difflib.SequenceMatcher(None, norm_a, norm_b).ratio()
+
+
+def build_used_facts_and_quotes_memory(previous_blocks: list[GeneratedBlockRecord]) -> str:
+    """Construye un resumen compacto de hechos, citas y cierres ya usados en bloques previos."""
+    if not previous_blocks:
+        return "(ninguno todavía — este es el primer bloque)"
+
+    facts: list[str] = []
+    seen_facts: set[str] = set()
+    quotes: list[str] = []
+    seen_quotes: set[str] = set()
+    anchor_lines: list[str] = []
+    seen_lines: set[str] = set()
+
+    for rec in previous_blocks:
+        for item in rec.new_facts_or_names_introduced:
+            cleaned = item.strip()
+            key = cleaned.casefold()
+            if cleaned and key not in seen_facts:
+                seen_facts.add(key)
+                facts.append(cleaned)
+
+        for match in _DIRECT_QUOTE_RE.finditer(rec.narration_text):
+            quote_text = " ".join(match.group(1).split()).strip()
+            if len(_WORD_TOKEN_RE.findall(quote_text)) < 3:
+                continue
+            q_key = _normalize_sentence(quote_text)
+            if q_key and q_key not in seen_quotes:
+                seen_quotes.add(q_key)
+                quotes.append(f'"{quote_text}"')
+
+        sentences = _split_sentences(rec.narration_text)
+        candidates: list[str] = []
+        if sentences:
+            if rec.block_index == 1:
+                candidates.append(sentences[0])
+            candidates.append(sentences[-1])
+        for line in candidates:
+            line_words = _WORD_TOKEN_RE.findall(line)
+            if len(line_words) < MIN_SENTENCE_WORDS_FOR_DEDUP or len(line_words) > 45:
+                continue
+            l_key = _normalize_sentence(line)
+            if l_key not in seen_lines:
+                seen_lines.add(l_key)
+                anchor_lines.append(f"[Bloque {rec.block_index}] {line}")
+
+    sections: list[str] = []
+    if facts:
+        sections.append("- Hechos/nombres ya introducidos: " + "; ".join(facts[-30:]))
+    if quotes:
+        sections.append("- Citas textuales ya usadas (NO volver a citar): " + " | ".join(quotes[-12:]))
+    if anchor_lines:
+        sections.append(
+            "- Frases de apertura/cierre ya usadas (NO repetir ni parafrasear):\n  "
+            + "\n  ".join(anchor_lines[-10:])
+        )
+    return "\n".join(sections) if sections else "(ninguno registrado todavía)"
+
+
+def detect_duplicate_sentences(
+    blocks: list[GeneratedBlockRecord],
+    *,
+    threshold: float = SENTENCE_SIMILARITY_THRESHOLD,
+    min_words: int = MIN_SENTENCE_WORDS_FOR_DEDUP,
+) -> list[tuple[int, str, int, float]]:
+    """Detecta oraciones repetidas o casi idénticas (ratio > threshold) dentro o entre bloques."""
+    seen_sentences: list[tuple[int, str]] = []
+    duplicates: list[tuple[int, str, int, float]] = []
+
+    for block in blocks:
+        for sentence in _split_sentences(block.narration_text):
+            norm = _normalize_sentence(sentence)
+            if len(norm.split()) < min_words:
+                continue
+            matched_origin: tuple[int, float] | None = None
+            for prev_block_idx, prev_norm in seen_sentences:
+                ratio = (
+                    1.0
+                    if norm == prev_norm
+                    else difflib.SequenceMatcher(None, norm, prev_norm).ratio()
+                )
+                if ratio > threshold:
+                    matched_origin = (prev_block_idx, ratio)
+                    break
+            if matched_origin is not None:
+                duplicates.append((block.block_index, sentence, matched_origin[0], matched_origin[1]))
+            else:
+                seen_sentences.append((block.block_index, norm))
+    return duplicates
+
+
+def deduplicate_blocks(
+    blocks: list[GeneratedBlockRecord],
+    *,
+    threshold: float = SENTENCE_SIMILARITY_THRESHOLD,
+    min_words: int = MIN_SENTENCE_WORDS_FOR_DEDUP,
+) -> tuple[list[GeneratedBlockRecord], int]:
+    """Elimina automáticamente oraciones repetidas o casi idénticas (> threshold) preservando la primera aparición."""
+    seen_norms: list[str] = []
+    cleaned_blocks: list[GeneratedBlockRecord] = []
+    removed_count = 0
+
+    for block in blocks:
+        paragraphs = block.narration_text.split("\n\n")
+        kept_paragraphs: list[str] = []
+        block_removed = 0
+
+        for para in paragraphs:
+            para_stripped = para.strip()
+            if not para_stripped:
+                continue
+            sentences = _split_sentences(para_stripped)
+            kept_sentences: list[str] = []
+            for sentence in sentences:
+                norm = _normalize_sentence(sentence)
+                if len(norm.split()) < min_words:
+                    kept_sentences.append(sentence)
+                    continue
+                is_dup = any(
+                    (norm == prev_norm) or (difflib.SequenceMatcher(None, norm, prev_norm).ratio() > threshold)
+                    for prev_norm in seen_norms
+                )
+                if is_dup:
+                    block_removed += 1
+                    continue
+                seen_norms.append(norm)
+                kept_sentences.append(sentence)
+            if kept_sentences:
+                kept_paragraphs.append(" ".join(kept_sentences))
+
+        new_text = "\n\n".join(kept_paragraphs).strip()
+        if block_removed > 0 and new_text:
+            removed_count += block_removed
+            cleaned_blocks.append(block.model_copy(update={"narration_text": new_text}))
+        else:
+            cleaned_blocks.append(block)
+
+    return cleaned_blocks, removed_count
+
+
+def run_deterministic_qa(
+    blocks: list[GeneratedBlockRecord],
+    *,
+    channel_mode: str = "archive_documentary",
+    historical_card: HistoricalCard | None = None,
+) -> list[ScriptQAIssue]:
+    """Ejecuta validaciones deterministas de clichés, repetición, anacronismos y tono por modo."""
     issues: list[ScriptQAIssue] = []
     for block in blocks:
         for cliche in detect_banned_cliches(block.narration_text):
@@ -366,6 +619,32 @@ def run_deterministic_qa(blocks: list[GeneratedBlockRecord]) -> list[ScriptQAIss
                     ),
                 )
             )
+        if channel_mode == "sleep_history":
+            for meta_phrase in detect_sleep_meta_phrases(block.narration_text):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="tone_mismatch",
+                        quote=meta_phrase,
+                        fix_instruction=(
+                            f"Remove academic/meta-historical phrase '{meta_phrase}' and rewrite in "
+                            "immersive present-tense or gentle second-person sensory narration."
+                        ),
+                    )
+                )
+        if historical_card is not None and historical_card.anachronisms_to_avoid:
+            for anachronism in detect_anachronisms(block.narration_text, historical_card.anachronisms_to_avoid):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="prop_contradiction",
+                        quote=anachronism,
+                        fix_instruction=(
+                            f"Remove anachronism '{anachronism}' and replace it with period-accurate "
+                            f"material vocabulary ({', '.join(historical_card.period_material_vocabulary[:4])})."
+                        ),
+                    )
+                )
 
     for prev_block, curr_block in zip(blocks, blocks[1:]):
         overlaps = detect_ngram_overlaps(prev_block.narration_text, curr_block.narration_text)
@@ -382,6 +661,19 @@ def run_deterministic_qa(blocks: list[GeneratedBlockRecord]) -> list[ScriptQAIss
                     ),
                 )
             )
+
+    for dup_block_idx, dup_sentence, origin_block_idx, ratio in detect_duplicate_sentences(blocks):
+        issues.append(
+            ScriptQAIssue(
+                block_index=dup_block_idx,
+                type="continuity_reset",
+                quote=dup_sentence[:220],
+                fix_instruction=(
+                    f"Remove or completely rewrite this repeated sentence (similarity {ratio:.2f} with "
+                    f"block {origin_block_idx}) without reusing the same quote or phrasing."
+                ),
+            )
+        )
     return issues
 
 
@@ -489,6 +781,7 @@ def run_script_stage(
     resolved_job_id = job_id or generate_job_id(runs_dir)
     run_dir = Path(runs_dir) / resolved_job_id
     source_path = run_dir / SOURCE_FILENAME
+    historical_card_path = run_dir / HISTORICAL_CARD_FILENAME
     blueprint_path = run_dir / BLUEPRINT_FILENAME
     blocks_progress_path = run_dir / BLOCKS_PROGRESS_FILENAME
     qa_report_path = run_dir / SCRIPT_QA_FILENAME
@@ -527,6 +820,7 @@ def run_script_stage(
                 estimated_cost_usd=0.0,
                 blueprint_path=blueprint_path if blueprint_path.is_file() else None,
                 qa_report_path=qa_report_path if qa_report_path.is_file() else None,
+                historical_card_path=historical_card_path if historical_card_path.is_file() else None,
             )
         except ValidationError as exc:
             logger.warning("`%s` existente es inválido; se regenerará: %s", script_path, exc)
@@ -592,6 +886,7 @@ def run_script_stage(
             )
             final_blueprint_path: Path | None = None
             final_qa_path: Path | None = None
+            final_historical_card_path: Path | None = None
         else:
             script, source = _run_original_three_step_pipeline(
                 resolved_job_id=resolved_job_id,
@@ -600,6 +895,7 @@ def run_script_stage(
                 test_mode=test_mode,
                 force=force,
                 source_path=source_path,
+                historical_card_path=historical_card_path,
                 blueprint_path=blueprint_path,
                 blocks_progress_path=blocks_progress_path,
                 qa_report_path=qa_report_path,
@@ -612,6 +908,7 @@ def run_script_stage(
             )
             final_blueprint_path = blueprint_path
             final_qa_path = qa_report_path
+            final_historical_card_path = historical_card_path if historical_card_path.is_file() else None
 
         save_json_model(script, script_path)
 
@@ -666,6 +963,7 @@ def run_script_stage(
             estimated_cost_usd=round(total_cost_usd, 8),
             blueprint_path=final_blueprint_path,
             qa_report_path=final_qa_path,
+            historical_card_path=final_historical_card_path,
         )
     except Exception as exc:
         update_job_stage(
@@ -687,6 +985,7 @@ def _run_original_three_step_pipeline(
     test_mode: bool,
     force: bool,
     source_path: Path,
+    historical_card_path: Path,
     blueprint_path: Path,
     blocks_progress_path: Path,
     qa_report_path: Path,
@@ -697,7 +996,7 @@ def _run_original_three_step_pipeline(
     temperature: float,
     configured_max_tokens: int | None,
 ) -> tuple[ScriptDocument, SourceDocument]:
-    """Ejecuta el pipeline original de 3 pasos: Blueprint -> Bloques -> QA + regeneración selectiva."""
+    """Ejecuta el pipeline original: Ficha histórica -> Blueprint -> Bloques con memoria -> QA + dedup."""
     logger = get_logger(__name__)
     target_words, num_blocks, target_duration_sec = _compute_original_targets(
         channel_cfg,
@@ -715,9 +1014,48 @@ def _run_original_three_step_pipeline(
     topic_for_prompt = f"{base_topic} (tone: {custom_tone})" if custom_tone else base_topic
 
     # ------------------------------------------------------------------
-    # Paso 1: Blueprint (`02a_blueprint.json`)
+    # Paso 0: Mini fact-check y ficha histórica (`02a_historical_card.json`)
     # ------------------------------------------------------------------
     blueprint = None if force else _try_load_valid_blueprint(blueprint_path)
+    historical_card = None if force else _try_load_valid_historical_card(historical_card_path)
+    if historical_card is not None:
+        logger.info("Job %s: reutilizando ficha histórica existente en %s.", resolved_job_id, historical_card_path)
+    elif blueprint is None:
+        fact_check_prompt = _render_prompt(
+            prompts_root,
+            PROMPT_FACT_CHECK,
+            channel_name=channel_cfg.name,
+            channel_mode=channel_cfg.channel_mode,
+            topic=topic_for_prompt,
+            language=channel_cfg.language,
+        )
+        logger.info(
+            "Job %s: Paso 0 — generando ficha histórica y cultura material (modo=%s)...",
+            resolved_job_id,
+            channel_cfg.channel_mode,
+        )
+        card_resp = track(
+            provider.generate(
+                system=fact_check_prompt,
+                prompt=f"Generate the JSON HistoricalCard for topic: {topic_for_prompt}",
+                json_schema=HistoricalCard,
+                temperature=min(temperature, 0.3),
+                max_tokens=_estimate_max_tokens(400, is_json=True, configured=configured_max_tokens),
+            )
+        )
+        historical_card = card_resp.content
+        assert isinstance(historical_card, HistoricalCard)
+        save_json_model(historical_card, historical_card_path)
+
+    historical_card_json = (
+        json.dumps(historical_card.model_dump(), ensure_ascii=False, indent=2)
+        if historical_card is not None
+        else "(sin ficha histórica previa; usar fact_sheet y evitar anacronismos)"
+    )
+
+    # ------------------------------------------------------------------
+    # Paso 1: Blueprint (`02a_blueprint.json`)
+    # ------------------------------------------------------------------
     if blueprint is not None:
         logger.info("Job %s: reutilizando blueprint existente en %s.", resolved_job_id, blueprint_path)
     else:
@@ -729,6 +1067,7 @@ def _run_original_three_step_pipeline(
             target_minutes=target_minutes_str,
             topic=topic_for_prompt,
             language=channel_cfg.language,
+            historical_card_json=historical_card_json,
         )
         logger.info(
             "Job %s: Paso 1 — generando blueprint (%d bloque(s) sugeridos, ~%d palabras, modo=%s)...",
@@ -775,9 +1114,10 @@ def _run_original_three_step_pipeline(
     def _generate_single_block(
         block_plan,
         *,
-        prev_record: GeneratedBlockRecord | None,
+        prev_records: list[GeneratedBlockRecord],
         qa_fix_instructions: list[str] | None = None,
     ) -> GeneratedBlockRecord:
+        prev_record = prev_records[-1] if prev_records else None
         rolling_summary = (
             prev_record.updated_rolling_summary
             if prev_record is not None
@@ -793,6 +1133,7 @@ def _run_original_three_step_pipeline(
             if prev_record is not None
             else "(ninguno — este es el primer bloque)"
         )
+        used_facts_and_quotes = build_used_facts_and_quotes_memory(prev_records)
         block_target_words = TEST_MODE_TARGET_WORDS if test_mode else block_plan.target_words
         current_block_json = json.dumps(block_plan.model_dump(), ensure_ascii=False, indent=2)
 
@@ -807,7 +1148,9 @@ def _run_original_three_step_pipeline(
             rolling_summary=rolling_summary,
             active_props_and_setting=active_props_and_setting,
             last_120_words=last_120_words,
+            used_facts_and_quotes=used_facts_and_quotes,
             current_block_json=current_block_json,
+            historical_card_json=historical_card_json,
             fact_sheet_json=fact_sheet_json,
             target_words=block_target_words,
         )
@@ -859,8 +1202,7 @@ def _run_original_three_step_pipeline(
             block_plan.title,
             TEST_MODE_TARGET_WORDS if test_mode else block_plan.target_words,
         )
-        prev_record = generated_blocks[-1] if generated_blocks else None
-        record = _generate_single_block(block_plan, prev_record=prev_record)
+        record = _generate_single_block(block_plan, prev_records=list(generated_blocks))
         generated_blocks.append(record)
         save_json_model(BlocksProgressDocument(blocks=generated_blocks), blocks_progress_path)
 
@@ -895,6 +1237,7 @@ def _run_original_three_step_pipeline(
             PROMPT_SCRIPT_QA,
             channel_mode=channel_cfg.channel_mode,
             language=channel_cfg.language,
+            historical_card_json=historical_card_json,
             fact_sheet_json=fact_sheet_json,
             assembled_blocks_json=assembled_blocks_json,
         )
@@ -909,7 +1252,11 @@ def _run_original_three_step_pipeline(
         )
         llm_qa = qa_resp.content
         assert isinstance(llm_qa, ScriptQAReport)
-        det_issues = run_deterministic_qa(current_blocks)
+        det_issues = run_deterministic_qa(
+            current_blocks,
+            channel_mode=channel_cfg.channel_mode,
+            historical_card=historical_card,
+        )
         return merge_qa_reports(llm_qa, det_issues, valid_indices)
 
     logger.info("Job %s: Paso 3 — ejecutando auditoría QA (LLM + determinista)...", resolved_job_id)
@@ -927,7 +1274,7 @@ def _run_original_three_step_pipeline(
             if target_idx in regenerated_once or target_idx not in pos_by_index:
                 continue
             pos = pos_by_index[target_idx]
-            prev_record = generated_blocks[pos - 1] if pos > 0 else None
+            prev_records = generated_blocks[:pos]
             fix_instructions = [
                 issue.fix_instruction
                 for issue in qa_report.issues
@@ -936,7 +1283,7 @@ def _run_original_three_step_pipeline(
             logger.info("Job %s: regenerando bloque %d/%d por QA blocker...", resolved_job_id, target_idx, total_blocks)
             new_record = _generate_single_block(
                 plan_by_index[target_idx],
-                prev_record=prev_record,
+                prev_records=prev_records,
                 qa_fix_instructions=fix_instructions,
             )
             generated_blocks[pos] = new_record
@@ -945,6 +1292,20 @@ def _run_original_three_step_pipeline(
 
         logger.info("Job %s: Paso 3 — ejecutando auditoría QA final tras regeneración...", resolved_job_id)
         qa_report = _run_qa_pass(generated_blocks)
+
+    # Deduplicación automática post-generación (red de seguridad para oraciones con similitud > 0.78)
+    generated_blocks, removed_dups = deduplicate_blocks(
+        generated_blocks,
+        threshold=SENTENCE_SIMILARITY_THRESHOLD,
+    )
+    if removed_dups > 0:
+        logger.warning(
+            "Job %s: deduplicación post-generación eliminó %d oración(es) repetida(s) (> %.2f similitud).",
+            resolved_job_id,
+            removed_dups,
+            SENTENCE_SIMILARITY_THRESHOLD,
+        )
+        save_json_model(BlocksProgressDocument(blocks=generated_blocks), blocks_progress_path)
 
     save_json_model(qa_report, qa_report_path)
 

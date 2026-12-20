@@ -23,6 +23,9 @@ from src.audio_master import (
     VOICE_CLEAN_FILENAME,
     concat_scene_clips,
     master_audio,
+    resolve_flatten_music_dynamics,
+    resolve_pacing_profile,
+    resolve_voice_postprocess_profile,
     synthesize_script_scenes,
 )
 from src.db import create_job, get_job, init_db, update_job_stage
@@ -196,12 +199,26 @@ def run_audio_stage(
     align_fn = aligner or align_audio_with_whisper
 
     try:
+        effective_pacing = resolve_pacing_profile(
+            resolved_channel.tts.pacing_profile,
+            resolved_channel.channel_mode,
+        )
+        effective_voice_post = resolve_voice_postprocess_profile(
+            resolved_channel.audio.voice_postprocess_profile,
+            resolved_channel.channel_mode,
+        )
+        effective_flatten_music = resolve_flatten_music_dynamics(
+            resolved_channel.audio.flatten_music_dynamics,
+            resolved_channel.channel_mode,
+        )
+
         logger.info(
-            "Job %s: sintetizando %d escena(s) con voz=%s (speed=%.2f)...",
+            "Job %s: sintetizando %d escena(s) con voz=%s (speed=%.2f, pacing=%s)...",
             job_id,
             len(script.scenes),
             resolved_channel.tts.voice,
             resolved_channel.tts.speed,
+            effective_pacing,
         )
         clips = synthesize_script_scenes(
             script.scenes,
@@ -210,6 +227,10 @@ def run_audio_stage(
             run_dir / CLIPS_DIRNAME,
             speed=resolved_channel.tts.speed,
             force=force,
+            pacing_profile=effective_pacing,
+            sentence_pause_ms_range=resolved_channel.tts.sentence_pause_ms_range,
+            paragraph_pause_ms_range=resolved_channel.tts.paragraph_pause_ms_range,
+            scene_pause_ms_range=resolved_channel.tts.scene_pause_ms_range,
             logger=logger,
         )
 
@@ -217,12 +238,15 @@ def run_audio_stage(
         scene_timings, _voice_dur = concat_scene_clips(clips, voice_clean_path, logger=logger)
 
         logger.info(
-            "Job %s: masterizando audio en %s (voice_lufs=%.1f, music_db=%.1f, ducking=%s, two_pass=%s)...",
+            "Job %s: masterizando audio en %s (voice_lufs=%.1f, voice_post=%s, music_db=%.1f, ducking=%s, flatten=%s, bed=%s, two_pass=%s)...",
             job_id,
             master_path.name,
             resolved_channel.audio.effective_voice_lufs,
+            effective_voice_post,
             resolved_channel.audio.effective_music_gain_db,
             resolved_channel.audio.enable_ducking,
+            effective_flatten_music,
+            resolved_channel.audio.ambient_bed_track,
             not test_mode,
         )
         master_res = master_audio(
@@ -234,6 +258,10 @@ def run_audio_stage(
             ambient_db=resolved_channel.audio.ambient_db,
             music_gain_db_under_voice=resolved_channel.audio.music_gain_db_under_voice,
             enable_ducking=resolved_channel.audio.enable_ducking,
+            voice_postprocess_profile=effective_voice_post,
+            flatten_music_dynamics=effective_flatten_music,
+            ambient_bed_track=resolved_channel.audio.ambient_bed_track,
+            ambient_bed_db=resolved_channel.audio.ambient_bed_db,
             ambient_dir=ambient_dir,
             two_pass=not test_mode,
             logger=logger,

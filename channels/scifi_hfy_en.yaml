@@ -22,15 +22,30 @@ llm:
   max_tokens: 4096
 tts:
   provider: edge
-  voice: en-US-BrianNeural
+  voice: en-US-AndrewMultilingualNeural
   speed: 0.88
+  pacing_profile: sleep_history
+  sentence_pause_ms_range:
+  - 1000
+  - 1400
+  paragraph_pause_ms_range:
+  - 2000
+  - 2800
+  scene_pause_ms_range:
+  - 2000
+  - 2800
 audio:
   ambient_track: assets/music/music_for_stress_relief_-_ultimate_workday_chill.mp3
-  ambient_db: -26.0
+  ambient_db: -28.0
   target_lufs: -16.0
   target_voice_lufs: -16.0
-  music_gain_db_under_voice: -26.0
-  enable_ducking: true
+  music_gain_db_under_voice: -28.0
+  enable_ducking: false
+  voice_postprocess_profile: sleep_warm
+  flatten_music_dynamics: true
+  ambient_bed_track: night
+  ambient_bed_db: -34.0
+  music_style_hint: calm_constant_pad_no_crescendo
 visual:
   mode: atmosphere
   resolution: 1920x1080

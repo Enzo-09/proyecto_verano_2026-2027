@@ -21,6 +21,7 @@ from src.models import (
     AudioManifest,
     ChannelConfig,
     Chapter,
+    HistoricalCard,
     MetadataDocument,
     NonBlankStr,
     ScriptBlueprint,
@@ -33,6 +34,7 @@ from src.providers.llm import LLMProvider, OpenAICompatibleLLM
 from src.utils import get_logger, load_effective_channel_config
 
 SCRIPT_FILENAME = "02_script.json"
+HISTORICAL_CARD_FILENAME = "02a_historical_card.json"
 BLUEPRINT_FILENAME = "02a_blueprint.json"
 AUDIO_MANIFEST_FILENAME = "03_audio_manifest.json"
 METADATA_FILENAME = "06_metadata.json"
@@ -264,6 +266,51 @@ class PackageMetadataLLMOutput(StrictModel):
 
 
 _WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9À-ÿ]+(?:['’][A-Za-z0-9À-ÿ]+)?")
+_BC_TO_AD_RANGE_RE = re.compile(r"\b\d{1,4}\s*(?:BC|BCE)\s*[-–—]\s*\d{1,4}\s*(?:AD|CE)\b", re.IGNORECASE)
+_NUMERIC_YEAR_RANGE_RE = re.compile(r"\b(\d{3,4})\s*[-–—]\s*(\d{3,4})\b")
+_ESSAY_DOCUMENTARY_TITLE_RE = re.compile(
+    r":\s*(?:"
+    r"theories\s+and\s+evidence|"
+    r"evidence\s+and\s+theories|"
+    r"history\s+and\s+theories|"
+    r"facts\s+and\s+theories|"
+    r"theories\s+and\s+facts|"
+    r"theories\s+explained|"
+    r"mystery\s+explained|"
+    r"an?\s+analysis|"
+    r"a\s+historical\s+overview|"
+    r"teor[ií]as\s+y\s+evidencia(?:s)?|"
+    r"evidencia(?:s)?\s+y\s+teor[ií]as|"
+    r"historia\s+y\s+teor[ií]as|"
+    r"hechos\s+y\s+teor[ií]as|"
+    r"an[aá]lisis\s+hist[oó]rico"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _has_broad_date_range(text: str) -> bool:
+    if _BC_TO_AD_RANGE_RE.search(text):
+        return True
+    for match in _NUMERIC_YEAR_RANGE_RE.finditer(text):
+        start_yr, end_yr = int(match.group(1)), int(match.group(2))
+        if abs(end_yr - start_yr) > 50:
+            return True
+    return False
+
+
+def validate_documentary_titles(titles: list[str], channel_cfg: ChannelConfig) -> list[str]:
+    """Rechaza títulos tipo ensayo académico (ej. ': Theories and Evidence') en modo `archive_documentary`."""
+    if channel_cfg.channel_mode != "archive_documentary":
+        return []
+    errors: list[str] = []
+    for title in titles:
+        if _ESSAY_DOCUMENTARY_TITLE_RE.search(title):
+            errors.append(
+                f"El título {title!r} usa un subtítulo tipo ensayo prohibido en `archive_documentary`; "
+                "reescribilo con tensión narrativa o una pregunta concreta alineada al `thumbnail_hook`."
+            )
+    return errors
 
 
 def _extract_word_tokens(text: str) -> list[str]:
@@ -285,6 +332,12 @@ def validate_thumbnail_eyebrow(eyebrow: str, channel_cfg: ChannelConfig) -> list
         errors.append(
             f"`thumbnail_eyebrow` debe tener entre {MIN_EYEBROW_WORDS} y {MAX_EYEBROW_WORDS} palabras "
             f"(recibido: {len(words)} en {eyebrow!r})."
+        )
+
+    if _has_broad_date_range(eyebrow):
+        errors.append(
+            f"`thumbnail_eyebrow` ({eyebrow!r}) contiene un rango temporal demasiado amplio; "
+            "usá el año o siglo exacto de la ficha histórica."
         )
 
     norm_eyebrow = _normalize_match_text(eyebrow)
@@ -339,10 +392,21 @@ def validate_thumbnail_eyebrow(eyebrow: str, channel_cfg: ChannelConfig) -> list
 def _build_anchor_corpus(
     *,
     blueprint: ScriptBlueprint | None = None,
+    historical_card: HistoricalCard | None = None,
     title: str = "",
     script_title: str = "",
 ) -> str:
     parts: list[str] = [title, script_title]
+    if historical_card is not None:
+        parts.extend(
+            [
+                historical_card.exact_period,
+                historical_card.thumbnail_date_label,
+                historical_card.specific_location,
+                *historical_card.verifiable_facts,
+                *historical_card.period_material_vocabulary,
+            ]
+        )
     if blueprint is not None:
         parts.extend(
             [
@@ -371,6 +435,7 @@ def validate_thumbnail_hook(
     *,
     anchor_entities: list[str] | None = None,
     blueprint: ScriptBlueprint | None = None,
+    historical_card: HistoricalCard | None = None,
     title: str = "",
     script_title: str = "",
 ) -> list[str]:
@@ -397,7 +462,12 @@ def validate_thumbnail_hook(
     if not entities:
         errors.append("`thumbnail_anchor_entities` debe incluir al menos 1 entidad real del episodio.")
     else:
-        corpus = _build_anchor_corpus(blueprint=blueprint, title=title, script_title=script_title)
+        corpus = _build_anchor_corpus(
+            blueprint=blueprint,
+            historical_card=historical_card,
+            title=title,
+            script_title=script_title,
+        )
         corpus_tokens = set(corpus.split())
         matched = False
         for entity in entities:
@@ -426,16 +496,19 @@ def validate_package_metadata(
     *,
     channel_cfg: ChannelConfig,
     blueprint: ScriptBlueprint | None = None,
+    historical_card: HistoricalCard | None = None,
     script_title: str = "",
 ) -> list[str]:
     """Ejecuta todas las validaciones deterministas sobre `PackageMetadataLLMOutput`."""
     errors: list[str] = []
+    errors.extend(validate_documentary_titles([output.title, *output.title_variants], channel_cfg))
     errors.extend(validate_thumbnail_eyebrow(output.thumbnail_eyebrow, channel_cfg))
     errors.extend(
         validate_thumbnail_hook(
             output.thumbnail_hook,
             anchor_entities=output.thumbnail_anchor_entities,
             blueprint=blueprint,
+            historical_card=historical_card,
             title=output.title,
             script_title=script_title,
         )
@@ -714,8 +787,22 @@ def _build_packaging_prompt_vars(
     script: ScriptDocument,
     blueprint: ScriptBlueprint | None,
     chapters_block: str,
+    historical_card: HistoricalCard | None = None,
 ) -> dict[str, str]:
-    """Construye las variables de `prompts/04_package_metadata.md` priorizando `02a_blueprint.json`."""
+    """Construye las variables de `prompts/04_package_metadata.md` priorizando `02a_historical_card.json` y `02a_blueprint.json`."""
+    if historical_card is not None:
+        card_date_label = historical_card.thumbnail_date_label
+        card_period = historical_card.exact_period
+        card_location = historical_card.specific_location
+    elif blueprint is not None and blueprint.fact_sheet.key_dates:
+        card_date_label = blueprint.fact_sheet.key_dates[0].date
+        card_period = blueprint.fact_sheet.key_dates[0].date
+        card_location = blueprint.era_and_setting
+    else:
+        card_date_label = "(usar fecha exacta del guion)"
+        card_period = blueprint.era_and_setting if blueprint is not None else channel_cfg.niche.replace("_", " ")
+        card_location = blueprint.era_and_setting if blueprint is not None else channel_cfg.niche.replace("_", " ")
+
     if blueprint is not None:
         entities_lines = [
             f"- {e.name} ({e.type}): {e.verified_role_or_detail}"
@@ -741,6 +828,9 @@ def _build_packaging_prompt_vars(
             "language": channel_cfg.language,
             "core_angle": blueprint.core_angle,
             "era_and_setting": blueprint.era_and_setting,
+            "historical_card_date_label": card_date_label,
+            "historical_card_period": card_period,
+            "historical_card_location": card_location,
             "entities_list": "\n".join(entities_lines) if entities_lines else "(sin entidades registradas)",
             "key_dates_list": "\n".join(dates_lines) if dates_lines else "(sin fechas registradas)",
             "outline_and_hook_summary": "\n\n".join(p for p in summary_parts if p),
@@ -756,6 +846,9 @@ def _build_packaging_prompt_vars(
         "language": channel_cfg.language,
         "core_angle": script.title,
         "era_and_setting": channel_cfg.niche.replace("_", " "),
+        "historical_card_date_label": card_date_label,
+        "historical_card_period": card_period,
+        "historical_card_location": card_location,
         "entities_list": "(sin blueprint; usar únicamente entidades presentes en el guion)",
         "key_dates_list": "(sin blueprint; usar únicamente fechas presentes en el guion)",
         "outline_and_hook_summary": fallback_summary,
@@ -819,6 +912,7 @@ def generate_metadata(
 
     run_dir = Path(runs_dir) / job_id
     script_path = run_dir / SCRIPT_FILENAME
+    historical_card_path = run_dir / HISTORICAL_CARD_FILENAME
     blueprint_path = run_dir / BLUEPRINT_FILENAME
     audio_manifest_path = run_dir / AUDIO_MANIFEST_FILENAME
     metadata_path = run_dir / METADATA_FILENAME
@@ -866,11 +960,24 @@ def generate_metadata(
         except ValidationError as exc:
             logger.warning("`%s` inválido; se continuará con fallback del guion: %s", blueprint_path, exc)
 
+    historical_card: HistoricalCard | None = None
+    if historical_card_path.is_file():
+        try:
+            historical_card = load_json_model(HistoricalCard, historical_card_path)
+        except ValidationError as exc:
+            logger.warning("`%s` inválido; se continuará sin ficha histórica: %s", historical_card_path, exc)
+
     chapters = compute_chapters(script, audio_manifest, auto_interval_sec=auto_interval_sec)
     chapters_block = format_chapters_block(chapters)
     chapters_formatted = chapters_block.splitlines() if chapters_block else []
 
-    prompt_vars = _build_packaging_prompt_vars(resolved_channel, script, blueprint, chapters_block)
+    prompt_vars = _build_packaging_prompt_vars(
+        resolved_channel,
+        script,
+        blueprint,
+        chapters_block,
+        historical_card=historical_card,
+    )
     system_prompt = _render_prompt(
         Path(prompts_dir),
         PROMPT_PACKAGING_METADATA,
@@ -930,6 +1037,7 @@ def generate_metadata(
             candidate,
             channel_cfg=resolved_channel,
             blueprint=blueprint,
+            historical_card=historical_card,
             script_title=script.title,
         )
         if not violations:

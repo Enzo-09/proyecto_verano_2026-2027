@@ -257,3 +257,211 @@ def test_master_audio_ducking_and_ebur128_no_clipping(tmp_path: Path, demo_ambie
     assert true_peak is not None
     assert true_peak <= -0.5
     assert res.lufs_measured <= 0.0
+
+
+def test_segment_narration_for_pauses_sleep_vs_documentary() -> None:
+    from src.audio_master import (
+        DOC_CLAUSE_PAUSE_MS,
+        DOC_PARAGRAPH_PAUSE_MS,
+        DOC_QUOTE_PAUSE_MS,
+        DOC_SHORT_SENTENCE_PAUSE_MS,
+        SLEEP_PARAGRAPH_PAUSE_MS,
+        SLEEP_SENTENCE_PAUSE_MS,
+        segment_narration_for_pauses,
+    )
+
+    sleep_text = (
+        "Rain tapped gently on the stone roof. The harbor lanterns dimmed in the mist.\n\n"
+        "Far across the bay, the watchman closed his ledger."
+    )
+    sleep_segs = segment_narration_for_pauses(sleep_text, pacing_profile="sleep_history", seed_key="s1")
+    assert len(sleep_segs) == 3
+    assert SLEEP_SENTENCE_PAUSE_MS[0] <= sleep_segs[0][1] <= SLEEP_SENTENCE_PAUSE_MS[1]
+    assert SLEEP_PARAGRAPH_PAUSE_MS[0] <= sleep_segs[1][1] <= SLEEP_PARAGRAPH_PAUSE_MS[1]
+    assert sleep_segs[2][1] == 0
+
+    doc_text = (
+        "Nobody answered. "
+        'The logbook read simply: "All hands abandoned ship at dawn." '
+        "Although the compass needle spun wildly for hours, the officers kept marching north along the frozen ridge, hoping to reach shelter before dark.\n\n"
+        "Why did they leave the boats behind?"
+    )
+    doc_segs = segment_narration_for_pauses(doc_text, pacing_profile="archive_documentary", seed_key="d1")
+    assert len(doc_segs) >= 5
+    # Frase corta ("Nobody answered.") -> pausa corta
+    assert DOC_SHORT_SENTENCE_PAUSE_MS[0] <= doc_segs[0][1] <= DOC_SHORT_SENTENCE_PAUSE_MS[1]
+    # Cita ("...at dawn.\"") -> pausa más larga que frase corta
+    assert DOC_QUOTE_PAUSE_MS[0] <= doc_segs[1][1] <= DOC_QUOTE_PAUSE_MS[1]
+    assert doc_segs[1][1] > doc_segs[0][1]
+    # Cláusula interna dividida por coma -> pausa breve
+    assert DOC_CLAUSE_PAUSE_MS[0] <= doc_segs[2][1] <= DOC_CLAUSE_PAUSE_MS[1]
+    # Salto de párrafo -> pausa de párrafo
+    assert DOC_PARAGRAPH_PAUSE_MS[0] <= doc_segs[-2][1] <= DOC_PARAGRAPH_PAUSE_MS[1]
+    assert doc_segs[-1][1] == 0
+
+    # Modo uniform: sin segmentación interna
+    uniform_segs = segment_narration_for_pauses(sleep_text, pacing_profile="uniform")
+    assert len(uniform_segs) == 1
+    assert uniform_segs[0][1] == 0
+
+
+def test_resolve_scene_pause_ms_profiles() -> None:
+    from src.audio_master import (
+        DOC_CHAPTER_SCENE_PAUSE_MS,
+        SLEEP_SCENE_PAUSE_MS,
+        resolve_scene_pause_ms,
+    )
+
+    s1 = Scene(scene_id=1, narration_text="First scene ends calmly.", visual_prompt="v1", mood="calm", pause_after_ms=600)
+    s2 = Scene(
+        scene_id=2,
+        chapter_title="Chapter II",
+        narration_text="Second scene begins.",
+        visual_prompt="v2",
+        mood="tense",
+        pause_after_ms=0,
+    )
+
+    sleep_p1 = resolve_scene_pause_ms(s1, is_last=False, next_scene=s2, pacing_profile="sleep_history")
+    assert SLEEP_SCENE_PAUSE_MS[0] <= sleep_p1 <= SLEEP_SCENE_PAUSE_MS[1]
+    assert resolve_scene_pause_ms(s2, is_last=True, pacing_profile="sleep_history") == 0
+
+    doc_p1 = resolve_scene_pause_ms(s1, is_last=False, next_scene=s2, pacing_profile="archive_documentary")
+    assert DOC_CHAPTER_SCENE_PAUSE_MS[0] <= doc_p1 <= DOC_CHAPTER_SCENE_PAUSE_MS[1]
+
+
+def test_synthesize_script_scenes_with_sleep_pauses(tmp_path: Path) -> None:
+    scenes = [
+        Scene(
+            scene_id=1,
+            narration_text="First quiet sentence. Second quiet sentence.",
+            visual_prompt="v1",
+            mood="calm",
+            pause_after_ms=600,
+        ),
+        Scene(
+            scene_id=2,
+            narration_text="Final line.",
+            visual_prompt="v2",
+            mood="calm",
+            pause_after_ms=0,
+        ),
+    ]
+    tts = _FakeTTS(duration_sec=0.25)
+    clips = synthesize_script_scenes(
+        scenes,
+        tts,
+        "en-US-AndrewMultilingualNeural",
+        tmp_path / "clips",
+        speed=0.88,
+        pacing_profile="sleep_history",
+    )
+    assert len(clips) == 2
+    assert len(tts.calls) == 3  # 2 oraciones en escena 1 + 1 en escena 2
+    # Escena 1 = 0.25s + (1.0s..1.4s) + 0.25s => >= 1.45s
+    dur_scene_1 = get_audio_duration_sec(clips[0].wav_path)
+    assert 1.45 <= dur_scene_1 <= 1.95
+    # Pausa entre escena 1 y 2 en rango sleep (2000..2800ms)
+    assert 2000 <= clips[0].pause_after_ms <= 2800
+    assert clips[1].pause_after_ms == 0
+
+
+def test_voice_postprocess_filter_and_sleep_vs_doc_master_mix(tmp_path: Path, demo_ambient_dir: Path) -> None:
+    from src.audio_master import (
+        apply_voice_postprocess,
+        build_master_mix_filter,
+        build_voice_postprocess_filter,
+        measure_ebur128,
+    )
+
+    sleep_filter = build_voice_postprocess_filter("sleep_warm")
+    assert sleep_filter is not None
+    assert "highshelf=f=6500" in sleep_filter
+    assert "lowpass=" in sleep_filter
+    assert "acompressor=" in sleep_filter
+
+    doc_filter = build_voice_postprocess_filter("documentary_clear")
+    assert doc_filter is not None
+    assert "highshelf" not in doc_filter
+    assert build_voice_postprocess_filter("none") is None
+
+    # Verificar grafo de mezcla Sleep History (sin ducking, aplanamiento de música + lecho ambiental)
+    sleep_mix = build_master_mix_filter(
+        voice_duration=20.0,
+        music_gain_db=-28.0,
+        fade_sec=2.0,
+        enable_ducking=False,
+        flatten_music_dynamics=True,
+        ambient_bed_preset="night",
+        ambient_bed_db=-34.0,
+    )
+    assert "acompressor=" in sleep_mix
+    assert "alimiter=limit=0.35" in sleep_mix
+    assert "volume=-28.0dB" in sleep_mix
+    assert "anoisesrc=" in sleep_mix
+    assert "volume=-34.0dB" in sleep_mix
+    assert "amix=inputs=3" in sleep_mix
+    assert "sidechaincompress" not in sleep_mix
+
+    # Ejecución real de FFmpeg para Sleep History (voz cálida + música aplanada + lecho nocturno)
+    voice_clean = _write_tone_wav(tmp_path / VOICE_CLEAN_FILENAME, duration_sec=1.5, amplitude=0.3)
+    processed = apply_voice_postprocess(voice_clean, tmp_path / "voice_warm.wav", profile="sleep_warm")
+    _assert_standard_wav(processed)
+
+    sleep_master = tmp_path / "sleep_master.wav"
+    res_sleep = master_audio(
+        voice_clean,
+        sleep_master,
+        target_voice_lufs=-16.0,
+        ambient_track="demo_ambient.wav",
+        music_gain_db_under_voice=-28.0,
+        enable_ducking=False,
+        voice_postprocess_profile="sleep_warm",
+        flatten_music_dynamics=True,
+        ambient_bed_track="night",
+        ambient_bed_db=-34.0,
+        ambient_dir=demo_ambient_dir,
+        two_pass=False,
+    )
+    _assert_standard_wav(sleep_master)
+    integrated_s, peak_s = measure_ebur128(sleep_master)
+    assert integrated_s is not None and -20.0 <= integrated_s <= -12.0
+    assert peak_s is not None and peak_s <= -0.5
+    assert res_sleep.lufs_measured <= 0.0
+
+    # Ejecución real de FFmpeg para Documental (ducking -20 dB + voz clara)
+    doc_master = tmp_path / "doc_master.wav"
+    res_doc = master_audio(
+        voice_clean,
+        doc_master,
+        target_voice_lufs=-15.0,
+        ambient_track="demo_ambient.wav",
+        music_gain_db_under_voice=-20.0,
+        enable_ducking=True,
+        voice_postprocess_profile="documentary_clear",
+        flatten_music_dynamics=False,
+        ambient_bed_track=None,
+        ambient_dir=demo_ambient_dir,
+        two_pass=False,
+    )
+    _assert_standard_wav(doc_master)
+    integrated_d, peak_d = measure_ebur128(doc_master)
+    assert integrated_d is not None and -19.0 <= integrated_d <= -11.0
+    assert peak_d is not None and peak_d <= -0.5
+    assert res_doc.lufs_measured <= 0.0
+
+    # Solo lecho ambiental (sin música) también funciona
+    bed_only_master = tmp_path / "bed_only_master.wav"
+    res_bed = master_audio(
+        voice_clean,
+        bed_only_master,
+        target_voice_lufs=-16.0,
+        ambient_track=None,
+        ambient_bed_track="rain",
+        ambient_bed_db=-36.0,
+        ambient_dir=demo_ambient_dir,
+        two_pass=False,
+    )
+    _assert_standard_wav(bed_only_master)
+    assert res_bed.ambient_used is None
+    assert res_bed.duration_sec == pytest.approx(1.5, abs=0.05)

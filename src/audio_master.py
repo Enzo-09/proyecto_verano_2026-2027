@@ -6,6 +6,7 @@ de `src/utils.py` para garantizar el logging literal previo a la ejecución.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -35,12 +36,37 @@ DEFAULT_TARGET_LUFS = -14.0
 DEFAULT_TARGET_LRA = 11.0
 DEFAULT_TARGET_TP = -1.5
 DEFAULT_AMBIENT_DB = -24.0
+DEFAULT_AMBIENT_BED_DB = -34.0
 DEFAULT_AMBIENT_FADE_SEC = 2.0
 DEFAULT_DUCKING_ATTACK_MS = 30.0
 DEFAULT_DUCKING_RELEASE_MS = 500.0
 DEFAULT_DUCKING_THRESHOLD = 0.02
 DEFAULT_DUCKING_RATIO = 6.0
 DEFAULT_LIMITER_CEILING = 0.89125  # -1.0 dBFS
+
+SLEEP_SENTENCE_PAUSE_MS = (1000, 1400)
+SLEEP_PARAGRAPH_PAUSE_MS = (2000, 2800)
+SLEEP_SCENE_PAUSE_MS = (2000, 2800)
+
+DOC_CLAUSE_PAUSE_MS = (180, 320)
+DOC_SHORT_SENTENCE_PAUSE_MS = (320, 480)
+DOC_SENTENCE_PAUSE_MS = (420, 680)
+DOC_QUESTION_PAUSE_MS = (650, 900)
+DOC_QUOTE_PAUSE_MS = (850, 1200)
+DOC_PARAGRAPH_PAUSE_MS = (900, 1350)
+DOC_SCENE_PAUSE_MS = (900, 1400)
+DOC_CHAPTER_SCENE_PAUSE_MS = (1200, 1650)
+
+AMBIENT_BED_PRESETS: dict[str, str] = {
+    "wind": "anoisesrc=c=brown:r={sample_rate}:a=0.18,bandpass=f=220:width_type=q:w=0.6,lowpass=f=600:p=1",
+    "rain": "anoisesrc=c=pink:r={sample_rate}:a=0.14,highpass=f=300:p=1,lowpass=f=4500:p=1",
+    "night": "anoisesrc=c=brown:r={sample_rate}:a=0.12,lowpass=f=450:p=1",
+}
+
+_SENTENCE_BOUNDARY_RE = re.compile(r'(?:(?<=[.!?…]["”’\'\)\]])|(?<=[.!?…]))\s+')
+_PARAGRAPH_BOUNDARY_RE = re.compile(r"\n+")
+_CLAUSE_BOUNDARY_RE = re.compile(r"(?<=[;:,—])\s+")
+_QUOTE_ENDINGS = ('"', "”", ".'", "?'", "!'", "’")
 
 _AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".m4a"}
 _LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}", re.DOTALL)
@@ -161,6 +187,257 @@ def apply_edge_fades(
     return dst
 
 
+def resolve_pacing_profile(
+    pacing_profile: str | None,
+    channel_mode: str | None = None,
+) -> str:
+    """Resuelve el perfil de pausas efectivo (`sleep_history`, `archive_documentary` o `uniform`)."""
+    if pacing_profile in {"sleep_history", "archive_documentary", "uniform"}:
+        return pacing_profile
+    if channel_mode == "sleep_history":
+        return "sleep_history"
+    if channel_mode == "archive_documentary":
+        return "archive_documentary"
+    return "uniform"
+
+
+def resolve_voice_postprocess_profile(
+    profile: str | None,
+    channel_mode: str | None = None,
+) -> str:
+    """Resuelve el perfil de post-procesamiento FFmpeg de voz."""
+    if profile in {"sleep_warm", "documentary_clear", "none"}:
+        return profile
+    if channel_mode == "sleep_history":
+        return "sleep_warm"
+    if channel_mode == "archive_documentary":
+        return "documentary_clear"
+    return "none"
+
+
+def resolve_flatten_music_dynamics(
+    flatten_music_dynamics: bool | None,
+    channel_mode: str | None = None,
+) -> bool:
+    """Resuelve si la música de fondo debe aplanarse con compresión/limitador."""
+    if flatten_music_dynamics is not None:
+        return bool(flatten_music_dynamics)
+    return channel_mode == "sleep_history"
+
+
+def _deterministic_pause_in_range(low: int, high: int, seed_text: str) -> int:
+    if high <= low:
+        return max(0, low)
+    digest = hashlib.sha256(seed_text.encode("utf-8")).digest()
+    raw = int.from_bytes(digest[:4], "big")
+    span = high - low + 1
+    return low + (raw % span)
+
+
+def _split_long_documentary_sentence(sentence: str) -> list[str]:
+    """Divide oraciones documentales largas en cláusulas para pausas breves por puntuación."""
+    if len(sentence) <= 130:
+        return [sentence]
+    parts = [p.strip() for p in _CLAUSE_BOUNDARY_RE.split(sentence) if p.strip()]
+    if len(parts) <= 1:
+        return [sentence]
+
+    grouped: list[str] = []
+    buf = ""
+    for part in parts:
+        if not buf:
+            buf = part
+        elif len(buf) < 45:
+            buf = f"{buf} {part}"
+        else:
+            grouped.append(buf)
+            buf = part
+    if buf:
+        if grouped and len(buf) < 35:
+            grouped[-1] = f"{grouped[-1]} {buf}"
+        else:
+            grouped.append(buf)
+    return grouped if len(grouped) > 1 else [sentence]
+
+
+def segment_narration_for_pauses(
+    text: str,
+    *,
+    pacing_profile: str = "archive_documentary",
+    sentence_pause_ms_range: tuple[int, int] | None = None,
+    paragraph_pause_ms_range: tuple[int, int] | None = None,
+    seed_key: str = "",
+) -> list[tuple[str, int]]:
+    """Segmenta un texto narrado en `(fragmento, pausa_posterior_ms)` según perfil.
+
+    - `uniform`: devuelve un único fragmento sin pausas internas.
+    - `sleep_history`: pausas largas y orgánicas entre oraciones (1.0–1.4s) y párrafos (2.0–2.8s).
+    - `archive_documentary`: pausas variables según puntuación (cláusulas/comas breves,
+      oraciones normales, preguntas/elipsis, citas más largas y saltos de párrafo).
+    """
+    cleaned = text.strip()
+    if not cleaned:
+        return []
+    if pacing_profile == "uniform":
+        return [(cleaned, 0)]
+
+    paragraphs = [p.strip() for p in _PARAGRAPH_BOUNDARY_RE.split(cleaned) if p.strip()]
+    if not paragraphs:
+        return [(cleaned, 0)]
+
+    # Construir lista plana de (texto, tipo_de_pausa)
+    raw_items: list[tuple[str, str]] = []
+    for p_idx, paragraph in enumerate(paragraphs):
+        sentences = [s.strip() for s in _SENTENCE_BOUNDARY_RE.split(paragraph) if s.strip()]
+        if not sentences:
+            continue
+        is_last_para = p_idx == len(paragraphs) - 1
+        for s_idx, sentence in enumerate(sentences):
+            is_last_sent = s_idx == len(sentences) - 1
+            if pacing_profile == "archive_documentary":
+                clauses = _split_long_documentary_sentence(sentence)
+            else:
+                clauses = [sentence]
+            for c_idx, clause in enumerate(clauses):
+                is_last_clause = c_idx == len(clauses) - 1
+                if not is_last_clause:
+                    kind = "clause"
+                elif is_last_sent and not is_last_para:
+                    kind = "paragraph"
+                elif is_last_sent and is_last_para:
+                    kind = "end"
+                else:
+                    kind = "sentence"
+                raw_items.append((clause, kind))
+
+    if len(raw_items) <= 1:
+        return [(cleaned, 0)]
+
+    result: list[tuple[str, int]] = []
+    for idx, (seg_text, kind) in enumerate(raw_items):
+        if kind == "end" or idx == len(raw_items) - 1:
+            result.append((seg_text, 0))
+            continue
+
+        seed = f"{seed_key}:{idx}:{seg_text[-32:]}"
+        if pacing_profile == "sleep_history":
+            if kind == "paragraph":
+                low, high = paragraph_pause_ms_range or SLEEP_PARAGRAPH_PAUSE_MS
+            else:
+                low, high = sentence_pause_ms_range or SLEEP_SENTENCE_PAUSE_MS
+            pause_ms = _deterministic_pause_in_range(low, high, seed)
+        else:
+            # archive_documentary: pausas variables según puntuación
+            if kind == "paragraph":
+                low, high = paragraph_pause_ms_range or DOC_PARAGRAPH_PAUSE_MS
+            elif kind == "clause":
+                low, high = DOC_CLAUSE_PAUSE_MS
+            else:
+                stripped = seg_text.rstrip()
+                word_count = len(stripped.split())
+                if stripped.endswith(_QUOTE_ENDINGS):
+                    low, high = DOC_QUOTE_PAUSE_MS
+                elif stripped.endswith(("?", "…", "...", "—")):
+                    low, high = DOC_QUESTION_PAUSE_MS
+                elif word_count <= 6:
+                    low, high = DOC_SHORT_SENTENCE_PAUSE_MS
+                else:
+                    low, high = sentence_pause_ms_range or DOC_SENTENCE_PAUSE_MS
+            pause_ms = _deterministic_pause_in_range(low, high, seed)
+
+        result.append((seg_text, pause_ms))
+    return result
+
+
+def resolve_scene_pause_ms(
+    scene: Scene,
+    *,
+    is_last: bool,
+    next_scene: Scene | None = None,
+    pacing_profile: str = "uniform",
+    scene_pause_ms_range: tuple[int, int] | None = None,
+) -> int:
+    """Calcula la pausa posterior de una escena respetando el perfil de ritmo del canal."""
+    if pacing_profile == "uniform" or is_last:
+        return scene.pause_after_ms
+
+    seed = f"scene:{scene.scene_id}:{scene.narration_text[-32:]}"
+    if pacing_profile == "sleep_history":
+        low, high = scene_pause_ms_range or SLEEP_SCENE_PAUSE_MS
+        return _deterministic_pause_in_range(low, high, seed)
+
+    # archive_documentary: más pausa tras citas o cambios de capítulo/escena
+    if next_scene is not None and next_scene.chapter_title:
+        low, high = DOC_CHAPTER_SCENE_PAUSE_MS
+        return _deterministic_pause_in_range(low, high, seed)
+    if scene_pause_ms_range is not None:
+        low, high = scene_pause_ms_range
+        return _deterministic_pause_in_range(low, high, seed)
+    if scene.narration_text.rstrip().endswith(_QUOTE_ENDINGS):
+        low, high = DOC_QUOTE_PAUSE_MS
+        return _deterministic_pause_in_range(low, high, seed)
+    low, high = DOC_SCENE_PAUSE_MS
+    return _deterministic_pause_in_range(low, high, seed)
+
+
+def _synthesize_segmented_scene(
+    segments: list[tuple[str, int]],
+    tts: TTSProvider,
+    voice: str,
+    clip_path: Path,
+    *,
+    speed: float,
+    fade_ms: int = DEFAULT_FADE_MS,
+    logger: Any = None,
+) -> None:
+    """Sintetiza múltiples segmentos con pausas orgánicas intercaladas y concatena en `clip_path`."""
+    log = logger or get_logger(__name__)
+    clip_path.parent.mkdir(parents=True, exist_ok=True)
+    if len(segments) == 1:
+        tts.synthesize(segments[0][0], voice, clip_path, speed=speed)
+        return
+
+    with tempfile.TemporaryDirectory(prefix="scene_seg_") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        ordered_parts: list[Path] = []
+        for idx, (seg_text, pause_ms) in enumerate(segments):
+            raw_part = tmp_dir / f"seg_{idx:03d}_raw.wav"
+            faded_part = tmp_dir / f"seg_{idx:03d}.wav"
+            tts.synthesize(seg_text, voice, raw_part, speed=speed)
+            apply_edge_fades(raw_part, faded_part, fade_ms=fade_ms, logger=log)
+            ordered_parts.append(faded_part)
+            if pause_ms > 0:
+                sil_part = tmp_dir / f"sil_{idx:03d}.wav"
+                generate_silence_wav(pause_ms, sil_part, logger=log)
+                ordered_parts.append(sil_part)
+
+        list_file = tmp_dir / "concat_list.txt"
+        lines = [
+            f"file '{str(part.resolve()).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
+            for part in ordered_parts
+        ]
+        list_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(list_file),
+            "-ar",
+            str(TTS_SAMPLE_RATE),
+            "-ac",
+            str(TTS_CHANNELS),
+            "-c:a",
+            TTS_CODEC,
+            str(clip_path),
+        ]
+        run_cmd(cmd, logger=log)
+
+
 def synthesize_script_scenes(
     scenes: list[Scene],
     tts: TTSProvider,
@@ -169,6 +446,10 @@ def synthesize_script_scenes(
     *,
     speed: float = 1.0,
     force: bool = False,
+    pacing_profile: str = "uniform",
+    sentence_pause_ms_range: tuple[int, int] | None = None,
+    paragraph_pause_ms_range: tuple[int, int] | None = None,
+    scene_pause_ms_range: tuple[int, int] | None = None,
     logger: Any = None,
 ) -> list[SceneAudioClip]:
     """Sintetiza cada escena con `tts` y devuelve la lista de clips en orden.
@@ -184,7 +465,7 @@ def synthesize_script_scenes(
     dest_dir.mkdir(parents=True, exist_ok=True)
     clips: list[SceneAudioClip] = []
 
-    for scene in scenes:
+    for idx, scene in enumerate(scenes):
         clip_path = dest_dir / f"scene_{scene.scene_id:03d}.wav"
         reuse = False
         if not force and clip_path.is_file() and clip_path.stat().st_size > 0:
@@ -197,13 +478,37 @@ def synthesize_script_scenes(
         if reuse:
             log.info("Escena %d: reutilizando clip existente `%s`.", scene.scene_id, clip_path.name)
         else:
-            tts.synthesize(scene.narration_text, voice, clip_path, speed=speed)
+            segments = segment_narration_for_pauses(
+                scene.narration_text,
+                pacing_profile=pacing_profile,
+                sentence_pause_ms_range=sentence_pause_ms_range,
+                paragraph_pause_ms_range=paragraph_pause_ms_range,
+                seed_key=f"scene_{scene.scene_id}",
+            )
+            _synthesize_segmented_scene(
+                segments,
+                tts,
+                voice,
+                clip_path,
+                speed=speed,
+                logger=log,
+            )
+
+        is_last = idx == len(scenes) - 1
+        next_scene = None if is_last else scenes[idx + 1]
+        effective_pause_ms = resolve_scene_pause_ms(
+            scene,
+            is_last=is_last,
+            next_scene=next_scene,
+            pacing_profile=pacing_profile,
+            scene_pause_ms_range=scene_pause_ms_range,
+        )
 
         clips.append(
             SceneAudioClip(
                 scene_id=scene.scene_id,
                 wav_path=clip_path,
-                pause_after_ms=scene.pause_after_ms,
+                pause_after_ms=effective_pause_ms,
             )
         )
     return clips
@@ -387,6 +692,65 @@ def _normalize_voice_wav(
     return min(0.0, round(measured, 2))
 
 
+def build_voice_postprocess_filter(profile: str) -> str | None:
+    """Devuelve la cadena de filtros FFmpeg para post-procesar la voz según el perfil."""
+    if profile == "sleep_warm":
+        # Cadena cálida anti-fatiga para auriculares:
+        # - highpass 65 Hz: limpia retumbe sub-grave
+        # - equalizer 180 Hz +1.5 dB: calidez suave
+        # - highshelf 6.5 kHz -5.0 dB + lowpass 9.5 kHz: atenúa sibilancia y brillo
+        # - acompressor suave: nivela dinámicas sin sonar agresivo
+        return (
+            "highpass=f=65:p=1,"
+            "equalizer=f=180:t=q:w=1.0:g=1.5,"
+            "highshelf=f=6500:t=q:w=0.7:g=-5.0,"
+            "lowpass=f=9500:p=1,"
+            "acompressor=threshold=-20dB:ratio=2.2:attack=25:release=220:knee=6:makeup=1"
+        )
+    if profile == "documentary_clear":
+        return "highpass=f=70:p=1"
+    if profile == "none":
+        return None
+    raise ValueError(f"Perfil de post-procesamiento de voz no soportado: {profile!r}")
+
+
+def apply_voice_postprocess(
+    input_wav: str | Path,
+    output_wav: str | Path,
+    *,
+    profile: str = "none",
+    logger: Any = None,
+) -> Path:
+    """Aplica la cadena de post-procesamiento FFmpeg sobre la pista de voz limpia."""
+    log = logger or get_logger(__name__)
+    src = Path(input_wav)
+    dst = Path(output_wav)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    af = build_voice_postprocess_filter(profile)
+    if not af:
+        shutil.copy2(src, dst)
+        return dst
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(src),
+        "-af",
+        af,
+        "-ar",
+        str(TTS_SAMPLE_RATE),
+        "-ac",
+        str(TTS_CHANNELS),
+        "-c:a",
+        TTS_CODEC,
+        str(dst),
+    ]
+    run_cmd(cmd, logger=log)
+    return dst
+
+
 def _resolve_ambient_path(ambient_track: str | Path | None, ambient_dir: Path) -> Path | None:
     if ambient_track is None:
         return None
@@ -403,6 +767,33 @@ def _resolve_ambient_path(ambient_track: str | Path | None, ambient_dir: Path) -
         return in_dir
 
     return None
+
+
+def _resolve_ambient_bed(
+    ambient_bed_track: str | Path | None,
+    ambient_dir: Path,
+) -> tuple[str | None, Path | None]:
+    """Resuelve el lecho ambiental continuo: preset procedural (`wind`/`rain`/`night`) o archivo."""
+    if ambient_bed_track is None:
+        return None, None
+    raw = str(ambient_bed_track).strip()
+    if not raw:
+        return None, None
+
+    lowered = raw.lower()
+    if lowered in AMBIENT_BED_PRESETS:
+        return lowered, None
+
+    direct = Path(raw)
+    if direct.is_file():
+        return "file", direct
+
+    for base_dir in (ambient_dir, Path("assets/ambient")):
+        candidate = base_dir / raw
+        if candidate.is_file():
+            return "file", candidate
+
+    return None, None
 
 
 def measure_ebur128(
@@ -444,36 +835,88 @@ def build_master_mix_filter(
     limiter_ceiling: float = DEFAULT_LIMITER_CEILING,
     sample_rate: int = TTS_SAMPLE_RATE,
     channels: int = TTS_CHANNELS,
+    has_music: bool = True,
+    flatten_music_dynamics: bool = False,
+    ambient_bed_preset: str | None = None,
+    has_ambient_bed_file: bool = False,
+    ambient_bed_db: float = DEFAULT_AMBIENT_BED_DB,
 ) -> str:
-    """Construye el grafo de filtros FFmpeg para mezclar voz + música con ducking y limitador."""
+    """Construye el grafo de filtros FFmpeg para mezclar voz + música + lecho ambiental opcional."""
     channel_layout = "mono" if channels == 1 else "stereo"
     clamped_fade = min(max(0.0, fade_sec), voice_duration / 2.0)
     fade_out_start = max(0.0, voice_duration - clamped_fade)
-    amb_chain = (
-        f"[1:a]aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
-        f"atrim=0:{voice_duration:.6f},asetpts=PTS-STARTPTS,"
-        f"volume={music_gain_db}dB,"
-        f"afade=t=in:st=0:d={clamped_fade:.6f},"
-        f"afade=t=out:st={fade_out_start:.6f}:d={clamped_fade:.6f}[amb_bed];"
-    )
     limiter = f"alimiter=limit={limiter_ceiling}:attack=5:release=50:level=false"
-    if enable_ducking:
-        return (
+
+    parts: list[str] = []
+    mix_inputs: list[str] = ["[voice_mix]"]
+
+    use_ducking = has_music and enable_ducking
+    if use_ducking:
+        parts.append(
             f"[0:a]aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
-            f"asplit=2[voice_mix][voice_sc];"
-            f"{amb_chain}"
-            f"[amb_bed][voice_sc]sidechaincompress="
-            f"threshold={ducking_threshold}:ratio={ducking_ratio}:"
-            f"attack={ducking_attack_ms}:release={ducking_release_ms}:makeup=1:knee=3[amb_ducked];"
-            f"[voice_mix][amb_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-            f"{limiter}[out]"
+            f"asplit=2[voice_mix][voice_sc]"
         )
-    return (
-        f"[0:a]aformat=sample_rates={sample_rate}:channel_layouts={channel_layout}[voice_mix];"
-        f"{amb_chain}"
-        f"[voice_mix][amb_bed]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+    else:
+        parts.append(
+            f"[0:a]aformat=sample_rates={sample_rate}:channel_layouts={channel_layout}[voice_mix]"
+        )
+
+    if has_music:
+        dynamics_prefix = ""
+        if flatten_music_dynamics:
+            # Aplana crescendos y subidas bruscas antes de atenuar al nivel discreto de sueño
+            dynamics_prefix = (
+                "acompressor=threshold=-22dB:ratio=6:attack=15:release=300:knee=6:makeup=1,"
+                "alimiter=limit=0.35:attack=5:release=120:level=false,"
+            )
+        parts.append(
+            f"[1:a]aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
+            f"atrim=0:{voice_duration:.6f},asetpts=PTS-STARTPTS,"
+            f"{dynamics_prefix}"
+            f"volume={music_gain_db}dB,"
+            f"afade=t=in:st=0:d={clamped_fade:.6f},"
+            f"afade=t=out:st={fade_out_start:.6f}:d={clamped_fade:.6f}[amb_bed]"
+        )
+        if use_ducking:
+            parts.append(
+                f"[amb_bed][voice_sc]sidechaincompress="
+                f"threshold={ducking_threshold}:ratio={ducking_ratio}:"
+                f"attack={ducking_attack_ms}:release={ducking_release_ms}:makeup=1:knee=3[amb_ducked]"
+            )
+            mix_inputs.append("[amb_ducked]")
+        else:
+            mix_inputs.append("[amb_bed]")
+
+    if has_ambient_bed_file:
+        bed_input_idx = 2 if has_music else 1
+        parts.append(
+            f"[{bed_input_idx}:a]aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
+            f"atrim=0:{voice_duration:.6f},asetpts=PTS-STARTPTS,"
+            f"volume={ambient_bed_db}dB,"
+            f"afade=t=in:st=0:d={clamped_fade:.6f},"
+            f"afade=t=out:st={fade_out_start:.6f}:d={clamped_fade:.6f}[bed_layer]"
+        )
+        mix_inputs.append("[bed_layer]")
+    elif ambient_bed_preset is not None:
+        if ambient_bed_preset not in AMBIENT_BED_PRESETS:
+            raise ValueError(f"Preset de lecho ambiental no soportado: {ambient_bed_preset!r}")
+        preset_chain = AMBIENT_BED_PRESETS[ambient_bed_preset].format(sample_rate=sample_rate)
+        parts.append(
+            f"{preset_chain},"
+            f"aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
+            f"atrim=0:{voice_duration:.6f},asetpts=PTS-STARTPTS,"
+            f"volume={ambient_bed_db}dB,"
+            f"afade=t=in:st=0:d={clamped_fade:.6f},"
+            f"afade=t=out:st={fade_out_start:.6f}:d={clamped_fade:.6f}[bed_layer]"
+        )
+        mix_inputs.append("[bed_layer]")
+
+    mix_labels = "".join(mix_inputs)
+    parts.append(
+        f"{mix_labels}amix=inputs={len(mix_inputs)}:duration=first:dropout_transition=0:normalize=0,"
         f"{limiter}[out]"
     )
+    return ";".join(parts)
 
 
 def master_audio(
@@ -490,10 +933,14 @@ def master_audio(
     ducking_release_ms: float = DEFAULT_DUCKING_RELEASE_MS,
     ambient_dir: str | Path = DEFAULT_AMBIENT_DIR,
     ambient_fade_sec: float = DEFAULT_AMBIENT_FADE_SEC,
+    voice_postprocess_profile: str = "none",
+    flatten_music_dynamics: bool = False,
+    ambient_bed_track: str | Path | None = None,
+    ambient_bed_db: float = DEFAULT_AMBIENT_BED_DB,
     two_pass: bool = True,
     logger: Any = None,
 ) -> MasterResult:
-    """Normaliza la voz y, si existe pista ambiente, la mezcla con ducking y limitador hacia `03_master.wav`."""
+    """Post-procesa y normaliza la voz, y mezcla música y/o lecho ambiental hacia `03_master.wav`."""
     effective_voice_lufs = target_voice_lufs if target_voice_lufs is not None else target_lufs
     effective_music_db = music_gain_db_under_voice if music_gain_db_under_voice is not None else ambient_db
 
@@ -501,6 +948,8 @@ def master_audio(
         raise ValueError("`target_lufs`/`target_voice_lufs` debe ser menor o igual a 0.0.")
     if effective_music_db > 0.0:
         raise ValueError("`ambient_db`/`music_gain_db_under_voice` debe ser menor o igual a 0.0.")
+    if ambient_bed_db > 0.0:
+        raise ValueError("`ambient_bed_db` debe ser menor o igual a 0.0.")
 
     log = logger or get_logger(__name__)
     voice_path = Path(voice_clean_wav)
@@ -512,9 +961,20 @@ def master_audio(
     amb_dir = Path(ambient_dir)
 
     with tempfile.TemporaryDirectory(prefix="audio_master_") as tmp_dir_str:
-        normalized_wav = Path(tmp_dir_str) / "voice_normalized.wav"
+        tmp_dir = Path(tmp_dir_str)
+        voice_for_norm = voice_path
+        if voice_postprocess_profile and voice_postprocess_profile != "none":
+            processed_wav = tmp_dir / "voice_postprocessed.wav"
+            voice_for_norm = apply_voice_postprocess(
+                voice_path,
+                processed_wav,
+                profile=voice_postprocess_profile,
+                logger=log,
+            )
+
+        normalized_wav = tmp_dir / "voice_normalized.wav"
         lufs_measured = _normalize_voice_wav(
-            voice_path,
+            voice_for_norm,
             normalized_wav,
             target_lufs=effective_voice_lufs,
             two_pass=two_pass,
@@ -522,7 +982,17 @@ def master_audio(
         )
 
         ambient_path = _resolve_ambient_path(ambient_track, amb_dir)
-        if ambient_path is None:
+        bed_kind, bed_path = _resolve_ambient_bed(ambient_bed_track, amb_dir)
+        if ambient_bed_track and bed_kind is None:
+            log.warning(
+                "Lecho ambiental `%s` no encontrado ni reconocido como preset (`wind`/`rain`/`night`); se omite.",
+                ambient_bed_track,
+            )
+
+        has_music = ambient_path is not None
+        has_bed = bed_kind is not None
+
+        if not has_music and not has_bed:
             if ambient_track:
                 log.warning(
                     "Pista ambiente `%s` no encontrada en `%s`; se usará la voz normalizada como `%s`.",
@@ -544,6 +1014,13 @@ def master_audio(
                 ambient_used=None,
             )
 
+        if ambient_track and not has_music:
+            log.warning(
+                "Pista musical `%s` no encontrada en `%s`; se mezclará solo el lecho ambiental.",
+                ambient_track,
+                amb_dir,
+            )
+
         voice_duration = get_audio_duration_sec(normalized_wav, logger=log)
         filter_complex = build_master_mix_filter(
             voice_duration=voice_duration,
@@ -552,31 +1029,38 @@ def master_audio(
             enable_ducking=enable_ducking,
             ducking_attack_ms=ducking_attack_ms,
             ducking_release_ms=ducking_release_ms,
+            has_music=has_music,
+            flatten_music_dynamics=flatten_music_dynamics,
+            ambient_bed_preset=bed_kind if bed_kind in AMBIENT_BED_PRESETS else None,
+            has_ambient_bed_file=bed_kind == "file",
+            ambient_bed_db=ambient_bed_db,
         )
 
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(normalized_wav),
-            "-stream_loop",
-            "-1",
-            "-i",
-            str(ambient_path),
-            "-filter_complex",
-            filter_complex,
-            "-map",
-            "[out]",
-            "-t",
-            f"{voice_duration:.6f}",
-            "-ar",
-            str(TTS_SAMPLE_RATE),
-            "-ac",
-            str(TTS_CHANNELS),
-            "-c:a",
-            TTS_CODEC,
-            str(master_path),
-        ]
+        cmd = ["ffmpeg", "-y", "-i", str(normalized_wav)]
+        if has_music:
+            assert ambient_path is not None
+            cmd.extend(["-stream_loop", "-1", "-i", str(ambient_path)])
+        if bed_kind == "file":
+            assert bed_path is not None
+            cmd.extend(["-stream_loop", "-1", "-i", str(bed_path)])
+
+        cmd.extend(
+            [
+                "-filter_complex",
+                filter_complex,
+                "-map",
+                "[out]",
+                "-t",
+                f"{voice_duration:.6f}",
+                "-ar",
+                str(TTS_SAMPLE_RATE),
+                "-ac",
+                str(TTS_CHANNELS),
+                "-c:a",
+                TTS_CODEC,
+                str(master_path),
+            ]
+        )
         run_cmd(cmd, logger=log)
         duration_sec = get_audio_duration_sec(master_path, logger=log)
         measured_final, _ = measure_ebur128(master_path, logger=log)

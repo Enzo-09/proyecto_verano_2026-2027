@@ -18,6 +18,7 @@ from src.metadata_gen import (
     generate_metadata,
     merge_tags,
     sanitize_thumbnail_hook,
+    validate_documentary_titles,
     validate_package_metadata,
     validate_thumbnail_eyebrow,
     validate_thumbnail_hook,
@@ -31,6 +32,7 @@ from src.models import (
     FactSheet,
     FactSheetDate,
     FactSheetEntity,
+    HistoricalCard,
     LLMConfig,
     MetadataDocument,
     PackagingConfig,
@@ -888,3 +890,114 @@ def test_generate_metadata_raises_after_retry_exhausted(tmp_path: Path) -> None:
             llm=fake_llm,
         )
     assert len(fake_llm.calls) == 2
+
+
+def test_validate_documentary_titles_and_broad_eyebrow_date_ranges() -> None:
+    doc_channel = _sample_channel().model_copy(update={"channel_mode": "archive_documentary"})
+    sleep_channel = _sample_channel().model_copy(update={"channel_mode": "sleep_history"})
+
+    assert validate_documentary_titles(
+        ["The Franklin Expedition: Theories and Evidence"], doc_channel
+    )
+    assert validate_documentary_titles(
+        ["The Lost Ships of 1845: History and Theories"], doc_channel
+    )
+    assert (
+        validate_documentary_titles(
+            ["Why Did 129 Men Vanish on the Franklin Expedition?"], doc_channel
+        )
+        == []
+    )
+    assert (
+        validate_documentary_titles(
+            ["The Franklin Expedition: Theories and Evidence"], sleep_channel
+        )
+        == []
+    )
+
+    # Broad multi-century ranges must be rejected in thumbnail_eyebrow
+    assert validate_thumbnail_eyebrow("300 BC - 300 AD", doc_channel)
+    assert validate_thumbnail_eyebrow("ALEXANDRIA · 1400-1700", doc_channel)
+    assert validate_thumbnail_eyebrow("ALEXANDRIA · 48 BC", doc_channel) == []
+
+
+def test_generate_metadata_uses_historical_card_and_retries_essay_title(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    job_id = "20261220_003"
+    run_dir = runs_dir / job_id
+
+    init_db(db_path)
+    save_json_model(_franklin_blueprint(), run_dir / "02a_blueprint.json")
+    save_json_model(
+        HistoricalCard(
+            exact_period="1845",
+            thumbnail_date_label="MAY 1845",
+            specific_location="Victoria Strait, Canadian Arctic",
+            verifiable_facts=["HMS Erebus and HMS Terror sailed from Greenhithe in May 1845."],
+            period_material_vocabulary=["wooden hulls", "brass sextants", "tallow candles"],
+            anachronisms_to_avoid=["radar"],
+        ),
+        run_dir / "02a_historical_card.json",
+    )
+    save_json_model(
+        ScriptDocument(
+            job_id=job_id,
+            channel_id="demo_en",
+            title="The Lost Franklin Expedition",
+            language="en",
+            target_duration_sec=60,
+            scenes=[Scene(scene_id=1, narration_text="In 1845 two ships sailed.", visual_prompt="V", mood="mysterious")],
+        ),
+        run_dir / "02_script.json",
+    )
+    save_json_model(
+        AudioManifest(
+            voice_clean_path="v.wav",
+            master_audio_path="m.wav",
+            duration_sec=60.0,
+            lufs_measured=-15.0,
+            scene_timings=[SceneTiming(scene_id=1, start_ms=0, end_ms=60_000)],
+        ),
+        run_dir / "03_audio_manifest.json",
+    )
+
+    bad_essay_title = {
+        "title": "The Franklin Expedition: Theories and Evidence",
+        "title_variants": ["Why Did HMS Erebus Vanish?", "129 Men Lost in Arctic Ice"],
+        "thumbnail_eyebrow": "MAY 1845 · ARCTIC",
+        "thumbnail_hook": "TWO SHIPS GONE",
+        "thumbnail_anchor_entities": ["HMS Erebus"],
+        "thumbnail_bg_prompt": "Wooden Arctic ship on right, dark shadow on left, no text",
+        "description": "Two ships vanished in May 1845.",
+        "tags": ["franklin"],
+    }
+    good_doc_title = {
+        "title": "Why Did 129 Men Vanish on the Franklin Expedition?",
+        "title_variants": ["Two Royal Navy Ships Left in 1845 — Neither Returned", "What Happened to HMS Erebus?"],
+        "thumbnail_eyebrow": "MAY 1845 · ARCTIC",
+        "thumbnail_hook": "TWO SHIPS GONE",
+        "thumbnail_anchor_entities": ["HMS Erebus"],
+        "thumbnail_bg_prompt": "Wooden Arctic ship on right, dark shadow on left, no text",
+        "description": "Two ships vanished in May 1845.",
+        "tags": ["franklin"],
+    }
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(content=bad_essay_title, input_tokens=100, output_tokens=50, model="local", estimated_cost_usd=0.0),  # type: ignore[arg-type]
+            LLMResponse(content=good_doc_title, input_tokens=100, output_tokens=50, model="local", estimated_cost_usd=0.0),  # type: ignore[arg-type]
+        ]
+    )
+
+    result = generate_metadata(
+        job_id,
+        channel_cfg=_sample_channel(),
+        runs_dir=runs_dir,
+        prompts_dir=PROMPTS_DIR,
+        db_path=db_path,
+        llm=fake_llm,
+    )
+    assert len(fake_llm.calls) == 2
+    assert "MAY 1845" in str(fake_llm.calls[0]["system"])
+    assert "Theories and Evidence" in str(fake_llm.calls[1]["prompt"])
+    assert result.metadata.title_options[0] == "Why Did 129 Men Vanish on the Franklin Expedition?"

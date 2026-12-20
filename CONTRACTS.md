@@ -92,6 +92,21 @@ Origen de la historia capturada para un job.
 
 ---
 
+## 2a-0. `02a_historical_card.json` — `HistoricalCard`
+
+Ficha histórica liviana de fact-check y coherencia de época generada antes del blueprint (`prompts/01_fact_check.md`). Se utiliza tanto para anclar la generación del guion como para la etiqueta de fecha exacta en la miniatura (`06_metadata.json`).
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `exact_period` | `string` | Sí | No vacía; año o siglo exacto sin rangos amplios (ej. `"1845"`, `"48 BC"`, `"3rd Century BC"`). |
+| `thumbnail_date_label` | `string` | Sí | No vacía; etiqueta corta de fecha/época para el eyebrow de la miniatura (ej. `"1845"`, `"48 BC"`, `"1977"`). |
+| `specific_location` | `string` | Sí | No vacía; lugar concreto y verificable (ej. `"Alexandria, Ptolemaic Egypt"`). |
+| `verifiable_facts` | `list[string]` | Sí | `min_length = 1` (5 a 8 hechos verificables recomendados); cada elemento no vacío. |
+| `period_material_vocabulary` | `list[string]` | Sí | `min_length = 1`; objetos, materiales, iluminación y vestimenta fieles a la época (ej. papiro, lámparas de aceite). |
+| `anachronisms_to_avoid` | `list[string]` | No (`[]`) | Lista de objetos/términos anacrónicos prohibidos para esa época y lugar. |
+
+---
+
 ## 2a. `02a_blueprint.json` — `ScriptBlueprint`
 
 Plano narrativo estructurado y ficha de hechos verificados generado en el Paso 1 de la Etapa 01 (`prompts/01a_outline.md`).
@@ -408,6 +423,10 @@ Empaquetado final para publicación en YouTube.
 | `speed` | `float` | No (`1.0`) | `0.25 < speed <= 4.0`. |
 | `voice_pool` | `list[string]` | No (`[]`) | Lista opcional de hasta 3 voces no vacías y sin duplicados para rotación de narradores del canal. |
 | `voice_rotation` | `"fixed" \| "round_robin" \| "random"` | No (`"fixed"`) | Literal exacto. Si es `"fixed"` o `voice_pool` está vacío, siempre se usa `voice`. |
+| `pacing_profile` | `"auto" \| "sleep_history" \| "archive_documentary" \| "uniform"` | No (`"auto"`) | Perfil de pausas orgánicas entre oraciones, párrafos y escenas (`"auto"` deriva de `channel_mode`). |
+| `sentence_pause_ms_range` | `[int, int] \| null` | No (`null`) | Rango opcional `[min_ms, max_ms]` para pausas entre oraciones (`0 <= min_ms <= max_ms <= 10000`). |
+| `paragraph_pause_ms_range` | `[int, int] \| null` | No (`null`) | Rango opcional `[min_ms, max_ms]` para pausas entre párrafos (`0 <= min_ms <= max_ms <= 10000`). |
+| `scene_pause_ms_range` | `[int, int] \| null` | No (`null`) | Rango opcional `[min_ms, max_ms]` para pausas entre escenas (`0 <= min_ms <= max_ms <= 10000`). |
 
 ### `AudioConfig`
 
@@ -417,8 +436,13 @@ Empaquetado final para publicación en YouTube.
 | `ambient_db` | `float` | No (`-24.0`) | `<= 0.0`. Fallback retrocompatible si `music_gain_db_under_voice` es `null`. |
 | `target_lufs` | `float` | No (`-16.0`) | `-36.0 <= target_lufs <= 0.0`. Fallback retrocompatible si `target_voice_lufs` es `null`. |
 | `target_voice_lufs` | `float \| null` | No (`null`) | Si está presente, `-36.0 <= target_voice_lufs <= 0.0`. Objetivo de sonoridad para la pista de voz (ej. `-15.0`). |
-| `music_gain_db_under_voice` | `float \| null` | No (`null`) | Si está presente, `<= 0.0`. Ganancia en dB de la cama musical bajo la voz (cama musical objetivo ~`-30` a `-34 LUFS`). |
+| `music_gain_db_under_voice` | `float \| null` | No (`null`) | Si está presente, `<= 0.0`. Ganancia en dB de la cama musical bajo la voz (ej. `-26` a `-30` dB en `sleep_history`, `-18` a `-22` dB en `archive_documentary`). |
 | `enable_ducking` | `bool` | No (`true`) | Habilita compresión dinámica `sidechaincompress` de la música usando la pista de voz como sidechain. |
+| `voice_postprocess_profile` | `"auto" \| "sleep_warm" \| "documentary_clear" \| "none"` | No (`"auto"`) | Perfil de post-procesamiento FFmpeg sobre la voz antes de `loudnorm` (`"auto"` usa `"sleep_warm"` en `sleep_history` y `"documentary_clear"` en `archive_documentary`). |
+| `flatten_music_dynamics` | `bool \| null` | No (`null`) | Si es `true` (o `null` en `sleep_history`), aplica compresión y limitador sobre la pista musical para aplanar crescendos antes de atenuar su volumen. |
+| `ambient_bed_track` | `string \| null` | No (`null`) | Lecho ambiental continuo opcional ultra suave: ruta a archivo de audio o preset procedural `"wind"`, `"rain"` o `"night"`. |
+| `ambient_bed_db` | `float` | No (`-34.0`) | `<= 0.0`. Ganancia en dB del lecho ambiental continuo. |
+| `music_style_hint` | `string \| null` | No (`null`) | Etiqueta descriptiva opcional del estilo musical esperado para el canal (si está presente, no vacía). |
 
 ### `VisualConfig`
 

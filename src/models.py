@@ -25,6 +25,8 @@ ChannelMode = Literal["sleep_history", "archive_documentary"]
 VisualMode = Literal["scenes", "atmosphere"]
 TTSProviderType = Literal["edge", "kokoro", "elevenlabs", "openai"]
 VoiceRotationMode = Literal["fixed", "round_robin", "random"]
+TTSPacingProfile = Literal["auto", "sleep_history", "archive_documentary", "uniform"]
+VoicePostProcessProfile = Literal["auto", "sleep_warm", "documentary_clear", "none"]
 FactSheetEntityType = Literal["person", "ship", "place", "institution", "event"]
 ToneProfile = Literal["calm_sleep", "investigative_documentary"]
 BlockPurpose = Literal[
@@ -91,8 +93,19 @@ class SourceDocument(StrictModel):
 
 
 # ---------------------------------------------------------------------------
-# 02a_blueprint.json, 02a_blocks_progress.json y 02b_script_qa.json
+# 02a_historical_card.json, 02a_blueprint.json, 02a_blocks_progress.json y 02b_script_qa.json
 # ---------------------------------------------------------------------------
+
+
+class HistoricalCard(StrictModel):
+    """Ficha histórica liviana previa al guion (`runs/{job_id}/02a_historical_card.json`)."""
+
+    exact_period: NonBlankStr
+    thumbnail_date_label: NonBlankStr
+    specific_location: NonBlankStr
+    verifiable_facts: list[NonBlankStr] = Field(min_length=1)
+    period_material_vocabulary: list[NonBlankStr] = Field(min_length=1)
+    anachronisms_to_avoid: list[NonBlankStr] = Field(default_factory=list)
 
 
 class FactSheetEntity(StrictModel):
@@ -438,12 +451,28 @@ class TTSConfig(StrictModel):
     speed: float = Field(default=1.0, gt=0.25, le=4.0)
     voice_pool: list[NonBlankStr] = Field(default_factory=list, max_length=3)
     voice_rotation: VoiceRotationMode = "fixed"
+    pacing_profile: TTSPacingProfile = "auto"
+    sentence_pause_ms_range: tuple[int, int] | None = None
+    paragraph_pause_ms_range: tuple[int, int] | None = None
+    scene_pause_ms_range: tuple[int, int] | None = None
 
     @model_validator(mode="after")
     def _validate_voice_pool(self) -> TTSConfig:
         cleaned = [v.strip() for v in self.voice_pool]
         if len(set(cleaned)) != len(cleaned):
             raise ValueError("`voice_pool` no puede contener voces duplicadas.")
+        for field_name in (
+            "sentence_pause_ms_range",
+            "paragraph_pause_ms_range",
+            "scene_pause_ms_range",
+        ):
+            pause_range = getattr(self, field_name)
+            if pause_range is not None:
+                low, high = pause_range
+                if low < 0 or high < low or high > 10000:
+                    raise ValueError(
+                        f"`{field_name}` debe cumplir 0 <= min_ms <= max_ms <= 10000; recibido: {pause_range}."
+                    )
         return self
 
 
@@ -456,6 +485,11 @@ class AudioConfig(StrictModel):
     target_voice_lufs: float | None = Field(default=None, ge=-36.0, le=0.0)
     music_gain_db_under_voice: float | None = Field(default=None, le=0.0)
     enable_ducking: bool = True
+    voice_postprocess_profile: VoicePostProcessProfile = "auto"
+    flatten_music_dynamics: bool | None = None
+    ambient_bed_track: NonBlankStr | None = None
+    ambient_bed_db: float = Field(default=-34.0, le=0.0)
+    music_style_hint: NonBlankStr | None = None
 
     @property
     def effective_voice_lufs(self) -> float:

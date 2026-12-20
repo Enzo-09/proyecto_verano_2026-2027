@@ -3,22 +3,32 @@ Tu trabajo es producir un plano estructurado en JSON para un video de {{target_m
 TODO el contenido de texto de los valores JSON debe escribirse en el idioma indicado por: {{language}}.
 NO escribas todavía la narración completa. Devolvé ÚNICAMENTE JSON válido con el esquema indicado abajo.
 
+FICHA HISTÓRICA VERIFICADA (FUENTE DE VERDAD DE ÉPOCA Y CULTURA MATERIAL):
+{{historical_card_json}}
+
 REGLAS SEGÚN MODO:
 - Si `{{channel_mode}} == "archive_documentary"`:
-  - Armá un `fact_sheet` estricto usando SOLO hechos históricos consolidados. Separá hechos confirmados de teorías discutidas.
+  - Armá un `fact_sheet` estricto usando SOLO hechos históricos consolidados y coherentes con la ficha histórica. Separá hechos confirmados de teorías discutidas.
   - Distinguí explícitamente nombres/rangos de personas, nombres de barcos/lugares y fechas exactas (nunca confundir un comandante con un barco ni inventar títulos como "Dr.").
   - Prohibido inventar diálogos literales o testigos ficticios; solo citas documentadas reales.
-  - El Bloque 1 (00:00-00:45) debe abrir con la paradoja o el misterio central SIN quemar ni resumir toda la cronología en los primeros 2 minutos. Reservá la búsqueda, el desenlace y las teorías para la segunda mitad.
+  - Seguí una estructura narrativa cinematográfica clara a lo largo de los bloques:
+    1) Gancho en una escena real concreta (`hook_paradox`, 00:00-00:45) SIN resumir toda la cronología ni quemar citas/datos reservados para bloques posteriores.
+    2) Contexto y escenario histórico (`setting_scene`).
+    3) Cronología verificada paso a paso (`rising_detail` / `turning_point`).
+    4) Pistas documentadas y teorías concretas (`aftermath`).
+    5) Cierre reflexivo sobrio (`reflection_outro`), sin frases cliché.
+  - Cada bloque debe tener beats DISTINTOS y exclusivos; ningún hecho, cita o cierre debe asignarse a dos bloques distintos.
 - Si `{{channel_mode}} == "sleep_history"`:
-  - El tono debe ser calmo, cálido, pausado, históricamente verosímil y apto para dormir.
-  - Prohibido terror, sangre, tensión ansiosa, "olor a podredumbre", corazones latiendo fuerte o lenguaje tenebroso.
-  - Enfocate en vida cotidiana, arquitectura, diplomacia silenciosa, texturas sensoriales suaves (piedra tibia, lámparas de aceite, brisa nocturna) y ritmo sereno.
+  - Narrativa 100% inmersiva, lenta, cálida y sensorial en presente o segunda persona suave, apta para dormir.
+  - Prohibido tono de ensayo enciclopédico o académico ("historians debate", "some sources suggest", "remains unclear"), giros dramáticos, terror, sangre, tensión ansiosa o lenguaje tenebroso.
+  - Enfocate en vida cotidiana, arquitectura, oficios, texturas sensoriales suaves usando exclusivamente `period_material_vocabulary` de la ficha histórica y evitando todo lo listado en `anachronisms_to_avoid`.
+  - No centres todos los beats en repetir el nombre propio de un único protagonista; variá por espacios, oficios y momentos de la jornada.
   - Completá igual `fact_sheet` con anclas históricas coherentes.
 
 ESQUEMA JSON:
 {
   "working_topic": "string",
-  "era_and_setting": "string",
+  "era_and_setting": "string (basado en exact_period y specific_location de la ficha histórica)",
   "core_angle": "string (1 oración con el enfoque exacto del episodio)",
   "tone_profile": "calm_sleep | investigative_documentary",
   "fact_sheet": {
@@ -30,7 +40,7 @@ ESQUEMA JSON:
     "disputed_or_unknown": ["string"]
   },
   "visual_anchors": [
-    "6 a 10 escenas visuales concretas y fieles a la época para fondos atmosféricos (sin ventanas modernas ni luces de ciudad para temas antiguos)"
+    "6 a 10 escenas visuales concretas y fieles a period_material_vocabulary (sin anacronismos)"
   ],
   "blocks": [
     {

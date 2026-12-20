@@ -23,6 +23,7 @@ from src.models import (
     FactSheetDate,
     FactSheetEntity,
     GeneratedBlockRecord,
+    HistoricalCard,
     LLMConfig,
     PackagingConfig,
     Scene,
@@ -69,6 +70,35 @@ class FakeLLM(LLMProvider):
         )
         assert self._responses, "FakeLLM recibió más llamadas de las esperadas."
         return self._responses.pop(0)
+
+
+def _sample_historical_card() -> HistoricalCard:
+    return HistoricalCard(
+        exact_period="1845",
+        thumbnail_date_label="1845",
+        specific_location="Greenhithe docks and Victoria Strait, Canadian Arctic",
+        verifiable_facts=[
+            "HMS Erebus and HMS Terror departed Greenhithe on 19 May 1845.",
+            "129 officers and men sailed under Sir John Franklin.",
+            "Captain Francis Crozier commanded HMS Terror.",
+            "Both ships were trapped in pack ice off King William Island in September 1846.",
+            "The crews deserted the vessels in April 1848.",
+        ],
+        period_material_vocabulary=[
+            "wooden ship hulls",
+            "hemp rigging",
+            "brass sextants",
+            "tallow candles",
+            "oil lamps",
+            "tin provision cans",
+        ],
+        anachronisms_to_avoid=[
+            "radio transmitter",
+            "electric flashlight",
+            "plastic",
+            "carved parchment",
+        ],
+    )
 
 
 def _sample_blueprint(num_blocks: int = 2, tone_profile: str = "investigative_documentary") -> ScriptBlueprint:
@@ -181,7 +211,15 @@ def _reddit_channel() -> ChannelConfig:
 
 def test_required_prompt_files_and_placeholders_exist() -> None:
     expected = {
-        "01a_outline.md": ["{{channel_name}}", "{{channel_mode}}", "{{target_minutes}}", "{{topic}}", "{{language}}"],
+        "01_fact_check.md": ["{{channel_name}}", "{{channel_mode}}", "{{topic}}", "{{language}}"],
+        "01a_outline.md": [
+            "{{channel_name}}",
+            "{{channel_mode}}",
+            "{{target_minutes}}",
+            "{{topic}}",
+            "{{language}}",
+            "{{historical_card_json}}",
+        ],
         "01b_block_writer.md": [
             "{{block_index}}",
             "{{total_blocks}}",
@@ -191,13 +229,16 @@ def test_required_prompt_files_and_placeholders_exist() -> None:
             "{{rolling_summary}}",
             "{{active_props_and_setting}}",
             "{{last_120_words}}",
+            "{{used_facts_and_quotes}}",
             "{{current_block_json}}",
+            "{{historical_card_json}}",
             "{{fact_sheet_json}}",
             "{{target_words}}",
         ],
         "01c_script_qa.md": [
             "{{channel_mode}}",
             "{{language}}",
+            "{{historical_card_json}}",
             "{{fact_sheet_json}}",
             "{{assembled_blocks_json}}",
         ],
@@ -233,6 +274,7 @@ def test_original_test_mode_three_steps_and_idempotency(tmp_path: Path) -> None:
     runs_dir = tmp_path / "runs"
     db_path = tmp_path / "test.db"
 
+    card = _sample_historical_card()
     blueprint = _sample_blueprint(num_blocks=2)
     block1 = BlockWriterOutput(
         narration_text=(
@@ -247,6 +289,7 @@ def test_original_test_mode_three_steps_and_idempotency(tmp_path: Path) -> None:
 
     fake_llm = FakeLLM(
         [
+            LLMResponse(content=card, input_tokens=40, output_tokens=50, model="mock", estimated_cost_usd=0.0005),
             LLMResponse(content=blueprint, input_tokens=100, output_tokens=80, model="mock", estimated_cost_usd=0.001),
             LLMResponse(content=block1, input_tokens=120, output_tokens=110, model="mock", estimated_cost_usd=0.002),
             LLMResponse(content=qa_pass, input_tokens=140, output_tokens=60, model="mock", estimated_cost_usd=0.0015),
@@ -264,14 +307,18 @@ def test_original_test_mode_three_steps_and_idempotency(tmp_path: Path) -> None:
     )
 
     assert result.skipped is False
-    assert len(fake_llm.calls) == 3  # blueprint + 1 block (test_mode) + QA
+    assert len(fake_llm.calls) == 4  # historical_card + blueprint + 1 block (test_mode) + QA
     assert result.script.target_duration_sec == 40
-    assert result.input_tokens == 360
-    assert result.output_tokens == 250
-    assert result.estimated_cost_usd == 0.0045
+    assert result.input_tokens == 400
+    assert result.output_tokens == 300
+    assert result.estimated_cost_usd == 0.005
+    assert result.historical_card_path is not None and result.historical_card_path.is_file()
     assert result.blueprint_path is not None and result.blueprint_path.is_file()
     assert result.qa_report_path is not None and result.qa_report_path.is_file()
 
+    saved_card = load_json_model(HistoricalCard, result.historical_card_path)
+    assert saved_card.exact_period == "1845"
+    assert saved_card.thumbnail_date_label == "1845"
     saved_bp = load_json_model(ScriptBlueprint, result.blueprint_path)
     assert len(saved_bp.blocks) == 1
     saved_qa_raw = json.loads(result.qa_report_path.read_text(encoding="utf-8"))
@@ -286,7 +333,7 @@ def test_original_test_mode_three_steps_and_idempotency(tmp_path: Path) -> None:
     assert job is not None
     assert job["status"] == "completed"
     assert job["test_mode"] is True
-    assert job["estimated_cost_usd"] == 0.0045
+    assert job["estimated_cost_usd"] == 0.005
 
     # Segunda ejecución sin --force: idempotente, 0 llamadas al LLM
     idle_llm = FakeLLM([])
@@ -306,6 +353,7 @@ def test_original_test_mode_three_steps_and_idempotency(tmp_path: Path) -> None:
     # Tercera ejecución con --force: regenera y acumula costo
     force_llm = FakeLLM(
         [
+            LLMResponse(content=card, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.001),
             LLMResponse(content=blueprint, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.001),
             LLMResponse(content=block1, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.001),
             LLMResponse(content=qa_pass, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.001),
@@ -322,10 +370,10 @@ def test_original_test_mode_three_steps_and_idempotency(tmp_path: Path) -> None:
         llm=force_llm,
     )
     assert forced.skipped is False
-    assert len(force_llm.calls) == 3
+    assert len(force_llm.calls) == 4
     job_after = get_job("20261218_001", db_path=db_path)
     assert job_after is not None
-    assert job_after["estimated_cost_usd"] == 0.0075
+    assert job_after["estimated_cost_usd"] == 0.009
 
 
 def test_continuity_handoff_passes_rolling_state_and_exact_120_words_and_resumes(tmp_path: Path) -> None:
@@ -402,6 +450,7 @@ def test_deterministic_qa_detects_cliches_and_ngram_overlap_and_regenerates_only
     db_path = tmp_path / "test.db"
     job_id = "20261218_020"
 
+    card = _sample_historical_card()
     blueprint = _sample_blueprint(num_blocks=2, tone_profile="calm_sleep")
     shared_sentence = "warm clay lamps lit the quiet stone courtyard beside the cedar gate"
     block1_out = BlockWriterOutput(
@@ -440,6 +489,7 @@ def test_deterministic_qa_detects_cliches_and_ngram_overlap_and_regenerates_only
 
     fake_llm = FakeLLM(
         [
+            LLMResponse(content=card, input_tokens=30, output_tokens=30, model="mock", estimated_cost_usd=0.0),
             LLMResponse(content=blueprint, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.0),
             LLMResponse(content=block1_out, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.0),
             LLMResponse(content=block2_bad, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.0),
@@ -459,9 +509,9 @@ def test_deterministic_qa_detects_cliches_and_ngram_overlap_and_regenerates_only
         llm=fake_llm,
     )
 
-    # 1 blueprint + 2 blocks + 1 QA + 1 selective regen (ONLY block 2) + 1 final QA = 6 calls
-    assert len(fake_llm.calls) == 6
-    regen_prompt = str(fake_llm.calls[4]["prompt"])
+    # 1 historical_card + 1 blueprint + 2 blocks + 1 QA + 1 selective regen (ONLY block 2) + 1 final QA = 7 calls
+    assert len(fake_llm.calls) == 7
+    regen_prompt = str(fake_llm.calls[5]["prompt"])
     assert "QA_FIX_INSTRUCTIONS" in regen_prompt
     assert "scent of decay" in regen_prompt.lower()
     assert "Write block 2 of 2" in regen_prompt
@@ -481,6 +531,7 @@ def test_qa_blocker_retries_at_most_once_per_block(tmp_path: Path) -> None:
     db_path = tmp_path / "test.db"
     job_id = "20261218_021"
 
+    card = _sample_historical_card()
     blueprint = _sample_blueprint(num_blocks=1)
     bad_block = BlockWriterOutput(
         narration_text="The silence was deafening inside the stone chamber.",
@@ -502,9 +553,10 @@ def test_qa_blocker_retries_at_most_once_per_block(tmp_path: Path) -> None:
         blocks_to_regenerate=[1],
     )
 
-    # Even if regenerated block STILL fails QA, stage must stop after 1 retry (total 5 calls, never infinite loop).
+    # Even if regenerated block STILL fails QA, stage must stop after 1 retry (total 6 calls, never infinite loop).
     fake_llm = FakeLLM(
         [
+            LLMResponse(content=card, input_tokens=20, output_tokens=20, model="mock", estimated_cost_usd=0.0),
             LLMResponse(content=blueprint, input_tokens=20, output_tokens=20, model="mock", estimated_cost_usd=0.0),
             LLMResponse(content=bad_block, input_tokens=20, output_tokens=20, model="mock", estimated_cost_usd=0.0),
             LLMResponse(content=blocker_qa, input_tokens=20, output_tokens=20, model="mock", estimated_cost_usd=0.0),
@@ -523,7 +575,7 @@ def test_qa_blocker_retries_at_most_once_per_block(tmp_path: Path) -> None:
         llm=fake_llm,
     )
 
-    assert len(fake_llm.calls) == 5
+    assert len(fake_llm.calls) == 6
     assert result.qa_report_path is not None
     final_qa = load_json_model(ScriptQAReport, result.qa_report_path)
     assert final_qa.passed is False
@@ -595,11 +647,14 @@ def test_cli_script_command_accepts_job_flag(tmp_path: Path) -> None:
 
 def test_deterministic_helpers_unit() -> None:
     cliches = stage_script.detect_banned_cliches(
-        "An Eerie Elongated Shadows stretched while an escalofrío recorrió su espalda and we delve into darkness."
+        "An Eerie Elongated Shadows stretched while drawing us closer to the truth of what happened "
+        "that fateful day, leaving historians and scholars to wonder as we delve into darkness."
     )
     lowered = {c.lower() for c in cliches}
     assert "eerie elongated shadows" in lowered
-    assert "escalofrío recorrió su espalda" in lowered
+    assert "drawing us closer to the truth" in lowered
+    assert "that fateful day" in lowered
+    assert "leaving historians and scholars to wonder" in lowered
     assert "delve" in lowered
 
     overlaps = stage_script.detect_ngram_overlaps(
@@ -608,3 +663,94 @@ def test_deterministic_helpers_unit() -> None:
     )
     assert overlaps
     assert "against the winter ice floes" in overlaps[0]
+
+
+def test_anti_repetition_memory_and_sentence_deduplication_over_078() -> None:
+    block1 = GeneratedBlockRecord(
+        block_index=1,
+        title="Opening",
+        purpose="hook_paradox",
+        narration_text=(
+            'At dawn the telegraph clerk logged "All well at Victory Point" in the ledger. '
+            "No vessel ever sighted the two hulls again after the pack ice closed."
+        ),
+        updated_rolling_summary="Opening at Victory Point.",
+        updated_active_props_and_setting="Ice ridge, dawn, brass compass.",
+        new_facts_or_names_introduced=["Victory Point", "1848"],
+    )
+    memory = stage_script.build_used_facts_and_quotes_memory([block1])
+    assert "Victory Point" in memory
+    assert "All well at Victory Point" in memory
+    assert "No vessel ever sighted the two hulls again" in memory
+
+    # Block 2 repeats block 1's closing sentence almost word for word (ratio > 0.78)
+    block2 = GeneratedBlockRecord(
+        block_index=2,
+        title="Search",
+        purpose="setting_scene",
+        narration_text=(
+            "Admiralty search sloops entered Lancaster Sound the following summer. "
+            "No vessel ever sighted the two hulls again after the pack ice closed!"
+        ),
+        updated_rolling_summary="Search sloops enter Lancaster Sound.",
+        updated_active_props_and_setting="Lancaster Sound, summer fog.",
+        new_facts_or_names_introduced=["Lancaster Sound"],
+    )
+
+    dups = stage_script.detect_duplicate_sentences([block1, block2])
+    assert len(dups) == 1
+    assert dups[0][0] == 2
+    assert dups[0][2] == 1
+    assert dups[0][3] > 0.78
+
+    cleaned, removed_count = stage_script.deduplicate_blocks([block1, block2])
+    assert removed_count == 1
+    assert "No vessel ever sighted" in cleaned[0].narration_text
+    assert "No vessel ever sighted" not in cleaned[1].narration_text
+    assert "Admiralty search sloops entered Lancaster Sound" in cleaned[1].narration_text
+
+
+def test_sleep_history_meta_phrases_and_anachronisms_caught_by_deterministic_qa() -> None:
+    card = HistoricalCard(
+        exact_period="3rd Century BC",
+        thumbnail_date_label="3RD CENTURY BC",
+        specific_location="Alexandria, Ptolemaic Egypt",
+        verifiable_facts=[
+            "The Royal Library of Alexandria collected papyrus scrolls from across the Mediterranean."
+        ],
+        period_material_vocabulary=["papyrus scrolls", "clay oil lamps", "reed pens"],
+        anachronisms_to_avoid=["carved parchment", "electric lights"],
+    )
+    block = GeneratedBlockRecord(
+        block_index=1,
+        title="Evening in the Library",
+        purpose="setting_scene",
+        narration_text=(
+            "Some sources suggesting the main hall held thousands of shelves, though the exact layout remains unclear. "
+            "A scribe sets down carved parchment beside the warm clay oil lamps."
+        ),
+        updated_rolling_summary="Scribe in Alexandria library.",
+        updated_active_props_and_setting="Alexandria colonnade, dusk, clay oil lamps.",
+        new_facts_or_names_introduced=["Alexandria"],
+    )
+
+    sleep_issues = stage_script.run_deterministic_qa(
+        [block],
+        channel_mode="sleep_history",
+        historical_card=card,
+    )
+    issue_types = {(issue.type, issue.quote.lower()) for issue in sleep_issues}
+    assert ("tone_mismatch", "some sources suggesting") in issue_types
+    assert ("tone_mismatch", "remains unclear") in issue_types
+    assert ("prop_contradiction", "carved parchment") in issue_types
+
+    # In archive_documentary, meta-historical phrases are not flagged as sleep tone_mismatch,
+    # while anachronisms still are.
+    doc_issues = stage_script.run_deterministic_qa(
+        [block],
+        channel_mode="archive_documentary",
+        historical_card=card,
+    )
+    doc_types = {(issue.type, issue.quote.lower()) for issue in doc_issues}
+    assert ("tone_mismatch", "remains unclear") not in doc_types
+    assert ("prop_contradiction", "carved parchment") in doc_types
