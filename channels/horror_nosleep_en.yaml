@@ -1,5 +1,6 @@
 channel_id: horror_nosleep_en
 name: Uncharted archive
+channel_mode: archive_documentary
 language: en
 niche: real_mysteries_and_lost_expeditions
 source:
@@ -27,18 +28,25 @@ tts:
   speed: 0.96
 audio:
   ambient_track: assets/music/silent_partner_-_court_and_page.mp3
-  ambient_db: -22.0
+  ambient_db: -30.0
   target_lufs: -15.0
+  target_voice_lufs: -15.0
+  music_gain_db_under_voice: -30.0
+  enable_ducking: true
 visual:
   mode: atmosphere
   resolution: 1920x1080
   fps: 30
-  enable_subtitles: true
+  enable_subtitles: false
+  burn_subtitles: false
   subtitle_style: clean_bottom
   image_provider: flux
-  loop_asset: assets/loops/11028763-hd_1920_1080_60fps.mp4
+  loop_asset: null
+  fallback_loop_asset: assets/loops/11028763-hd_1920_1080_60fps.mp4
+  rotation_clip_count: 8
+  crossfade_sec: 1.5
 packaging:
-  thumbnail_template: templates/thumbnails/horror_high_contrast.html
+  thumbnail_template: templates/thumbnails/archive_documentary.html
   brand_colors:
   - '#0B1116'
   - '#D97706'

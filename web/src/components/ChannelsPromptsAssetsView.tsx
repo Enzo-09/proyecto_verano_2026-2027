@@ -8,6 +8,7 @@ import {
   fetchChannels,
   fetchPromptDetail,
   fetchPrompts,
+  fetchTtsVoices,
   requestTtsPreview,
   updateChannel,
   updatePrompt,
@@ -17,6 +18,7 @@ import {
 import type {
   ChannelConfig,
   ChannelRecord,
+  CuratedTTSVoice,
   PromptDetailResponse,
   PromptListItem,
   StudioCatalogResponse,
@@ -70,6 +72,8 @@ function makeDefaultChannelConfig(slug: string): ChannelConfig {
       provider: "edge",
       voice: "es-MX-JorgeNeural",
       speed: 1.0,
+      voice_pool: [],
+      voice_rotation: "fixed",
     },
     audio: {
       ambient_track: null,
@@ -168,8 +172,13 @@ export function ChannelsPromptsAssetsView() {
   const [cloningFrom, setCloningFrom] = useState<string | null>(null);
   const [cloneSlugInput, setCloneSlugInput] = useState<string>("");
 
-  // TTS preview in channel form
+  // TTS catalog & preview in channel form
+  const [curatedVoices, setCuratedVoices] = useState<CuratedTTSVoice[]>([]);
+  const [customVoiceMode, setCustomVoiceMode] = useState<boolean>(false);
+  const [poolVoiceToAdd, setPoolVoiceToAdd] = useState<string>("");
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewLabel, setPreviewLabel] = useState<string | null>(null);
+  const [previewingVoiceId, setPreviewingVoiceId] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState<boolean>(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
@@ -194,15 +203,24 @@ export function ChannelsPromptsAssetsView() {
   const loadCatalogAndChannels = useCallback(async (keepSlug?: string | null) => {
     setChannelsLoading(true);
     try {
-      const [cat, chList] = await Promise.all([fetchCatalog(), fetchChannels()]);
+      const [cat, chList, voicesList] = await Promise.all([
+        fetchCatalog(),
+        fetchChannels(),
+        fetchTtsVoices(),
+      ]);
       setCatalog(cat);
       setChannels(chList);
+      setCuratedVoices(voicesList);
 
       const targetSlug = keepSlug ?? selectedSlug;
       const found = chList.find((c) => c.slug === targetSlug) ?? chList[0] ?? null;
       if (found && !isCreatingNew) {
+        const cloned = structuredClone(found.config);
+        cloned.tts.voice_pool = cloned.tts.voice_pool ?? [];
+        cloned.tts.voice_rotation = cloned.tts.voice_rotation ?? "fixed";
         setSelectedSlug(found.slug);
-        setDraftConfig(structuredClone(found.config));
+        setDraftConfig(cloned);
+        setCustomVoiceMode(false);
         setSubredditsText((found.config.source.subreddits ?? []).join(", "));
         setTagsText((found.config.packaging.default_tags ?? []).join(", "));
       }
@@ -249,13 +267,19 @@ export function ChannelsPromptsAssetsView() {
     setCloningFrom(null);
     setConfirmDeleteSlug(null);
     setSelectedSlug(rec.slug);
-    setDraftConfig(structuredClone(rec.config));
+    const cloned = structuredClone(rec.config);
+    cloned.tts.voice_pool = cloned.tts.voice_pool ?? [];
+    cloned.tts.voice_rotation = cloned.tts.voice_rotation ?? "fixed";
+    setDraftConfig(cloned);
+    setCustomVoiceMode(false);
+    setPoolVoiceToAdd("");
     setSubredditsText((rec.config.source.subreddits ?? []).join(", "));
     setTagsText((rec.config.packaging.default_tags ?? []).join(", "));
     setChannelMsg(null);
     setChannelError(null);
     setChannelIssues([]);
     setPreviewUrl(null);
+    setPreviewLabel(null);
     setPreviewError(null);
   };
 
@@ -267,12 +291,15 @@ export function ChannelsPromptsAssetsView() {
     setNewSlugInput("");
     const fresh = makeDefaultChannelConfig("nuevo_canal");
     setDraftConfig(fresh);
+    setCustomVoiceMode(false);
+    setPoolVoiceToAdd("");
     setSubredditsText("");
     setTagsText(fresh.packaging.default_tags.join(", "));
     setChannelMsg(null);
     setChannelError(null);
     setChannelIssues([]);
     setPreviewUrl(null);
+    setPreviewLabel(null);
   };
 
   const handleSaveChannel = async () => {
@@ -374,21 +401,37 @@ export function ChannelsPromptsAssetsView() {
     }
   };
 
-  const handleTestVoice = async () => {
+  const handleTestVoice = async (voiceOverride?: string) => {
     if (!draftConfig) return;
+    const targetVoice = (voiceOverride ?? draftConfig.tts.voice).trim();
+    if (!targetVoice) {
+      setPreviewError("Seleccioná o ingresá una voz antes de probar.");
+      return;
+    }
     setPreviewLoading(true);
+    setPreviewingVoiceId(targetVoice);
     setPreviewError(null);
     try {
       const res = await requestTtsPreview({
         provider: draftConfig.tts.provider,
-        voice: draftConfig.tts.voice,
+        voice: targetVoice,
         language: draftConfig.language,
+        speed: draftConfig.tts.speed,
       });
+      const meta = curatedVoices.find(
+        (v) => v.id === targetVoice && v.provider === draftConfig.tts.provider,
+      );
+      setPreviewLabel(
+        meta
+          ? `${meta.label} (${meta.accent}) · ${draftConfig.tts.speed.toFixed(2)}x`
+          : `${targetVoice} · ${draftConfig.tts.speed.toFixed(2)}x`,
+      );
       setPreviewUrl(`${res.url}?t=${Date.now()}`);
     } catch (err) {
       setPreviewError(err instanceof Error ? err.message : String(err));
     } finally {
       setPreviewLoading(false);
+      setPreviewingVoiceId(null);
     }
   };
 
@@ -467,18 +510,56 @@ export function ChannelsPromptsAssetsView() {
     }
   };
 
-  // Available voices for selected TTS provider & language
+  // Available curated voices for selected TTS provider & language
   const availableVoices = useMemo(() => {
-    if (!catalog || !draftConfig) return [];
-    const providerInfo = catalog.tts_providers[draftConfig.tts.provider];
+    if (!draftConfig) return [];
+    const provider = draftConfig.tts.provider;
+    const langBase = draftConfig.language.trim().toLowerCase().split("-")[0];
+
+    const fromEndpoint = curatedVoices.filter((v) => v.provider === provider);
+    if (fromEndpoint.length > 0) {
+      const byLang = fromEndpoint.filter((v) => v.language === langBase);
+      return byLang.length > 0 ? byLang : fromEndpoint;
+    }
+
+    if (!catalog) return [];
+    const providerInfo = catalog.tts_providers[provider];
     if (!providerInfo) return [];
-    const langBase = draftConfig.language.split("-")[0].toLowerCase();
-    return (
+    const fallback =
       providerInfo.voices[draftConfig.language] ??
       providerInfo.voices[langBase] ??
-      Object.values(providerInfo.voices).flat()
-    );
-  }, [catalog, draftConfig]);
+      Object.values(providerInfo.voices).flat();
+    return fallback.map((v) => ({
+      id: v.id,
+      label: v.label,
+      provider,
+      language: v.language ?? langBase,
+      accent: v.accent ?? "",
+      gender: v.gender,
+      style: v.style,
+    }));
+  }, [curatedVoices, catalog, draftConfig]);
+
+  const voiceById = useMemo(() => {
+    const map = new Map<string, CuratedTTSVoice>();
+    for (const v of curatedVoices) {
+      map.set(`${v.provider}:${v.id}`, v);
+    }
+    return map;
+  }, [curatedVoices]);
+
+  const isCurrentVoiceInCatalog = useMemo(() => {
+    if (!draftConfig) return false;
+    return availableVoices.some((v) => v.id === draftConfig.tts.voice);
+  }, [availableVoices, draftConfig]);
+
+  const currentVoicePool = draftConfig?.tts.voice_pool ?? [];
+  const currentVoiceRotation = draftConfig?.tts.voice_rotation ?? "fixed";
+
+  const addablePoolVoices = useMemo(() => {
+    const existing = new Set(currentVoicePool);
+    return availableVoices.filter((v) => !existing.has(v.id));
+  }, [availableVoices, currentVoicePool]);
 
   const selectedMusicUrl = useMemo(() => {
     if (!draftConfig?.audio.ambient_track || !catalog) return null;
@@ -972,64 +1053,134 @@ export function ChannelsPromptsAssetsView() {
 
                 {/* Sección 4: Voz y TTS */}
                 <section className="space-y-3 border-t border-zinc-800/80 pt-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <h4 className="text-[11px] font-semibold uppercase tracking-wider text-indigo-300">
                       4. Voz y TTS
                     </h4>
                     <button
                       type="button"
-                      disabled={previewLoading}
+                      disabled={previewLoading || !draftConfig.tts.voice.trim()}
                       onClick={() => void handleTestVoice()}
                       className="rounded border border-indigo-500/50 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-semibold text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-50"
                     >
-                      {previewLoading ? "Generando preview..." : "▶ Probar voz"}
+                      {previewLoading && previewingVoiceId === draftConfig.tts.voice.trim()
+                        ? "Generando preview..."
+                        : "▶ Probar voz"}
                     </button>
                   </div>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                    <div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
+                    <div className="sm:col-span-3">
                       <label className="mb-1 block text-xs text-zinc-300">Proveedor TTS</label>
                       <select
                         value={draftConfig.tts.provider}
-                        onChange={(e) =>
-                          setDraftConfig({
-                            ...draftConfig,
-                            tts: {
-                              ...draftConfig.tts,
-                              provider: e.target.value as ChannelConfig["tts"]["provider"],
-                            },
-                          })
-                        }
+                        onChange={(e) => {
+                          const nextProvider = e.target.value as ChannelConfig["tts"]["provider"];
+                          const langBase = draftConfig.language.trim().toLowerCase().split("-")[0];
+                          const providerVoices = curatedVoices.filter(
+                            (v) => v.provider === nextProvider,
+                          );
+                          const langVoices = providerVoices.filter((v) => v.language === langBase);
+                          const candidates = langVoices.length > 0 ? langVoices : providerVoices;
+
+                          const otherProviderIds = new Set(
+                            curatedVoices
+                              .filter((v) => v.provider !== nextProvider)
+                              .map((v) => v.id),
+                          );
+                          const nextPool = (draftConfig.tts.voice_pool ?? []).filter(
+                            (id) => !otherProviderIds.has(id),
+                          );
+
+                          let nextVoice = draftConfig.tts.voice;
+                          const matchesNewProvider = candidates.some((v) => v.id === nextVoice);
+                          if (!matchesNewProvider && candidates.length > 0) {
+                            nextVoice = candidates[0].id;
+                            setCustomVoiceMode(false);
+                          }
+                          setPreviewUrl(null);
+                          setPreviewLabel(null);
+                          setDraftConfig((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  tts: {
+                                    ...prev.tts,
+                                    provider: nextProvider,
+                                    voice: nextVoice,
+                                    voice_pool: nextPool,
+                                  },
+                                }
+                              : prev,
+                          );
+                        }}
                         className="w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
                       >
-                        <option value="edge">edge</option>
-                        <option value="kokoro">kokoro (local)</option>
+                        <option value="edge">edge (Microsoft)</option>
+                        <option value="kokoro">kokoro (ONNX local)</option>
                         <option value="elevenlabs">elevenlabs</option>
                         <option value="openai">openai</option>
                       </select>
                     </div>
-                    <div>
-                      <label className="mb-1 block text-xs text-zinc-300">Voz</label>
-                      <input
-                        type="text"
-                        list="admin-tts-voices"
-                        value={draftConfig.tts.voice}
-                        onChange={(e) =>
-                          setDraftConfig({
-                            ...draftConfig,
-                            tts: { ...draftConfig.tts, voice: e.target.value },
-                          })
+                    <div className="sm:col-span-6">
+                      <label className="mb-1 block text-xs text-zinc-300">Voz principal</label>
+                      <select
+                        value={
+                          customVoiceMode || !isCurrentVoiceInCatalog
+                            ? "__custom__"
+                            : draftConfig.tts.voice
                         }
-                        className="w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100"
-                      />
-                      <datalist id="admin-tts-voices">
+                        onChange={(e) => {
+                          const selected = e.target.value;
+                          if (selected === "__custom__") {
+                            setCustomVoiceMode(true);
+                            return;
+                          }
+                          setCustomVoiceMode(false);
+                          setDraftConfig((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  tts: { ...prev.tts, voice: selected },
+                                }
+                              : prev,
+                          );
+                        }}
+                        className="w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                      >
                         {availableVoices.map((v) => (
                           <option key={v.id} value={v.id}>
                             {v.label}
+                            {v.accent ? ` (${v.accent})` : ""} — {v.style}
                           </option>
                         ))}
-                      </datalist>
+                        <option value="__custom__">Otra voz (ID manual)...</option>
+                      </select>
+                      {(customVoiceMode || !isCurrentVoiceInCatalog) && (
+                        <input
+                          type="text"
+                          value={draftConfig.tts.voice}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setDraftConfig((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    tts: { ...prev.tts, voice: val },
+                                  }
+                                : prev,
+                            );
+                          }}
+                          placeholder="Ej: en-US-ChristopherNeural o bm_george"
+                          className="mt-1.5 w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                        />
+                      )}
+                      {findFieldError(channelIssues, "tts.voice") && (
+                        <p className="mt-1 text-[11px] text-rose-400">
+                          {findFieldError(channelIssues, "tts.voice")}
+                        </p>
+                      )}
                     </div>
-                    <div>
+                    <div className="sm:col-span-3">
                       <label className="mb-1 block text-xs text-zinc-300">Velocidad</label>
                       <input
                         type="number"
@@ -1037,19 +1188,227 @@ export function ChannelsPromptsAssetsView() {
                         min={0.3}
                         max={4}
                         value={draftConfig.tts.speed}
-                        onChange={(e) =>
-                          setDraftConfig({
-                            ...draftConfig,
-                            tts: { ...draftConfig.tts, speed: Number(e.target.value) || 1.0 },
-                          })
-                        }
+                        onChange={(e) => {
+                          const parsed = parseFloat(e.target.value);
+                          if (!Number.isNaN(parsed)) {
+                            setDraftConfig((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    tts: { ...prev.tts, speed: parsed },
+                                  }
+                                : prev,
+                            );
+                          }
+                        }}
                         className="w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100"
                       />
                     </div>
                   </div>
+
+                  {/* Pool opcional de 2–3 narradores */}
+                  <div className="rounded-md border border-zinc-800 bg-zinc-950/60 p-3 space-y-2.5">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 sm:items-center">
+                      <div className="sm:col-span-5">
+                        <label className="mb-1 block text-xs font-medium text-zinc-300">
+                          Modo de narrador
+                        </label>
+                        <select
+                          value={currentVoiceRotation}
+                          onChange={(e) => {
+                            const nextMode = e.target.value as
+                              | "fixed"
+                              | "round_robin"
+                              | "random";
+                            setDraftConfig((prev) => {
+                              if (!prev) return prev;
+                              const existingPool = prev.tts.voice_pool ?? [];
+                              const seededPool =
+                                nextMode !== "fixed" &&
+                                existingPool.length === 0 &&
+                                prev.tts.voice.trim()
+                                  ? [prev.tts.voice.trim()]
+                                  : existingPool;
+                              return {
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  voice_rotation: nextMode,
+                                  voice_pool: seededPool,
+                                },
+                              };
+                            });
+                          }}
+                          className="w-full rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+                        >
+                          <option value="fixed">Voz fija (principal)</option>
+                          <option value="round_robin">Rotar en orden (Round-Robin)</option>
+                          <option value="random">Aleatoria del pool</option>
+                        </select>
+                      </div>
+                      <div className="sm:col-span-7 text-[11px] text-zinc-400">
+                        {currentVoiceRotation === "fixed" ? (
+                          <span>
+                            Todos los videos de este canal usarán siempre la voz principal{" "}
+                            <span className="font-mono text-zinc-200">{draftConfig.tts.voice}</span>.
+                          </span>
+                        ) : (
+                          <span>
+                            Elegí 2 o 3 narradores. Al crear cada job se fija la voz concreta en{" "}
+                            <span className="font-mono text-zinc-300">00_job_config.json</span> para mantener la idempotencia.
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {currentVoiceRotation !== "fixed" && (
+                      <div className="space-y-2 border-t border-zinc-800/80 pt-2.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-medium text-zinc-300">
+                            Pool de narradores ({currentVoicePool.length}/3)
+                          </span>
+                          {currentVoicePool.length < 2 && (
+                            <span className="text-[10px] text-amber-300">
+                              Recomendado: 2 o 3 voces distintas
+                            </span>
+                          )}
+                        </div>
+
+                        {currentVoicePool.length > 0 && (
+                          <div className="space-y-1.5">
+                            {currentVoicePool.map((voiceId, idx) => {
+                              const info = voiceById.get(
+                                `${draftConfig.tts.provider}:${voiceId}`,
+                              );
+                              const isPreviewing =
+                                previewLoading && previewingVoiceId === voiceId;
+                              return (
+                                <div
+                                  key={voiceId}
+                                  className="flex items-center justify-between gap-2 rounded border border-zinc-800 bg-zinc-900/80 px-2.5 py-1.5"
+                                >
+                                  <div className="min-w-0 flex items-center gap-2">
+                                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                                      #{idx + 1}
+                                    </span>
+                                    <span className="truncate text-xs font-medium text-zinc-100">
+                                      {info
+                                        ? `${info.label}${info.accent ? ` (${info.accent})` : ""}`
+                                        : voiceId}
+                                    </span>
+                                    {info && (
+                                      <span className="hidden truncate text-[11px] text-zinc-400 sm:inline">
+                                        · {info.style}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={previewLoading}
+                                      onClick={() => void handleTestVoice(voiceId)}
+                                      title={`Probar ${voiceId}`}
+                                      className="rounded border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 text-[11px] font-semibold text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-50"
+                                    >
+                                      {isPreviewing ? "..." : "▶"}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setDraftConfig((prev) =>
+                                          prev
+                                            ? {
+                                                ...prev,
+                                                tts: {
+                                                  ...prev.tts,
+                                                  voice_pool: (prev.tts.voice_pool ?? []).filter(
+                                                    (v) => v !== voiceId,
+                                                  ),
+                                                },
+                                              }
+                                            : prev,
+                                        )
+                                      }
+                                      title="Quitar del pool"
+                                      className="rounded border border-zinc-700 bg-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300 hover:border-rose-500/40 hover:text-rose-300"
+                                    >
+                                      ✕
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {currentVoicePool.length < 3 && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <select
+                              value={poolVoiceToAdd}
+                              onChange={(e) => setPoolVoiceToAdd(e.target.value)}
+                              className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+                            >
+                              <option value="">Elegir voz para agregar al pool...</option>
+                              {addablePoolVoices.map((v) => (
+                                <option key={v.id} value={v.id}>
+                                  {v.label}
+                                  {v.accent ? ` (${v.accent})` : ""} — {v.style}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={!poolVoiceToAdd || currentVoicePool.length >= 3}
+                              onClick={() => {
+                                if (!poolVoiceToAdd) return;
+                                setDraftConfig((prev) => {
+                                  if (!prev) return prev;
+                                  const pool = prev.tts.voice_pool ?? [];
+                                  if (pool.includes(poolVoiceToAdd) || pool.length >= 3) {
+                                    return prev;
+                                  }
+                                  return {
+                                    ...prev,
+                                    tts: {
+                                      ...prev.tts,
+                                      voice_pool: [...pool, poolVoiceToAdd],
+                                    },
+                                  };
+                                });
+                                setPoolVoiceToAdd("");
+                              }}
+                              className="rounded bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
+                            >
+                              + Agregar
+                            </button>
+                          </div>
+                        )}
+
+                        {findFieldError(channelIssues, "tts.voice_pool") && (
+                          <p className="text-[11px] text-rose-400">
+                            {findFieldError(channelIssues, "tts.voice_pool")}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
                   {previewError && <p className="text-xs text-rose-400">{previewError}</p>}
                   {previewUrl && (
-                    <audio key={previewUrl} src={previewUrl} controls className="h-9 w-full" />
+                    <div className="space-y-1 rounded-md border border-zinc-800 bg-zinc-950/70 p-2">
+                      {previewLabel && (
+                        <div className="text-[11px] text-indigo-300">
+                          Reproduciendo preview: <span className="font-mono">{previewLabel}</span>
+                        </div>
+                      )}
+                      <audio
+                        key={previewUrl}
+                        src={previewUrl}
+                        controls
+                        autoPlay
+                        className="h-9 w-full"
+                      />
+                    </div>
                   )}
                 </section>
 

@@ -36,9 +36,16 @@ DEFAULT_TARGET_LRA = 11.0
 DEFAULT_TARGET_TP = -1.5
 DEFAULT_AMBIENT_DB = -24.0
 DEFAULT_AMBIENT_FADE_SEC = 2.0
+DEFAULT_DUCKING_ATTACK_MS = 30.0
+DEFAULT_DUCKING_RELEASE_MS = 500.0
+DEFAULT_DUCKING_THRESHOLD = 0.02
+DEFAULT_DUCKING_RATIO = 6.0
+DEFAULT_LIMITER_CEILING = 0.89125  # -1.0 dBFS
 
 _AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".m4a"}
 _LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}", re.DOTALL)
+_EBUR128_INTEGRATED_RE = re.compile(r"Integrated loudness:\s*I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", re.DOTALL)
+_EBUR128_TRUE_PEAK_RE = re.compile(r"True peak:\s*Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", re.DOTALL)
 
 
 @dataclass(slots=True)
@@ -398,23 +405,102 @@ def _resolve_ambient_path(ambient_track: str | Path | None, ambient_dir: Path) -
     return None
 
 
+def measure_ebur128(
+    audio_path: str | Path,
+    *,
+    logger: Any = None,
+) -> tuple[float | None, float | None]:
+    """Mide Integrated LUFS y True Peak (dBFS) usando `ffmpeg -af ebur128=peak=true`."""
+    log = logger or get_logger(__name__)
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-i",
+        str(audio_path),
+        "-af",
+        "ebur128=peak=true",
+        "-f",
+        "null",
+        "-",
+    ]
+    result = run_cmd(cmd, logger=log)
+    integrated_match = _EBUR128_INTEGRATED_RE.search(result.stderr)
+    peak_match = _EBUR128_TRUE_PEAK_RE.search(result.stderr)
+    integrated = _safe_float(integrated_match.group(1)) if integrated_match else None
+    true_peak = _safe_float(peak_match.group(1)) if peak_match else None
+    return integrated, true_peak
+
+
+def build_master_mix_filter(
+    *,
+    voice_duration: float,
+    music_gain_db: float,
+    fade_sec: float,
+    enable_ducking: bool = True,
+    ducking_attack_ms: float = DEFAULT_DUCKING_ATTACK_MS,
+    ducking_release_ms: float = DEFAULT_DUCKING_RELEASE_MS,
+    ducking_threshold: float = DEFAULT_DUCKING_THRESHOLD,
+    ducking_ratio: float = DEFAULT_DUCKING_RATIO,
+    limiter_ceiling: float = DEFAULT_LIMITER_CEILING,
+    sample_rate: int = TTS_SAMPLE_RATE,
+    channels: int = TTS_CHANNELS,
+) -> str:
+    """Construye el grafo de filtros FFmpeg para mezclar voz + música con ducking y limitador."""
+    channel_layout = "mono" if channels == 1 else "stereo"
+    clamped_fade = min(max(0.0, fade_sec), voice_duration / 2.0)
+    fade_out_start = max(0.0, voice_duration - clamped_fade)
+    amb_chain = (
+        f"[1:a]aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
+        f"atrim=0:{voice_duration:.6f},asetpts=PTS-STARTPTS,"
+        f"volume={music_gain_db}dB,"
+        f"afade=t=in:st=0:d={clamped_fade:.6f},"
+        f"afade=t=out:st={fade_out_start:.6f}:d={clamped_fade:.6f}[amb_bed];"
+    )
+    limiter = f"alimiter=limit={limiter_ceiling}:attack=5:release=50:level=false"
+    if enable_ducking:
+        return (
+            f"[0:a]aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
+            f"asplit=2[voice_mix][voice_sc];"
+            f"{amb_chain}"
+            f"[amb_bed][voice_sc]sidechaincompress="
+            f"threshold={ducking_threshold}:ratio={ducking_ratio}:"
+            f"attack={ducking_attack_ms}:release={ducking_release_ms}:makeup=1:knee=3[amb_ducked];"
+            f"[voice_mix][amb_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+            f"{limiter}[out]"
+        )
+    return (
+        f"[0:a]aformat=sample_rates={sample_rate}:channel_layouts={channel_layout}[voice_mix];"
+        f"{amb_chain}"
+        f"[voice_mix][amb_bed]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+        f"{limiter}[out]"
+    )
+
+
 def master_audio(
     voice_clean_wav: str | Path,
     output_master_wav: str | Path,
     *,
     target_lufs: float = DEFAULT_TARGET_LUFS,
+    target_voice_lufs: float | None = None,
     ambient_track: str | Path | None = None,
     ambient_db: float = DEFAULT_AMBIENT_DB,
+    music_gain_db_under_voice: float | None = None,
+    enable_ducking: bool = True,
+    ducking_attack_ms: float = DEFAULT_DUCKING_ATTACK_MS,
+    ducking_release_ms: float = DEFAULT_DUCKING_RELEASE_MS,
     ambient_dir: str | Path = DEFAULT_AMBIENT_DIR,
     ambient_fade_sec: float = DEFAULT_AMBIENT_FADE_SEC,
     two_pass: bool = True,
     logger: Any = None,
 ) -> MasterResult:
-    """Normaliza la voz y, si existe pista ambiente, la mezcla hacia `03_master.wav`."""
-    if target_lufs > 0.0:
-        raise ValueError("`target_lufs` debe ser menor o igual a 0.0.")
-    if ambient_db > 0.0:
-        raise ValueError("`ambient_db` debe ser menor o igual a 0.0.")
+    """Normaliza la voz y, si existe pista ambiente, la mezcla con ducking y limitador hacia `03_master.wav`."""
+    effective_voice_lufs = target_voice_lufs if target_voice_lufs is not None else target_lufs
+    effective_music_db = music_gain_db_under_voice if music_gain_db_under_voice is not None else ambient_db
+
+    if effective_voice_lufs > 0.0:
+        raise ValueError("`target_lufs`/`target_voice_lufs` debe ser menor o igual a 0.0.")
+    if effective_music_db > 0.0:
+        raise ValueError("`ambient_db`/`music_gain_db_under_voice` debe ser menor o igual a 0.0.")
 
     log = logger or get_logger(__name__)
     voice_path = Path(voice_clean_wav)
@@ -430,7 +516,7 @@ def master_audio(
         lufs_measured = _normalize_voice_wav(
             voice_path,
             normalized_wav,
-            target_lufs=target_lufs,
+            target_lufs=effective_voice_lufs,
             two_pass=two_pass,
             logger=log,
         )
@@ -459,15 +545,13 @@ def master_audio(
             )
 
         voice_duration = get_audio_duration_sec(normalized_wav, logger=log)
-        fade_sec = min(max(0.0, ambient_fade_sec), voice_duration / 2.0)
-        fade_out_start = max(0.0, voice_duration - fade_sec)
-
-        filter_complex = (
-            f"[1:a]atrim=0:{voice_duration:.6f},asetpts=PTS-STARTPTS,"
-            f"volume={ambient_db}dB,"
-            f"afade=t=in:st=0:d={fade_sec:.6f},"
-            f"afade=t=out:st={fade_out_start:.6f}:d={fade_sec:.6f}[amb];"
-            "[0:a][amb]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[out]"
+        filter_complex = build_master_mix_filter(
+            voice_duration=voice_duration,
+            music_gain_db=effective_music_db,
+            fade_sec=ambient_fade_sec,
+            enable_ducking=enable_ducking,
+            ducking_attack_ms=ducking_attack_ms,
+            ducking_release_ms=ducking_release_ms,
         )
 
         cmd = [
@@ -495,10 +579,12 @@ def master_audio(
         ]
         run_cmd(cmd, logger=log)
         duration_sec = get_audio_duration_sec(master_path, logger=log)
+        measured_final, _ = measure_ebur128(master_path, logger=log)
+        final_lufs = min(0.0, round(measured_final, 2)) if measured_final is not None else lufs_measured
         return MasterResult(
             master_wav=master_path,
             duration_sec=duration_sec,
-            lufs_measured=lufs_measured,
+            lufs_measured=final_lufs,
             ambient_used=ambient_path,
         )
 

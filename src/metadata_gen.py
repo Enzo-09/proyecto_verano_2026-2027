@@ -23,6 +23,7 @@ from src.models import (
     Chapter,
     MetadataDocument,
     NonBlankStr,
+    ScriptBlueprint,
     ScriptDocument,
     StrictModel,
     load_json_model,
@@ -32,12 +33,15 @@ from src.providers.llm import LLMProvider, OpenAICompatibleLLM
 from src.utils import get_logger, load_effective_channel_config
 
 SCRIPT_FILENAME = "02_script.json"
+BLUEPRINT_FILENAME = "02a_blueprint.json"
 AUDIO_MANIFEST_FILENAME = "03_audio_manifest.json"
 METADATA_FILENAME = "06_metadata.json"
 DEFAULT_THUMBNAIL_FILENAME = "thumbnail.png"
-PROMPT_PACKAGING_METADATA = "packaging_metadata.md"
+PROMPT_PACKAGING_METADATA = "04_package_metadata.md"
 
 DEFAULT_AUTO_CHAPTER_INTERVAL_SEC = 300
+MIN_EYEBROW_WORDS = 2
+MAX_EYEBROW_WORDS = 5
 MIN_HOOK_WORDS = 2
 MAX_HOOK_WORDS = 4
 EXPECTED_THUMBNAIL_HOOKS = 3
@@ -45,16 +49,26 @@ DEFAULT_MAX_TAGS = 15
 MAX_METADATA_SCRIPT_CHARS = 8000
 DEFAULT_METADATA_MAX_TOKENS = 2048
 DEFAULT_METADATA_TIMEOUT_SEC = 180.0
+MAX_VALIDATION_RETRIES = 1
+
+BLACKLISTED_THUMBNAIL_HOOKS: tuple[str, ...] = (
+    "the hidden room",
+    "don't look",
+    "dont look",
+    "who is there",
+    "secret door",
+    "the dark truth",
+)
 
 _FALLBACK_HOOKS_EN: tuple[str, ...] = (
     "WHAT REALLY HAPPENED",
-    "DO NOT LOOK",
-    "THE HIDDEN TRUTH",
+    "LOST IN TIME",
+    "THE UNTOLD STORY",
 )
 _FALLBACK_HOOKS_ES: tuple[str, ...] = (
     "QUÉ PASÓ REALMENTE",
-    "NO MIRES ATRÁS",
-    "LA VERDAD OCULTA",
+    "PERDIDO EN EL TIEMPO",
+    "LA HISTORIA REAL",
 )
 
 _TIMESTAMP_LINE_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?\s+\S")
@@ -234,6 +248,199 @@ def normalize_thumbnail_hooks(
                 return result
 
     return result[:count]
+
+
+class PackageMetadataLLMOutput(StrictModel):
+    """Schema Pydantic esperado de `prompts/04_package_metadata.md`."""
+
+    title: NonBlankStr
+    title_variants: list[NonBlankStr] = Field(min_length=2, max_length=4)
+    thumbnail_eyebrow: NonBlankStr
+    thumbnail_hook: NonBlankStr
+    thumbnail_anchor_entities: list[NonBlankStr] = Field(min_length=1)
+    thumbnail_bg_prompt: NonBlankStr
+    description: NonBlankStr
+    tags: list[NonBlankStr] = Field(min_length=1)
+
+
+_WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9À-ÿ]+(?:['’][A-Za-z0-9À-ÿ]+)?")
+
+
+def _extract_word_tokens(text: str) -> list[str]:
+    normalized = re.sub(r"_+", " ", text.strip().strip(_ENCLOSING_QUOTES))
+    return _WORD_TOKEN_RE.findall(normalized)
+
+
+def _normalize_match_text(text: str) -> str:
+    cleaned = text.replace("’", "'").replace("_", " ").casefold()
+    tokens = _WORD_TOKEN_RE.findall(cleaned)
+    return " ".join(tokens)
+
+
+def validate_thumbnail_eyebrow(eyebrow: str, channel_cfg: ChannelConfig) -> list[str]:
+    """Valida determinísticamente `thumbnail_eyebrow` contra largo y eslóganes del canal."""
+    errors: list[str] = []
+    words = _extract_word_tokens(eyebrow)
+    if len(words) < MIN_EYEBROW_WORDS or len(words) > MAX_EYEBROW_WORDS:
+        errors.append(
+            f"`thumbnail_eyebrow` debe tener entre {MIN_EYEBROW_WORDS} y {MAX_EYEBROW_WORDS} palabras "
+            f"(recibido: {len(words)} en {eyebrow!r})."
+        )
+
+    norm_eyebrow = _normalize_match_text(eyebrow)
+    if not norm_eyebrow:
+        errors.append("`thumbnail_eyebrow` no puede estar vacío.")
+        return errors
+
+    eyebrow_tokens = norm_eyebrow.split()
+    eyebrow_bigrams = {
+        (eyebrow_tokens[i], eyebrow_tokens[i + 1])
+        for i in range(len(eyebrow_tokens) - 1)
+    }
+
+    forbidden_sources: list[tuple[str, str]] = [
+        ("name", channel_cfg.name),
+        ("niche", channel_cfg.niche.replace("_", " ")),
+    ]
+    if channel_cfg.tagline:
+        forbidden_sources.append(("tagline", channel_cfg.tagline))
+    if channel_cfg.description:
+        forbidden_sources.append(("description", channel_cfg.description))
+
+    for field_name, raw_source in forbidden_sources:
+        norm_source = _normalize_match_text(raw_source)
+        if not norm_source:
+            continue
+        source_tokens = norm_source.split()
+        source_bigrams = {
+            (source_tokens[i], source_tokens[i + 1])
+            for i in range(len(source_tokens) - 1)
+        }
+        shared_bigrams = {
+            bg
+            for bg in (eyebrow_bigrams & source_bigrams)
+            if not all(tok in _TRAILING_CONNECTORS for tok in bg)
+        }
+        if (
+            norm_eyebrow == norm_source
+            or (len(source_tokens) >= 2 and norm_source in norm_eyebrow)
+            or (len(eyebrow_tokens) >= 2 and norm_eyebrow in norm_source)
+            or bool(shared_bigrams)
+        ):
+            errors.append(
+                f"`thumbnail_eyebrow` ({eyebrow!r}) coincide o contiene fragmentos del canal "
+                f"({field_name}={raw_source!r}); usá un dato concreto del episodio."
+            )
+            break
+
+    return errors
+
+
+def _build_anchor_corpus(
+    *,
+    blueprint: ScriptBlueprint | None = None,
+    title: str = "",
+    script_title: str = "",
+) -> str:
+    parts: list[str] = [title, script_title]
+    if blueprint is not None:
+        parts.extend(
+            [
+                blueprint.working_topic,
+                blueprint.era_and_setting,
+                blueprint.core_angle,
+                *blueprint.visual_anchors,
+                *blueprint.fact_sheet.confirmed_facts,
+                *blueprint.fact_sheet.disputed_or_unknown,
+            ]
+        )
+        for entity in blueprint.fact_sheet.entities:
+            parts.append(entity.name)
+            parts.append(entity.verified_role_or_detail)
+        for key_date in blueprint.fact_sheet.key_dates:
+            parts.append(key_date.date)
+            parts.append(key_date.event)
+        for block in blueprint.blocks:
+            parts.append(block.title)
+            parts.extend(block.beats)
+    return _normalize_match_text(" ".join(p for p in parts if p))
+
+
+def validate_thumbnail_hook(
+    hook: str,
+    *,
+    anchor_entities: list[str] | None = None,
+    blueprint: ScriptBlueprint | None = None,
+    title: str = "",
+    script_title: str = "",
+) -> list[str]:
+    """Valida determinísticamente `thumbnail_hook` (largo, lista negra y entidades ancla)."""
+    errors: list[str] = []
+    words = _extract_word_tokens(hook)
+    if len(words) < MIN_HOOK_WORDS or len(words) > MAX_HOOK_WORDS:
+        errors.append(
+            f"`thumbnail_hook` debe tener entre {MIN_HOOK_WORDS} y {MAX_HOOK_WORDS} palabras "
+            f"(recibido: {len(words)} en {hook!r})."
+        )
+
+    norm_hook = _normalize_match_text(hook)
+    norm_hook_no_apos = norm_hook.replace("'", "")
+    for banned in BLACKLISTED_THUMBNAIL_HOOKS:
+        norm_banned = _normalize_match_text(banned)
+        if norm_banned in norm_hook or norm_banned.replace("'", "") in norm_hook_no_apos:
+            errors.append(
+                f"`thumbnail_hook` ({hook!r}) contiene el cliché prohibido {banned!r}."
+            )
+            break
+
+    entities = [e.strip() for e in (anchor_entities or []) if e and e.strip()]
+    if not entities:
+        errors.append("`thumbnail_anchor_entities` debe incluir al menos 1 entidad real del episodio.")
+    else:
+        corpus = _build_anchor_corpus(blueprint=blueprint, title=title, script_title=script_title)
+        corpus_tokens = set(corpus.split())
+        matched = False
+        for entity in entities:
+            norm_entity = _normalize_match_text(entity)
+            if not norm_entity:
+                continue
+            if norm_entity in corpus:
+                matched = True
+                break
+            sig_tokens = [
+                tok for tok in norm_entity.split() if tok not in _TRAILING_CONNECTORS
+            ]
+            if sig_tokens and all(tok in corpus_tokens for tok in sig_tokens):
+                matched = True
+                break
+        if not matched:
+            errors.append(
+                f"Ninguna entidad de `thumbnail_anchor_entities` ({entities!r}) aparece en el blueprint o título."
+            )
+
+    return errors
+
+
+def validate_package_metadata(
+    output: PackageMetadataLLMOutput,
+    *,
+    channel_cfg: ChannelConfig,
+    blueprint: ScriptBlueprint | None = None,
+    script_title: str = "",
+) -> list[str]:
+    """Ejecuta todas las validaciones deterministas sobre `PackageMetadataLLMOutput`."""
+    errors: list[str] = []
+    errors.extend(validate_thumbnail_eyebrow(output.thumbnail_eyebrow, channel_cfg))
+    errors.extend(
+        validate_thumbnail_hook(
+            output.thumbnail_hook,
+            anchor_entities=output.thumbnail_anchor_entities,
+            blueprint=blueprint,
+            title=output.title,
+            script_title=script_title,
+        )
+    )
+    return errors
 
 
 class MetadataLLMOutput(StrictModel):
@@ -502,6 +709,95 @@ def _format_script_for_prompt(
     return truncated
 
 
+def _build_packaging_prompt_vars(
+    channel_cfg: ChannelConfig,
+    script: ScriptDocument,
+    blueprint: ScriptBlueprint | None,
+    chapters_block: str,
+) -> dict[str, str]:
+    """Construye las variables de `prompts/04_package_metadata.md` priorizando `02a_blueprint.json`."""
+    if blueprint is not None:
+        entities_lines = [
+            f"- {e.name} ({e.type}): {e.verified_role_or_detail}"
+            for e in blueprint.fact_sheet.entities
+        ]
+        dates_lines = [
+            f"- {d.date}: {d.event}"
+            for d in blueprint.fact_sheet.key_dates
+        ]
+        block_lines = [
+            f"- Bloque {b.block_index} ({b.purpose}): {b.title} — {'; '.join(b.beats[:3])}"
+            for b in blueprint.blocks
+        ]
+        opening_excerpt = script.scenes[0].narration_text.strip()[:420] if script.scenes else ""
+        summary_parts = [
+            "\n".join(block_lines),
+            f"Gancho inicial: {opening_excerpt}" if opening_excerpt else "",
+            f"Capítulos verificados:\n{chapters_block}" if chapters_block else "",
+        ]
+        return {
+            "channel_name": channel_cfg.name,
+            "channel_mode": channel_cfg.channel_mode,
+            "language": channel_cfg.language,
+            "core_angle": blueprint.core_angle,
+            "era_and_setting": blueprint.era_and_setting,
+            "entities_list": "\n".join(entities_lines) if entities_lines else "(sin entidades registradas)",
+            "key_dates_list": "\n".join(dates_lines) if dates_lines else "(sin fechas registradas)",
+            "outline_and_hook_summary": "\n\n".join(p for p in summary_parts if p),
+        }
+
+    # Fallback retrocompatible cuando el job no tiene `02a_blueprint.json` (ej. fuentes legacy/Reddit)
+    fallback_summary = _format_script_for_prompt(script)
+    if chapters_block:
+        fallback_summary = f"Capítulos verificados:\n{chapters_block}\n\n{fallback_summary}"
+    return {
+        "channel_name": channel_cfg.name,
+        "channel_mode": channel_cfg.channel_mode,
+        "language": channel_cfg.language,
+        "core_angle": script.title,
+        "era_and_setting": channel_cfg.niche.replace("_", " "),
+        "entities_list": "(sin blueprint; usar únicamente entidades presentes en el guion)",
+        "key_dates_list": "(sin blueprint; usar únicamente fechas presentes en el guion)",
+        "outline_and_hook_summary": fallback_summary,
+    }
+
+
+def _build_five_title_options(
+    title: str,
+    title_variants: list[str],
+    *,
+    story_title: str = "",
+    era_and_setting: str = "",
+) -> list[str]:
+    """Normaliza `title` + `title_variants` a una lista exacta de 5 opciones para `MetadataDocument`."""
+    options: list[str] = []
+    seen: set[str] = set()
+
+    def _push(candidate: str) -> None:
+        cleaned = " ".join(candidate.strip().split())
+        if not cleaned:
+            return
+        key = cleaned.casefold()
+        if key in seen:
+            return
+        seen.add(key)
+        options.append(cleaned)
+
+    _push(title)
+    for variant in title_variants:
+        _push(variant)
+    if story_title:
+        _push(story_title)
+    if era_and_setting and len(options) < 5:
+        _push(f"{title.strip()} — {era_and_setting.strip()[:35]}")
+
+    base_idx = 0
+    while len(options) < 5:
+        options.append(options[base_idx % len(options)])
+        base_idx += 1
+    return options[:5]
+
+
 def generate_metadata(
     job_id: str,
     *,
@@ -523,6 +819,7 @@ def generate_metadata(
 
     run_dir = Path(runs_dir) / job_id
     script_path = run_dir / SCRIPT_FILENAME
+    blueprint_path = run_dir / BLUEPRINT_FILENAME
     audio_manifest_path = run_dir / AUDIO_MANIFEST_FILENAME
     metadata_path = run_dir / METADATA_FILENAME
 
@@ -562,27 +859,22 @@ def generate_metadata(
         or load_effective_channel_config(run_dir, script.channel_id, channels_dir=channels_dir)[0]
     )
 
+    blueprint: ScriptBlueprint | None = None
+    if blueprint_path.is_file():
+        try:
+            blueprint = load_json_model(ScriptBlueprint, blueprint_path)
+        except ValidationError as exc:
+            logger.warning("`%s` inválido; se continuará con fallback del guion: %s", blueprint_path, exc)
+
     chapters = compute_chapters(script, audio_manifest, auto_interval_sec=auto_interval_sec)
     chapters_block = format_chapters_block(chapters)
     chapters_formatted = chapters_block.splitlines() if chapters_block else []
 
-    default_tags_str = (
-        ", ".join(resolved_channel.packaging.default_tags)
-        if resolved_channel.packaging.default_tags
-        else "(none)"
-    )
-
+    prompt_vars = _build_packaging_prompt_vars(resolved_channel, script, blueprint, chapters_block)
     system_prompt = _render_prompt(
         Path(prompts_dir),
         PROMPT_PACKAGING_METADATA,
-        channel_name=resolved_channel.name,
-        niche=resolved_channel.niche,
-        language=resolved_channel.language,
-        story_title=script.title,
-        duration_formatted=format_timestamp(audio_manifest.duration_sec),
-        default_tags=default_tags_str,
-        chapters_block=chapters_block,
-        script_text=_format_script_for_prompt(script),
+        **prompt_vars,
     )
 
     metadata_max_tokens = min(
@@ -594,57 +886,152 @@ def generate_metadata(
         max_tokens=metadata_max_tokens,
         timeout=DEFAULT_METADATA_TIMEOUT_SEC,
     )
-    logger.info("Job %s: generando metadatos de YouTube con LLM...", job_id)
-    response = provider.generate(
-        system=system_prompt,
-        prompt="Return the MetadataLLMOutput JSON.",
-        json_schema=MetadataLLMOutput,
-        temperature=resolved_channel.llm.temperature,
-        max_tokens=metadata_max_tokens,
-    )
 
-    raw_content: Any = response.content
-    if isinstance(raw_content, MetadataLLMOutput):
-        llm_output = raw_content
-    else:
-        llm_output = MetadataLLMOutput.model_validate(raw_content)
+    total_input_tokens = 0
+    total_output_tokens = 0
+    total_cost_usd = 0.0
 
-    final_description = build_description_with_chapters(
-        llm_output.description,
-        chapters,
-        language=resolved_channel.language,
-    )
-    final_tags = merge_tags(
-        llm_output.tags,
-        resolved_channel.packaging.default_tags,
-        max_tags=max_tags,
-    )
-    final_hooks = normalize_thumbnail_hooks(
-        llm_output.thumbnail_hooks,
-        primary_hook=llm_output.thumbnail_hook,
-        title_options=llm_output.title_options,
-        story_title=script.title,
-        language=resolved_channel.language,
-    )
+    user_prompt = "Devolvé únicamente el JSON válido con los metadatos del episodio."
+    package_output: PackageMetadataLLMOutput | None = None
+    legacy_output: MetadataLLMOutput | None = None
+
+    for attempt in range(MAX_VALIDATION_RETRIES + 1):
+        logger.info(
+            "Job %s: generando metadatos de YouTube con LLM (intento %d/%d)...",
+            job_id,
+            attempt + 1,
+            MAX_VALIDATION_RETRIES + 1,
+        )
+        response = provider.generate(
+            system=system_prompt,
+            prompt=user_prompt,
+            json_schema=PackageMetadataLLMOutput,
+            temperature=resolved_channel.llm.temperature,
+            max_tokens=metadata_max_tokens,
+        )
+        total_input_tokens += int(response.input_tokens)
+        total_output_tokens += int(response.output_tokens)
+        total_cost_usd += float(response.estimated_cost_usd)
+
+        raw_content: Any = response.content
+        if isinstance(raw_content, MetadataLLMOutput):
+            legacy_output = raw_content
+            break
+        if isinstance(raw_content, dict) and "title_options" in raw_content and "title" not in raw_content:
+            legacy_output = MetadataLLMOutput.model_validate(raw_content)
+            break
+
+        candidate = (
+            raw_content
+            if isinstance(raw_content, PackageMetadataLLMOutput)
+            else PackageMetadataLLMOutput.model_validate(raw_content)
+        )
+        violations = validate_package_metadata(
+            candidate,
+            channel_cfg=resolved_channel,
+            blueprint=blueprint,
+            script_title=script.title,
+        )
+        if not violations:
+            package_output = candidate
+            break
+
+        logger.warning(
+            "Job %s: validación determinista de metadatos falló (intento %d/%d): %s",
+            job_id,
+            attempt + 1,
+            MAX_VALIDATION_RETRIES + 1,
+            " | ".join(violations),
+        )
+        if attempt >= MAX_VALIDATION_RETRIES:
+            raise ValueError(
+                "Validación determinista de metadatos falló tras reintento: "
+                + "; ".join(violations)
+            )
+        user_prompt = (
+            "Tu respuesta anterior violó estas reglas obligatorias:\n- "
+            + "\n- ".join(violations)
+            + "\nCorregí únicamente esos errores y devolvé el JSON válido completo."
+        )
+
     resolved_thumb = (
         str(thumbnail_path) if thumbnail_path is not None else str(run_dir / DEFAULT_THUMBNAIL_FILENAME)
     )
 
-    metadata = MetadataDocument(
-        title_options=[title.strip() for title in llm_output.title_options],
-        selected_title_index=0,
-        description=final_description,
-        chapters=chapters,
-        tags=final_tags,
-        thumbnail_hook=final_hooks[0],
-        thumbnail_hooks=final_hooks,
-        thumbnail_path=resolved_thumb,
-        selected_thumbnail_index=0,
-        youtube_video_id=None,
-    )
+    if package_output is not None:
+        title_options = _build_five_title_options(
+            package_output.title,
+            package_output.title_variants,
+            story_title=script.title,
+            era_and_setting=blueprint.era_and_setting if blueprint is not None else "",
+        )
+        final_description = build_description_with_chapters(
+            package_output.description,
+            chapters,
+            language=resolved_channel.language,
+        )
+        final_tags = merge_tags(
+            package_output.tags,
+            resolved_channel.packaging.default_tags,
+            max_tags=max_tags,
+        )
+        final_hooks = normalize_thumbnail_hooks(
+            [package_output.thumbnail_hook],
+            primary_hook=package_output.thumbnail_hook,
+            title_options=title_options,
+            story_title=script.title,
+            language=resolved_channel.language,
+        )
+        metadata = MetadataDocument(
+            title_options=title_options,
+            selected_title_index=0,
+            description=final_description,
+            chapters=chapters,
+            tags=final_tags,
+            thumbnail_eyebrow=package_output.thumbnail_eyebrow.strip(),
+            thumbnail_hook=final_hooks[0],
+            thumbnail_hooks=final_hooks,
+            thumbnail_anchor_entities=[e.strip() for e in package_output.thumbnail_anchor_entities],
+            thumbnail_bg_prompt=package_output.thumbnail_bg_prompt.strip(),
+            thumbnail_path=resolved_thumb,
+            selected_thumbnail_index=0,
+            youtube_video_id=None,
+        )
+    else:
+        assert legacy_output is not None
+        final_description = build_description_with_chapters(
+            legacy_output.description,
+            chapters,
+            language=resolved_channel.language,
+        )
+        final_tags = merge_tags(
+            legacy_output.tags,
+            resolved_channel.packaging.default_tags,
+            max_tags=max_tags,
+        )
+        final_hooks = normalize_thumbnail_hooks(
+            legacy_output.thumbnail_hooks,
+            primary_hook=legacy_output.thumbnail_hook,
+            title_options=legacy_output.title_options,
+            story_title=script.title,
+            language=resolved_channel.language,
+        )
+        metadata = MetadataDocument(
+            title_options=[title.strip() for title in legacy_output.title_options],
+            selected_title_index=0,
+            description=final_description,
+            chapters=chapters,
+            tags=final_tags,
+            thumbnail_hook=final_hooks[0],
+            thumbnail_hooks=final_hooks,
+            thumbnail_path=resolved_thumb,
+            selected_thumbnail_index=0,
+            youtube_video_id=None,
+        )
+
     save_json_model(metadata, metadata_path)
 
-    call_cost = round(float(response.estimated_cost_usd), 8)
+    call_cost = round(total_cost_usd, 8)
     existing_job = get_job(job_id, db_path=db_path)
     if existing_job is None:
         create_job(
@@ -679,7 +1066,7 @@ def generate_metadata(
         metadata_path=metadata_path,
         chapters_formatted=chapters_formatted,
         skipped=False,
-        input_tokens=response.input_tokens,
-        output_tokens=response.output_tokens,
+        input_tokens=total_input_tokens,
+        output_tokens=total_output_tokens,
         estimated_cost_usd=call_cost,
     )

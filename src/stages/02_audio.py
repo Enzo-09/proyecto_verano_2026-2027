@@ -39,10 +39,13 @@ from src.providers.tts import (
     build_tts_provider,
 )
 from src.subtitles import (
+    CAPTIONS_SRT_FILENAME,
     SUBTITLES_FILENAME,
     TIMESTAMPS_FILENAME,
     align_audio_with_whisper,
+    align_timestamps_with_script,
     compile_ass_subtitles,
+    compile_srt_captions,
 )
 from src.utils import get_logger, load_effective_channel_config
 
@@ -63,6 +66,7 @@ class AudioStageResult:
     timestamps_path: Path
     subtitles_path: Path
     skipped: bool
+    captions_srt_path: Path | None = None
 
 
 def _build_tts_provider(provider_name: str, *, language: str = "en") -> TTSProvider:
@@ -77,6 +81,7 @@ def _try_load_existing_outputs(
     manifest_path: Path,
     timestamps_path: Path,
     subtitles_path: Path,
+    captions_srt_path: Path,
 ) -> AudioStageResult | None:
     if not (
         master_path.is_file()
@@ -85,6 +90,8 @@ def _try_load_existing_outputs(
         and timestamps_path.is_file()
         and subtitles_path.is_file()
         and subtitles_path.stat().st_size > 0
+        and captions_srt_path.is_file()
+        and captions_srt_path.stat().st_size > 0
     ):
         return None
 
@@ -102,6 +109,7 @@ def _try_load_existing_outputs(
         master_audio_path=master_path,
         timestamps_path=timestamps_path,
         subtitles_path=subtitles_path,
+        captions_srt_path=captions_srt_path,
         skipped=True,
     )
 
@@ -143,6 +151,7 @@ def run_audio_stage(
     manifest_path = run_dir / AUDIO_MANIFEST_FILENAME
     timestamps_path = run_dir / TIMESTAMPS_FILENAME
     subtitles_path = run_dir / SUBTITLES_FILENAME
+    captions_srt_path = run_dir / CAPTIONS_SRT_FILENAME
 
     if not force:
         existing = _try_load_existing_outputs(
@@ -152,6 +161,7 @@ def run_audio_stage(
             manifest_path=manifest_path,
             timestamps_path=timestamps_path,
             subtitles_path=subtitles_path,
+            captions_srt_path=captions_srt_path,
         )
         if existing is not None:
             logger.info(
@@ -207,34 +217,41 @@ def run_audio_stage(
         scene_timings, _voice_dur = concat_scene_clips(clips, voice_clean_path, logger=logger)
 
         logger.info(
-            "Job %s: masterizando audio en %s (two_pass=%s)...",
+            "Job %s: masterizando audio en %s (voice_lufs=%.1f, music_db=%.1f, ducking=%s, two_pass=%s)...",
             job_id,
             master_path.name,
+            resolved_channel.audio.effective_voice_lufs,
+            resolved_channel.audio.effective_music_gain_db,
+            resolved_channel.audio.enable_ducking,
             not test_mode,
         )
         master_res = master_audio(
             voice_clean_path,
             master_path,
             target_lufs=resolved_channel.audio.target_lufs,
+            target_voice_lufs=resolved_channel.audio.target_voice_lufs,
             ambient_track=resolved_channel.audio.ambient_track,
             ambient_db=resolved_channel.audio.ambient_db,
+            music_gain_db_under_voice=resolved_channel.audio.music_gain_db_under_voice,
+            enable_ducking=resolved_channel.audio.enable_ducking,
             ambient_dir=ambient_dir,
             two_pass=not test_mode,
             logger=logger,
         )
 
         logger.info("Job %s: alineando palabras con Whisper sobre %s...", job_id, voice_clean_path.name)
-        timestamps = align_fn(
+        raw_timestamps = align_fn(
             voice_clean_path,
             script.language,
             test_mode=test_mode,
             output_json=timestamps_path,
         )
-        if not timestamps_path.is_file():
-            save_json_model(timestamps, timestamps_path)
+        timestamps = align_timestamps_with_script(raw_timestamps, script)
+        save_json_model(timestamps, timestamps_path)
 
-        logger.info("Job %s: compilando subtítulos ASS en %s...", job_id, subtitles_path.name)
+        logger.info("Job %s: compilando subtítulos ASS en %s y SRT en %s...", job_id, subtitles_path.name, captions_srt_path.name)
         compile_ass_subtitles(timestamps, style_cfg, subtitles_path)
+        compile_srt_captions(timestamps, captions_srt_path)
 
         manifest = AudioManifest(
             voice_clean_path=str(voice_clean_path),
@@ -268,6 +285,7 @@ def run_audio_stage(
             master_audio_path=master_path,
             timestamps_path=timestamps_path,
             subtitles_path=subtitles_path,
+            captions_srt_path=captions_srt_path,
             skipped=False,
         )
     except Exception as exc:

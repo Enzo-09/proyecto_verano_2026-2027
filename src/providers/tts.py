@@ -671,56 +671,311 @@ def build_tts_provider(
     )
 
 
-def get_tts_providers_catalog() -> dict[str, dict[str, Any]]:
+_CURATED_TTS_VOICES: tuple[dict[str, str], ...] = (
+    # Microsoft Edge TTS — English
+    {
+        "id": "en-US-ChristopherNeural",
+        "label": "Christopher",
+        "provider": "edge",
+        "language": "en",
+        "accent": "US",
+        "gender": "male",
+        "style": "Grave / Misterio",
+    },
+    {
+        "id": "en-US-AndrewMultilingualNeural",
+        "label": "Andrew Multilingual",
+        "provider": "edge",
+        "language": "en",
+        "accent": "US",
+        "gender": "male",
+        "style": "Cálido / Narrativo",
+    },
+    {
+        "id": "en-US-AndrewNeural",
+        "label": "Andrew",
+        "provider": "edge",
+        "language": "en",
+        "accent": "US",
+        "gender": "male",
+        "style": "Natural / Calmo",
+    },
+    {
+        "id": "en-US-SteffanNeural",
+        "label": "Steffan",
+        "provider": "edge",
+        "language": "en",
+        "accent": "US",
+        "gender": "male",
+        "style": "Maduro / Documental",
+    },
+    {
+        "id": "en-GB-RyanNeural",
+        "label": "Ryan",
+        "provider": "edge",
+        "language": "en",
+        "accent": "UK",
+        "gender": "male",
+        "style": "Británico / Historia",
+    },
+    {
+        "id": "en-GB-ThomasNeural",
+        "label": "Thomas",
+        "provider": "edge",
+        "language": "en",
+        "accent": "UK",
+        "gender": "male",
+        "style": "Británico / Sueño",
+    },
+    {
+        "id": "en-AU-WilliamNeural",
+        "label": "William",
+        "provider": "edge",
+        "language": "en",
+        "accent": "AU",
+        "gender": "male",
+        "style": "Australiano / Crónica",
+    },
+    {
+        "id": "en-US-AvaMultilingualNeural",
+        "label": "Ava Multilingual",
+        "provider": "edge",
+        "language": "en",
+        "accent": "US",
+        "gender": "female",
+        "style": "Femenina / Calma",
+    },
+    {
+        "id": "en-GB-SoniaNeural",
+        "label": "Sonia",
+        "provider": "edge",
+        "language": "en",
+        "accent": "UK",
+        "gender": "female",
+        "style": "Británica Femenina / Relajante",
+    },
+    {
+        "id": "en-US-BrianNeural",
+        "label": "Brian",
+        "provider": "edge",
+        "language": "en",
+        "accent": "US",
+        "gender": "male",
+        "style": "Locutor / Neutro",
+    },
+    # Microsoft Edge TTS — Español
+    {
+        "id": "es-ES-AlvaroNeural",
+        "label": "Álvaro",
+        "provider": "edge",
+        "language": "es",
+        "accent": "ES",
+        "gender": "male",
+        "style": "Español / Documental",
+    },
+    {
+        "id": "es-AR-TomasNeural",
+        "label": "Tomás",
+        "provider": "edge",
+        "language": "es",
+        "accent": "AR",
+        "gender": "male",
+        "style": "Argentino / Narrativo",
+    },
+    {
+        "id": "es-MX-JorgeNeural",
+        "label": "Jorge",
+        "provider": "edge",
+        "language": "es",
+        "accent": "MX",
+        "gender": "male",
+        "style": "Mexicano / Grave",
+    },
+    {
+        "id": "es-CO-GonzaloNeural",
+        "label": "Gonzalo",
+        "provider": "edge",
+        "language": "es",
+        "accent": "CO",
+        "gender": "male",
+        "style": "Colombiano / Neutro",
+    },
+    {
+        "id": "es-ES-ElviraNeural",
+        "label": "Elvira",
+        "provider": "edge",
+        "language": "es",
+        "accent": "ES",
+        "gender": "female",
+        "style": "Femenina / Misterio",
+    },
+    # Kokoro ONNX (Local) — English
+    {
+        "id": "bm_george",
+        "label": "George",
+        "provider": "kokoro",
+        "language": "en",
+        "accent": "UK",
+        "gender": "male",
+        "style": "Británico / Historia",
+    },
+    {
+        "id": "bm_lewis",
+        "label": "Lewis",
+        "provider": "kokoro",
+        "language": "en",
+        "accent": "UK",
+        "gender": "male",
+        "style": "Británico / Sueño",
+    },
+    {
+        "id": "am_michael",
+        "label": "Michael",
+        "provider": "kokoro",
+        "language": "en",
+        "accent": "US",
+        "gender": "male",
+        "style": "Grave / Misterio",
+    },
+    {
+        "id": "am_adam",
+        "label": "Adam",
+        "provider": "kokoro",
+        "language": "en",
+        "accent": "US",
+        "gender": "male",
+        "style": "Narrativo / Neutro",
+    },
+    {
+        "id": "af_heart",
+        "label": "Heart",
+        "provider": "kokoro",
+        "language": "en",
+        "accent": "US",
+        "gender": "female",
+        "style": "Femenina / Suave",
+    },
+    {
+        "id": "bf_emma",
+        "label": "Emma",
+        "provider": "kokoro",
+        "language": "en",
+        "accent": "UK",
+        "gender": "female",
+        "style": "Británica Femenina / Calma",
+    },
+    # Kokoro ONNX (Local) — Español
+    {
+        "id": "em_alex",
+        "label": "Alex",
+        "provider": "kokoro",
+        "language": "es",
+        "accent": "ES",
+        "gender": "male",
+        "style": "Español / Narrativo",
+    },
+    {
+        "id": "ef_dora",
+        "label": "Dora",
+        "provider": "kokoro",
+        "language": "es",
+        "accent": "ES",
+        "gender": "female",
+        "style": "Femenina / Narrativa",
+    },
+)
+
+_KOKORO_VOICES_CACHE: tuple[Path, float, frozenset[str]] | None = None
+
+
+def get_installed_kokoro_voices(
+    cache_dir: str | Path = DEFAULT_KOKORO_CACHE_DIR,
+) -> frozenset[str] | None:
+    """Devuelve el conjunto de IDs presentes en `voices-v1.0.bin` si existe localmente."""
+    global _KOKORO_VOICES_CACHE
+    voices_path = Path(cache_dir) / KOKORO_VOICES_FILENAME
+    if not voices_path.is_file():
+        return None
+    try:
+        mtime = voices_path.stat().st_mtime
+        if _KOKORO_VOICES_CACHE is not None:
+            cached_path, cached_mtime, cached_voices = _KOKORO_VOICES_CACHE
+            if cached_path == voices_path and cached_mtime == mtime:
+                return cached_voices
+        np = importlib.import_module("numpy")
+        with np.load(voices_path) as data:
+            voices = frozenset(str(key) for key in data.files)
+        _KOKORO_VOICES_CACHE = (voices_path, mtime, voices)
+        return voices
+    except Exception:
+        return None
+
+
+def get_curated_tts_voices(
+    *,
+    provider: str | None = None,
+    language: str | None = None,
+    kokoro_cache_dir: str | Path = DEFAULT_KOKORO_CACHE_DIR,
+) -> list[dict[str, str]]:
+    """Devuelve el catálogo curado de voces TTS filtrable por proveedor e idioma.
+
+    Valida las voces de `kokoro` contra `voices-v1.0.bin` cuando está disponible localmente
+    para garantizar que no se listen IDs inexistentes.
+    """
+    norm_provider = provider.strip().lower() if provider and provider.strip() else None
+    norm_lang = (
+        language.strip().lower().replace("_", "-").split("-", 1)[0]
+        if language and language.strip()
+        else None
+    )
+
+    installed_kokoro: frozenset[str] | None = None
+    if norm_provider is None or norm_provider == "kokoro":
+        installed_kokoro = get_installed_kokoro_voices(kokoro_cache_dir)
+
+    result: list[dict[str, str]] = []
+    for entry in _CURATED_TTS_VOICES:
+        if norm_provider is not None and entry["provider"] != norm_provider:
+            continue
+        if norm_lang is not None and entry["language"] != norm_lang:
+            continue
+        if (
+            entry["provider"] == "kokoro"
+            and installed_kokoro is not None
+            and entry["id"] not in installed_kokoro
+        ):
+            continue
+        result.append(dict(entry))
+    return result
+
+
+def get_tts_providers_catalog(
+    *,
+    kokoro_cache_dir: str | Path = DEFAULT_KOKORO_CACHE_DIR,
+) -> dict[str, dict[str, Any]]:
     """Devuelve el catálogo dinámico de proveedores TTS detectados y sus voces por idioma."""
     kokoro_available = importlib.util.find_spec("kokoro_onnx") is not None
     edge_available = importlib.util.find_spec("edge_tts") is not None
     elevenlabs_configured = bool((os.getenv("ELEVENLABS_API_KEY") or "").strip())
+
+    def _group_by_lang(prov: str) -> dict[str, list[dict[str, str]]]:
+        grouped: dict[str, list[dict[str, str]]] = {"en": [], "es": []}
+        for item in get_curated_tts_voices(provider=prov, kokoro_cache_dir=kokoro_cache_dir):
+            grouped.setdefault(item["language"], []).append(item)
+        return grouped
 
     return {
         "kokoro": {
             "label": "Kokoro ONNX (Local)",
             "local": True,
             "available": kokoro_available,
-            "voices": {
-                "en": [
-                    {"id": "am_michael", "label": "Michael (US)", "gender": "male", "style": "narration"},
-                    {"id": "am_adam", "label": "Adam (US)", "gender": "male", "style": "deep"},
-                    {"id": "am_fenrir", "label": "Fenrir (US)", "gender": "male", "style": "dramatic"},
-                    {"id": "af_heart", "label": "Heart (US)", "gender": "female", "style": "warm"},
-                    {"id": "af_bella", "label": "Bella (US)", "gender": "female", "style": "expressive"},
-                    {"id": "af_sarah", "label": "Sarah (US)", "gender": "female", "style": "calm"},
-                    {"id": "bm_george", "label": "George (UK)", "gender": "male", "style": "storyteller"},
-                    {"id": "bf_emma", "label": "Emma (UK)", "gender": "female", "style": "clear"},
-                ],
-                "es": [
-                    {"id": "em_alex", "label": "Alex (ES)", "gender": "male", "style": "narration"},
-                    {"id": "ef_dora", "label": "Dora (ES)", "gender": "female", "style": "narration"},
-                ],
-            },
+            "voices": _group_by_lang("kokoro"),
         },
         "edge": {
             "label": "Microsoft Edge TTS",
             "local": False,
             "available": edge_available,
-            "voices": {
-                "en": [
-                    {"id": "en-US-AndrewNeural", "label": "Andrew (US)", "gender": "male", "style": "conversational"},
-                    {"id": "en-US-ChristopherNeural", "label": "Christopher (US)", "gender": "male", "style": "narration"},
-                    {"id": "en-US-GuyNeural", "label": "Guy (US)", "gender": "male", "style": "storyteller"},
-                    {"id": "en-US-AriaNeural", "label": "Aria (US)", "gender": "female", "style": "expressive"},
-                    {"id": "en-GB-RyanNeural", "label": "Ryan (UK)", "gender": "male", "style": "calm"},
-                    {"id": "en-GB-SoniaNeural", "label": "Sonia (UK)", "gender": "female", "style": "clear"},
-                ],
-                "es": [
-                    {"id": "es-MX-JorgeNeural", "label": "Jorge (MX)", "gender": "male", "style": "narration"},
-                    {"id": "es-MX-DaliaNeural", "label": "Dalia (MX)", "gender": "female", "style": "narration"},
-                    {"id": "es-ES-AlvaroNeural", "label": "Alvaro (ES)", "gender": "male", "style": "documentary"},
-                    {"id": "es-ES-ElviraNeural", "label": "Elvira (ES)", "gender": "female", "style": "clear"},
-                    {"id": "es-AR-TomasNeural", "label": "Tomas (AR)", "gender": "male", "style": "conversational"},
-                    {"id": "es-AR-ElenaNeural", "label": "Elena (AR)", "gender": "female", "style": "conversational"},
-                ],
-            },
+            "voices": _group_by_lang("edge"),
         },
         "elevenlabs": {
             "label": "ElevenLabs (Stub)",

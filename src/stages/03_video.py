@@ -24,7 +24,9 @@ from src.db import create_job, get_job, init_db, update_job_stage
 from src.models import (
     AudioManifest,
     ChannelConfig,
+    ScriptBlueprint,
     ScriptDocument,
+    TimestampsDocument,
     VideoManifest,
     load_json_model,
     save_json_model,
@@ -35,10 +37,17 @@ from src.providers.image import (
     generate_scenes_images,
     parse_resolution,
 )
-from src.subtitles import SUBTITLES_FILENAME
+from src.subtitles import (
+    CAPTIONS_SRT_FILENAME,
+    SUBTITLES_FILENAME,
+    TIMESTAMPS_FILENAME,
+    align_timestamps_with_script,
+    compile_srt_captions,
+)
 from src.utils import get_logger, load_effective_channel_config, run_cmd
 from src.video_render import (
     DEFAULT_LOOPS_DIR,
+    SUPPORTED_LOOP_IMAGE_EXTENSIONS,
     TMP_CLIPS_DIRNAME,
     _is_valid_video_file,
     detect_video_encoder,
@@ -49,6 +58,7 @@ from src.video_render import (
 )
 
 SCRIPT_FILENAME = "02_script.json"
+BLUEPRINT_FILENAME = "02a_blueprint.json"
 AUDIO_MANIFEST_FILENAME = "03_audio_manifest.json"
 FINAL_VIDEO_FILENAME = "05_final.mp4"
 VIDEO_MANIFEST_FILENAME = "05_video_manifest.json"
@@ -272,8 +282,28 @@ def run_video_stage(
     final_video_path = run_dir / FINAL_VIDEO_FILENAME
     video_manifest_path = run_dir / VIDEO_MANIFEST_FILENAME
     subtitles_path = run_dir / SUBTITLES_FILENAME
+    captions_srt_path = run_dir / CAPTIONS_SRT_FILENAME
+    timestamps_path = run_dir / TIMESTAMPS_FILENAME
+    blueprint_path = run_dir / BLUEPRINT_FILENAME
     tmp_clips_dir = run_dir / TMP_CLIPS_DIRNAME
     base_video_path = tmp_clips_dir / BASE_VIDEO_FILENAME
+
+    blueprint: ScriptBlueprint | None = None
+    if blueprint_path.is_file():
+        try:
+            blueprint = load_json_model(ScriptBlueprint, blueprint_path)
+        except ValidationError as exc:
+            logger.warning("Job %s: `02a_blueprint.json` inválido (%s); se continuará sin blueprint.", job_id, exc)
+
+    # Exportar siempre `05_captions.srt` limpio alineado contra `02_script.json` si hay timestamps.
+    if timestamps_path.is_file() and (force or not captions_srt_path.is_file() or captions_srt_path.stat().st_size == 0):
+        try:
+            ts_doc = load_json_model(TimestampsDocument, timestamps_path)
+            aligned_ts = align_timestamps_with_script(ts_doc, script)
+            compile_srt_captions(aligned_ts, captions_srt_path)
+            logger.info("Job %s: subtítulos limpios exportados en %s.", job_id, captions_srt_path.name)
+        except Exception as exc:
+            logger.warning("Job %s: no se pudo exportar `%s`: %s", job_id, captions_srt_path.name, exc)
 
     if not force:
         existing = _try_load_existing_outputs(
@@ -358,12 +388,23 @@ def run_video_stage(
                 logger=logger,
             )
         else:
+            scenes_dir = run_dir / "scenes"
+            extra_visual_assets = (
+                sorted(
+                    p
+                    for p in scenes_dir.iterdir()
+                    if p.is_file() and p.suffix.lower() in SUPPORTED_LOOP_IMAGE_EXTENSIONS
+                )
+                if scenes_dir.is_dir() and resolved_channel.channel_mode == "archive_documentary"
+                else None
+            )
             logger.info(
-                "Job %s: renderizando video base en modo `atmosphere` (%s @ %dfps, encoder=%s, loop=%s)...",
+                "Job %s: renderizando video base en modo `atmosphere` (%s @ %dfps, encoder=%s, mode=%s, loop=%s)...",
                 job_id,
                 visual.resolution,
                 visual.fps,
                 selected_encoder,
+                resolved_channel.channel_mode,
                 visual.loop_asset or "auto",
             )
             render_atmosphere_video(
@@ -371,6 +412,12 @@ def run_video_stage(
                 base_video_path,
                 loops_dir=loops_dir,
                 loop_asset=visual.loop_asset,
+                fallback_loop_asset=visual.fallback_loop_asset,
+                blueprint=blueprint,
+                channel_mode=resolved_channel.channel_mode,
+                rotation_clip_count=visual.rotation_clip_count,
+                crossfade_sec=visual.crossfade_sec,
+                extra_visual_assets=extra_visual_assets,
                 include_audio=False,
                 resolution=visual.resolution,
                 fps=visual.fps,
@@ -380,18 +427,19 @@ def run_video_stage(
                 logger=logger,
             )
 
+        burn_subs = visual.should_burn_subtitles
         logger.info(
-            "Job %s: ensamblando %s (subtítulos=%s)...",
+            "Job %s: ensamblando %s (burn_subtitles=%s)...",
             job_id,
             final_video_path.name,
-            visual.enable_subtitles,
+            burn_subs,
         )
         final_path, subtitles_burned = assemble_final_video(
             base_video_path,
             master_audio_path,
             final_video_path,
             subtitles_path=subtitles_path,
-            enable_subtitles=visual.enable_subtitles,
+            enable_subtitles=burn_subs,
             encoder=selected_encoder,
             fps=visual.fps,
             logger=logger,

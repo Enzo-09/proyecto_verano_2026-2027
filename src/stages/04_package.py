@@ -174,6 +174,7 @@ def run_package_stage(
             channel_cfg=resolved_channel,
             hooks=base_metadata.thumbnail_hooks or None,
             existing_variants=base_metadata.thumbnail_variants or None,
+            subtitle_badge=base_metadata.thumbnail_eyebrow,
             force=force,
             test_mode=test_mode,
             runs_dir=runs_dir,

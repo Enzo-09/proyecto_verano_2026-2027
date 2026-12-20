@@ -349,3 +349,125 @@ def test_cli_video_requires_job_and_invokes_stage(tmp_path: Path) -> None:
     assert kwargs["test_mode"] is True
     assert kwargs["force"] is True
     assert kwargs["clean_tmp"] is True
+
+
+def test_burn_subtitles_false_skips_burn_but_exports_srt(tmp_path: Path) -> None:
+    from src.models import TimestampsDocument, WordTimestamp
+    from src.subtitles import CAPTIONS_SRT_FILENAME, TIMESTAMPS_FILENAME
+
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    job_id = "20261220_105"
+    run_dir = _seed_job(runs_dir, job_id, with_subtitles=True)
+    save_json_model(
+        TimestampsDocument(
+            language="en",
+            words=[
+                WordTimestamp(word="First", start_ms=0, end_ms=1000, probability=0.98),
+                WordTimestamp(word="Second", start_ms=2000, end_ms=3000, probability=0.98),
+            ],
+        ),
+        run_dir / TIMESTAMPS_FILENAME,
+    )
+
+    channel = _make_channel(mode="scenes", enable_subtitles=True)
+    channel.visual.burn_subtitles = False
+
+    res = stage_video.run_video_stage(
+        job_id,
+        channel_cfg=channel,
+        test_mode=True,
+        runs_dir=runs_dir,
+        db_path=db_path,
+        image_provider=MockPlaceholderImageProvider(),
+        encoder="libx264",
+    )
+
+    assert res.subtitles_burned is False
+    srt_path = run_dir / CAPTIONS_SRT_FILENAME
+    assert srt_path.is_file()
+    assert "First." in srt_path.read_text(encoding="utf-8")
+
+
+def test_era_coherent_loop_selection_blocks_modern_window_for_ancient_rome(tmp_path: Path) -> None:
+    from src.models import BlueprintBlock, FactSheet, ScriptBlueprint
+    from src.video_render import select_era_coherent_loops
+
+    loops_dir = tmp_path / "loops"
+    loops_dir.mkdir(parents=True)
+    (loops_dir / "modern_rain.mp4").write_bytes(b"fake")
+    rome_dir = loops_dir / "ancient_rome"
+    rome_dir.mkdir()
+    (rome_dir / "roman_candles.mp4").write_bytes(b"fake")
+    (loops_dir / "synthetic_dark_loop.mp4").write_bytes(b"fake")
+    (loops_dir / "catalog.yaml").write_text(
+        (
+            "assets:\n"
+            "  modern_rain.mp4:\n"
+            "    tags: [cozy_rain, modern_window]\n"
+            "    exclude_eras: [ancient_rome, antiquity]\n"
+            "  synthetic_dark_loop.mp4:\n"
+            "    tags: [neutral, timeless, fallback]\n"
+            "    exclude_eras: []\n"
+        ),
+        encoding="utf-8",
+    )
+
+    rome_bp = ScriptBlueprint(
+        working_topic="Daily life in Imperial Rome",
+        era_and_setting="Ancient Rome, 1st century CE, Forum and candlelit villas",
+        core_angle="Quiet nocturnal walk through Rome",
+        tone_profile="calm_sleep",
+        fact_sheet=FactSheet(),
+        visual_anchors=["Roman stone courtyard", "warm oil lamps"],
+        blocks=[
+            BlueprintBlock(
+                block_index=1,
+                title="Evening in the Forum",
+                target_words=200,
+                purpose="setting_scene",
+                beats=["Sunset over marble columns"],
+            )
+        ],
+    )
+
+    # Incluso si el canal tenía configurado `modern_rain.mp4`, debe rechazarlo y elegir `ancient_rome`.
+    selected = select_era_coherent_loops(
+        loops_dir=loops_dir,
+        blueprint=rome_bp,
+        loop_asset="assets/loops/modern_rain.mp4",
+        fallback_loop_asset="assets/loops/synthetic_dark_loop.mp4",
+    )
+    assert selected == [(rome_dir / "roman_candles.mp4").resolve()]
+
+
+def test_archive_documentary_rotation_crossfade_and_ken_burns(tmp_path: Path) -> None:
+    from PIL import Image
+    from src.video_render import render_atmosphere_video
+
+    loops_dir = tmp_path / "loops"
+    loops_dir.mkdir(parents=True)
+    synth = ensure_synthetic_loop(loops_dir, width=320, height=180, fps=24, duration_sec=3.0, encoder="libx264")
+    img_path = loops_dir / "arctic_ship.png"
+    Image.new("RGB", (320, 180), color=(20, 35, 50)).save(img_path)
+
+    audio_wav = _write_silence_wav(tmp_path / "master.wav", duration_sec=10.0)
+    out_mp4 = tmp_path / "doc_rotated.mp4"
+
+    res = render_atmosphere_video(
+        audio_wav,
+        out_mp4,
+        loops_dir=loops_dir,
+        channel_mode="archive_documentary",
+        rotation_clip_count=3,
+        crossfade_sec=1.0,
+        include_audio=True,
+        resolution="320x180",
+        fps=24,
+        encoder="libx264",
+    )
+
+    assert synth.is_file()
+    assert res.output_path.is_file()
+    assert res.clips_rendered == 3
+    assert abs(res.duration_sec - 10.0) < 0.35

@@ -21,8 +21,28 @@ CHANNEL_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]*$"
 
 SourceType = Literal["reddit", "original"]
 JobSourceMode = Literal["channel_default", "original", "reddit"]
+ChannelMode = Literal["sleep_history", "archive_documentary"]
 VisualMode = Literal["scenes", "atmosphere"]
 TTSProviderType = Literal["edge", "kokoro", "elevenlabs", "openai"]
+VoiceRotationMode = Literal["fixed", "round_robin", "random"]
+FactSheetEntityType = Literal["person", "ship", "place", "institution", "event"]
+ToneProfile = Literal["calm_sleep", "investigative_documentary"]
+BlockPurpose = Literal[
+    "hook_paradox",
+    "setting_scene",
+    "rising_detail",
+    "turning_point",
+    "aftermath",
+    "reflection_outro",
+]
+QASeverity = Literal["none", "minor", "blocker"]
+QAIssueType = Literal[
+    "continuity_reset",
+    "prop_contradiction",
+    "fact_hallucination",
+    "tone_mismatch",
+    "ai_cliche",
+]
 
 
 def _validate_non_blank(value: str) -> str:
@@ -68,6 +88,105 @@ class SourceDocument(StrictModel):
             if self.subreddit is None:
                 raise ValueError("`subreddit` es obligatorio cuando `source_type` es 'reddit'.")
         return self
+
+
+# ---------------------------------------------------------------------------
+# 02a_blueprint.json, 02a_blocks_progress.json y 02b_script_qa.json
+# ---------------------------------------------------------------------------
+
+
+class FactSheetEntity(StrictModel):
+    """Entidad verificada en el fact sheet del blueprint."""
+
+    name: NonBlankStr
+    type: FactSheetEntityType
+    verified_role_or_detail: NonBlankStr
+
+
+class FactSheetDate(StrictModel):
+    """Fecha clave verificada en el fact sheet del blueprint."""
+
+    date: NonBlankStr
+    event: NonBlankStr
+
+
+class FactSheet(StrictModel):
+    """Ficha de hechos verificados que actúa como fuente de verdad."""
+
+    entities: list[FactSheetEntity] = Field(default_factory=list)
+    key_dates: list[FactSheetDate] = Field(default_factory=list)
+    confirmed_facts: list[NonBlankStr] = Field(default_factory=list)
+    disputed_or_unknown: list[NonBlankStr] = Field(default_factory=list)
+
+
+class BlueprintBlock(StrictModel):
+    """Plan de un bloque narrativo dentro de `ScriptBlueprint`."""
+
+    block_index: int = Field(ge=1)
+    title: NonBlankStr
+    target_words: int = Field(ge=50)
+    purpose: BlockPurpose
+    beats: list[NonBlankStr] = Field(min_length=1)
+    do_not_reveal_yet: list[NonBlankStr] = Field(default_factory=list)
+
+
+class ScriptBlueprint(StrictModel):
+    """Contrato de `runs/{job_id}/02a_blueprint.json`."""
+
+    working_topic: NonBlankStr
+    era_and_setting: NonBlankStr
+    core_angle: NonBlankStr
+    tone_profile: ToneProfile
+    fact_sheet: FactSheet
+    visual_anchors: list[NonBlankStr] = Field(min_length=1)
+    blocks: list[BlueprintBlock] = Field(min_length=1)
+
+
+class BlockWriterOutput(StrictModel):
+    """Salida JSON estructurada por bloque generada por `01b_block_writer.md`."""
+
+    narration_text: NonBlankStr
+    updated_rolling_summary: NonBlankStr
+    updated_active_props_and_setting: NonBlankStr
+    new_facts_or_names_introduced: list[str] = Field(default_factory=list)
+
+
+class GeneratedBlockRecord(StrictModel):
+    """Registro persistido de un bloque ya redactado para reanudación incremental."""
+
+    block_index: int = Field(ge=1)
+    title: NonBlankStr
+    purpose: BlockPurpose
+    narration_text: NonBlankStr
+    updated_rolling_summary: NonBlankStr
+    updated_active_props_and_setting: NonBlankStr
+    new_facts_or_names_introduced: list[str] = Field(default_factory=list)
+
+
+class BlocksProgressDocument(StrictModel):
+    """Contrato de `runs/{job_id}/02a_blocks_progress.json` para reanudar Paso 2."""
+
+    blocks: list[GeneratedBlockRecord] = Field(default_factory=list)
+
+
+class ScriptQAIssue(StrictModel):
+    """Hallazgo individual de auditoría de continuidad o verificación de hechos."""
+
+    block_index: int = Field(ge=1)
+    type: QAIssueType
+    quote: NonBlankStr
+    fix_instruction: NonBlankStr
+
+
+class ScriptQAReport(StrictModel):
+    """Contrato de `runs/{job_id}/02b_script_qa.json`."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    passed: bool = Field(alias="pass")
+    severity: QASeverity
+    issues: list[ScriptQAIssue] = Field(default_factory=list)
+    blocks_to_regenerate: list[int] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -236,8 +355,11 @@ class MetadataDocument(StrictModel):
     description: NonBlankStr
     chapters: list[Chapter] = Field(default_factory=list)
     tags: list[NonBlankStr] = Field(default_factory=list)
+    thumbnail_eyebrow: NonBlankStr | None = None
     thumbnail_hook: NonBlankStr | None = None
     thumbnail_hooks: list[NonBlankStr] = Field(default_factory=list)
+    thumbnail_anchor_entities: list[NonBlankStr] = Field(default_factory=list)
+    thumbnail_bg_prompt: NonBlankStr | None = None
     thumbnail_path: NonBlankStr
     thumbnail_params: ThumbnailParams | None = None
     thumbnail_variants: list[ThumbnailVariantMeta] = Field(default_factory=list)
@@ -287,6 +409,7 @@ class LLMConfig(StrictModel):
     model: NonBlankStr | None = None
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     max_tokens: int | None = Field(default=None, ge=1)
+    num_ctx: int | None = Field(default=None, ge=1024)
 
 
 class ScriptConfig(StrictModel):
@@ -313,6 +436,15 @@ class TTSConfig(StrictModel):
     provider: TTSProviderType
     voice: NonBlankStr
     speed: float = Field(default=1.0, gt=0.25, le=4.0)
+    voice_pool: list[NonBlankStr] = Field(default_factory=list, max_length=3)
+    voice_rotation: VoiceRotationMode = "fixed"
+
+    @model_validator(mode="after")
+    def _validate_voice_pool(self) -> TTSConfig:
+        cleaned = [v.strip() for v in self.voice_pool]
+        if len(set(cleaned)) != len(cleaned):
+            raise ValueError("`voice_pool` no puede contener voces duplicadas.")
+        return self
 
 
 class AudioConfig(StrictModel):
@@ -321,6 +453,17 @@ class AudioConfig(StrictModel):
     ambient_track: NonBlankStr | None = None
     ambient_db: float = Field(default=-24.0, le=0.0)
     target_lufs: float = Field(default=-16.0, ge=-36.0, le=0.0)
+    target_voice_lufs: float | None = Field(default=None, ge=-36.0, le=0.0)
+    music_gain_db_under_voice: float | None = Field(default=None, le=0.0)
+    enable_ducking: bool = True
+
+    @property
+    def effective_voice_lufs(self) -> float:
+        return self.target_voice_lufs if self.target_voice_lufs is not None else self.target_lufs
+
+    @property
+    def effective_music_gain_db(self) -> float:
+        return self.music_gain_db_under_voice if self.music_gain_db_under_voice is not None else self.ambient_db
 
 
 class VisualConfig(StrictModel):
@@ -330,9 +473,17 @@ class VisualConfig(StrictModel):
     resolution: ResolutionStr
     fps: int = Field(default=30, ge=1, le=120)
     enable_subtitles: bool = True
+    burn_subtitles: bool | None = None
     subtitle_style: NonBlankStr | None = None
     image_provider: NonBlankStr | None = None
     loop_asset: NonBlankStr | None = None
+    fallback_loop_asset: NonBlankStr | None = None
+    rotation_clip_count: int | None = Field(default=None, ge=1, le=20)
+    crossfade_sec: float = Field(default=1.5, ge=0.0, le=5.0)
+
+    @property
+    def should_burn_subtitles(self) -> bool:
+        return self.burn_subtitles if self.burn_subtitles is not None else self.enable_subtitles
 
     @model_validator(mode="after")
     def _validate_image_provider(self) -> VisualConfig:
@@ -354,6 +505,9 @@ class ChannelConfig(StrictModel):
 
     channel_id: Annotated[str, Field(pattern=CHANNEL_ID_PATTERN)]
     name: NonBlankStr
+    tagline: NonBlankStr | None = None
+    description: NonBlankStr | None = None
+    channel_mode: ChannelMode = "archive_documentary"
     language: LanguageCode
     niche: NonBlankStr
     source: SourceConfig
@@ -426,7 +580,7 @@ def save_json_model(model: BaseModel, path: str | Path) -> Path:
     """Guarda un modelo Pydantic como JSON UTF-8 formateado de forma atómica."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    payload = f"{model.model_dump_json(indent=2)}\n"
+    payload = f"{model.model_dump_json(indent=2, by_alias=True)}\n"
 
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     tmp_path = Path(tmp_name)

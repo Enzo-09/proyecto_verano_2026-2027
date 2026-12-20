@@ -10,6 +10,7 @@ import io
 import json
 import mimetypes
 import os
+import random
 import re
 import shutil
 import tempfile
@@ -33,6 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from src.analytics import build_experiments_summary
 from src.batch import BatchQueueItem, load_batch_queue
 from src.db import (
+    count_jobs_by_channel,
     get_daily_upload_stats,
     get_job,
     get_processed_source_ids,
@@ -66,7 +68,7 @@ from src.providers.image import (
     parse_resolution,
     scene_image_path,
 )
-from src.providers.tts import build_tts_provider, get_tts_providers_catalog
+from src.providers.tts import build_tts_provider, get_curated_tts_voices, get_tts_providers_catalog
 from src.sources.reddit import search_reddit_posts
 from src.thumbnails import (
     THUMBNAIL_HEIGHT,
@@ -309,6 +311,7 @@ class TTSPreviewRequest(BaseModel):
     provider: TTSProviderType
     voice: str = Field(min_length=1)
     language: str = Field(default="en", min_length=2, max_length=10)
+    speed: float = Field(default=1.0, gt=0.25, le=4.0)
     text: str | None = Field(default=None, max_length=180)
 
 
@@ -810,14 +813,21 @@ _FLAT_OVERRIDE_MAP: dict[str, tuple[str, ...]] = {
     "tts_speed": ("tts", "speed"),
     "visual_mode": ("visual", "mode"),
     "enable_subtitles": ("visual", "enable_subtitles"),
+    "burn_subtitles": ("visual", "burn_subtitles"),
     "subtitle_style": ("visual", "subtitle_style"),
     "image_provider": ("visual", "image_provider"),
     "loop_asset": ("visual", "loop_asset"),
+    "fallback_loop_asset": ("visual", "fallback_loop_asset"),
+    "rotation_clip_count": ("visual", "rotation_clip_count"),
+    "crossfade_sec": ("visual", "crossfade_sec"),
     "resolution": ("visual", "resolution"),
     "fps": ("visual", "fps"),
     "ambient_track": ("audio", "ambient_track"),
     "ambient_db": ("audio", "ambient_db"),
     "target_lufs": ("audio", "target_lufs"),
+    "target_voice_lufs": ("audio", "target_voice_lufs"),
+    "music_gain_db_under_voice": ("audio", "music_gain_db_under_voice"),
+    "enable_ducking": ("audio", "enable_ducking"),
     "thumbnail_template": ("packaging", "thumbnail_template"),
 }
 
@@ -956,8 +966,53 @@ def _resolve_voice_preview_text(language: str, text: str | None) -> str:
     return DEFAULT_VOICE_PREVIEW_SAMPLES.get(lang_base, DEFAULT_VOICE_PREVIEW_SAMPLES["en"])
 
 
-def _voice_preview_cache_key(provider: str, voice: str, language: str, text: str) -> str:
-    raw = f"{provider.strip().lower()}|{voice.strip()}|{language.strip().lower()}|{text.strip()}"
+def _resolve_channel_tts_voice(
+    channel_cfg: ChannelConfig,
+    recorded_overrides: dict[str, Any],
+    *,
+    prior_channel_jobs: int = 0,
+    rng: random.Random | None = None,
+) -> tuple[ChannelConfig, dict[str, Any]]:
+    """Resuelve la voz concreta para un job según `voice_rotation` y `voice_pool`.
+
+    Si existe un override explícito de `tts.voice`, se respeta sin modificarlo.
+    Para `round_robin` o `random` con voces en `voice_pool`, escribe la voz resuelta en
+    `resolved_channel_config.tts.voice` y en `overrides` para mantener `02_audio.py`
+    100% determinista e idempotente.
+    """
+    if "tts.voice" in recorded_overrides:
+        return channel_cfg, recorded_overrides
+
+    rotation = channel_cfg.tts.voice_rotation
+    pool = [v.strip() for v in channel_cfg.tts.voice_pool if v and v.strip()]
+    if rotation == "fixed" or not pool:
+        return channel_cfg, recorded_overrides
+
+    if rotation == "round_robin":
+        chosen_voice = pool[prior_channel_jobs % len(pool)]
+    else:
+        chooser = rng if rng is not None else random
+        chosen_voice = chooser.choice(pool)
+
+    updated_tts = channel_cfg.tts.model_copy(update={"voice": chosen_voice})
+    updated_cfg = channel_cfg.model_copy(update={"tts": updated_tts})
+    updated_overrides = dict(recorded_overrides)
+    updated_overrides["tts.voice"] = chosen_voice
+    updated_overrides["tts.voice_rotation_applied"] = rotation
+    return updated_cfg, updated_overrides
+
+
+def _voice_preview_cache_key(
+    provider: str,
+    voice: str,
+    language: str,
+    text: str,
+    speed: float = 1.0,
+) -> str:
+    raw = (
+        f"{provider.strip().lower()}|{voice.strip()}|{language.strip().lower()}|"
+        f"{speed:.2f}|{text.strip()}"
+    )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
@@ -1391,6 +1446,13 @@ def create_app(
             resolved_cfg = ChannelConfig.model_validate(resolved_dict)
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=_serialize_validation_errors(exc)) from exc
+
+        prior_jobs = count_jobs_by_channel(resolved_cfg.channel_id, db_path=db_path)
+        resolved_cfg, recorded_overrides = _resolve_channel_tts_voice(
+            resolved_cfg,
+            recorded_overrides,
+            prior_channel_jobs=prior_jobs,
+        )
 
         job_id = _next_unique_job_id(runs_root, db_path=db_path)
 
@@ -1900,6 +1962,17 @@ def create_app(
             "posts": enriched_posts,
         }
 
+    @api.get("/api/tts/voices")
+    def list_tts_voices(
+        provider: str | None = Query(default=None),
+        language: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        voices = get_curated_tts_voices(provider=provider, language=language)
+        return {
+            "voices": voices,
+            "count": len(voices),
+        }
+
     @api.post("/api/tts/preview")
     def generate_tts_preview(payload: TTSPreviewRequest) -> dict[str, Any]:
         sample_text = _resolve_voice_preview_text(payload.language, payload.text)
@@ -1908,6 +1981,7 @@ def create_app(
             payload.voice,
             payload.language,
             sample_text,
+            speed=payload.speed,
         )
         preview_cache_root.mkdir(parents=True, exist_ok=True)
 
@@ -1936,7 +2010,7 @@ def create_app(
         os.close(fd)
         tmp_path = Path(tmp_name)
         try:
-            tts_provider.synthesize(sample_text, payload.voice.strip(), tmp_path)
+            tts_provider.synthesize(sample_text, payload.voice.strip(), tmp_path, speed=payload.speed)
             if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
                 raise RuntimeError("El proveedor TTS no generó audio válido para el preview.")
             os.replace(tmp_path, wav_path)
@@ -2531,6 +2605,7 @@ def create_app(
         batch_id = f"batch_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         batch_items_to_enqueue: list[dict[str, Any]] = []
         models_by_channel: dict[str, str] = {}
+        channel_job_offsets: dict[str, int] = {}
         default_env_model = (os.getenv("LLM_DEFAULT_MODEL") or "").strip()
 
         for (
@@ -2545,14 +2620,28 @@ def create_app(
             if eff_model:
                 models_by_channel[resolved_cfg.channel_id] = eff_model
 
+            if resolved_cfg.channel_id not in channel_job_offsets:
+                channel_job_offsets[resolved_cfg.channel_id] = count_jobs_by_channel(
+                    resolved_cfg.channel_id,
+                    db_path=db_path,
+                )
+
             for _ in range(count):
+                prior_jobs = channel_job_offsets[resolved_cfg.channel_id]
+                channel_job_offsets[resolved_cfg.channel_id] = prior_jobs + 1
+                job_resolved_cfg, job_recorded_overrides = _resolve_channel_tts_voice(
+                    resolved_cfg,
+                    recorded_overrides,
+                    prior_channel_jobs=prior_jobs,
+                )
+
                 job_id = _next_unique_job_id(runs_root, db_path=db_path)
                 try:
                     job_run_config = JobRunConfig(
                         job_id=job_id,
                         base_channel=create_req.base_channel,
-                        resolved_channel_config=resolved_cfg,
-                        overrides=recorded_overrides,
+                        resolved_channel_config=job_resolved_cfg,
+                        overrides=job_recorded_overrides,
                         source_mode=create_req.source_mode,
                         custom_topic=_clean_optional_str(create_req.custom_topic),
                         custom_tone=_clean_optional_str(create_req.custom_tone),
@@ -2570,7 +2659,7 @@ def create_app(
                 batch_items_to_enqueue.append(
                     {
                         "job_id": job_id,
-                        "channel_id": resolved_cfg.channel_id,
+                        "channel_id": job_resolved_cfg.channel_id,
                         "test_mode": create_req.test_mode,
                         "pause_after_script": create_req.pause_after_script,
                     }

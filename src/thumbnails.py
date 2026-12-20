@@ -61,9 +61,11 @@ DEFAULT_TEMPLATES_DIR = Path("templates/thumbnails")
 DEFAULT_PREVIEWS_DIR = Path("runs/_thumb_previews")
 DEFAULT_LOOPS_DIR = Path("assets/loops")
 AVAILABLE_TEMPLATES: tuple[str, ...] = (
+    "sleep_history.html",
+    "archive_documentary.html",
+    "mystery_editorial.html",
     "scifi_cinematic.html",
     "horror_high_contrast.html",
-    "mystery_editorial.html",
 )
 
 _VARIANT_LABELS_EN: tuple[str, ...] = ("Curiosity", "Tension", "Plot Twist")
@@ -88,6 +90,8 @@ _VARIANT_EXTRA_CSS: tuple[str, ...] = (
 )
 
 TEMPLATE_DEFAULT_ACCENTS: dict[str, str] = {
+    "sleep_history.html": "#D8B46A",
+    "archive_documentary.html": "#D97706",
     "scifi_cinematic.html": "#F59E0B",
     "horror_high_contrast.html": "#DC2626",
     "mystery_editorial.html": "#F59E0B",
@@ -212,11 +216,20 @@ def pick_template_for_channel(
         except FileNotFoundError:
             pass
 
+    if channel_cfg.channel_mode == "sleep_history":
+        return resolve_template_path("sleep_history.html", templates_dir)
+
     niche = channel_cfg.niche.strip().lower()
+    if any(token in niche for token in ("sleep", "bedtime")):
+        return resolve_template_path("sleep_history.html", templates_dir)
     if any(token in niche for token in ("horror", "terror", "nosleep", "creepy", "scary")):
         return resolve_template_path("horror_high_contrast.html", templates_dir)
     if any(token in niche for token in ("sci", "space", "cyber", "futur")):
         return resolve_template_path("scifi_cinematic.html", templates_dir)
+    if channel_cfg.channel_mode == "archive_documentary" and any(
+        token in niche for token in ("archive", "expedition", "documentary", "history")
+    ):
+        return resolve_template_path("archive_documentary.html", templates_dir)
     return resolve_template_path("mystery_editorial.html", templates_dir)
 
 
@@ -1013,16 +1026,18 @@ def generate_thumbnail_variants_for_job(
     metadata_hooks: list[str] = list(hooks or [])
     metadata_titles: list[str] = []
     primary_hook: str | None = None
-    if not metadata_hooks:
-        metadata_path = run_dir / METADATA_FILENAME
-        if metadata_path.is_file():
-            try:
-                meta = load_json_model(MetadataDocument, metadata_path)
+    metadata_eyebrow: str | None = None
+    metadata_path = run_dir / METADATA_FILENAME
+    if metadata_path.is_file():
+        try:
+            meta = load_json_model(MetadataDocument, metadata_path)
+            if not metadata_hooks:
                 metadata_hooks = list(meta.thumbnail_hooks)
                 metadata_titles = list(meta.title_options)
                 primary_hook = meta.thumbnail_hook
-            except ValidationError:
-                pass
+            metadata_eyebrow = meta.thumbnail_eyebrow
+        except ValidationError:
+            pass
 
     resolved_hooks = normalize_thumbnail_hooks(
         metadata_hooks,
@@ -1057,7 +1072,7 @@ def generate_thumbnail_variants_for_job(
     resolved_badge = (
         subtitle_badge.strip()
         if subtitle_badge is not None
-        else resolved_channel.niche.replace("_", " ").upper()
+        else (metadata_eyebrow.strip() if metadata_eyebrow else "")
     )
 
     variants_dir = run_dir / THUMB_VARIANTS_DIRNAME
@@ -1182,22 +1197,23 @@ def generate_thumbnail(
     )
 
     resolved_hook = (hook_text or "").strip()
-    if not resolved_hook:
-        metadata_path = run_dir / METADATA_FILENAME
-        if metadata_path.is_file():
-            try:
-                metadata = load_json_model(MetadataDocument, metadata_path)
-                if metadata.thumbnail_hook:
-                    resolved_hook = metadata.thumbnail_hook.strip()
-            except ValidationError:
-                pass
+    metadata_eyebrow: str | None = None
+    metadata_path = run_dir / METADATA_FILENAME
+    if metadata_path.is_file():
+        try:
+            metadata = load_json_model(MetadataDocument, metadata_path)
+            if not resolved_hook and metadata.thumbnail_hook:
+                resolved_hook = metadata.thumbnail_hook.strip()
+            metadata_eyebrow = metadata.thumbnail_eyebrow
+        except ValidationError:
+            pass
     if not resolved_hook:
         resolved_hook = _fallback_hook_from_title(script.title)
 
     resolved_badge = (
         subtitle_badge.strip()
         if subtitle_badge is not None
-        else resolved_channel.niche.replace("_", " ").upper()
+        else (metadata_eyebrow.strip() if metadata_eyebrow else "")
     )
     resolved_accent = accent_color or _pick_accent_color(resolved_channel, template_path.name)
 

@@ -458,17 +458,17 @@ class _StubMetadataLLM(LLMProvider):
     ) -> LLMResponse:
         assert json_schema is not None
         payload = {
-            "title_options": [
-                "The Signal Under the Ice",
-                "Nobody Answered the Distress Call",
-                "What We Found Below Station Nine",
-                "The Last Transmission From Sector Four",
-                "Why the Radar Never Turned Off",
+            "title": "The Signal Under the Ice: Station Nine Mystery",
+            "title_variants": [
+                "Nobody Answered the Distress Call from Station Nine",
+                "What We Found Below Station Nine in the Ice",
             ],
-            "description": "A tense sci-fi mystery story.",
-            "tags": ["scifi", "mystery", "story"],
-            "thumbnail_hooks": ["IT WOKE UP", "DO NOT ANSWER", "BELOW THE ICE"],
-            "thumbnail_hook": "IT WOKE UP",
+            "thumbnail_eyebrow": "STATION NINE · 1984",
+            "thumbnail_hook": "SIGNAL UNDER ICE",
+            "thumbnail_anchor_entities": ["Station Nine", "Ice"],
+            "thumbnail_bg_prompt": "Wide 16:9 documentary shot of a remote polar station on the right, dark blue shadow on the left, no text",
+            "description": "A tense documentary mystery about Station Nine.",
+            "tags": ["mystery", "station nine", "arctic"],
         }
         return LLMResponse(
             content=json_schema.model_validate(payload),

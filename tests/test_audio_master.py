@@ -207,3 +207,53 @@ def test_master_audio_without_ambient_warns_and_validates_manifest(
         scene_timings=timings,
     )
     assert manifest.duration_sec == pytest.approx(0.6, abs=0.05)
+
+
+def test_master_mix_filter_includes_sidechaincompress_and_limiter() -> None:
+    from src.audio_master import build_master_mix_filter
+
+    with_duck = build_master_mix_filter(
+        voice_duration=30.0,
+        music_gain_db=-30.0,
+        fade_sec=1.5,
+        enable_ducking=True,
+    )
+    assert "sidechaincompress=" in with_duck
+    assert "attack=30.0" in with_duck
+    assert "release=500.0" in with_duck
+    assert "volume=-30.0dB" in with_duck
+    assert "alimiter=" in with_duck
+
+    without_duck = build_master_mix_filter(
+        voice_duration=30.0,
+        music_gain_db=-26.0,
+        fade_sec=1.5,
+        enable_ducking=False,
+    )
+    assert "sidechaincompress=" not in without_duck
+    assert "alimiter=" in without_duck
+
+
+def test_master_audio_ducking_and_ebur128_no_clipping(tmp_path: Path, demo_ambient_dir: Path) -> None:
+    from src.audio_master import measure_ebur128
+
+    voice_clean = _write_tone_wav(tmp_path / VOICE_CLEAN_FILENAME, duration_sec=2.0, amplitude=0.35)
+    master_wav = tmp_path / MASTER_AUDIO_FILENAME
+
+    res = master_audio(
+        voice_clean,
+        master_wav,
+        target_voice_lufs=-15.0,
+        ambient_track="demo_ambient.wav",
+        music_gain_db_under_voice=-30.0,
+        enable_ducking=True,
+        ambient_dir=demo_ambient_dir,
+        two_pass=False,
+    )
+    _assert_standard_wav(master_wav)
+    integrated, true_peak = measure_ebur128(master_wav)
+    assert integrated is not None
+    assert -18.0 <= integrated <= -12.0
+    assert true_peak is not None
+    assert true_peak <= -0.5
+    assert res.lufs_measured <= 0.0

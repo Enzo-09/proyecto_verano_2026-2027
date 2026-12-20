@@ -188,3 +188,32 @@ def test_cli_preview_thumb_generates_three_variants(tmp_path: Path) -> None:
         assert path.stat().st_size < MAX_THUMBNAIL_BYTES
         with Image.open(path) as img:
             assert img.size == (1280, 720)
+
+
+def test_new_editorial_templates_and_channel_mappings() -> None:
+    from src.utils import load_channel_config
+
+    # Plantillas viejas conservadas + nuevas disponibles
+    for expected_tpl in (
+        "scifi_cinematic.html",
+        "horror_high_contrast.html",
+        "mystery_editorial.html",
+        "sleep_history.html",
+        "archive_documentary.html",
+    ):
+        assert (TEMPLATES_DIR / expected_tpl).is_file()
+
+    sleep_html = (TEMPLATES_DIR / "sleep_history.html").read_text(encoding="utf-8")
+    assert "hud-frame" not in sleep_html
+    assert "scanlines" not in sleep_html
+    assert "serif" in sleep_html.lower()
+
+    archive_html = (TEMPLATES_DIR / "archive_documentary.html").read_text(encoding="utf-8")
+    assert "rec-dot" not in archive_html
+    assert "skewX" not in archive_html
+
+    bedtime_cfg, _ = load_channel_config("scifi_hfy_en", channels_dir=REPO_ROOT / "channels")
+    assert bedtime_cfg.packaging.thumbnail_template == "templates/thumbnails/sleep_history.html"
+
+    archive_cfg, _ = load_channel_config("horror_nosleep_en", channels_dir=REPO_ROOT / "channels")
+    assert archive_cfg.packaging.thumbnail_template == "templates/thumbnails/archive_documentary.html"

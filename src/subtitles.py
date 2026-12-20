@@ -1,9 +1,11 @@
-"""Alineación palabra por palabra (faster-whisper) y compilación de subtítulos ASS."""
+"""Alineación palabra por palabra (faster-whisper), alineación léxica con guion y compilación ASS/SRT."""
 
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import importlib
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -11,7 +13,7 @@ from typing import Any
 import numpy as np
 from dotenv import load_dotenv
 
-from src.models import TimestampsDocument, WordTimestamp, save_json_model
+from src.models import ScriptDocument, TimestampsDocument, WordTimestamp, save_json_model
 from src.utils import get_logger, run_cmd
 
 # Alias compatible con el contrato `TimestampsDocument` de `src/models.py` y `CONTRACTS.md`.
@@ -19,6 +21,7 @@ WordTimestamps = TimestampsDocument
 
 TIMESTAMPS_FILENAME = "04_timestamps.json"
 SUBTITLES_FILENAME = "04_subtitles.ass"
+CAPTIONS_SRT_FILENAME = "05_captions.srt"
 
 DEFAULT_WHISPER_MODEL = "small"
 DEFAULT_WHISPER_TEST_MODEL = "tiny"
@@ -28,6 +31,12 @@ DEFAULT_PLAY_RES_Y = 1080
 DEFAULT_MAX_WORDS_PER_LINE = 5
 DEFAULT_MAX_CHARS_PER_LINE = 32
 DEFAULT_PAUSE_BREAK_MS = 400
+DEFAULT_SRT_MAX_WORDS = 10
+DEFAULT_SRT_MAX_CHARS = 44
+DEFAULT_SRT_PAUSE_BREAK_MS = 500
+DEFAULT_LEXICAL_MIN_SIMILARITY = 0.72
+
+_EDGE_PUNCT_RE = re.compile(r"^[^\w]+|[^\w]+$", re.UNICODE)
 
 DEFAULT_STYLE: dict[str, Any] = {
     "style_name": "Default",
@@ -377,4 +386,292 @@ def compile_ass_subtitles(
     target = Path(output_ass)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return target
+
+
+def _normalize_lexical_token(token: str) -> str:
+    cleaned = _EDGE_PUNCT_RE.sub("", token.strip().lower())
+    return cleaned.replace("’", "'")
+
+
+def _token_similarity(a: str, b: str) -> float:
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    return SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+
+def _distribute_span_to_script_tokens(
+    whisper_span: list[WordTimestamp],
+    script_tokens: list[str],
+) -> list[WordTimestamp]:
+    start_ms = whisper_span[0].start_ms
+    end_ms = max(start_ms, whisper_span[-1].end_ms)
+    total_ms = end_ms - start_ms
+    avg_prob = sum(w.probability for w in whisper_span) / len(whisper_span)
+
+    weights = [max(1, len(_normalize_lexical_token(tok)) or len(tok)) for tok in script_tokens]
+    total_weight = sum(weights)
+
+    result: list[WordTimestamp] = []
+    cursor = start_ms
+    acc_weight = 0
+    for idx, (tok, weight) in enumerate(zip(script_tokens, weights)):
+        acc_weight += weight
+        if idx == len(script_tokens) - 1:
+            tok_end = end_ms
+        else:
+            tok_end = max(cursor, start_ms + round(total_ms * (acc_weight / total_weight)))
+        result.append(
+            WordTimestamp(
+                word=tok,
+                start_ms=cursor,
+                end_ms=tok_end,
+                probability=min(1.0, max(0.0, avg_prob)),
+            )
+        )
+        cursor = tok_end
+    return result
+
+
+def _align_replace_span(
+    whisper_span: list[WordTimestamp],
+    script_span: list[str],
+    *,
+    min_similarity: float,
+) -> list[WordTimestamp]:
+    if not whisper_span or not script_span:
+        return list(whisper_span)
+
+    w_norms = [_normalize_lexical_token(w.word) for w in whisper_span]
+    s_norms = [_normalize_lexical_token(s) for s in script_span]
+
+    if len(whisper_span) == len(script_span):
+        out: list[WordTimestamp] = []
+        for w, w_n, s, s_n in zip(whisper_span, w_norms, script_span, s_norms):
+            if _token_similarity(w_n, s_n) >= min_similarity:
+                out.append(
+                    WordTimestamp(
+                        word=s,
+                        start_ms=w.start_ms,
+                        end_ms=w.end_ms,
+                        probability=w.probability,
+                    )
+                )
+            else:
+                out.append(w)
+        return out
+
+    w_joined = "".join(w_norms)
+    s_joined = "".join(s_norms)
+    if _token_similarity(w_joined, s_joined) >= min_similarity:
+        return _distribute_span_to_script_tokens(whisper_span, script_span)
+
+    # Búsqueda local de sub-spans (ej. "Fitz James" -> "Fitzjames" dentro de un bloque replace mayor).
+    if len(whisper_span) <= 8 and len(script_span) <= 8:
+        out = []
+        wi = 0
+        si = 0
+        while wi < len(whisper_span):
+            if si >= len(script_span):
+                out.extend(whisper_span[wi:])
+                break
+
+            best: tuple[float, int, int] | None = None
+            for w_len in (1, 2, 3):
+                if wi + w_len > len(whisper_span):
+                    continue
+                w_sub = "".join(w_norms[wi : wi + w_len])
+                for s_len in (1, 2):
+                    if si + s_len > len(script_span):
+                        continue
+                    s_sub = "".join(s_norms[si : si + s_len])
+                    sim = _token_similarity(w_sub, s_sub)
+                    if sim >= min_similarity and (best is None or sim > best[0]):
+                        best = (sim, w_len, s_len)
+
+            if best is not None:
+                _, w_len, s_len = best
+                out.extend(
+                    _distribute_span_to_script_tokens(
+                        whisper_span[wi : wi + w_len],
+                        script_span[si : si + s_len],
+                    )
+                )
+                wi += w_len
+                si += s_len
+                continue
+
+            # Probar si avanzar si en 1 destraba un match de alta similitud en la posición actual.
+            if si + 1 < len(script_span):
+                lookahead_match = False
+                for w_len in (1, 2):
+                    if wi + w_len <= len(whisper_span):
+                        if _token_similarity("".join(w_norms[wi : wi + w_len]), s_norms[si + 1]) >= min_similarity:
+                            lookahead_match = True
+                            break
+                if lookahead_match:
+                    si += 1
+                    continue
+
+            out.append(whisper_span[wi])
+            wi += 1
+        return out
+
+    return list(whisper_span)
+
+
+def align_timestamps_with_script(
+    timestamps: TimestampsDocument,
+    script: ScriptDocument | str,
+    *,
+    min_similarity: float = DEFAULT_LEXICAL_MIN_SIMILARITY,
+) -> TimestampsDocument:
+    """Restaura ortografía y nombres propios desde `02_script.json` preservando timestamps de Whisper."""
+    if isinstance(script, ScriptDocument):
+        script_text = " ".join(scene.narration_text for scene in script.scenes)
+    else:
+        script_text = str(script)
+
+    script_tokens = script_text.split()
+    if not script_tokens or not timestamps.words:
+        return timestamps
+
+    whisper_words = timestamps.words
+    whisper_norms = [_normalize_lexical_token(w.word) for w in whisper_words]
+    script_norms = [_normalize_lexical_token(s) for s in script_tokens]
+
+    matcher = SequenceMatcher(None, whisper_norms, script_norms, autojunk=False)
+    aligned: list[WordTimestamp] = []
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for w, s in zip(whisper_words[i1:i2], script_tokens[j1:j2]):
+                aligned.append(
+                    WordTimestamp(
+                        word=s,
+                        start_ms=w.start_ms,
+                        end_ms=w.end_ms,
+                        probability=w.probability,
+                    )
+                )
+        elif tag == "replace":
+            aligned.extend(
+                _align_replace_span(
+                    whisper_words[i1:i2],
+                    script_tokens[j1:j2],
+                    min_similarity=min_similarity,
+                )
+            )
+        elif tag == "delete":
+            aligned.extend(whisper_words[i1:i2])
+        elif tag == "insert":
+            # Palabras del guion no pronunciadas en audio: omitir para no inventar timestamps.
+            continue
+
+    if not aligned:
+        return timestamps
+
+    # Garantizar invariante monótona estricta del contrato TimestampsDocument.
+    sanitized: list[WordTimestamp] = []
+    prev_start = 0
+    for item in aligned:
+        start_ms = max(prev_start, item.start_ms)
+        end_ms = max(start_ms, item.end_ms)
+        sanitized.append(
+            WordTimestamp(
+                word=item.word,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                probability=item.probability,
+            )
+        )
+        prev_start = start_ms
+
+    return TimestampsDocument(language=timestamps.language, words=sanitized)
+
+
+def format_srt_timestamp(ms: int) -> str:
+    """Convierte milisegundos al formato SubRip SRT `HH:MM:SS,mmm`."""
+    total_ms = max(0, int(ms))
+    hours, rem = divmod(total_ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    seconds, millis = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{millis:03d}"
+
+
+def group_words_for_srt(
+    words: list[WordTimestamp],
+    *,
+    max_words: int = DEFAULT_SRT_MAX_WORDS,
+    max_chars: int = DEFAULT_SRT_MAX_CHARS,
+    pause_break_ms: int = DEFAULT_SRT_PAUSE_BREAK_MS,
+) -> list[list[WordTimestamp]]:
+    """Agrupa palabras en bloques SRT limpios, respetando pausas y signos de puntuación final."""
+    if not words:
+        return []
+    groups: list[list[WordTimestamp]] = []
+    current: list[WordTimestamp] = []
+    current_len = 0
+
+    for word in words:
+        token_len = len(word.word)
+        if not current:
+            current = [word]
+            current_len = token_len
+            continue
+
+        gap_ms = word.start_ms - current[-1].end_ms
+        prev_ended_sentence = current[-1].word.rstrip().endswith((".", "?", "!")) and len(current) >= 4
+        too_many_words = len(current) >= max_words
+        too_long = (current_len + 1 + token_len) > max_chars
+        long_pause = gap_ms > pause_break_ms
+
+        if prev_ended_sentence or too_many_words or too_long or long_pause:
+            groups.append(current)
+            current = [word]
+            current_len = token_len
+        else:
+            current.append(word)
+            current_len += 1 + token_len
+
+    if current:
+        groups.append(current)
+    return groups
+
+
+def compile_srt_captions(
+    timestamps: TimestampsDocument,
+    output_srt: str | Path,
+    *,
+    max_words: int = DEFAULT_SRT_MAX_WORDS,
+    max_chars: int = DEFAULT_SRT_MAX_CHARS,
+    pause_break_ms: int = DEFAULT_SRT_PAUSE_BREAK_MS,
+) -> Path:
+    """Exporta un archivo `05_captions.srt` limpio sin estilos ni karaoke."""
+    groups = group_words_for_srt(
+        timestamps.words,
+        max_words=max_words,
+        max_chars=max_chars,
+        pause_break_ms=pause_break_ms,
+    )
+
+    blocks: list[str] = []
+    for idx, group in enumerate(groups, start=1):
+        start_ms = group[0].start_ms
+        end_ms = max(start_ms + 100, group[-1].end_ms)
+        text = " ".join(w.word.strip() for w in group if w.word.strip())
+        text = re.sub(r"\*+", "", text).strip()
+        if not text:
+            continue
+        blocks.append(
+            f"{idx}\n"
+            f"{format_srt_timestamp(start_ms)} --> {format_srt_timestamp(end_ms)}\n"
+            f"{text}"
+        )
+
+    target = Path(output_srt)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("\n\n".join(blocks) + ("\n" if blocks else ""), encoding="utf-8")
     return target

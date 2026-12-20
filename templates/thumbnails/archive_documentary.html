@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, height=720, initial-scale=1.0" />
+  <style>
+    :root {
+      --accent: {{accent_color}};
+      --badge-bg: color-mix(in srgb, var(--accent, #b45309) 84%, #291811);
+      --ink: #0a0e13;
+      --paper: #f8fafc;
+    }
+
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    html, body {
+      width: 1280px;
+      height: 720px;
+      overflow: hidden;
+      background: var(--ink);
+      font-family: "DejaVu Sans", "Liberation Sans", "Cantarell", "Helvetica Neue", Arial, sans-serif;
+    }
+
+    .canvas {
+      position: relative;
+      width: 1280px;
+      height: 720px;
+      overflow: hidden;
+      background: var(--ink);
+    }
+
+    .bg-image {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: 66% center;
+      filter: contrast(1.08) saturate(1.02) brightness(0.95);
+    }
+
+    .doc-scrim {
+      position: absolute;
+      inset: 0;
+      background:
+        linear-gradient(
+          90deg,
+          rgba(9, 13, 18, 0.97) 0%,
+          rgba(9, 13, 18, 0.92) 32%,
+          rgba(9, 13, 18, 0.64) 45%,
+          rgba(9, 13, 18, 0.16) 58%,
+          rgba(9, 13, 18, 0.03) 72%,
+          rgba(9, 13, 18, 0.14) 100%
+        ),
+        linear-gradient(
+          180deg,
+          rgba(9, 13, 18, 0.36) 0%,
+          rgba(9, 13, 18, 0) 20%,
+          rgba(9, 13, 18, 0) 80%,
+          rgba(9, 13, 18, 0.45) 100%
+        );
+    }
+
+    .content {
+      position: absolute;
+      left: 68px;
+      top: 0;
+      bottom: 0;
+      width: 550px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 24px;
+      z-index: 2;
+    }
+
+    .badge {
+      display: inline-block;
+      align-self: flex-start;
+      padding: 9px 18px;
+      background: var(--badge-bg);
+      border-left: 4px solid color-mix(in srgb, var(--accent, #d97706) 80%, #fde68a);
+      color: #fef3c7;
+      font-size: 22px;
+      font-weight: 800;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+    }
+
+    .badge:empty {
+      display: none;
+    }
+
+    .hook {
+      font-family: "DejaVu Sans Condensed", "Liberation Sans Narrow", "DejaVu Sans", sans-serif;
+      font-size: 108px;
+      font-weight: 900;
+      line-height: 0.96;
+      letter-spacing: -0.02em;
+      text-transform: uppercase;
+      color: var(--paper);
+      text-shadow:
+        0 8px 30px rgba(0, 0, 0, 0.92),
+        0 2px 6px rgba(0, 0, 0, 0.9);
+      word-wrap: break-word;
+      overflow-wrap: break-word;
+    }
+
+    .rule {
+      width: 148px;
+      height: 5px;
+      background: var(--accent, #b45309);
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+    }
+  </style>
+</head>
+<body>
+  <div class="canvas">
+    <img class="bg-image" src="{{image_data_uri}}" alt="" />
+    <div class="doc-scrim"></div>
+    <div class="content">
+      <div class="badge">{{subtitle_badge}}</div>
+      <h1 class="hook">{{hook_text}}</h1>
+      <div class="rule"></div>
+    </div>
+  </div>
+</body>
+</html>

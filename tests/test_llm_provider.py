@@ -211,7 +211,23 @@ def test_local_endpoint_sets_ollama_num_ctx_and_uses_default_max_tokens() -> Non
 
     call_kwargs = client.chat.completions.create.call_args.kwargs
     assert call_kwargs["max_tokens"] == 4096
-    assert call_kwargs["extra_body"]["options"]["num_ctx"] >= 4096
+    assert call_kwargs["extra_body"]["options"]["num_ctx"] >= 8192
+
+
+def test_local_endpoint_expands_num_ctx_for_long_scripts_without_truncating() -> None:
+    llm, client = _make_llm(
+        _fake_completion('{"title": "OK", "count": 1}'),
+        base_url="http://localhost:11434/v1",
+        model="qwen3.5:9b",
+        max_tokens=4096,
+        num_ctx=16384,
+    )
+    long_prompt = " ".join(["history"] * 12000)  # ~96k chars -> ~32k tokens
+
+    llm.generate(system="Audit long script.", prompt=long_prompt, json_schema=SampleOutput)
+
+    call_kwargs = client.chat.completions.create.call_args.kwargs
+    assert call_kwargs["extra_body"]["options"]["num_ctx"] > 16384
 
 
 def test_json_truncation_retries_with_higher_max_tokens_and_clean_messages() -> None:

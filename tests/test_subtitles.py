@@ -188,3 +188,65 @@ def test_align_audio_with_whisper_cpu_fallback_during_transcribe(
     json_path = tmp_path / "04_timestamps.json"
     assert json_path.is_file()
     assert load_json_model(TimestampsDocument, json_path) == doc
+
+
+def test_align_timestamps_with_script_restores_proper_nouns_and_compiles_srt(tmp_path: Path) -> None:
+    from src.models import Scene, ScriptDocument
+    from src.subtitles import align_timestamps_with_script, compile_srt_captions, format_srt_timestamp
+
+    assert format_srt_timestamp(0) == "00:00:00,000"
+    assert format_srt_timestamp(3_661_250) == "01:01:01,250"
+
+    script = ScriptDocument(
+        job_id="20261220_001",
+        channel_id="horror_nosleep_en",
+        title="Franklin Expedition",
+        language="en",
+        target_duration_sec=30,
+        scenes=[
+            Scene(
+                scene_id=1,
+                narration_text=(
+                    "Commander James Fitzjames spoke with the Inuit guides near HMS Erebus."
+                ),
+                visual_prompt="Arctic sea",
+                mood="mysterious",
+            )
+        ],
+    )
+    whisper_doc = TimestampsDocument(
+        language="en",
+        words=[
+            _w("Dr.", 0, 200),
+            _w("James", 210, 450),
+            _w("Fitz", 460, 700),
+            _w("James", 710, 950),
+            _w("spoke", 960, 1200),
+            _w("with", 1210, 1350),
+            _w("the", 1360, 1480),
+            _w("Inuits", 1490, 1800),
+            _w("guides", 1810, 2100),
+            _w("near", 2110, 2300),
+            _w("HMS", 2310, 2550),
+            _w("Eribus", 2560, 2900),
+        ],
+    )
+
+    aligned = align_timestamps_with_script(whisper_doc, script)
+    words_out = [w.word for w in aligned.words]
+    assert "Fitzjames" in words_out
+    assert "Inuit" in words_out
+    assert "Inuits" not in words_out
+    assert "Erebus." in words_out
+    # El timestamp combinado de Fitz + James se preserva en Fitzjames
+    fitz_word = next(w for w in aligned.words if w.word == "Fitzjames")
+    assert fitz_word.start_ms == 460
+    assert fitz_word.end_ms == 950
+
+    out_srt = tmp_path / "05_captions.srt"
+    compile_srt_captions(aligned, out_srt)
+    srt_text = out_srt.read_text(encoding="utf-8")
+    assert "1\n00:00:00,000 --> " in srt_text
+    assert "Fitzjames" in srt_text
+    assert "Inuit" in srt_text
+    assert r"\kf" not in srt_text

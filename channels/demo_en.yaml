@@ -1,5 +1,6 @@
 channel_id: demo_en
 name: Demo Story Lab (EN)
+channel_mode: archive_documentary
 language: en
 niche: mystery_short_stories
 
@@ -30,16 +31,23 @@ tts:
 
 audio:
   ambient_track: assets/music/demo_ambient.wav
-  ambient_db: -24.0
-  target_lufs: -14.0
+  ambient_db: -28.0
+  target_lufs: -15.0
+  target_voice_lufs: -15.0
+  music_gain_db_under_voice: -28.0
+  enable_ducking: true
 
 visual:
   mode: atmosphere
   resolution: 1280x720
   fps: 24
-  enable_subtitles: true
+  enable_subtitles: false
+  burn_subtitles: false
   subtitle_style: clean_bottom
   image_provider: mock
+  fallback_loop_asset: assets/loops/synthetic_dark_loop.mp4
+  rotation_clip_count: 6
+  crossfade_sec: 1.5
 
 packaging:
   thumbnail_template: templates/thumbnails/default_en.png

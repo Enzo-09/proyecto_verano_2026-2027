@@ -1,5 +1,15 @@
 """Etapa 01 — Generación de guion (`01_source.json` -> `02_script.json`).
 
+Pipeline de 3 pasos para historias originales:
+  - Paso 1 (`01a_outline.md`): genera y guarda `runs/<job_id>/02a_blueprint.json`.
+  - Paso 2 (`01b_block_writer.md`): genera bloque por bloque con continuidad estricta
+    (`fact_sheet`, `rolling_summary`, `active_props_and_setting`, últimas 120 palabras)
+    y guarda progreso incremental en `runs/<job_id>/02a_blocks_progress.json`.
+  - Paso 3 (`01c_script_qa.md` + validación determinista): audita clichés prohibidos
+    y solapamiento de n-gramas entre bloques, regenera selectivamente solo los bloques
+    con `severity == "blocker"` (máximo 1 reintento por bloque), guarda el reporte
+    final en `runs/<job_id>/02b_script_qa.json` y ensambla `02_script.json`.
+
 Implementa ejecución estrictamente idempotente, carga dinámica de prompts desde
 `prompts/`, soporte para `--test-mode` (30–45 s) y `--force`, registro de
 orígenes procesados en SQLite y acumulación de tokens/costo en el job.
@@ -7,18 +17,28 @@ orígenes procesados en SQLite y acumulación de tokens/costo en el job.
 
 from __future__ import annotations
 
+import json
+import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import ValidationError
 
 from src.db import create_job, get_job, init_db, mark_source_processed, update_job_stage
 from src.models import (
+    BlockWriterOutput,
+    BlocksProgressDocument,
     ChannelConfig,
+    GeneratedBlockRecord,
     JobRunConfig,
+    Scene,
+    ScriptBlueprint,
     ScriptDocument,
+    ScriptQAIssue,
+    ScriptQAReport,
     SourceDocument,
     load_json_model,
     save_json_model,
@@ -32,11 +52,14 @@ from src.sources.reddit import (
 from src.utils import generate_job_id, get_logger, load_effective_channel_config
 
 SOURCE_FILENAME = "01_source.json"
+BLUEPRINT_FILENAME = "02a_blueprint.json"
+BLOCKS_PROGRESS_FILENAME = "02a_blocks_progress.json"
+SCRIPT_QA_FILENAME = "02b_script_qa.json"
 SCRIPT_FILENAME = "02_script.json"
 
-PROMPT_OUTLINE = "original_outline.md"
-PROMPT_EXPAND = "original_expand_block.md"
-PROMPT_EXPAND_CONTINUE = "original_expand_continue.md"
+PROMPT_OUTLINE = "01a_outline.md"
+PROMPT_BLOCK_WRITER = "01b_block_writer.md"
+PROMPT_SCRIPT_QA = "01c_script_qa.md"
 PROMPT_POLISH = "oral_polish.md"
 PROMPT_SEGMENT = "scene_segmentation.md"
 
@@ -45,28 +68,55 @@ TEST_MODE_TARGET_WORDS = 105
 TEST_MODE_TARGET_DURATION_SEC = 40
 NORMAL_ORIGINAL_MIN_WORDS = 3000
 TARGET_WORDS_PER_BLOCK = 300
-EXPAND_MIN_WORD_RATIO = 0.75
 MAX_WORD_LOSS_RATIO = 0.20
-PREVIOUS_EXCERPT_WORDS = 180
+LAST_BLOCK_TAIL_WORDS = 120
+OVERLAP_PREV_TAIL_WORDS = 150
+OVERLAP_CURR_HEAD_WORDS = 100
+OVERLAP_NGRAM_SIZE = 5
+DEFAULT_SCRIPT_OLLAMA_NUM_CTX = 16384
 
+BANNED_CLICHE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"\bscent of decay\b",
+        r"\bancient decay\b",
+        r"\bthick with the scent of\b",
+        r"\bolor a podredumbre\b",
+        r"\beerie elongated shadows\b",
+        r"\blabyrinth of shadows\b",
+        r"\bshadows danced\b",
+        r"\bdancing shadows\b",
+        r"\bsombras danzantes\b",
+        r"\bchill(?:s)?\s+(?:run|ran|running)\s+down\s+(?:his|her|their|my)\s+spine\b",
+        r"\bsent shivers\b",
+        r"\bescalofr[ií]o\s+recorri[oó]\s+su\s+espalda\b",
+        r"\bthe silence was deafening\b",
+        r"\bel silencio era ensordecedor\b",
+        r"\bechoed through the halls\b",
+        r"\bunbeknownst to\b",
+        r"\btapestry of\b",
+        r"\btestament to\b",
+        r"\bdelve(?:s|d|ing)?\b",
+        r"\bwhispering shadows\b",
+    )
+)
 
-class OutlineBlock(BaseModel):
-    """Bloque narrativo intermedio de la escaleta (solo interno a la etapa 01)."""
+_WORD_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
-    block_index: int = Field(ge=1)
-    chapter_title: str = Field(min_length=1)
-    summary: str = Field(min_length=1)
-    key_beats: list[str] = Field(min_length=1)
-
-
-class StoryOutline(BaseModel):
-    """Escaleta intermedia para historias originales (solo interna a la etapa 01)."""
-
-    title: str = Field(min_length=1)
-    premise: str = Field(min_length=1)
-    characters: list[str] = Field(min_length=1)
-    blocks: list[OutlineBlock] = Field(min_length=1)
-    final_twist: str = Field(min_length=1)
+_PURPOSE_MOOD_MAP: dict[tuple[str, str], str] = {
+    ("calm_sleep", "hook_paradox"): "calm",
+    ("calm_sleep", "setting_scene"): "serene",
+    ("calm_sleep", "rising_detail"): "peaceful",
+    ("calm_sleep", "turning_point"): "gentle",
+    ("calm_sleep", "aftermath"): "soothing",
+    ("calm_sleep", "reflection_outro"): "sleepy",
+    ("investigative_documentary", "hook_paradox"): "mysterious",
+    ("investigative_documentary", "setting_scene"): "atmospheric",
+    ("investigative_documentary", "rising_detail"): "intriguing",
+    ("investigative_documentary", "turning_point"): "tense",
+    ("investigative_documentary", "aftermath"): "somber",
+    ("investigative_documentary", "reflection_outro"): "reflective",
+}
 
 
 @dataclass(slots=True)
@@ -81,6 +131,8 @@ class ScriptStageResult:
     input_tokens: int
     output_tokens: int
     estimated_cost_usd: float
+    blueprint_path: Path | None = None
+    qa_report_path: Path | None = None
 
 
 def _render_prompt(prompts_dir: Path, filename: str, **variables: object) -> str:
@@ -111,6 +163,37 @@ def _try_load_valid_source(source_path: Path) -> SourceDocument | None:
         return load_json_model(SourceDocument, source_path)
     except ValidationError:
         return None
+
+
+def _try_load_valid_blueprint(blueprint_path: Path) -> ScriptBlueprint | None:
+    if not blueprint_path.is_file():
+        return None
+    try:
+        return load_json_model(ScriptBlueprint, blueprint_path)
+    except ValidationError:
+        return None
+
+
+def _try_load_blocks_progress(progress_path: Path) -> BlocksProgressDocument | None:
+    if not progress_path.is_file():
+        return None
+    try:
+        return load_json_model(BlocksProgressDocument, progress_path)
+    except ValidationError:
+        return None
+
+
+def _resolve_script_num_ctx(channel_cfg: ChannelConfig) -> int:
+    """Calcula un `num_ctx` explícito adecuado para Ollama (ej. `qwen3.5:9b`)."""
+    if channel_cfg.llm.num_ctx is not None:
+        return channel_cfg.llm.num_ctx
+    raw_env = (os.getenv("LLM_NUM_CTX") or "").strip()
+    if raw_env:
+        try:
+            return max(DEFAULT_SCRIPT_OLLAMA_NUM_CTX, int(raw_env))
+        except ValueError:
+            pass
+    return DEFAULT_SCRIPT_OLLAMA_NUM_CTX
 
 
 def _compute_original_targets(
@@ -154,7 +237,7 @@ def _compute_original_targets(
 
 
 def _compute_scene_range(channel_cfg: ChannelConfig, target_words: int, test_mode: bool) -> tuple[int, int]:
-    """Devuelve `(min_scenes, max_scenes)` objetivo para la segmentación."""
+    """Devuelve `(min_scenes, max_scenes)` objetivo para la segmentación (flujo Reddit)."""
     if test_mode:
         return 1, 4
     script_cfg = channel_cfg.script
@@ -218,6 +301,175 @@ def _estimate_max_tokens(target_words: int, *, is_json: bool = False, configured
     return estimated
 
 
+def _format_target_minutes(target_duration_sec: int) -> str:
+    minutes = target_duration_sec / 60.0
+    if abs(minutes - round(minutes)) < 0.05 and minutes >= 1.0:
+        return str(round(minutes))
+    return f"{minutes:.1f}"
+
+
+def detect_banned_cliches(text: str) -> list[str]:
+    """Detecta clichés prohibidos (case-insensitive) en un bloque de narración."""
+    matches: list[str] = []
+    seen: set[str] = set()
+    for pattern in BANNED_CLICHE_PATTERNS:
+        for match in pattern.finditer(text):
+            matched_str = match.group(0).strip()
+            key = matched_str.lower()
+            if key and key not in seen:
+                seen.add(key)
+                matches.append(matched_str)
+    return matches
+
+
+def detect_ngram_overlaps(
+    prev_text: str,
+    curr_text: str,
+    *,
+    prev_tail_words: int = OVERLAP_PREV_TAIL_WORDS,
+    curr_head_words: int = OVERLAP_CURR_HEAD_WORDS,
+    ngram_size: int = OVERLAP_NGRAM_SIZE,
+) -> list[str]:
+    """Detecta solapamiento de n-gramas entre las últimas palabras de un bloque y las primeras del siguiente."""
+    prev_tokens = _WORD_TOKEN_RE.findall(prev_text.lower())[-prev_tail_words:]
+    curr_tokens = _WORD_TOKEN_RE.findall(curr_text.lower())[:curr_head_words]
+    if len(prev_tokens) < ngram_size or len(curr_tokens) < ngram_size:
+        return []
+
+    prev_ngrams = {
+        tuple(prev_tokens[i : i + ngram_size])
+        for i in range(len(prev_tokens) - ngram_size + 1)
+    }
+    overlaps: list[str] = []
+    seen: set[tuple[str, ...]] = set()
+    for i in range(len(curr_tokens) - ngram_size + 1):
+        gram = tuple(curr_tokens[i : i + ngram_size])
+        if gram in prev_ngrams and gram not in seen:
+            seen.add(gram)
+            overlaps.append(" ".join(gram))
+    return overlaps
+
+
+def run_deterministic_qa(blocks: list[GeneratedBlockRecord]) -> list[ScriptQAIssue]:
+    """Ejecuta validaciones deterministas de clichés prohibidos y solapamiento entre bloques."""
+    issues: list[ScriptQAIssue] = []
+    for block in blocks:
+        for cliche in detect_banned_cliches(block.narration_text):
+            issues.append(
+                ScriptQAIssue(
+                    block_index=block.block_index,
+                    type="ai_cliche",
+                    quote=cliche,
+                    fix_instruction=(
+                        f"Remove the banned cliche '{cliche}' and rewrite the sentence with concrete, "
+                        "period-accurate prose."
+                    ),
+                )
+            )
+
+    for prev_block, curr_block in zip(blocks, blocks[1:]):
+        overlaps = detect_ngram_overlaps(prev_block.narration_text, curr_block.narration_text)
+        if overlaps:
+            sample = overlaps[0]
+            issues.append(
+                ScriptQAIssue(
+                    block_index=curr_block.block_index,
+                    type="continuity_reset",
+                    quote=sample,
+                    fix_instruction=(
+                        f"Remove repeated opening phrasing overlapping with block {prev_block.block_index} "
+                        f"('{sample}') and continue directly from the previous ending."
+                    ),
+                )
+            )
+    return issues
+
+
+def merge_qa_reports(
+    llm_report: ScriptQAReport,
+    deterministic_issues: list[ScriptQAIssue],
+    valid_block_indices: set[int],
+) -> ScriptQAReport:
+    """Combina el reporte del LLM con las validaciones deterministas en Python."""
+    combined_issues = list(llm_report.issues) + list(deterministic_issues)
+    regen_set = {idx for idx in llm_report.blocks_to_regenerate if idx in valid_block_indices}
+
+    if deterministic_issues:
+        severity = "blocker"
+        passed = False
+        for issue in deterministic_issues:
+            if issue.block_index in valid_block_indices:
+                regen_set.add(issue.block_index)
+    else:
+        severity = llm_report.severity
+        passed = llm_report.passed
+
+    if severity == "blocker" and not regen_set:
+        for issue in combined_issues:
+            if issue.block_index in valid_block_indices:
+                regen_set.add(issue.block_index)
+
+    return ScriptQAReport(
+        passed=passed,
+        severity=severity,
+        issues=combined_issues,
+        blocks_to_regenerate=sorted(regen_set),
+    )
+
+
+def _assemble_script_document(
+    *,
+    job_id: str,
+    channel_cfg: ChannelConfig,
+    blueprint: ScriptBlueprint,
+    blocks: list[GeneratedBlockRecord],
+    target_duration_sec: int,
+    test_mode: bool,
+) -> ScriptDocument:
+    """Ensambla `02_script.json` desde los bloques verificados y `visual_anchors` sin reescribir prosa."""
+    anchors = blueprint.visual_anchors
+    pause_ms = 800 if blueprint.tone_profile == "calm_sleep" else 600
+    scenes: list[Scene] = []
+    scene_id = 1
+    anchor_idx = 0
+
+    for block in blocks:
+        if test_mode:
+            segments = [block.narration_text.strip()]
+        else:
+            segments = _split_text_into_chunks(block.narration_text, max_words=130)
+            if not segments:
+                segments = [block.narration_text.strip()]
+
+        mood = _PURPOSE_MOOD_MAP.get((blueprint.tone_profile, block.purpose), "calm" if blueprint.tone_profile == "calm_sleep" else "mysterious")
+
+        for seg_idx, segment_text in enumerate(segments):
+            cleaned = segment_text.strip()
+            if not cleaned:
+                continue
+            scenes.append(
+                Scene(
+                    scene_id=scene_id,
+                    chapter_title=block.title if seg_idx == 0 else None,
+                    narration_text=cleaned,
+                    visual_prompt=anchors[anchor_idx % len(anchors)],
+                    mood=mood,
+                    pause_after_ms=pause_ms,
+                )
+            )
+            scene_id += 1
+            anchor_idx += 1
+
+    return ScriptDocument(
+        job_id=job_id,
+        channel_id=channel_cfg.channel_id,
+        title=blueprint.working_topic,
+        language=channel_cfg.language,
+        target_duration_sec=target_duration_sec,
+        scenes=scenes,
+    )
+
+
 def run_script_stage(
     channel_cfg: ChannelConfig,
     *,
@@ -237,6 +489,9 @@ def run_script_stage(
     resolved_job_id = job_id or generate_job_id(runs_dir)
     run_dir = Path(runs_dir) / resolved_job_id
     source_path = run_dir / SOURCE_FILENAME
+    blueprint_path = run_dir / BLUEPRINT_FILENAME
+    blocks_progress_path = run_dir / BLOCKS_PROGRESS_FILENAME
+    qa_report_path = run_dir / SCRIPT_QA_FILENAME
     script_path = run_dir / SCRIPT_FILENAME
     prompts_root = Path(prompts_dir)
 
@@ -254,17 +509,6 @@ def run_script_stage(
     else:
         effective_source_type = channel_cfg.source.type
 
-    custom_topic_text = (
-        job_run_cfg.custom_topic
-        if job_run_cfg is not None and job_run_cfg.custom_topic
-        else "(none — choose an original premise fitting the channel niche)"
-    )
-    custom_tone_text = (
-        job_run_cfg.custom_tone
-        if job_run_cfg is not None and job_run_cfg.custom_tone
-        else "(default tone for the channel niche)"
-    )
-
     if not force and script_path.is_file():
         try:
             existing_script = load_json_model(ScriptDocument, script_path)
@@ -281,6 +525,8 @@ def run_script_stage(
                 input_tokens=0,
                 output_tokens=0,
                 estimated_cost_usd=0.0,
+                blueprint_path=blueprint_path if blueprint_path.is_file() else None,
+                qa_report_path=qa_report_path if qa_report_path.is_file() else None,
             )
         except ValidationError as exc:
             logger.warning("`%s` existente es inválido; se regenerará: %s", script_path, exc)
@@ -312,10 +558,12 @@ def run_script_stage(
     total_cost_usd = 0.0
     temperature = channel_cfg.llm.temperature
     configured_max_tokens = channel_cfg.llm.max_tokens
+    resolved_num_ctx = _resolve_script_num_ctx(channel_cfg)
 
     provider = llm or OpenAICompatibleLLM(
         model=channel_cfg.llm.model,
         max_tokens=configured_max_tokens,
+        num_ctx=resolved_num_ctx,
     )
 
     def _track(response: LLMResponse) -> LLMResponse:
@@ -327,401 +575,44 @@ def run_script_stage(
 
     try:
         if effective_source_type == "reddit":
-            source = None if force else _try_load_valid_source(source_path)
-            if source is None:
-                if job_run_cfg is not None and job_run_cfg.pinned_reddit_post is not None:
-                    logger.info(
-                        "Job %s: usando post fijado de Reddit desde `00_job_config.json`...",
-                        resolved_job_id,
-                    )
-                    fallback_sub = channel_cfg.source.subreddits[0] if channel_cfg.source.subreddits else None
-                    source = build_source_from_pinned_post(
-                        job_run_cfg.pinned_reddit_post,
-                        fallback_post_id=job_run_cfg.pinned_reddit_post_id,
-                        fallback_subreddit=fallback_sub,
-                    )
-                elif job_run_cfg is not None and job_run_cfg.pinned_reddit_post_id is not None:
-                    logger.info(
-                        "Job %s: obteniendo post fijado de Reddit id=%s...",
-                        resolved_job_id,
-                        job_run_cfg.pinned_reddit_post_id,
-                    )
-                    source = fetch_reddit_story_by_id(job_run_cfg.pinned_reddit_post_id, channel_cfg)
-                else:
-                    logger.info("Job %s: obteniendo historia desde Reddit...", resolved_job_id)
-                    fetcher = reddit_fetcher or fetch_next_reddit_story
-                    source = fetcher(channel_cfg, test_mode=test_mode, db_path=db_path)
-                save_json_model(source, source_path)
-
-            update_job_stage(
-                resolved_job_id,
-                source_type=source.source_type,
-                source_id=source.source_id,
-                db_path=db_path,
-            )
-
-            if test_mode:
-                target_words = TEST_MODE_TARGET_WORDS
-                target_duration_sec = TEST_MODE_TARGET_DURATION_SEC
-            elif job_run_cfg is not None and job_run_cfg.target_words is not None:
-                target_words = job_run_cfg.target_words
-                target_duration_sec = (
-                    max(30, round(job_run_cfg.target_duration_minutes * 60.0))
-                    if job_run_cfg.target_duration_minutes is not None
-                    else max(30, round(target_words / WORDS_PER_SECOND))
-                )
-            elif job_run_cfg is not None and job_run_cfg.target_duration_minutes is not None:
-                target_duration_sec = max(30, round(job_run_cfg.target_duration_minutes * 60.0))
-                target_words = max(1, round(target_duration_sec * WORDS_PER_SECOND))
-            else:
-                target_words = max(1, len(source.raw_text.split()))
-                target_duration_sec = max(30, round(target_words / WORDS_PER_SECOND))
-
-            if test_mode:
-                draft_chunks: list[tuple[str, str | None]] = [(source.raw_text, None)]
-            else:
-                draft_chunks = [
-                    (chunk, None) for chunk in _split_text_into_chunks(source.raw_text, TARGET_WORDS_PER_BLOCK)
-                ]
-        else:
-            target_words, num_blocks, target_duration_sec = _compute_original_targets(
-                channel_cfg,
-                test_mode,
+            script, source = _run_reddit_pipeline(
+                resolved_job_id=resolved_job_id,
+                channel_cfg=channel_cfg,
                 job_run_cfg=job_run_cfg,
-            )
-            mode_note = (
-                f"test_mode=true; 1 short block, 90-120 words total (~{TEST_MODE_TARGET_DURATION_SEC}s)"
-                if test_mode
-                else f"test_mode=false; {num_blocks} blocks, ~{target_words} words total"
-            )
-
-            outline_prompt = _render_prompt(
-                prompts_root,
-                PROMPT_OUTLINE,
-                language=channel_cfg.language,
-                niche=channel_cfg.niche,
-                channel_name=channel_cfg.name,
-                custom_topic=custom_topic_text,
-                custom_tone=custom_tone_text,
-                num_blocks=num_blocks,
-                target_words=target_words,
-                mode_note=mode_note,
-            )
-            logger.info(
-                "Job %s: generando outline (%d bloque(s), objetivo ~%d palabras)...",
-                resolved_job_id,
-                num_blocks,
-                target_words,
-            )
-            outline_resp = _track(
-                provider.generate(
-                    system=outline_prompt,
-                    prompt="Generate the JSON outline.",
-                    json_schema=StoryOutline,
-                    temperature=temperature,
-                    max_tokens=_estimate_max_tokens(num_blocks * 200, is_json=True, configured=configured_max_tokens),
-                )
-            )
-            outline = outline_resp.content
-            assert isinstance(outline, StoryOutline)
-
-            blocks = outline.blocks[:1] if test_mode else outline.blocks
-            total_blocks = len(blocks)
-            words_per_block = max(90, round(target_words / total_blocks))
-            characters_text = "\n".join(f"- {item}" for item in outline.characters)
-
-            expanded_parts: list[str] = []
-            for idx, block in enumerate(blocks, start=1):
-                is_final = idx == total_blocks
-                ending_rule = (
-                    f"FINAL BLOCK. Reveal and pay off the final_twist: {outline.final_twist}"
-                    if is_final
-                    else "NON-FINAL BLOCK. Do NOT reveal the final twist or resolve the ending yet."
-                )
-                previous_excerpt = _tail_words(expanded_parts[-1], PREVIOUS_EXCERPT_WORDS) if expanded_parts else "(none)"
-                beats_text = "\n".join(f"- {beat}" for beat in block.key_beats)
-
-                expand_prompt = _render_prompt(
-                    prompts_root,
-                    PROMPT_EXPAND,
-                    language=channel_cfg.language,
-                    title=outline.title,
-                    premise=outline.premise,
-                    custom_tone=custom_tone_text,
-                    characters=characters_text,
-                    block_index=idx,
-                    total_blocks=total_blocks,
-                    chapter_title=block.chapter_title,
-                    target_words=words_per_block,
-                    block_summary=block.summary,
-                    key_beats=beats_text,
-                    previous_excerpt=previous_excerpt,
-                    ending_rule=ending_rule,
-                )
-                logger.info(
-                    "Job %s: expandiendo bloque %d/%d (%s)...",
-                    resolved_job_id,
-                    idx,
-                    total_blocks,
-                    block.chapter_title,
-                )
-                block_resp = _track(
-                    provider.generate(
-                        system=expand_prompt,
-                        prompt=f"Write block {idx} of {total_blocks}.",
-                        temperature=temperature,
-                        max_tokens=_estimate_max_tokens(words_per_block, is_json=False, configured=configured_max_tokens),
-                    )
-                )
-                block_text = str(block_resp.content).strip()
-                block_words = _word_count(block_text)
-                min_block_words = round(words_per_block * EXPAND_MIN_WORD_RATIO)
-                if block_words < min_block_words:
-                    missing_words = max(50, words_per_block - block_words)
-                    logger.warning(
-                        "Job %s: bloque %d/%d devolvió %d palabras (< %d, 75%% de %d); "
-                        "reintentando 1 vez para continuar y profundizar la escena (~%d palabras extra)...",
-                        resolved_job_id,
-                        idx,
-                        total_blocks,
-                        block_words,
-                        min_block_words,
-                        words_per_block,
-                        missing_words,
-                    )
-                    continue_prompt = _render_prompt(
-                        prompts_root,
-                        PROMPT_EXPAND_CONTINUE,
-                        language=channel_cfg.language,
-                        title=outline.title,
-                        block_index=idx,
-                        total_blocks=total_blocks,
-                        chapter_title=block.chapter_title,
-                        target_words=words_per_block,
-                        current_words=block_words,
-                        missing_words=missing_words,
-                        block_summary=block.summary,
-                        key_beats=beats_text,
-                        ending_rule=ending_rule,
-                        current_draft=block_text,
-                    )
-                    retry_resp = _track(
-                        provider.generate(
-                            system=continue_prompt,
-                            prompt=f"Continue block {idx} of {total_blocks} seamlessly.",
-                            temperature=temperature,
-                            max_tokens=_estimate_max_tokens(
-                                missing_words,
-                                is_json=False,
-                                configured=configured_max_tokens,
-                            ),
-                        )
-                    )
-                    continuation = str(retry_resp.content).strip()
-                    if continuation:
-                        block_text = f"{block_text}\n\n{continuation}" if block_text else continuation
-                        block_words = _word_count(block_text)
-                    logger.info(
-                        "Job %s: bloque %d/%d tras reintento tiene %d palabras (objetivo ~%d).",
-                        resolved_job_id,
-                        idx,
-                        total_blocks,
-                        block_words,
-                        words_per_block,
-                    )
-                expanded_parts.append(block_text)
-
-            expanded_total_words = sum(_word_count(part) for part in expanded_parts)
-            logger.info(
-                "Job %s: sub-etapa expand completada: %d bloque(s), %d palabras (objetivo ~%d).",
-                resolved_job_id,
-                len(expanded_parts),
-                expanded_total_words,
-                target_words,
-            )
-
-            raw_draft = "\n\n".join(part for part in expanded_parts if part)
-            source = SourceDocument(
-                source_type="original",
-                source_id=f"orig_{resolved_job_id}",
-                url=None,
-                title=outline.title,
-                raw_text=raw_draft,
-                subreddit=None,
-                score=None,
-                fetched_at=datetime.now(timezone.utc),
-            )
-            save_json_model(source, source_path)
-            update_job_stage(
-                resolved_job_id,
-                source_type=source.source_type,
-                source_id=source.source_id,
+                test_mode=test_mode,
+                force=force,
+                source_path=source_path,
+                prompts_root=prompts_root,
                 db_path=db_path,
+                provider=provider,
+                track=_track,
+                reddit_fetcher=reddit_fetcher,
+                temperature=temperature,
+                configured_max_tokens=configured_max_tokens,
             )
-            draft_chunks = [
-                (part, block.chapter_title)
-                for part, block in zip(expanded_parts, blocks)
-                if part
-            ]
+            final_blueprint_path: Path | None = None
+            final_qa_path: Path | None = None
+        else:
+            script, source = _run_original_three_step_pipeline(
+                resolved_job_id=resolved_job_id,
+                channel_cfg=channel_cfg,
+                job_run_cfg=job_run_cfg,
+                test_mode=test_mode,
+                force=force,
+                source_path=source_path,
+                blueprint_path=blueprint_path,
+                blocks_progress_path=blocks_progress_path,
+                qa_report_path=qa_report_path,
+                prompts_root=prompts_root,
+                db_path=db_path,
+                provider=provider,
+                track=_track,
+                temperature=temperature,
+                configured_max_tokens=configured_max_tokens,
+            )
+            final_blueprint_path = blueprint_path
+            final_qa_path = qa_report_path
 
-        total_chunks = len(draft_chunks)
-        polished_chunks: list[tuple[str, str | None]] = []
-        for idx, (chunk_text, chapter_hint) in enumerate(draft_chunks, start=1):
-            input_words = _word_count(chunk_text)
-            chunk_target_words = target_words if total_chunks == 1 else max(90, input_words)
-            section_note = (
-                "1/1 (full story)"
-                if total_chunks == 1
-                else f"{idx}/{total_chunks} ({'opening' if idx == 1 else 'continuation'})"
-            )
-            polish_prompt = _render_prompt(
-                prompts_root,
-                PROMPT_POLISH,
-                language=channel_cfg.language,
-                title=source.title,
-                section_note=section_note,
-                target_words=chunk_target_words,
-                source_text=chunk_text,
-            )
-            logger.info("Job %s: aplicando pulido oral (%d/%d)...", resolved_job_id, idx, total_chunks)
-            polish_resp = _track(
-                provider.generate(
-                    system=polish_prompt,
-                    prompt="Return the polished spoken-word narration.",
-                    temperature=temperature,
-                    max_tokens=_estimate_max_tokens(chunk_target_words, is_json=False, configured=configured_max_tokens),
-                )
-            )
-            polished_text = str(polish_resp.content).strip()
-            output_words = _word_count(polished_text)
-            reference_words = (
-                min(input_words, chunk_target_words)
-                if (test_mode and effective_source_type == "reddit")
-                else input_words
-            )
-            if not polished_text or (
-                reference_words > 0 and output_words < reference_words * (1.0 - MAX_WORD_LOSS_RATIO)
-            ):
-                loss_pct = (1.0 - (output_words / reference_words)) * 100.0 if reference_words > 0 else 100.0
-                logger.warning(
-                    "Job %s: oral_polish bloque %d/%d perdió %.1f%% de palabras (%d -> %d); "
-                    "se conserva el texto expandido para evitar compresión excesiva.",
-                    resolved_job_id,
-                    idx,
-                    total_chunks,
-                    loss_pct,
-                    reference_words,
-                    output_words,
-                )
-                final_polished = chunk_text
-            else:
-                final_polished = polished_text
-            polished_chunks.append((final_polished, chapter_hint))
-
-        polish_input_total_words = sum(_word_count(chunk_text) for chunk_text, _ in draft_chunks)
-        polished_total_words = sum(_word_count(text) for text, _ in polished_chunks)
-        logger.info(
-            "Job %s: sub-etapa oral_polish completada: %d bloque(s), %d palabras (entrada: %d).",
-            resolved_job_id,
-            len(polished_chunks),
-            polished_total_words,
-            polish_input_total_words,
-        )
-
-        total_min_scenes, total_max_scenes = _compute_scene_range(channel_cfg, target_words, test_mode)
-        chunk_scene_ranges = _split_range_evenly(total_min_scenes, total_max_scenes, len(polished_chunks))
-        chunk_results: list[tuple[ScriptDocument, str | None]] = []
-        for idx, ((polished_part, chapter_hint), (min_sc, max_sc)) in enumerate(
-            zip(polished_chunks, chunk_scene_ranges),
-            start=1,
-        ):
-            section_note = (
-                "1/1 (full story)"
-                if len(polished_chunks) == 1
-                else f"{idx}/{len(polished_chunks)} ({'opening' if idx == 1 else 'continuation'})"
-            )
-            segment_prompt = _render_prompt(
-                prompts_root,
-                PROMPT_SEGMENT,
-                job_id=resolved_job_id,
-                channel_id=channel_cfg.channel_id,
-                title=source.title,
-                language=channel_cfg.language,
-                target_duration_sec=target_duration_sec,
-                section_note=section_note,
-                min_scenes=min_sc,
-                max_scenes=max_sc,
-                polished_text=polished_part,
-            )
-            logger.info(
-                "Job %s: segmentando escenas (%d/%d, rango %d-%d)...",
-                resolved_job_id,
-                idx,
-                len(polished_chunks),
-                min_sc,
-                max_sc,
-            )
-            seg_input_words = _word_count(polished_part)
-            part_words = max(90, seg_input_words)
-            segment_resp = _track(
-                provider.generate(
-                    system=segment_prompt,
-                    prompt="Return the segmented ScriptDocument JSON.",
-                    json_schema=ScriptDocument,
-                    temperature=min(temperature, 0.4),
-                    max_tokens=_estimate_max_tokens(part_words, is_json=True, configured=configured_max_tokens),
-                )
-            )
-            chunk_script = segment_resp.content
-            assert isinstance(chunk_script, ScriptDocument)
-            seg_output_words = sum(_word_count(scene.narration_text) for scene in chunk_script.scenes)
-            if seg_input_words > 0 and seg_output_words < seg_input_words * (1.0 - MAX_WORD_LOSS_RATIO):
-                loss_pct = (1.0 - (seg_output_words / seg_input_words)) * 100.0
-                logger.warning(
-                    "Job %s: scene_segmentation bloque %d/%d perdió %.1f%% de palabras respecto a su entrada (%d -> %d).",
-                    resolved_job_id,
-                    idx,
-                    len(polished_chunks),
-                    loss_pct,
-                    seg_input_words,
-                    seg_output_words,
-                )
-            chunk_results.append((chunk_script, chapter_hint))
-
-        segmented_total_words = sum(
-            _word_count(scene.narration_text)
-            for chunk_script, _ in chunk_results
-            for scene in chunk_script.scenes
-        )
-        logger.info(
-            "Job %s: sub-etapa scene_segmentation completada: %d bloque(s), %d escena(s), %d palabras (entrada: %d).",
-            resolved_job_id,
-            len(chunk_results),
-            sum(len(chunk_script.scenes) for chunk_script, _ in chunk_results),
-            segmented_total_words,
-            polished_total_words,
-        )
-
-        merged_scenes: list[dict[str, object]] = []
-        next_scene_id = 1
-        for chunk_script, chapter_hint in chunk_results:
-            for local_idx, scene in enumerate(chunk_script.scenes):
-                scene_data = scene.model_dump()
-                scene_data["scene_id"] = next_scene_id
-                if local_idx == 0 and scene_data.get("chapter_title") is None and chapter_hint:
-                    scene_data["chapter_title"] = chapter_hint
-                merged_scenes.append(scene_data)
-                next_scene_id += 1
-
-        script_payload = {
-            "job_id": resolved_job_id,
-            "channel_id": channel_cfg.channel_id,
-            "title": chunk_results[0][0].title,
-            "language": channel_cfg.language,
-            "target_duration_sec": target_duration_sec,
-            "scenes": merged_scenes,
-        }
-        script = ScriptDocument.model_validate(script_payload)
         save_json_model(script, script_path)
 
         mark_source_processed(
@@ -773,6 +664,8 @@ def run_script_stage(
             input_tokens=total_input_tokens,
             output_tokens=total_output_tokens,
             estimated_cost_usd=round(total_cost_usd, 8),
+            blueprint_path=final_blueprint_path,
+            qa_report_path=final_qa_path,
         )
     except Exception as exc:
         update_job_stage(
@@ -784,3 +677,478 @@ def run_script_stage(
             db_path=db_path,
         )
         raise
+
+
+def _run_original_three_step_pipeline(
+    *,
+    resolved_job_id: str,
+    channel_cfg: ChannelConfig,
+    job_run_cfg: JobRunConfig | None,
+    test_mode: bool,
+    force: bool,
+    source_path: Path,
+    blueprint_path: Path,
+    blocks_progress_path: Path,
+    qa_report_path: Path,
+    prompts_root: Path,
+    db_path: str | Path | None,
+    provider: LLMProvider,
+    track: Callable[[LLMResponse], LLMResponse],
+    temperature: float,
+    configured_max_tokens: int | None,
+) -> tuple[ScriptDocument, SourceDocument]:
+    """Ejecuta el pipeline original de 3 pasos: Blueprint -> Bloques -> QA + regeneración selectiva."""
+    logger = get_logger(__name__)
+    target_words, num_blocks, target_duration_sec = _compute_original_targets(
+        channel_cfg,
+        test_mode,
+        job_run_cfg=job_run_cfg,
+    )
+    target_minutes_str = _format_target_minutes(target_duration_sec)
+
+    base_topic = (
+        job_run_cfg.custom_topic
+        if job_run_cfg is not None and job_run_cfg.custom_topic
+        else channel_cfg.niche.replace("_", " ")
+    )
+    custom_tone = job_run_cfg.custom_tone if job_run_cfg is not None else None
+    topic_for_prompt = f"{base_topic} (tone: {custom_tone})" if custom_tone else base_topic
+
+    # ------------------------------------------------------------------
+    # Paso 1: Blueprint (`02a_blueprint.json`)
+    # ------------------------------------------------------------------
+    blueprint = None if force else _try_load_valid_blueprint(blueprint_path)
+    if blueprint is not None:
+        logger.info("Job %s: reutilizando blueprint existente en %s.", resolved_job_id, blueprint_path)
+    else:
+        outline_prompt = _render_prompt(
+            prompts_root,
+            PROMPT_OUTLINE,
+            channel_name=channel_cfg.name,
+            channel_mode=channel_cfg.channel_mode,
+            target_minutes=target_minutes_str,
+            topic=topic_for_prompt,
+            language=channel_cfg.language,
+        )
+        logger.info(
+            "Job %s: Paso 1 — generando blueprint (%d bloque(s) sugeridos, ~%d palabras, modo=%s)...",
+            resolved_job_id,
+            num_blocks,
+            target_words,
+            channel_cfg.channel_mode,
+        )
+        outline_user_msg = (
+            f"Generate the JSON blueprint with {num_blocks} block(s) totaling ~{target_words} words."
+        )
+        outline_resp = track(
+            provider.generate(
+                system=outline_prompt,
+                prompt=outline_user_msg,
+                json_schema=ScriptBlueprint,
+                temperature=temperature,
+                max_tokens=_estimate_max_tokens(max(num_blocks * 250, 600), is_json=True, configured=configured_max_tokens),
+            )
+        )
+        blueprint = outline_resp.content
+        assert isinstance(blueprint, ScriptBlueprint)
+
+        if test_mode and len(blueprint.blocks) > 1:
+            first_block = blueprint.blocks[0].model_copy(
+                update={"block_index": 1, "target_words": min(blueprint.blocks[0].target_words, TEST_MODE_TARGET_WORDS)}
+            )
+            blueprint = blueprint.model_copy(update={"blocks": [first_block]})
+        save_json_model(blueprint, blueprint_path)
+
+    blocks = blueprint.blocks[:1] if test_mode else blueprint.blocks
+    total_blocks = len(blocks)
+    fact_sheet_json = json.dumps(blueprint.fact_sheet.model_dump(), ensure_ascii=False, indent=2)
+
+    # ------------------------------------------------------------------
+    # Paso 2: Escritura bloque por bloque con progreso incremental
+    # ------------------------------------------------------------------
+    existing_progress = None if force else _try_load_blocks_progress(blocks_progress_path)
+    completed_by_index: dict[int, GeneratedBlockRecord] = {}
+    if existing_progress is not None:
+        for rec in existing_progress.blocks:
+            completed_by_index[rec.block_index] = rec
+
+    def _generate_single_block(
+        block_plan,
+        *,
+        prev_record: GeneratedBlockRecord | None,
+        qa_fix_instructions: list[str] | None = None,
+    ) -> GeneratedBlockRecord:
+        rolling_summary = (
+            prev_record.updated_rolling_summary
+            if prev_record is not None
+            else "(inicio del episodio — todavía no hay bloques previos)"
+        )
+        active_props_and_setting = (
+            prev_record.updated_active_props_and_setting
+            if prev_record is not None
+            else blueprint.era_and_setting
+        )
+        last_120_words = (
+            _tail_words(prev_record.narration_text, LAST_BLOCK_TAIL_WORDS)
+            if prev_record is not None
+            else "(ninguno — este es el primer bloque)"
+        )
+        block_target_words = TEST_MODE_TARGET_WORDS if test_mode else block_plan.target_words
+        current_block_json = json.dumps(block_plan.model_dump(), ensure_ascii=False, indent=2)
+
+        writer_prompt = _render_prompt(
+            prompts_root,
+            PROMPT_BLOCK_WRITER,
+            block_index=block_plan.block_index,
+            total_blocks=total_blocks,
+            channel_name=channel_cfg.name,
+            channel_mode=channel_cfg.channel_mode,
+            language=channel_cfg.language,
+            rolling_summary=rolling_summary,
+            active_props_and_setting=active_props_and_setting,
+            last_120_words=last_120_words,
+            current_block_json=current_block_json,
+            fact_sheet_json=fact_sheet_json,
+            target_words=block_target_words,
+        )
+        user_parts = [f"Write block {block_plan.block_index} of {total_blocks} and return valid JSON."]
+        if custom_tone:
+            user_parts.append(f"Tone override: {custom_tone}")
+        if qa_fix_instructions:
+            fixes_joined = "\n".join(f"- {instr}" for instr in qa_fix_instructions)
+            user_parts.append(f"QA_FIX_INSTRUCTIONS:\n{fixes_joined}")
+
+        resp = track(
+            provider.generate(
+                system=writer_prompt,
+                prompt="\n\n".join(user_parts),
+                json_schema=BlockWriterOutput,
+                temperature=temperature,
+                max_tokens=_estimate_max_tokens(block_target_words, is_json=True, configured=configured_max_tokens),
+            )
+        )
+        output = resp.content
+        assert isinstance(output, BlockWriterOutput)
+        return GeneratedBlockRecord(
+            block_index=block_plan.block_index,
+            title=block_plan.title,
+            purpose=block_plan.purpose,
+            narration_text=output.narration_text.strip(),
+            updated_rolling_summary=output.updated_rolling_summary.strip(),
+            updated_active_props_and_setting=output.updated_active_props_and_setting.strip(),
+            new_facts_or_names_introduced=[item.strip() for item in output.new_facts_or_names_introduced if item.strip()],
+        )
+
+    generated_blocks: list[GeneratedBlockRecord] = []
+    for block_plan in blocks:
+        if block_plan.block_index in completed_by_index:
+            logger.info(
+                "Job %s: Paso 2 — reanudando bloque %d/%d desde progreso guardado.",
+                resolved_job_id,
+                block_plan.block_index,
+                total_blocks,
+            )
+            generated_blocks.append(completed_by_index[block_plan.block_index])
+            continue
+
+        logger.info(
+            "Job %s: Paso 2 — escribiendo bloque %d/%d (%s, ~%d palabras)...",
+            resolved_job_id,
+            block_plan.block_index,
+            total_blocks,
+            block_plan.title,
+            TEST_MODE_TARGET_WORDS if test_mode else block_plan.target_words,
+        )
+        prev_record = generated_blocks[-1] if generated_blocks else None
+        record = _generate_single_block(block_plan, prev_record=prev_record)
+        generated_blocks.append(record)
+        save_json_model(BlocksProgressDocument(blocks=generated_blocks), blocks_progress_path)
+
+    total_written_words = sum(_word_count(rec.narration_text) for rec in generated_blocks)
+    logger.info(
+        "Job %s: Paso 2 completado: %d bloque(s), %d palabras.",
+        resolved_job_id,
+        len(generated_blocks),
+        total_written_words,
+    )
+
+    # ------------------------------------------------------------------
+    # Paso 3: QA (LLM + determinista) + regeneración selectiva (max 1/bloque)
+    # ------------------------------------------------------------------
+    valid_indices = {b.block_index for b in blocks}
+    plan_by_index = {b.block_index: b for b in blocks}
+
+    def _run_qa_pass(current_blocks: list[GeneratedBlockRecord]) -> ScriptQAReport:
+        assembled_payload = [
+            {
+                "block_index": rec.block_index,
+                "title": rec.title,
+                "narration_text": rec.narration_text,
+                "active_props_and_setting": rec.updated_active_props_and_setting,
+                "new_facts_or_names_introduced": rec.new_facts_or_names_introduced,
+            }
+            for rec in current_blocks
+        ]
+        assembled_blocks_json = json.dumps(assembled_payload, ensure_ascii=False, indent=2)
+        qa_prompt = _render_prompt(
+            prompts_root,
+            PROMPT_SCRIPT_QA,
+            channel_mode=channel_cfg.channel_mode,
+            language=channel_cfg.language,
+            fact_sheet_json=fact_sheet_json,
+            assembled_blocks_json=assembled_blocks_json,
+        )
+        qa_resp = track(
+            provider.generate(
+                system=qa_prompt,
+                prompt="Audit the assembled blocks and return the JSON QA report.",
+                json_schema=ScriptQAReport,
+                temperature=min(temperature, 0.2),
+                max_tokens=_estimate_max_tokens(400, is_json=True, configured=configured_max_tokens),
+            )
+        )
+        llm_qa = qa_resp.content
+        assert isinstance(llm_qa, ScriptQAReport)
+        det_issues = run_deterministic_qa(current_blocks)
+        return merge_qa_reports(llm_qa, det_issues, valid_indices)
+
+    logger.info("Job %s: Paso 3 — ejecutando auditoría QA (LLM + determinista)...", resolved_job_id)
+    qa_report = _run_qa_pass(generated_blocks)
+
+    if qa_report.severity == "blocker" and qa_report.blocks_to_regenerate:
+        regenerated_once: set[int] = set()
+        logger.warning(
+            "Job %s: QA detectó blocker en bloque(s) %s; regenerando selectivamente (máx. 1 reintento por bloque)...",
+            resolved_job_id,
+            qa_report.blocks_to_regenerate,
+        )
+        pos_by_index = {rec.block_index: pos for pos, rec in enumerate(generated_blocks)}
+        for target_idx in qa_report.blocks_to_regenerate:
+            if target_idx in regenerated_once or target_idx not in pos_by_index:
+                continue
+            pos = pos_by_index[target_idx]
+            prev_record = generated_blocks[pos - 1] if pos > 0 else None
+            fix_instructions = [
+                issue.fix_instruction
+                for issue in qa_report.issues
+                if issue.block_index == target_idx
+            ]
+            logger.info("Job %s: regenerando bloque %d/%d por QA blocker...", resolved_job_id, target_idx, total_blocks)
+            new_record = _generate_single_block(
+                plan_by_index[target_idx],
+                prev_record=prev_record,
+                qa_fix_instructions=fix_instructions,
+            )
+            generated_blocks[pos] = new_record
+            regenerated_once.add(target_idx)
+            save_json_model(BlocksProgressDocument(blocks=generated_blocks), blocks_progress_path)
+
+        logger.info("Job %s: Paso 3 — ejecutando auditoría QA final tras regeneración...", resolved_job_id)
+        qa_report = _run_qa_pass(generated_blocks)
+
+    save_json_model(qa_report, qa_report_path)
+
+    raw_draft = "\n\n".join(rec.narration_text for rec in generated_blocks if rec.narration_text)
+    source = SourceDocument(
+        source_type="original",
+        source_id=f"orig_{resolved_job_id}",
+        url=None,
+        title=blueprint.working_topic,
+        raw_text=raw_draft,
+        subreddit=None,
+        score=None,
+        fetched_at=datetime.now(timezone.utc),
+    )
+    save_json_model(source, source_path)
+    update_job_stage(
+        resolved_job_id,
+        source_type=source.source_type,
+        source_id=source.source_id,
+        db_path=db_path,
+    )
+
+    script = _assemble_script_document(
+        job_id=resolved_job_id,
+        channel_cfg=channel_cfg,
+        blueprint=blueprint,
+        blocks=generated_blocks,
+        target_duration_sec=target_duration_sec,
+        test_mode=test_mode,
+    )
+    return script, source
+
+
+def _run_reddit_pipeline(
+    *,
+    resolved_job_id: str,
+    channel_cfg: ChannelConfig,
+    job_run_cfg: JobRunConfig | None,
+    test_mode: bool,
+    force: bool,
+    source_path: Path,
+    prompts_root: Path,
+    db_path: str | Path | None,
+    provider: LLMProvider,
+    track: Callable[[LLMResponse], LLMResponse],
+    reddit_fetcher: Callable[..., SourceDocument] | None,
+    temperature: float,
+    configured_max_tokens: int | None,
+) -> tuple[ScriptDocument, SourceDocument]:
+    """Flujo heredado para historias provenientes de Reddit."""
+    logger = get_logger(__name__)
+    source = None if force else _try_load_valid_source(source_path)
+    if source is None:
+        if job_run_cfg is not None and job_run_cfg.pinned_reddit_post is not None:
+            logger.info(
+                "Job %s: usando post fijado de Reddit desde `00_job_config.json`...",
+                resolved_job_id,
+            )
+            fallback_sub = channel_cfg.source.subreddits[0] if channel_cfg.source.subreddits else None
+            source = build_source_from_pinned_post(
+                job_run_cfg.pinned_reddit_post,
+                fallback_post_id=job_run_cfg.pinned_reddit_post_id,
+                fallback_subreddit=fallback_sub,
+            )
+        elif job_run_cfg is not None and job_run_cfg.pinned_reddit_post_id is not None:
+            logger.info(
+                "Job %s: obteniendo post fijado de Reddit id=%s...",
+                resolved_job_id,
+                job_run_cfg.pinned_reddit_post_id,
+            )
+            source = fetch_reddit_story_by_id(job_run_cfg.pinned_reddit_post_id, channel_cfg)
+        else:
+            logger.info("Job %s: obteniendo historia desde Reddit...", resolved_job_id)
+            fetcher = reddit_fetcher or fetch_next_reddit_story
+            source = fetcher(channel_cfg, test_mode=test_mode, db_path=db_path)
+        save_json_model(source, source_path)
+
+    update_job_stage(
+        resolved_job_id,
+        source_type=source.source_type,
+        source_id=source.source_id,
+        db_path=db_path,
+    )
+
+    if test_mode:
+        target_words = TEST_MODE_TARGET_WORDS
+        target_duration_sec = TEST_MODE_TARGET_DURATION_SEC
+    elif job_run_cfg is not None and job_run_cfg.target_words is not None:
+        target_words = job_run_cfg.target_words
+        target_duration_sec = (
+            max(30, round(job_run_cfg.target_duration_minutes * 60.0))
+            if job_run_cfg.target_duration_minutes is not None
+            else max(30, round(target_words / WORDS_PER_SECOND))
+        )
+    elif job_run_cfg is not None and job_run_cfg.target_duration_minutes is not None:
+        target_duration_sec = max(30, round(job_run_cfg.target_duration_minutes * 60.0))
+        target_words = max(1, round(target_duration_sec * WORDS_PER_SECOND))
+    else:
+        target_words = max(1, len(source.raw_text.split()))
+        target_duration_sec = max(30, round(target_words / WORDS_PER_SECOND))
+
+    if test_mode:
+        draft_chunks: list[tuple[str, str | None]] = [(source.raw_text, None)]
+    else:
+        draft_chunks = [
+            (chunk, None) for chunk in _split_text_into_chunks(source.raw_text, TARGET_WORDS_PER_BLOCK)
+        ]
+
+    total_chunks = len(draft_chunks)
+    polished_chunks: list[tuple[str, str | None]] = []
+    for idx, (chunk_text, chapter_hint) in enumerate(draft_chunks, start=1):
+        input_words = _word_count(chunk_text)
+        chunk_target_words = target_words if total_chunks == 1 else max(90, input_words)
+        section_note = (
+            "1/1 (full story)"
+            if total_chunks == 1
+            else f"{idx}/{total_chunks} ({'opening' if idx == 1 else 'continuation'})"
+        )
+        polish_prompt = _render_prompt(
+            prompts_root,
+            PROMPT_POLISH,
+            language=channel_cfg.language,
+            title=source.title,
+            section_note=section_note,
+            target_words=chunk_target_words,
+            source_text=chunk_text,
+        )
+        logger.info("Job %s: aplicando pulido oral (%d/%d)...", resolved_job_id, idx, total_chunks)
+        polish_resp = track(
+            provider.generate(
+                system=polish_prompt,
+                prompt="Return the polished spoken-word narration.",
+                temperature=temperature,
+                max_tokens=_estimate_max_tokens(chunk_target_words, is_json=False, configured=configured_max_tokens),
+            )
+        )
+        polished_text = str(polish_resp.content).strip()
+        output_words = _word_count(polished_text)
+        reference_words = min(input_words, chunk_target_words) if test_mode else input_words
+        if not polished_text or (
+            reference_words > 0 and output_words < reference_words * (1.0 - MAX_WORD_LOSS_RATIO)
+        ):
+            final_polished = chunk_text
+        else:
+            final_polished = polished_text
+        polished_chunks.append((final_polished, chapter_hint))
+
+    total_min_scenes, total_max_scenes = _compute_scene_range(channel_cfg, target_words, test_mode)
+    chunk_scene_ranges = _split_range_evenly(total_min_scenes, total_max_scenes, len(polished_chunks))
+    chunk_results: list[tuple[ScriptDocument, str | None]] = []
+    for idx, ((polished_part, chapter_hint), (min_sc, max_sc)) in enumerate(
+        zip(polished_chunks, chunk_scene_ranges),
+        start=1,
+    ):
+        section_note = (
+            "1/1 (full story)"
+            if len(polished_chunks) == 1
+            else f"{idx}/{len(polished_chunks)} ({'opening' if idx == 1 else 'continuation'})"
+        )
+        segment_prompt = _render_prompt(
+            prompts_root,
+            PROMPT_SEGMENT,
+            job_id=resolved_job_id,
+            channel_id=channel_cfg.channel_id,
+            title=source.title,
+            language=channel_cfg.language,
+            target_duration_sec=target_duration_sec,
+            section_note=section_note,
+            min_scenes=min_sc,
+            max_scenes=max_sc,
+            polished_text=polished_part,
+        )
+        seg_input_words = _word_count(polished_part)
+        part_words = max(90, seg_input_words)
+        segment_resp = track(
+            provider.generate(
+                system=segment_prompt,
+                prompt="Return the segmented ScriptDocument JSON.",
+                json_schema=ScriptDocument,
+                temperature=min(temperature, 0.4),
+                max_tokens=_estimate_max_tokens(part_words, is_json=True, configured=configured_max_tokens),
+            )
+        )
+        chunk_script = segment_resp.content
+        assert isinstance(chunk_script, ScriptDocument)
+        chunk_results.append((chunk_script, chapter_hint))
+
+    merged_scenes: list[dict[str, object]] = []
+    next_scene_id = 1
+    for chunk_script, chapter_hint in chunk_results:
+        for local_idx, scene in enumerate(chunk_script.scenes):
+            scene_data = scene.model_dump()
+            scene_data["scene_id"] = next_scene_id
+            if local_idx == 0 and scene_data.get("chapter_title") is None and chapter_hint:
+                scene_data["chapter_title"] = chapter_hint
+            merged_scenes.append(scene_data)
+            next_scene_id += 1
+
+    script_payload = {
+        "job_id": resolved_job_id,
+        "channel_id": channel_cfg.channel_id,
+        "title": chunk_results[0][0].title,
+        "language": channel_cfg.language,
+        "target_duration_sec": target_duration_sec,
+        "scenes": merged_scenes,
+    }
+    return ScriptDocument.model_validate(script_payload), source

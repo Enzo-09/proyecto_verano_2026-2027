@@ -205,6 +205,8 @@ export interface ChannelConfig {
     provider: "edge" | "kokoro" | "elevenlabs" | "openai";
     voice: string;
     speed: number;
+    voice_pool?: string[];
+    voice_rotation?: "fixed" | "round_robin" | "random";
   };
   audio: {
     ambient_track: string | null;
@@ -255,8 +257,26 @@ export interface CatalogLoopItem {
 export interface CatalogTTSVoice {
   id: string;
   label: string;
+  provider?: string;
+  language?: string;
+  accent?: string;
   gender: string;
   style: string;
+}
+
+export interface CuratedTTSVoice {
+  id: string;
+  label: string;
+  provider: string;
+  language: string;
+  accent: string;
+  gender: string;
+  style: string;
+}
+
+export interface TTSVoicesResponse {
+  voices: CuratedTTSVoice[];
+  count: number;
 }
 
 export interface CatalogTTSProvider {

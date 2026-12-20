@@ -92,6 +92,43 @@ Origen de la historia capturada para un job.
 
 ---
 
+## 2a. `02a_blueprint.json` — `ScriptBlueprint`
+
+Plano narrativo estructurado y ficha de hechos verificados generado en el Paso 1 de la Etapa 01 (`prompts/01a_outline.md`).
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `working_topic` | `string` | Sí | No vacía. |
+| `era_and_setting` | `string` | Sí | No vacía. |
+| `core_angle` | `string` | Sí | No vacía. |
+| `tone_profile` | `"calm_sleep" \| "investigative_documentary"` | Sí | Literal exacto. |
+| `fact_sheet` | `FactSheet` | Sí | `entities` (`name`, `type`, `verified_role_or_detail`), `key_dates` (`date`, `event`), `confirmed_facts`, `disputed_or_unknown`. |
+| `visual_anchors` | `list[string]` | Sí | `min_length = 1`; cada elemento no vacío. |
+| `blocks` | `list[BlueprintBlock]` | Sí | `min_length = 1`; cada bloque tiene `block_index >= 1`, `title`, `target_words >= 50`, `purpose`, `beats` (`min_length = 1`) y `do_not_reveal_yet`. |
+
+### `02a_blocks_progress.json` — `BlocksProgressDocument`
+
+Progreso incremental de bloques redactados en el Paso 2 (`prompts/01b_block_writer.md` -> `BlockWriterOutput`) para permitir reanudación sin regenerar bloques previos.
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `blocks` | `list[GeneratedBlockRecord]` | No (`[]`) | Cada registro contiene `block_index`, `title`, `purpose`, `narration_text`, `updated_rolling_summary`, `updated_active_props_and_setting` y `new_facts_or_names_introduced`. |
+
+---
+
+## 2b. `02b_script_qa.json` — `ScriptQAReport`
+
+Reporte final de auditoría de continuidad y verificación de hechos generado en el Paso 3 (`prompts/01c_script_qa.md` + validación determinista en Python).
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `pass` (`passed`) | `bool` | Sí | Serializado como `"pass"` en JSON (`alias="pass"`, `populate_by_name=True`). |
+| `severity` | `"none" \| "minor" \| "blocker"` | Sí | Literal exacto. |
+| `issues` | `list[ScriptQAIssue]` | No (`[]`) | Cada issue tiene `block_index >= 1`, `type` (`continuity_reset \| prop_contradiction \| fact_hallucination \| tone_mismatch \| ai_cliche`), `quote` y `fix_instruction`. |
+| `blocks_to_regenerate` | `list[integer]` | No (`[]`) | Índices de bloques marcados para regeneración selectiva. |
+
+---
+
 ## 2. `02_script.json` — `ScriptDocument`
 
 Guion estructurado y narrable.
@@ -251,8 +288,11 @@ Empaquetado final para publicación en YouTube.
 | `description` | `string` | Sí | No vacía. |
 | `chapters` | `list[Chapter]` | No (`[]`) | Si no está vacía: primer capítulo con `start_sec == 0` y `start_sec` estrictamente creciente. |
 | `tags` | `list[string]` | No (`[]`) | Cada elemento no vacío. |
+| `thumbnail_eyebrow` | `string \| null` | No (`null`) | Dato concreto del episodio de 2 a 5 palabras para el badge superior de la miniatura (ej. `"1845 · 129 MEN VANISHED"`); si está presente, no vacía. |
 | `thumbnail_hook` | `string \| null` | No (`null`) | Texto ultra corto de 2 a 4 palabras para la miniatura seleccionada (sincronizado con `thumbnail_variants[selected_thumbnail_index].hook_text`); si está presente, no vacía. |
 | `thumbnail_hooks` | `list[string]` | No (`[]`) | Lista de hasta 3 hooks psicológicamente distintos de 2 a 4 palabras para las variantes de miniatura; cada elemento no vacío. |
+| `thumbnail_anchor_entities` | `list[string]` | No (`[]`) | Sustantivos/entidades verificadas del `fact_sheet` o título que anclan la miniatura al episodio; cada elemento no vacío. |
+| `thumbnail_bg_prompt` | `string \| null` | No (`null`) | Prompt técnico en inglés para generar el fondo 16:9 de la miniatura; si está presente, no vacía. |
 | `thumbnail_path` | `string` | Sí | No vacía. |
 | `thumbnail_params` | `ThumbnailParams \| null` | No (`null`) | Parámetros opcionales guardados por Thumbnail Studio (`template_id`, `subtitle_badge`, `accent_color`, `background_path`). |
 | `thumbnail_variants` | `list[ThumbnailVariantMeta]` | No (`[]`) | Variantes de miniatura generadas automáticamente en Etapa 04 (`thumb_variants/variant_1..3.png`). |
@@ -316,6 +356,9 @@ Empaquetado final para publicación en YouTube.
 | --- | --- | --- | --- |
 | `channel_id` | `string` | Sí | Patrón `^[a-z0-9][a-z0-9_-]*$`. |
 | `name` | `string` | Sí | No vacía. |
+| `tagline` | `string \| null` | No (`null`) | Eslogan opcional del canal; si está presente, no vacía (usado para rechazar eslóganes en `thumbnail_eyebrow`). |
+| `description` | `string \| null` | No (`null`) | Descripción opcional del canal; si está presente, no vacía (usado para rechazar texto genérico del canal en `thumbnail_eyebrow`). |
+| `channel_mode` | `"sleep_history" \| "archive_documentary"` | No (`"archive_documentary"`) | Modo editorial del canal inyectado como `{{channel_mode}}` en las plantillas de guion y packaging. |
 | `language` | `string` | Sí | No vacía, longitud entre 2 y 10. |
 | `niche` | `string` | Sí | No vacía. |
 | `source` | `SourceConfig` | Sí | Ver abajo. |
@@ -354,6 +397,7 @@ Empaquetado final para publicación en YouTube.
 | `model` | `string \| null` | No (`null`) | Si está presente, no vacía. Si es `null`, delega en `LLM_DEFAULT_MODEL` de `.env`. |
 | `temperature` | `float` | No (`0.7`) | `0.0 <= temperature <= 2.0`. |
 | `max_tokens` | `integer \| null` | No (`null`) | Si está presente, `>= 1`. Límite base de tokens de salida para el proveedor LLM. |
+| `num_ctx` | `integer \| null` | No (`null`) | Si está presente, `>= 1024`. Piso explícito de ventana de contexto para endpoints locales (Ollama). |
 
 ### `TTSConfig`
 
@@ -362,14 +406,19 @@ Empaquetado final para publicación en YouTube.
 | `provider` | `"edge" \| "kokoro" \| "elevenlabs" \| "openai"` | Sí | Literal exacto. |
 | `voice` | `string` | Sí | No vacía. |
 | `speed` | `float` | No (`1.0`) | `0.25 < speed <= 4.0`. |
+| `voice_pool` | `list[string]` | No (`[]`) | Lista opcional de hasta 3 voces no vacías y sin duplicados para rotación de narradores del canal. |
+| `voice_rotation` | `"fixed" \| "round_robin" \| "random"` | No (`"fixed"`) | Literal exacto. Si es `"fixed"` o `voice_pool` está vacío, siempre se usa `voice`. |
 
 ### `AudioConfig`
 
 | Campo | Tipo | Requerido | Restricciones |
 | --- | --- | --- | --- |
 | `ambient_track` | `string \| null` | No (`null`) | Si está presente, no vacía. |
-| `ambient_db` | `float` | No (`-24.0`) | `<= 0.0`. |
-| `target_lufs` | `float` | No (`-16.0`) | `-36.0 <= target_lufs <= 0.0`. |
+| `ambient_db` | `float` | No (`-24.0`) | `<= 0.0`. Fallback retrocompatible si `music_gain_db_under_voice` es `null`. |
+| `target_lufs` | `float` | No (`-16.0`) | `-36.0 <= target_lufs <= 0.0`. Fallback retrocompatible si `target_voice_lufs` es `null`. |
+| `target_voice_lufs` | `float \| null` | No (`null`) | Si está presente, `-36.0 <= target_voice_lufs <= 0.0`. Objetivo de sonoridad para la pista de voz (ej. `-15.0`). |
+| `music_gain_db_under_voice` | `float \| null` | No (`null`) | Si está presente, `<= 0.0`. Ganancia en dB de la cama musical bajo la voz (cama musical objetivo ~`-30` a `-34 LUFS`). |
+| `enable_ducking` | `bool` | No (`true`) | Habilita compresión dinámica `sidechaincompress` de la música usando la pista de voz como sidechain. |
 
 ### `VisualConfig`
 
@@ -378,10 +427,14 @@ Empaquetado final para publicación en YouTube.
 | `mode` | `"scenes" \| "atmosphere"` | Sí | Literal exacto. |
 | `resolution` | `string` | Sí | Patrón `^\d{3,5}x\d{3,5}$`. |
 | `fps` | `integer` | No (`30`) | `1 <= fps <= 120`. |
-| `enable_subtitles` | `bool` | No (`true`) | Booleano. |
+| `enable_subtitles` | `bool` | No (`true`) | Booleano (fallback retrocompatible cuando `burn_subtitles` es `null`). |
+| `burn_subtitles` | `bool \| null` | No (`null`) | Controla si los subtítulos ASS se queman en el video (`false` por defecto en perfiles largos 16:9; `true` para Shorts/Reels/TikTok). `05_captions.srt` se exporta siempre. |
 | `subtitle_style` | `string \| null` | No (`null`) | Si está presente, no vacía. |
 | `image_provider` | `string \| null` | No (`null`) | Si está presente, no vacía. Obligatoria cuando `mode == "scenes"`. |
-| `loop_asset` | `string \| null` | No (`null`) | Si está presente, no vacía. Archivo opcional dentro de `assets/loops/` (ej. `"assets/loops/rain.mp4"` o `"rain.mp4"`) usado en modo `atmosphere`; `null` selecciona automáticamente/aleatoriamente entre los loops disponibles. |
+| `loop_asset` | `string \| null` | No (`null`) | Si está presente, no vacía. Archivo opcional dentro de `assets/loops/` (ej. `"assets/loops/rain.mp4"` o `"rain.mp4"`) usado en modo `atmosphere`; `null` selecciona automáticamente según época/atmósfera del blueprint. |
+| `fallback_loop_asset` | `string \| null` | No (`null`) | Si está presente, no vacía. Loop seguro dentro de `assets/loops/` usado cuando no hay match de época o el `loop_asset` es incompatible con `era_and_setting`. |
+| `rotation_clip_count` | `integer \| null` | No (`null`) | Si está presente, `1 <= rotation_clip_count <= 20`. Cantidad de segmentos visuales a rotar en modo `archive_documentary` (por defecto 6–10 distribuidos a lo largo del video). |
+| `crossfade_sec` | `float` | No (`1.5`) | `0.0 <= crossfade_sec <= 5.0`. Duración del crossfade suave entre clips rotados en modo `atmosphere`. |
 
 ### `PackagingConfig`
 

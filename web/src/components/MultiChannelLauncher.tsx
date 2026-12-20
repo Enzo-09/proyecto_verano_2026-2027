@@ -94,6 +94,35 @@ const CHANNEL_ACCENTS = [
   },
 ] as const;
 
+function formatShortVoiceName(voiceId: string): string {
+  const clean = voiceId.trim();
+  // Edge pattern: en-US-ChristopherNeural -> Christopher
+  const edgeMatch = clean.match(/^[a-z]{2}-[A-Z]{2}-([A-Za-z]+?)(?:Multilingual)?Neural$/);
+  if (edgeMatch) return edgeMatch[1];
+  // Kokoro pattern: bm_george -> George
+  const kokoroMatch = clean.match(/^[a-z]{2}_([a-z0-9]+)$/i);
+  if (kokoroMatch) {
+    return kokoroMatch[1].charAt(0).toUpperCase() + kokoroMatch[1].slice(1);
+  }
+  return clean;
+}
+
+function summarizeChannelVoice(info: CatalogChannelItem): { label: string; title: string } {
+  const rotation = info.config.tts.voice_rotation ?? "fixed";
+  const pool = (info.config.tts.voice_pool ?? []).filter((v) => v.trim().length > 0);
+  if (rotation !== "fixed" && pool.length > 0) {
+    const modeLabel = rotation === "round_robin" ? "Rotación" : "Aleatoria";
+    return {
+      label: `${modeLabel}: ${pool.length} ${pool.length === 1 ? "voz" : "voces"}`,
+      title: `${modeLabel} (${info.config.tts.provider}): ${pool.join(", ")}`,
+    };
+  }
+  return {
+    label: `Voz fija: ${formatShortVoiceName(info.config.tts.voice)}`,
+    title: `Voz fija (${info.config.tts.provider}): ${info.config.tts.voice}`,
+  };
+}
+
 function parseTopics(raw: string): string[] {
   return raw
     .split(/\r?\n/)
@@ -326,6 +355,18 @@ export function MultiChannelLauncher({
                         <option value={slug}>{slug}</option>
                       )}
                     </select>
+
+                    {info && (() => {
+                      const voiceSummary = summarizeChannelVoice(info);
+                      return (
+                        <div
+                          title={voiceSummary.title}
+                          className="truncate text-[10px] text-zinc-400"
+                        >
+                          🎙 {voiceSummary.label}
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* Contador 0..10 */}

@@ -195,6 +195,16 @@ def list_jobs(db_path: str | Path | None = None) -> list[dict[str, Any]]:
     return [_row_to_job(row) for row in rows]
 
 
+def count_jobs_by_channel(channel_id: str, db_path: str | Path | None = None) -> int:
+    """Devuelve la cantidad de jobs registrados en SQLite para un canal dado."""
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM jobs WHERE channel_id = ?",
+            (channel_id,),
+        ).fetchone()
+    return int(row["cnt"]) if row is not None else 0
+
+
 def update_job_stage(
     job_id: str,
     *,

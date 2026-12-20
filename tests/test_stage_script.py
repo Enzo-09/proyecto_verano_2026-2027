@@ -1,14 +1,13 @@
-"""Tests de integración (con LLM mockeado) para `src/stages/01_script.py` y CLI `script`."""
+"""Tests unitarios y de integración (con LLM mockeado) para `src/stages/01_script.py` y CLI `script`."""
 
 from __future__ import annotations
 
 import importlib
-import logging
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
 from pydantic import BaseModel
 from typer.testing import CliRunner
 
@@ -16,16 +15,27 @@ from src.cli import app
 from src.db import get_job, is_source_processed
 from src.models import (
     AudioConfig,
+    BlockWriterOutput,
+    BlocksProgressDocument,
+    BlueprintBlock,
     ChannelConfig,
+    FactSheet,
+    FactSheetDate,
+    FactSheetEntity,
+    GeneratedBlockRecord,
     LLMConfig,
     PackagingConfig,
     Scene,
+    ScriptBlueprint,
     ScriptDocument,
+    ScriptQAIssue,
+    ScriptQAReport,
     SourceConfig,
     SourceDocument,
     TTSConfig,
     VisualConfig,
     load_json_model,
+    save_json_model,
 )
 from src.providers.llm import LLMProvider, LLMResponse
 from src.utils import load_channel_config
@@ -59,6 +69,72 @@ class FakeLLM(LLMProvider):
         )
         assert self._responses, "FakeLLM recibió más llamadas de las esperadas."
         return self._responses.pop(0)
+
+
+def _sample_blueprint(num_blocks: int = 2, tone_profile: str = "investigative_documentary") -> ScriptBlueprint:
+    purposes = [
+        "hook_paradox",
+        "setting_scene",
+        "rising_detail",
+        "turning_point",
+        "aftermath",
+        "reflection_outro",
+    ]
+    blocks = [
+        BlueprintBlock(
+            block_index=i,
+            title=f"Chapter {i}",
+            target_words=100,
+            purpose=purposes[(i - 1) % len(purposes)],
+            beats=[f"Concrete beat {i}A", f"Concrete beat {i}B"],
+            do_not_reveal_yet=[f"Later reveal {i}"] if i < num_blocks else [],
+        )
+        for i in range(1, num_blocks + 1)
+    ]
+    return ScriptBlueprint(
+        working_topic="The Lost Arctic Expedition of 1845",
+        era_and_setting="Greenhithe docks and the Canadian Arctic, May 1845",
+        core_angle="How two reinforced Royal Navy vessels vanished despite unprecedented preparation.",
+        tone_profile=tone_profile,
+        fact_sheet=FactSheet(
+            entities=[
+                FactSheetEntity(
+                    name="Sir John Franklin",
+                    type="person",
+                    verified_role_or_detail="Royal Navy officer and commander of the 1845 expedition",
+                ),
+                FactSheetEntity(
+                    name="HMS Erebus",
+                    type="ship",
+                    verified_role_or_detail="Flagship bomb vessel reinforced for polar ice",
+                ),
+                FactSheetEntity(
+                    name="HMS Terror",
+                    type="ship",
+                    verified_role_or_detail="Second bomb vessel commanded by Captain Francis Crozier",
+                ),
+            ],
+            key_dates=[
+                FactSheetDate(date="19 May 1845", event="HMS Erebus and HMS Terror depart Greenhithe, England.")
+            ],
+            confirmed_facts=[
+                "129 officers and men sailed aboard HMS Erebus and HMS Terror on 19 May 1845.",
+                "James Fitzjames served as Commander of HMS Erebus under Sir John Franklin.",
+            ],
+            disputed_or_unknown=[
+                "Exact sequence of events after the ships were deserted in April 1848."
+            ],
+        ),
+        visual_anchors=[
+            "Timber hulls of HMS Erebus and HMS Terror moored in mist at Greenhithe in 1845",
+            "Brass sextant and Admiralty charts spread on a wooden cabin table by oil lamp",
+            "Pack ice ridges stretching across Victoria Strait under pale twilight",
+            "Stone cairn on King William Island beneath a low grey sky",
+            "Snow-covered wooden ship deck with frost on hemp rigging",
+            "Historic nautical logbook resting beside a tallow candle",
+        ],
+        blocks=blocks,
+    )
 
 
 def _sample_script(job_id: str, channel_id: str, title: str = "The Quiet Signal") -> ScriptDocument:
@@ -103,64 +179,77 @@ def _reddit_channel() -> ChannelConfig:
     )
 
 
-def test_required_prompt_files_exist() -> None:
-    for name in (
-        "original_outline.md",
-        "original_expand_block.md",
-        "original_expand_continue.md",
-        "oral_polish.md",
-        "scene_segmentation.md",
-    ):
+def test_required_prompt_files_and_placeholders_exist() -> None:
+    expected = {
+        "01a_outline.md": ["{{channel_name}}", "{{channel_mode}}", "{{target_minutes}}", "{{topic}}", "{{language}}"],
+        "01b_block_writer.md": [
+            "{{block_index}}",
+            "{{total_blocks}}",
+            "{{channel_name}}",
+            "{{channel_mode}}",
+            "{{language}}",
+            "{{rolling_summary}}",
+            "{{active_props_and_setting}}",
+            "{{last_120_words}}",
+            "{{current_block_json}}",
+            "{{fact_sheet_json}}",
+            "{{target_words}}",
+        ],
+        "01c_script_qa.md": [
+            "{{channel_mode}}",
+            "{{language}}",
+            "{{fact_sheet_json}}",
+            "{{assembled_blocks_json}}",
+        ],
+    }
+    for name, placeholders in expected.items():
         path = PROMPTS_DIR / name
         assert path.is_file(), f"Falta {path}"
-        assert path.read_text(encoding="utf-8").strip()
+        content = path.read_text(encoding="utf-8")
+        for token in placeholders:
+            assert token in content, f"Falta placeholder {token} en {name}"
 
 
-def test_original_test_mode_and_idempotency(tmp_path: Path) -> None:
+def test_channel_configs_define_explicit_channel_mode_and_language() -> None:
+    bedtime_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "scifi_hfy_en.yaml")
+    assert bedtime_cfg.channel_mode == "sleep_history"
+    assert bedtime_cfg.language == "en"
+
+    uncharted_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "horror_nosleep_en.yaml")
+    assert uncharted_cfg.channel_mode == "archive_documentary"
+    assert uncharted_cfg.language == "en"
+
+    misterio_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "misterio_es.yaml")
+    assert misterio_cfg.channel_mode == "archive_documentary"
+    assert misterio_cfg.language == "es"
+
+    demo_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "demo_en.yaml")
+    assert demo_cfg.channel_mode == "archive_documentary"
+    assert demo_cfg.language == "en"
+
+
+def test_original_test_mode_three_steps_and_idempotency(tmp_path: Path) -> None:
     channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "demo_en.yaml")
     runs_dir = tmp_path / "runs"
     db_path = tmp_path / "test.db"
 
-    outline = stage_script.StoryOutline(
-        title="The Quiet Signal",
-        premise="A coastal keeper hears his own voice on a dead radio.",
-        characters=["Mara - radio operator"],
-        blocks=[
-            stage_script.OutlineBlock(
-                block_index=1,
-                chapter_title="The Signal",
-                summary="The dead radio turns on during a storm.",
-                key_beats=["Radio clicks on", "Voice speaks her name"],
-            ),
-            stage_script.OutlineBlock(
-                block_index=2,
-                chapter_title="Ignored in test mode",
-                summary="Should be skipped in test_mode.",
-                key_beats=["Never called"],
-            ),
-        ],
-        final_twist="It was her own recording from ten years earlier.",
+    blueprint = _sample_blueprint(num_blocks=2)
+    block1 = BlockWriterOutput(
+        narration_text=(
+            "On 19 May 1845, HMS Erebus and HMS Terror slipped away from Greenhithe under Sir John Franklin. "
+            "Brass instruments gleamed beside Admiralty charts as tidewater carried both reinforced hulls toward open sea."
+        ),
+        updated_rolling_summary="HMS Erebus and HMS Terror depart Greenhithe on 19 May 1845 under Sir John Franklin.",
+        updated_active_props_and_setting="Greenhithe docks, morning mist, oil lamp and brass sextant, Franklin and crew.",
+        new_facts_or_names_introduced=["19 May 1845", "HMS Erebus", "HMS Terror", "Sir John Franklin"],
     )
-    script_doc = _sample_script("20261218_001", "demo_en")
+    qa_pass = ScriptQAReport(passed=True, severity="none", issues=[], blocks_to_regenerate=[])
 
     fake_llm = FakeLLM(
         [
-            LLMResponse(content=outline, input_tokens=100, output_tokens=80, model="mock", estimated_cost_usd=0.001),
-            LLMResponse(
-                content=" ".join(["draft"] * 90),
-                input_tokens=120,
-                output_tokens=110,
-                model="mock",
-                estimated_cost_usd=0.002,
-            ),
-            LLMResponse(
-                content=" ".join(["polished"] * 90),
-                input_tokens=140,
-                output_tokens=100,
-                model="mock",
-                estimated_cost_usd=0.0015,
-            ),
-            LLMResponse(content=script_doc, input_tokens=160, output_tokens=150, model="mock", estimated_cost_usd=0.0025),
+            LLMResponse(content=blueprint, input_tokens=100, output_tokens=80, model="mock", estimated_cost_usd=0.001),
+            LLMResponse(content=block1, input_tokens=120, output_tokens=110, model="mock", estimated_cost_usd=0.002),
+            LLMResponse(content=qa_pass, input_tokens=140, output_tokens=60, model="mock", estimated_cost_usd=0.0015),
         ]
     )
 
@@ -175,20 +264,29 @@ def test_original_test_mode_and_idempotency(tmp_path: Path) -> None:
     )
 
     assert result.skipped is False
-    assert len(fake_llm.calls) == 4  # outline + 1 block + polish + segment
+    assert len(fake_llm.calls) == 3  # blueprint + 1 block (test_mode) + QA
     assert result.script.target_duration_sec == 40
-    assert result.input_tokens == 520
-    assert result.output_tokens == 440
-    assert result.estimated_cost_usd == 0.007
+    assert result.input_tokens == 360
+    assert result.output_tokens == 250
+    assert result.estimated_cost_usd == 0.0045
+    assert result.blueprint_path is not None and result.blueprint_path.is_file()
+    assert result.qa_report_path is not None and result.qa_report_path.is_file()
+
+    saved_bp = load_json_model(ScriptBlueprint, result.blueprint_path)
+    assert len(saved_bp.blocks) == 1
+    saved_qa_raw = json.loads(result.qa_report_path.read_text(encoding="utf-8"))
+    assert saved_qa_raw["pass"] is True
+    assert saved_qa_raw["severity"] == "none"
+
     assert load_json_model(SourceDocument, result.source_path).source_type == "original"
-    assert load_json_model(ScriptDocument, result.script_path) == script_doc
+    assert load_json_model(ScriptDocument, result.script_path) == result.script
     assert is_source_processed("original", "orig_20261218_001", "demo_en", db_path=db_path)
 
     job = get_job("20261218_001", db_path=db_path)
     assert job is not None
     assert job["status"] == "completed"
     assert job["test_mode"] is True
-    assert job["estimated_cost_usd"] == 0.007
+    assert job["estimated_cost_usd"] == 0.0045
 
     # Segunda ejecución sin --force: idempotente, 0 llamadas al LLM
     idle_llm = FakeLLM([])
@@ -208,22 +306,9 @@ def test_original_test_mode_and_idempotency(tmp_path: Path) -> None:
     # Tercera ejecución con --force: regenera y acumula costo
     force_llm = FakeLLM(
         [
-            LLMResponse(content=outline, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.001),
-            LLMResponse(
-                content=" ".join(["draftv2"] * 90),
-                input_tokens=10,
-                output_tokens=10,
-                model="mock",
-                estimated_cost_usd=0.001,
-            ),
-            LLMResponse(
-                content=" ".join(["polishedv2"] * 90),
-                input_tokens=10,
-                output_tokens=10,
-                model="mock",
-                estimated_cost_usd=0.001,
-            ),
-            LLMResponse(content=script_doc, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.001),
+            LLMResponse(content=blueprint, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.001),
+            LLMResponse(content=block1, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.001),
+            LLMResponse(content=qa_pass, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.001),
         ]
     )
     forced = stage_script.run_script_stage(
@@ -237,10 +322,212 @@ def test_original_test_mode_and_idempotency(tmp_path: Path) -> None:
         llm=force_llm,
     )
     assert forced.skipped is False
-    assert len(force_llm.calls) == 4
+    assert len(force_llm.calls) == 3
     job_after = get_job("20261218_001", db_path=db_path)
     assert job_after is not None
-    assert job_after["estimated_cost_usd"] == 0.011
+    assert job_after["estimated_cost_usd"] == 0.0075
+
+
+def test_continuity_handoff_passes_rolling_state_and_exact_120_words_and_resumes(tmp_path: Path) -> None:
+    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "horror_nosleep_en.yaml")
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    job_id = "20261218_010"
+    run_dir = runs_dir / job_id
+
+    blueprint = _sample_blueprint(num_blocks=2)
+    block1_words = [f"alpha{i}" for i in range(1, 141)]  # 140 words
+    block1_text = " ".join(block1_words)
+    expected_tail_120 = " ".join(block1_words[-120:])
+
+    # Pre-seed Step 1 (blueprint) + Block 1 progress to verify incremental resume!
+    save_json_model(blueprint, run_dir / stage_script.BLUEPRINT_FILENAME)
+    save_json_model(
+        BlocksProgressDocument(
+            blocks=[
+                GeneratedBlockRecord(
+                    block_index=1,
+                    title=blueprint.blocks[0].title,
+                    purpose=blueprint.blocks[0].purpose,
+                    narration_text=block1_text,
+                    updated_rolling_summary="Summary after block 1 with brass oil lamp.",
+                    updated_active_props_and_setting="Wooden cabin, night, brass oil lamp, Sir John Franklin.",
+                    new_facts_or_names_introduced=["Sir John Franklin", "HMS Erebus"],
+                )
+            ]
+        ),
+        run_dir / stage_script.BLOCKS_PROGRESS_FILENAME,
+    )
+
+    block2_out = BlockWriterOutput(
+        narration_text=" ".join(f"beta{i}" for i in range(1, 90)),
+        updated_rolling_summary="Summary after block 2 continuing the voyage north.",
+        updated_active_props_and_setting="Deck of HMS Erebus, dawn, frost on hemp lines, James Fitzjames.",
+        new_facts_or_names_introduced=["James Fitzjames"],
+    )
+    qa_pass = ScriptQAReport(passed=True, severity="none", issues=[], blocks_to_regenerate=[])
+
+    # Only 2 LLM calls expected: Block 2 + QA (Blueprint and Block 1 resumed from disk!)
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(content=block2_out, input_tokens=100, output_tokens=90, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=qa_pass, input_tokens=120, output_tokens=40, model="mock", estimated_cost_usd=0.0),
+        ]
+    )
+
+    result = stage_script.run_script_stage(
+        channel_cfg,
+        job_id=job_id,
+        test_mode=False,
+        runs_dir=runs_dir,
+        prompts_dir=PROMPTS_DIR,
+        db_path=db_path,
+        llm=fake_llm,
+    )
+
+    assert len(fake_llm.calls) == 2
+    block2_system = str(fake_llm.calls[0]["system"])
+    assert "Summary after block 1 with brass oil lamp." in block2_system
+    assert "Wooden cabin, night, brass oil lamp, Sir John Franklin." in block2_system
+    assert expected_tail_120 in block2_system
+    assert "alpha20 " not in block2_system  # word #20 is outside the last 120 words
+    assert "HMS Erebus" in block2_system
+    assert "archive_documentary" in block2_system
+    assert len(result.script.scenes) >= 2
+
+
+def test_deterministic_qa_detects_cliches_and_ngram_overlap_and_regenerates_only_bad_block(tmp_path: Path) -> None:
+    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "scifi_hfy_en.yaml")
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    job_id = "20261218_020"
+
+    blueprint = _sample_blueprint(num_blocks=2, tone_profile="calm_sleep")
+    shared_sentence = "warm clay lamps lit the quiet stone courtyard beside the cedar gate"
+    block1_out = BlockWriterOutput(
+        narration_text=(
+            f"Evening settled across the old town while {shared_sentence}. "
+            "Bakers banked their hearth embers and folded linen cloths for morning."
+        ),
+        updated_rolling_summary="Evening settles over the quiet stone courtyard.",
+        updated_active_props_and_setting="Stone courtyard, dusk, warm clay oil lamps, quiet street.",
+        new_facts_or_names_introduced=[],
+    )
+    # Block 2 has BOTH a banned AI cliché ("scent of decay") AND a 5-gram overlap with Block 1!
+    block2_bad = BlockWriterOutput(
+        narration_text=(
+            f"Once again {shared_sentence} while the SCENT OF DECAY drifted through the silent arcade. "
+            "A chill ran down his spine beside the archway."
+        ),
+        updated_rolling_summary="Bad draft with cliche and restart.",
+        updated_active_props_and_setting="Stone courtyard, night, clay oil lamps.",
+        new_facts_or_names_introduced=[],
+    )
+    # LLM QA returns "none", proving deterministic Python QA independently catches and escalates to blocker!
+    qa_llm_clean = ScriptQAReport(passed=True, severity="none", issues=[], blocks_to_regenerate=[])
+
+    # Regenerated Block 2 fixes both issues cleanly
+    block2_fixed = BlockWriterOutput(
+        narration_text=(
+            "Down the lane, a night watchman trimmed the wick of his clay oil lamp and checked the wooden latch. "
+            "Cool river air moved gently over the terraced roofs as the neighborhood grew still."
+        ),
+        updated_rolling_summary="The watchman checks the lane as cool river air settles over the town.",
+        updated_active_props_and_setting="Quiet lane, night, trimmed clay oil lamp, watchman.",
+        new_facts_or_names_introduced=[],
+    )
+    qa_final_clean = ScriptQAReport(passed=True, severity="none", issues=[], blocks_to_regenerate=[])
+
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(content=blueprint, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=block1_out, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=block2_bad, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=qa_llm_clean, input_tokens=50, output_tokens=30, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=block2_fixed, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=qa_final_clean, input_tokens=50, output_tokens=30, model="mock", estimated_cost_usd=0.0),
+        ]
+    )
+
+    result = stage_script.run_script_stage(
+        channel_cfg,
+        job_id=job_id,
+        test_mode=False,
+        runs_dir=runs_dir,
+        prompts_dir=PROMPTS_DIR,
+        db_path=db_path,
+        llm=fake_llm,
+    )
+
+    # 1 blueprint + 2 blocks + 1 QA + 1 selective regen (ONLY block 2) + 1 final QA = 6 calls
+    assert len(fake_llm.calls) == 6
+    regen_prompt = str(fake_llm.calls[4]["prompt"])
+    assert "QA_FIX_INSTRUCTIONS" in regen_prompt
+    assert "scent of decay" in regen_prompt.lower()
+    assert "Write block 2 of 2" in regen_prompt
+
+    full_narration = " ".join(scene.narration_text for scene in result.script.scenes)
+    assert "scent of decay" not in full_narration.lower()
+    assert "night watchman trimmed the wick" in full_narration
+    assert result.qa_report_path is not None
+    final_qa = load_json_model(ScriptQAReport, result.qa_report_path)
+    assert final_qa.passed is True
+    assert final_qa.severity == "none"
+
+
+def test_qa_blocker_retries_at_most_once_per_block(tmp_path: Path) -> None:
+    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "demo_en.yaml")
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    job_id = "20261218_021"
+
+    blueprint = _sample_blueprint(num_blocks=1)
+    bad_block = BlockWriterOutput(
+        narration_text="The silence was deafening inside the stone chamber.",
+        updated_rolling_summary="Still contains cliche.",
+        updated_active_props_and_setting="Stone chamber, tallow candle.",
+        new_facts_or_names_introduced=[],
+    )
+    blocker_qa = ScriptQAReport(
+        passed=False,
+        severity="blocker",
+        issues=[
+            ScriptQAIssue(
+                block_index=1,
+                type="ai_cliche",
+                quote="The silence was deafening",
+                fix_instruction="Rewrite without cliches.",
+            )
+        ],
+        blocks_to_regenerate=[1],
+    )
+
+    # Even if regenerated block STILL fails QA, stage must stop after 1 retry (total 5 calls, never infinite loop).
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(content=blueprint, input_tokens=20, output_tokens=20, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=bad_block, input_tokens=20, output_tokens=20, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=blocker_qa, input_tokens=20, output_tokens=20, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=bad_block, input_tokens=20, output_tokens=20, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=blocker_qa, input_tokens=20, output_tokens=20, model="mock", estimated_cost_usd=0.0),
+        ]
+    )
+
+    result = stage_script.run_script_stage(
+        channel_cfg,
+        job_id=job_id,
+        test_mode=True,
+        runs_dir=runs_dir,
+        prompts_dir=PROMPTS_DIR,
+        db_path=db_path,
+        llm=fake_llm,
+    )
+
+    assert len(fake_llm.calls) == 5
+    assert result.qa_report_path is not None
+    final_qa = load_json_model(ScriptQAReport, result.qa_report_path)
+    assert final_qa.passed is False
+    assert final_qa.severity == "blocker"
 
 
 def test_reddit_flow(tmp_path: Path) -> None:
@@ -306,331 +593,18 @@ def test_cli_script_command_accepts_job_flag(tmp_path: Path) -> None:
     assert mocked.call_args.kwargs["test_mode"] is True
 
 
-def test_original_long_form_uses_script_config_and_chunks_polish_and_segment(tmp_path: Path) -> None:
-    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "demo_en.yaml")
-    runs_dir = tmp_path / "runs"
-    db_path = tmp_path / "test.db"
-
-    assert stage_script._compute_original_targets(channel_cfg, test_mode=True) == (105, 1, 40)
-
-    target_words, num_blocks, target_duration_sec = stage_script._compute_original_targets(channel_cfg, test_mode=False)
-    assert target_words == 2350
-    assert num_blocks == 8
-    assert target_duration_sec == 900
-
-    blocks = [
-        stage_script.OutlineBlock(
-            block_index=i,
-            chapter_title=f"Chapter {i}",
-            summary=f"Summary {i}",
-            key_beats=[f"Beat {i}A", f"Beat {i}B"],
-        )
-        for i in range(1, 9)
-    ]
-    outline = stage_script.StoryOutline(
-        title="The Fifteen-Minute Mystery",
-        premise="A long-form coastal mystery.",
-        characters=["Mara - archivist"],
-        blocks=blocks,
-        final_twist="The archive was built to hide a second lighthouse.",
+def test_deterministic_helpers_unit() -> None:
+    cliches = stage_script.detect_banned_cliches(
+        "An Eerie Elongated Shadows stretched while an escalofrío recorrió su espalda and we delve into darkness."
     )
+    lowered = {c.lower() for c in cliches}
+    assert "eerie elongated shadows" in lowered
+    assert "escalofrío recorrió su espalda" in lowered
+    assert "delve" in lowered
 
-    responses: list[LLMResponse] = [
-        LLMResponse(content=outline, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.0),
-    ]
-    # 8 expand calls (~300 words each)
-    for i in range(1, 9):
-        responses.append(
-            LLMResponse(
-                content=" ".join([f"draft{i}"] * 300),
-                input_tokens=50,
-                output_tokens=100,
-                model="mock",
-                estimated_cost_usd=0.0,
-            )
-        )
-    # 8 polish calls (~300 words each)
-    for i in range(1, 9):
-        responses.append(
-            LLMResponse(
-                content=" ".join([f"polished{i}"] * 300),
-                input_tokens=50,
-                output_tokens=100,
-                model="mock",
-                estimated_cost_usd=0.0,
-            )
-        )
-    # 8 segment calls (each returning 3 scenes numbered 1..3 without chapter_title on first scene)
-    for i in range(1, 9):
-        chunk_doc = ScriptDocument(
-            job_id="20261218_050",
-            channel_id="demo_en",
-            title="The Fifteen-Minute Mystery",
-            language="en",
-            target_duration_sec=900,
-            scenes=[
-                Scene(
-                    scene_id=1,
-                    chapter_title=None,
-                    narration_text=" ".join([f"scene{i}a"] * 100),
-                    visual_prompt="Moody lighthouse corridor, cinematic lighting",
-                    mood="mysterious",
-                ),
-                Scene(
-                    scene_id=2,
-                    chapter_title=None,
-                    narration_text=" ".join([f"scene{i}b"] * 100),
-                    visual_prompt="Rain hitting a stone cliff at night",
-                    mood="tense",
-                ),
-                Scene(
-                    scene_id=3,
-                    chapter_title=None,
-                    narration_text=" ".join([f"scene{i}c"] * 100),
-                    visual_prompt="Lantern glowing over wet cobblestones",
-                    mood="eerie",
-                ),
-            ],
-        )
-        responses.append(
-            LLMResponse(content=chunk_doc, input_tokens=50, output_tokens=120, model="mock", estimated_cost_usd=0.0)
-        )
-
-    fake_llm = FakeLLM(responses)
-    result = stage_script.run_script_stage(
-        channel_cfg,
-        job_id="20261218_050",
-        test_mode=False,
-        runs_dir=runs_dir,
-        prompts_dir=PROMPTS_DIR,
-        db_path=db_path,
-        llm=fake_llm,
+    overlaps = stage_script.detect_ngram_overlaps(
+        "The wooden hull creaked against the winter ice floes near King William Island.",
+        "Against the winter ice floes near King William Island, the crew watched quietly.",
     )
-
-    assert len(fake_llm.calls) == 25  # 1 outline + 8 expand + 8 polish + 8 segment
-    assert all((call["max_tokens"] or 0) >= 4096 for call in fake_llm.calls)
-    assert result.script.target_duration_sec == 900
-    assert [s.scene_id for s in result.script.scenes] == list(range(1, 25))
-    for block_idx in range(8):
-        assert result.script.scenes[block_idx * 3].chapter_title == f"Chapter {block_idx + 1}"
-    assert sum(len(s.narration_text.split()) for s in result.script.scenes) == 2400
-
-
-def _capture_stage_logs(caplog: pytest.LogCaptureFixture) -> logging.Logger:
-    logger = logging.getLogger(stage_script.__name__)
-    logger.addHandler(caplog.handler)
-    caplog.set_level(logging.INFO, logger=stage_script.__name__)
-    return logger
-
-
-def test_expand_short_block_retries_once_and_logs_substage_word_counts(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "demo_en.yaml")
-    runs_dir = tmp_path / "runs"
-    db_path = tmp_path / "test.db"
-
-    outline = stage_script.StoryOutline(
-        title="Short Block Story",
-        premise="A coastal keeper finds an unlogged tape.",
-        characters=["Mara - radio operator"],
-        blocks=[
-            stage_script.OutlineBlock(
-                block_index=1,
-                chapter_title="The Tape",
-                summary="Mara finds a dusty reel.",
-                key_beats=["Finds reel", "Presses play"],
-            )
-        ],
-        final_twist="The voice is hers.",
-    )
-    script_doc = _sample_script("20261218_060", "demo_en", title="Short Block Story")
-
-    # Initial expand is 40 words (< 75% of 105 = 79); retry adds 20 words (still < 79, must NOT retry twice).
-    initial_draft = " ".join(["initial"] * 40)
-    continuation = " ".join(["continued"] * 20)
-    polished = " ".join(["polished"] * 60)
-
-    fake_llm = FakeLLM(
-        [
-            LLMResponse(content=outline, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
-            LLMResponse(content=initial_draft, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
-            LLMResponse(content=continuation, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
-            LLMResponse(content=polished, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
-            LLMResponse(content=script_doc, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
-        ]
-    )
-
-    logger = _capture_stage_logs(caplog)
-    try:
-        result = stage_script.run_script_stage(
-            channel_cfg,
-            job_id="20261218_060",
-            test_mode=True,
-            runs_dir=runs_dir,
-            prompts_dir=PROMPTS_DIR,
-            db_path=db_path,
-            llm=fake_llm,
-        )
-    finally:
-        logger.removeHandler(caplog.handler)
-
-    assert len(fake_llm.calls) == 5  # outline + expand + 1 retry + polish + segment
-    assert "Continuation Rules" in str(fake_llm.calls[2]["system"])
-    saved_source = load_json_model(SourceDocument, result.source_path)
-    assert "initial" in saved_source.raw_text
-    assert "continued" in saved_source.raw_text
-    assert len(saved_source.raw_text.split()) == 60
-
-    messages = [record.getMessage() for record in caplog.records]
-    assert any("sub-etapa expand completada" in msg and "60 palabras" in msg for msg in messages)
-    assert any("sub-etapa oral_polish completada" in msg and "60 palabras" in msg for msg in messages)
-    assert any("sub-etapa scene_segmentation completada" in msg for msg in messages)
-
-
-def test_oral_polish_excessive_compression_warns_and_preserves_expanded(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "demo_en.yaml")
-    runs_dir = tmp_path / "runs"
-    db_path = tmp_path / "test.db"
-
-    outline = stage_script.StoryOutline(
-        title="Compression Guard",
-        premise="A test for polish anti-compression.",
-        characters=["Mara - archivist"],
-        blocks=[
-            stage_script.OutlineBlock(
-                block_index=1,
-                chapter_title="Archive",
-                summary="Mara opens the vault.",
-                key_beats=["Unlocks door", "Reads ledger"],
-            )
-        ],
-        final_twist="The ledger is blank.",
-    )
-    expanded_text = " ".join(["expandedtoken"] * 100)
-    over_compressed_polish = " ".join(["shorttoken"] * 30)  # 70% loss (> 20%)
-    script_doc = ScriptDocument(
-        job_id="20261218_061",
-        channel_id="demo_en",
-        title="Compression Guard",
-        language="en",
-        target_duration_sec=40,
-        scenes=[
-            Scene(
-                scene_id=1,
-                chapter_title="Archive",
-                narration_text=" ".join(["narration"] * 95),
-                visual_prompt="Dark stone archive vault, moody lantern light",
-                mood="mysterious",
-            )
-        ],
-    )
-
-    fake_llm = FakeLLM(
-        [
-            LLMResponse(content=outline, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
-            LLMResponse(content=expanded_text, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
-            LLMResponse(
-                content=over_compressed_polish,
-                input_tokens=10,
-                output_tokens=10,
-                model="mock",
-                estimated_cost_usd=0.0,
-            ),
-            LLMResponse(content=script_doc, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
-        ]
-    )
-
-    logger = _capture_stage_logs(caplog)
-    try:
-        stage_script.run_script_stage(
-            channel_cfg,
-            job_id="20261218_061",
-            test_mode=True,
-            runs_dir=runs_dir,
-            prompts_dir=PROMPTS_DIR,
-            db_path=db_path,
-            llm=fake_llm,
-        )
-    finally:
-        logger.removeHandler(caplog.handler)
-
-    segment_system_prompt = str(fake_llm.calls[3]["system"])
-    assert "expandedtoken" in segment_system_prompt
-    assert "shorttoken" not in segment_system_prompt
-
-    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert any("oral_polish" in msg and "conserva el texto expandido" in msg for msg in warnings)
-
-
-def test_scene_segmentation_word_loss_logs_warning(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "demo_en.yaml")
-    runs_dir = tmp_path / "runs"
-    db_path = tmp_path / "test.db"
-
-    outline = stage_script.StoryOutline(
-        title="Segmentation Loss",
-        premise="A test for segmentation warning.",
-        characters=["Mara - archivist"],
-        blocks=[
-            stage_script.OutlineBlock(
-                block_index=1,
-                chapter_title="Archive",
-                summary="Mara opens the vault.",
-                key_beats=["Unlocks door", "Reads ledger"],
-            )
-        ],
-        final_twist="The ledger is blank.",
-    )
-    expanded_text = " ".join(["expanded"] * 100)
-    polished_text = " ".join(["polished"] * 100)
-    # Only 20 words returned by segmentation -> 80% loss (> 20%)
-    short_script_doc = ScriptDocument(
-        job_id="20261218_062",
-        channel_id="demo_en",
-        title="Segmentation Loss",
-        language="en",
-        target_duration_sec=40,
-        scenes=[
-            Scene(
-                scene_id=1,
-                chapter_title="Archive",
-                narration_text=" ".join(["short"] * 20),
-                visual_prompt="Dark stone archive vault, moody lantern light",
-                mood="mysterious",
-            )
-        ],
-    )
-
-    fake_llm = FakeLLM(
-        [
-            LLMResponse(content=outline, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
-            LLMResponse(content=expanded_text, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
-            LLMResponse(content=polished_text, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
-            LLMResponse(content=short_script_doc, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
-        ]
-    )
-
-    logger = _capture_stage_logs(caplog)
-    try:
-        stage_script.run_script_stage(
-            channel_cfg,
-            job_id="20261218_062",
-            test_mode=True,
-            runs_dir=runs_dir,
-            prompts_dir=PROMPTS_DIR,
-            db_path=db_path,
-            llm=fake_llm,
-        )
-    finally:
-        logger.removeHandler(caplog.handler)
-
-    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert any("scene_segmentation" in msg and "perdió" in msg for msg in warnings)
+    assert overlaps
+    assert "against the winter ice floes" in overlaps[0]

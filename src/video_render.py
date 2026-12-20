@@ -14,19 +14,23 @@ from __future__ import annotations
 
 import os
 import random
+import re
 import tempfile
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from src.models import AudioManifest
+import yaml
+
+from src.models import AudioManifest, ScriptBlueprint
 from src.providers.image import parse_resolution, scene_image_path
 from src.utils import get_logger, run_cmd
 
 TMP_CLIPS_DIRNAME = "tmp_clips"
 CLIPS_LIST_FILENAME = "clips.txt"
 DEFAULT_LOOPS_DIR = Path("assets/loops")
+LOOP_CATALOG_FILENAME = "catalog.yaml"
 SYNTHETIC_LOOP_FILENAME = "synthetic_dark_loop.mp4"
 SUPPORTED_LOOP_VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".mkv"}
 SUPPORTED_LOOP_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -34,9 +38,119 @@ SUPPORTED_LOOP_EXTENSIONS = SUPPORTED_LOOP_VIDEO_EXTENSIONS | SUPPORTED_LOOP_IMA
 
 DEFAULT_FPS = 30
 DEFAULT_FADE_SEC = 0.3
+DEFAULT_CROSSFADE_SEC = 1.5
+DEFAULT_DOCUMENTARY_ROTATION_CLIPS = 8
 DEFAULT_ZOOM_MAX = 1.08
 DEFAULT_UPSCALE_FACTOR = 2
 DEFAULT_AUDIO_BITRATE = "192k"
+
+_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+
+_ERA_KEYWORDS: dict[str, set[str]] = {
+    "ancient_rome": {
+        "rome",
+        "roman",
+        "romans",
+        "pompeii",
+        "caesar",
+        "augustus",
+        "senate",
+        "colosseum",
+        "gladiator",
+        "tiber",
+        "latin",
+        "vesuvius",
+        "forum",
+        "emperor",
+    },
+    "ancient_greece": {
+        "greece",
+        "greek",
+        "athens",
+        "sparta",
+        "parthenon",
+        "hellenic",
+        "homer",
+        "olympus",
+    },
+    "ancient_egypt": {
+        "egypt",
+        "egyptian",
+        "pharaoh",
+        "nile",
+        "pyramid",
+        "pyramids",
+        "alexandria",
+        "cleopatra",
+    },
+    "antiquity": {
+        "ancient",
+        "antiquity",
+        "bce",
+        "bc",
+        "bronze",
+        "classical",
+        "legion",
+        "toga",
+        "papyrus",
+        "parchment",
+    },
+    "medieval": {
+        "medieval",
+        "feudal",
+        "castle",
+        "knight",
+        "monastery",
+        "plague",
+        "crusade",
+    },
+    "arctic_ocean": {
+        "arctic",
+        "polar",
+        "iceberg",
+        "ice",
+        "glacier",
+        "franklin",
+        "erebus",
+        "terror",
+        "northwest",
+        "frozen",
+        "ocean",
+        "sea",
+        "ship",
+        "expedition",
+        "maritime",
+        "voyage",
+        "atlantic",
+        "pacific",
+        "vessel",
+    },
+    "cozy_rain": {
+        "rain",
+        "rainy",
+        "window",
+        "apartment",
+        "cafe",
+        "subway",
+        "modern",
+        "city",
+        "neon",
+        "streetlight",
+        "hotel",
+    },
+    "desert": {"desert", "sahara", "dune", "dunes", "caravan", "oasis", "sand"},
+    "forest": {"forest", "woods", "wilderness", "mountain", "mountains", "cabin", "pine"},
+}
+
+
+@dataclass(slots=True)
+class LoopAssetMetadata:
+    """Metadatos de época/atmósfera para un clip o imagen dentro de `assets/loops/`."""
+
+    path: Path
+    rel_path: str
+    tags: set[str] = field(default_factory=set)
+    exclude_eras: set[str] = field(default_factory=set)
 
 
 @dataclass(slots=True)
@@ -619,44 +733,131 @@ def _select_varied_loop_sequence(
     return sequence
 
 
-def render_atmosphere_video(
-    audio_path: str | Path,
-    output_video: str | Path,
+def _normalize_tag(value: str) -> str:
+    return re.sub(r"[^a-z0-9_]+", "_", value.strip().lower()).strip("_")
+
+
+def load_loop_catalog(loops_dir: str | Path = DEFAULT_LOOPS_DIR) -> list[LoopAssetMetadata]:
+    """Descubre loops/imágenes en `loops_dir` (incluyendo subcarpetas) y carga etiquetas de `catalog.yaml`."""
+    root = Path(loops_dir)
+    if not root.is_dir():
+        return []
+
+    catalog_entries: dict[str, dict[str, Any]] = {}
+    catalog_path = root / LOOP_CATALOG_FILENAME
+    if catalog_path.is_file():
+        try:
+            raw = yaml.safe_load(catalog_path.read_text(encoding="utf-8")) or {}
+            assets_map = raw.get("assets") if isinstance(raw, dict) else None
+            if isinstance(assets_map, dict):
+                for key, val in assets_map.items():
+                    if isinstance(val, dict):
+                        catalog_entries[str(key).replace("\\", "/")] = val
+        except Exception:
+            pass
+
+    items: list[LoopAssetMetadata] = []
+    for candidate in sorted(root.rglob("*")):
+        if not candidate.is_file():
+            continue
+        rel = candidate.relative_to(root)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        if candidate.suffix.lower() not in SUPPORTED_LOOP_EXTENSIONS:
+            continue
+
+        rel_posix = rel.as_posix()
+        tags: set[str] = set()
+        exclude_eras: set[str] = set()
+
+        # Subcarpetas funcionan como etiquetas directas (ej. `assets/loops/ancient_rome/clip.mp4`).
+        for parent_part in rel.parts[:-1]:
+            norm = _normalize_tag(parent_part)
+            if norm:
+                tags.add(norm)
+
+        # Tokens alfabéticos del nombre de archivo también suman contexto.
+        for tok in _TOKEN_SPLIT_RE.split(candidate.stem.lower()):
+            if len(tok) >= 3 and tok.isalpha() and tok not in {"hd", "uhd", "fps", "mp4", "loop"}:
+                tags.add(tok)
+
+        meta = catalog_entries.get(rel_posix) or catalog_entries.get(candidate.name)
+        if meta:
+            for t in meta.get("tags") or []:
+                norm = _normalize_tag(str(t))
+                if norm:
+                    tags.add(norm)
+            for e in meta.get("exclude_eras") or []:
+                norm = _normalize_tag(str(e))
+                if norm:
+                    exclude_eras.add(norm)
+
+        items.append(
+            LoopAssetMetadata(
+                path=candidate.resolve(),
+                rel_path=rel_posix,
+                tags=tags,
+                exclude_eras=exclude_eras,
+            )
+        )
+    return items
+
+
+def detect_episode_eras(blueprint: ScriptBlueprint | None) -> tuple[set[str], set[str]]:
+    """Detecta épocas y palabras clave visuales a partir de `era_and_setting` y `visual_anchors`."""
+    if blueprint is None:
+        return set(), set()
+
+    chunks = [blueprint.era_and_setting, blueprint.working_topic, *blueprint.visual_anchors]
+    full_text = " ".join(c for c in chunks if c).lower()
+    tokens = {tok for tok in _TOKEN_SPLIT_RE.split(full_text) if len(tok) >= 2}
+
+    detected_eras: set[str] = set()
+    for era, keywords in _ERA_KEYWORDS.items():
+        if tokens & keywords:
+            detected_eras.add(era)
+
+    if detected_eras & {"ancient_rome", "ancient_greece", "ancient_egypt"}:
+        detected_eras.add("antiquity")
+
+    return detected_eras, tokens
+
+
+def select_era_coherent_loops(
     *,
     loops_dir: str | Path = DEFAULT_LOOPS_DIR,
+    blueprint: ScriptBlueprint | None = None,
     loop_asset: str | None = None,
-    include_audio: bool = True,
-    resolution: str = "1920x1080",
-    fps: int = DEFAULT_FPS,
-    encoder: str | None = None,
-    enable_waveform: bool = False,
+    fallback_loop_asset: str | None = None,
     test_mode: bool = False,
-    seed: int | None = None,
     logger: Any = None,
-) -> RenderResult:
-    """Renderiza un video en modo `atmosphere` encadenando loops en orden variado.
-
-    Si se especifica `loop_asset`, valida que permanezca dentro de `loops_dir` y
-    utiliza exclusivamente ese archivo. Si es `None`, rota entre los loops disponibles.
-    Aplica una viñeta oscura sutil (`vignette`) y, si `enable_waveform=True`,
-    superpone una onda de audio minimalista (`showwaves`).
-    """
+) -> list[Path]:
+    """Selecciona clips/imágenes coherentes con `era_and_setting` y `visual_anchors` del blueprint."""
     log = logger or get_logger(__name__)
-    audio = Path(audio_path)
-    if not audio.is_file():
-        raise FileNotFoundError(f"Archivo de audio no encontrado: {audio}")
-
-    width, height = parse_resolution(resolution)
-    selected_encoder = encoder or detect_video_encoder(logger=log)
-    audio_duration = get_media_duration_sec(audio, logger=log)
-
     loops_path = Path(loops_dir)
-    raw_loops: list[Path] = []
+    catalog = load_loop_catalog(loops_path)
+    meta_by_path = {item.path: item for item in catalog}
+    detected_eras, anchor_tokens = detect_episode_eras(blueprint)
+
+    def _is_excluded(path: Path) -> bool:
+        meta = meta_by_path.get(path.resolve())
+        if meta is None or not detected_eras:
+            return False
+        return bool(meta.exclude_eras & detected_eras)
+
     if loop_asset is not None and loop_asset.strip():
         resolved_loop = resolve_loop_asset_path(loop_asset, loops_dir=loops_path)
         if resolved_loop.is_file():
-            raw_loops = [resolved_loop]
-            log.info("Modo atmosphere: usando loop configurado del canal: %s", resolved_loop)
+            if _is_excluded(resolved_loop):
+                log.warning(
+                    "Loop configurado `%s` es incompatible con la época detectada (%s); "
+                    "se omitirá para evitar anacronismos y se usará selección coherente/fallback.",
+                    loop_asset,
+                    ", ".join(sorted(detected_eras)),
+                )
+            else:
+                log.info("Modo atmosphere: usando loop configurado del canal: %s", resolved_loop)
+                return [resolved_loop]
         elif test_mode:
             log.warning(
                 "Loop configurado `%s` no encontrado en `%s`; usando fallback seguro en --test-mode.",
@@ -668,18 +869,292 @@ def render_atmosphere_video(
                 f"El loop configurado `{loop_asset}` no existe en `{loops_path}`."
             )
 
-    if not raw_loops:
-        raw_loops = (
-            sorted(
-                p
-                for p in loops_path.iterdir()
-                if p.is_file()
-                and not p.name.startswith(".")
-                and p.suffix.lower() in SUPPORTED_LOOP_EXTENSIONS
+    compatible = [item for item in catalog if not (detected_eras and (item.exclude_eras & detected_eras))]
+
+    if detected_eras or anchor_tokens:
+        scored: list[tuple[int, LoopAssetMetadata]] = []
+        for item in compatible:
+            score = 0
+            for tag in item.tags:
+                if tag in detected_eras:
+                    score += 6
+                tag_words = {w for w in tag.split("_") if len(w) >= 3}
+                if tag_words & anchor_tokens:
+                    score += 2
+            if item.path.name == SYNTHETIC_LOOP_FILENAME and score > 0:
+                score -= 1
+            if score > 0:
+                scored.append((score, item))
+
+        if scored:
+            scored.sort(key=lambda pair: (-pair[0], pair[1].rel_path))
+            selected = [item.path for _, item in scored]
+            log.info(
+                "Selección coherente por época (%s): %d asset(s) compatibles (%s).",
+                ", ".join(sorted(detected_eras)) or "anchors",
+                len(selected),
+                ", ".join(p.name for p in selected[:4]),
             )
-            if loops_path.is_dir()
-            else []
+            return selected
+
+    if fallback_loop_asset is not None and fallback_loop_asset.strip():
+        resolved_fallback = resolve_loop_asset_path(fallback_loop_asset, loops_dir=loops_path)
+        if resolved_fallback.is_file() and not _is_excluded(resolved_fallback):
+            log.info("Modo atmosphere: usando fallback seguro del canal: %s", resolved_fallback)
+            return [resolved_fallback]
+
+    if compatible:
+        if detected_eras:
+            timeless = [
+                item.path
+                for item in compatible
+                if item.tags & {"timeless", "ancient_safe", "neutral", "fallback"}
+            ]
+            if timeless:
+                return timeless
+        return [item.path for item in compatible]
+
+    return []
+
+
+def _render_segment_for_rotation(
+    src: Path,
+    dst: Path,
+    *,
+    segment_index: int,
+    duration_sec: float,
+    width: int,
+    height: int,
+    fps: int,
+    encoder: str,
+    logger: Any,
+) -> Path:
+    """Renderiza un segmento individual (imagen con Ken Burns lento o clip de video con offset variado)."""
+    total_frames = max(1, round(duration_sec * fps))
+    tmp_dst = _atomic_tmp_mp4(dst)
+
+    if src.suffix.lower() in SUPPORTED_LOOP_IMAGE_EXTENSIONS:
+        kb_vf = _build_ken_burns_filter(
+            scene_id=segment_index + 1,
+            width=width,
+            height=height,
+            fps=fps,
+            total_frames=total_frames,
+            fade_sec=0.0,
+            zoom_max=1.06,
+            upscale_factor=DEFAULT_UPSCALE_FACTOR,
         )
+        vf = f"{kb_vf},vignette=PI/4,format=yuv420p"
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src),
+            "-vf",
+            vf,
+            "-frames:v",
+            str(total_frames),
+            "-r",
+            str(fps),
+            "-video_track_timescale",
+            str(fps * 1000),
+            *get_encoder_args(encoder),
+            "-an",
+            str(tmp_dst),
+        ]
+    else:
+        src_dur = get_media_duration_sec(src, logger=logger)
+        seek_offset = 0.0
+        if src_dur > 4.0 and segment_index > 0:
+            # Distribuye el punto de entrada del loop para evitar repetición idéntica.
+            seek_offset = (segment_index * 2.7) % max(1.0, src_dur - 2.0)
+
+        vf_parts = [
+            f"scale={width}:{height}:force_original_aspect_ratio=increase",
+            f"crop={width}:{height}",
+        ]
+        if segment_index % 2 == 1:
+            vf_parts.append("hflip")
+        vf_parts.extend([f"fps={fps}", "vignette=PI/4", "format=yuv420p", "setpts=PTS-STARTPTS"])
+        vf = ",".join(vf_parts)
+
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-stream_loop",
+            "-1",
+            "-ss",
+            f"{seek_offset:.3f}",
+            "-i",
+            str(src),
+            "-t",
+            f"{duration_sec:.6f}",
+            "-vf",
+            vf,
+            "-frames:v",
+            str(total_frames),
+            "-r",
+            str(fps),
+            "-video_track_timescale",
+            str(fps * 1000),
+            *get_encoder_args(encoder),
+            "-an",
+            str(tmp_dst),
+        ]
+
+    try:
+        run_cmd(cmd, logger=logger)
+        tmp_dst.replace(dst)
+    finally:
+        if tmp_dst.exists():
+            tmp_dst.unlink(missing_ok=True)
+    return dst
+
+
+def _compose_crossfaded_segments(
+    segment_paths: list[Path],
+    audio: Path,
+    dst: Path,
+    *,
+    audio_duration: float,
+    segment_duration: float,
+    crossfade_sec: float,
+    width: int,
+    height: int,
+    fps: int,
+    encoder: str,
+    include_audio: bool,
+    enable_waveform: bool,
+    logger: Any,
+) -> Path:
+    """Ensambla `segment_paths` con `xfade` suave de 1-2s entre clips consecutivos."""
+    tmp_dst = _atomic_tmp_mp4(dst)
+    cmd: list[str] = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    for seg in segment_paths:
+        cmd.extend(["-i", str(seg)])
+    audio_idx = len(segment_paths)
+    cmd.extend(["-i", str(audio)])
+
+    filter_parts: list[str] = []
+    if len(segment_paths) == 1:
+        current_label = "0:v"
+    else:
+        prev_label = "0:v"
+        step = max(0.1, segment_duration - crossfade_sec)
+        for idx in range(1, len(segment_paths)):
+            out_label = f"xf{idx}"
+            offset = idx * step
+            filter_parts.append(
+                f"[{prev_label}][{idx}:v]xfade=transition=fade:"
+                f"duration={crossfade_sec:.4f}:offset={offset:.4f}[{out_label}]"
+            )
+            prev_label = out_label
+        current_label = prev_label
+
+    if enable_waveform:
+        wave_w = max(160, int(width * 0.5))
+        wave_h = max(36, int(height * 0.08))
+        wave_margin = max(24, int(height * 0.06))
+        filter_parts.append(
+            f"[{audio_idx}:a]aformat=channel_layouts=mono,"
+            f"showwaves=s={wave_w}x{wave_h}:mode=cline:rate={fps}:colors=white@0.55[wave]"
+        )
+        filter_parts.append(
+            f"[{current_label}][wave]overlay=(W-w)/2:H-h-{wave_margin}:shortest=1,format=yuv420p[vout]"
+        )
+    else:
+        filter_parts.append(f"[{current_label}]format=yuv420p[vout]")
+
+    cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[vout]"])
+    if include_audio:
+        cmd.extend(["-map", f"{audio_idx}:a:0"])
+
+    cmd.extend(
+        [
+            "-t",
+            f"{audio_duration:.6f}",
+            "-r",
+            str(fps),
+            "-video_track_timescale",
+            str(fps * 1000),
+            *get_encoder_args(encoder),
+        ]
+    )
+    if include_audio:
+        cmd.extend(["-c:a", "aac", "-b:a", DEFAULT_AUDIO_BITRATE, "-shortest"])
+    else:
+        cmd.append("-an")
+    cmd.extend(["-movflags", "+faststart", str(tmp_dst)])
+
+    try:
+        run_cmd(cmd, logger=logger)
+        tmp_dst.replace(dst)
+    finally:
+        if tmp_dst.exists():
+            tmp_dst.unlink(missing_ok=True)
+    return dst
+
+
+def render_atmosphere_video(
+    audio_path: str | Path,
+    output_video: str | Path,
+    *,
+    loops_dir: str | Path = DEFAULT_LOOPS_DIR,
+    loop_asset: str | None = None,
+    fallback_loop_asset: str | None = None,
+    blueprint: ScriptBlueprint | None = None,
+    channel_mode: str = "sleep_history",
+    rotation_clip_count: int | None = None,
+    crossfade_sec: float = DEFAULT_CROSSFADE_SEC,
+    extra_visual_assets: list[Path] | None = None,
+    include_audio: bool = True,
+    resolution: str = "1920x1080",
+    fps: int = DEFAULT_FPS,
+    encoder: str | None = None,
+    enable_waveform: bool = False,
+    test_mode: bool = False,
+    seed: int | None = None,
+    logger: Any = None,
+) -> RenderResult:
+    """Renderiza un video en modo `atmosphere` con selección coherente por época y rotación documental.
+
+    - Selecciona loops/imágenes coherentes con `blueprint.era_and_setting` / `visual_anchors`
+      (o `fallback_loop_asset`), evitando anacronismos (ej. ventana moderna sobre Antigua Roma).
+    - En modo `archive_documentary`, rota automáticamente entre 6 y 10 clips/imágenes
+      distribuidos a lo largo del video con crossfade suave de 1-2s y Ken Burns lento en
+      imágenes estáticas.
+    """
+    log = logger or get_logger(__name__)
+    audio = Path(audio_path)
+    if not audio.is_file():
+        raise FileNotFoundError(f"Archivo de audio no encontrado: {audio}")
+
+    width, height = parse_resolution(resolution)
+    selected_encoder = encoder or detect_video_encoder(logger=log)
+    audio_duration = get_media_duration_sec(audio, logger=log)
+
+    loops_path = Path(loops_dir)
+    raw_loops = select_era_coherent_loops(
+        loops_dir=loops_path,
+        blueprint=blueprint,
+        loop_asset=loop_asset,
+        fallback_loop_asset=fallback_loop_asset,
+        test_mode=test_mode,
+        logger=log,
+    )
+
+    if extra_visual_assets:
+        for extra in extra_visual_assets:
+            p = Path(extra)
+            if p.is_file() and p.suffix.lower() in SUPPORTED_LOOP_EXTENSIONS and p.resolve() not in raw_loops:
+                raw_loops.append(p.resolve())
+
     if not raw_loops:
         if test_mode:
             raw_loops = [
@@ -701,6 +1176,84 @@ def render_atmosphere_video(
 
     dst = Path(output_video)
     dst.parent.mkdir(parents=True, exist_ok=True)
+
+    # En modo `archive_documentary`, rotamos 6-10 clips/imágenes con crossfade suave de 1-2s
+    # (salvo videos ultra cortos de prueba < 6s donde no caben crossfades).
+    use_doc_rotation = (
+        channel_mode == "archive_documentary"
+        and audio_duration >= 6.0
+        and not (loop_asset and rotation_clip_count is None)
+    )
+    if use_doc_rotation:
+        desired_clips = rotation_clip_count if rotation_clip_count is not None else DEFAULT_DOCUMENTARY_ROTATION_CLIPS
+        if audio_duration >= 20.0:
+            segment_count = max(6, min(10, desired_clips))
+        else:
+            segment_count = max(2, min(desired_clips, int(audio_duration // 3.0)))
+
+        fade_d = max(0.0, min(crossfade_sec, 2.0))
+        seg_dur = (audio_duration + (segment_count - 1) * fade_d) / float(segment_count)
+        if seg_dur <= fade_d * 2.2:
+            fade_d = max(0.25, seg_dur / 3.0)
+            seg_dur = (audio_duration + (segment_count - 1) * fade_d) / float(segment_count)
+
+        log.info(
+            "Modo archive_documentary: rotando %d segmentos visuales (%.2fs c/u, crossfade=%.2fs) "
+            "desde %d asset(s) compatibles.",
+            segment_count,
+            seg_dur,
+            fade_d,
+            len(raw_loops),
+        )
+
+        with tempfile.TemporaryDirectory(prefix="doc_rotation_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            segment_paths: list[Path] = []
+            for idx in range(segment_count):
+                src = raw_loops[idx % len(raw_loops)]
+                seg_out = tmp_dir / f"seg_{idx:03d}.mp4"
+                segment_paths.append(
+                    _render_segment_for_rotation(
+                        src,
+                        seg_out,
+                        segment_index=idx,
+                        duration_sec=seg_dur,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                        encoder=selected_encoder,
+                        logger=log,
+                    )
+                )
+
+            _compose_crossfaded_segments(
+                segment_paths,
+                audio,
+                dst,
+                audio_duration=audio_duration,
+                segment_duration=seg_dur,
+                crossfade_sec=fade_d,
+                width=width,
+                height=height,
+                fps=fps,
+                encoder=selected_encoder,
+                include_audio=include_audio,
+                enable_waveform=enable_waveform,
+                logger=log,
+            )
+
+        actual_duration = get_media_duration_sec(dst, logger=log)
+        return RenderResult(
+            output_path=dst,
+            duration_sec=actual_duration,
+            encoder_used=selected_encoder,
+            resolution=f"{width}x{height}",
+            fps=fps,
+            visual_mode="atmosphere",
+            clips_rendered=segment_count,
+            clips_skipped=0,
+        )
+
     tmp_dst = _atomic_tmp_mp4(dst)
 
     with tempfile.TemporaryDirectory(prefix="atmosphere_loops_") as tmp_dir_str:

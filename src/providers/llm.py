@@ -26,8 +26,10 @@ T = TypeVar("T", bound=BaseModel)
 DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_MAX_JSON_RETRIES = 2
 DEFAULT_MAX_EMPTY_RETRIES = 2
-DEFAULT_LOCAL_MIN_NUM_CTX = 4096
+DEFAULT_LOCAL_MIN_NUM_CTX = 8192
 DEFAULT_LOCAL_NUM_CTX_STEP = 2048
+DEFAULT_LOCAL_CTX_SAFETY_MARGIN = 1024
+DEFAULT_LOCAL_FALLBACK_OUTPUT_TOKENS = 4096
 
 # Tarifas orientativas en USD por 1M de tokens: (input, output).
 # Los modelos locales o desconocidos se estiman en 0.0 USD salvo override por env/constructor.
@@ -170,15 +172,13 @@ def _resolve_local_num_ctx(
     messages: list[dict[str, str]],
     max_tokens: int | None,
     configured_num_ctx: int | None,
-) -> int | None:
-    if configured_num_ctx is not None:
-        return configured_num_ctx
-    if max_tokens is None:
-        return None
+) -> int:
     prompt_tokens_est = max(256, sum(len(msg["content"]) for msg in messages) // 3)
-    needed = prompt_tokens_est + max_tokens
+    output_budget = max_tokens if max_tokens is not None else DEFAULT_LOCAL_FALLBACK_OUTPUT_TOKENS
+    needed = prompt_tokens_est + output_budget + DEFAULT_LOCAL_CTX_SAFETY_MARGIN
     rounded = ((needed + DEFAULT_LOCAL_NUM_CTX_STEP - 1) // DEFAULT_LOCAL_NUM_CTX_STEP) * DEFAULT_LOCAL_NUM_CTX_STEP
-    return max(DEFAULT_LOCAL_MIN_NUM_CTX, rounded)
+    floor_ctx = configured_num_ctx if configured_num_ctx is not None else DEFAULT_LOCAL_MIN_NUM_CTX
+    return max(floor_ctx, rounded)
 
 
 def _strip_think_blocks(text: str) -> str:

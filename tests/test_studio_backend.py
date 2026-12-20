@@ -30,10 +30,17 @@ from typer.testing import CliRunner
 from src.cli import app as cli_app
 from src.db import create_job, get_job, init_db, is_source_processed
 from src.models import (
+    BlockWriterOutput,
+    BlueprintBlock,
     ChannelConfig,
+    FactSheet,
+    FactSheetDate,
+    FactSheetEntity,
     JobRunConfig,
     Scene,
+    ScriptBlueprint,
     ScriptDocument,
+    ScriptQAReport,
     SourceDocument,
     load_json_model,
     save_json_model,
@@ -196,27 +203,47 @@ def test_stage_01_injects_custom_topic_and_tone_from_job_config(tmp_path: Path) 
     )
     save_json_model(job_run, runs_dir / job_id / JOB_CONFIG_FILENAME)
 
-    outline = stage_script.StoryOutline(
-        title="Platform 1924",
-        premise="A late commuter steps onto a forgotten platform from 1924.",
-        characters=["Clara - night archivist"],
+    blueprint = ScriptBlueprint(
+        working_topic="Platform 1924",
+        era_and_setting="Subway tunnel beneath Manhattan, 1924",
+        core_angle="A late commuter steps onto a forgotten platform from 1924.",
+        tone_profile="investigative_documentary",
+        fact_sheet=FactSheet(
+            entities=[
+                FactSheetEntity(
+                    name="Clara",
+                    type="person",
+                    verified_role_or_detail="Night archivist riding the express line",
+                )
+            ],
+            key_dates=[FactSheetDate(date="1924", event="Station sealed from service")],
+            confirmed_facts=["The tiled platform was closed during line expansion."],
+            disputed_or_unknown=["Why the brass lanterns still burn after midnight."],
+        ),
+        visual_anchors=["Gaslit 1924 tiled subway platform with wooden benches"],
         blocks=[
-            stage_script.OutlineBlock(
+            BlueprintBlock(
                 block_index=1,
-                chapter_title="The Forgotten Stop",
-                summary="The train halts at a tiled station that should not exist.",
-                key_beats=["Lights flicker", "Doors open to gaslight"],
+                title="The Forgotten Stop",
+                target_words=100,
+                purpose="hook_paradox",
+                beats=["Lights flicker", "Doors open to gaslight"],
+                do_not_reveal_yet=[],
             )
         ],
-        final_twist="The station only opens for passengers who missed their last goodbye.",
     )
-    script_doc = _sample_script(job_id, "demo_en", title="Platform 1924")
+    block_out = BlockWriterOutput(
+        narration_text=" ".join(["word"] * 95),
+        updated_rolling_summary="Clara steps onto the quiet 1924 platform.",
+        updated_active_props_and_setting="Tiled platform, midnight, brass gas lamps, Clara.",
+        new_facts_or_names_introduced=["Clara", "1924"],
+    )
+    qa_pass = ScriptQAReport(passed=True, severity="none", issues=[], blocks_to_regenerate=[])
     fake_llm = FakeLLM(
         [
-            LLMResponse(content=outline, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.001),
-            LLMResponse(content=" ".join(["word"] * 95), input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.001),
-            LLMResponse(content=" ".join(["polished"] * 95), input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.001),
-            LLMResponse(content=script_doc, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.001),
+            LLMResponse(content=blueprint, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.001),
+            LLMResponse(content=block_out, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.001),
+            LLMResponse(content=qa_pass, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.001),
         ]
     )
 
@@ -231,12 +258,12 @@ def test_stage_01_injects_custom_topic_and_tone_from_job_config(tmp_path: Path) 
     )
 
     assert result.skipped is False
-    assert len(fake_llm.calls) == 4
+    assert len(fake_llm.calls) == 3
     outline_system = str(fake_llm.calls[0]["system"])
-    expand_system = str(fake_llm.calls[1]["system"])
+    block_prompt = str(fake_llm.calls[1]["prompt"])
     assert "A subway train that stops at a station built in 1924" in outline_system
     assert "melancholic noir suspense" in outline_system
-    assert "melancholic noir suspense" in expand_system
+    assert "melancholic noir suspense" in block_prompt
 
 
 def test_stage_01_uses_pinned_reddit_post_and_marks_processed(tmp_path: Path) -> None:

@@ -10,6 +10,7 @@ from pydantic import BaseModel, ValidationError
 from src.db import create_job, get_job, init_db
 from src.metadata_gen import (
     MetadataLLMOutput,
+    PackageMetadataLLMOutput,
     build_description_with_chapters,
     compute_chapters,
     format_chapters_block,
@@ -17,17 +18,25 @@ from src.metadata_gen import (
     generate_metadata,
     merge_tags,
     sanitize_thumbnail_hook,
+    validate_package_metadata,
+    validate_thumbnail_eyebrow,
+    validate_thumbnail_hook,
 )
 from src.models import (
     AudioConfig,
     AudioManifest,
+    BlueprintBlock,
     ChannelConfig,
     Chapter,
+    FactSheet,
+    FactSheetDate,
+    FactSheetEntity,
     LLMConfig,
     MetadataDocument,
     PackagingConfig,
     Scene,
     SceneTiming,
+    ScriptBlueprint,
     ScriptDocument,
     SourceConfig,
     TTSConfig,
@@ -359,9 +368,9 @@ def test_generate_metadata_sanitizes_long_thumbnail_hook_from_local_llm(tmp_path
     assert result.metadata.thumbnail_hook == "DO NOT OPEN"
     assert len(result.metadata.thumbnail_hook.split()) <= 4
     prompt_text = str(fake_llm.calls[0]["system"])
-    assert "DO NOT LOOK" in prompt_text
+    assert "DON'T LOOK" in prompt_text
     assert "THE HIDDEN ROOM" in prompt_text
-    assert "NO MIRES ATRÁS" in prompt_text
+    assert "thumbnail_eyebrow" in prompt_text
 
 
 def test_build_description_replaces_hallucinated_trailing_chapters() -> None:
@@ -458,7 +467,7 @@ def test_generate_metadata_end_to_end_idempotent_and_updates_cost(tmp_path: Path
     assert "storytelling" in first.metadata.tags
     assert len(first.metadata.tags) == 14
     assert len(fake_llm.calls) == 1
-    assert fake_llm.calls[0]["json_schema"] is MetadataLLMOutput
+    assert fake_llm.calls[0]["json_schema"] is PackageMetadataLLMOutput
     assert "00:00 Midnight Static" in str(fake_llm.calls[0]["system"])
 
     saved = load_json_model(MetadataDocument, first.metadata_path)
@@ -602,3 +611,280 @@ def test_long_script_truncation_snake_case_hook_and_fallback_regression(tmp_path
     assert "Scene 45 final climax reveal." in system_sent
     assert len(system_sent) < 13_000
     assert fake_llm.calls[0]["max_tokens"] == 2048
+
+
+def _franklin_blueprint() -> ScriptBlueprint:
+    return ScriptBlueprint(
+        working_topic="The Lost Franklin Expedition",
+        era_and_setting="Canadian Arctic, 1845–1848",
+        core_angle="How two reinforced Royal Navy ships, HMS Erebus and HMS Terror, vanished with 129 men in the Northwest Passage.",
+        tone_profile="investigative_documentary",
+        fact_sheet=FactSheet(
+            entities=[
+                FactSheetEntity(name="Sir John Franklin", type="person", verified_role_or_detail="Expedition commander"),
+                FactSheetEntity(name="HMS Erebus", type="ship", verified_role_or_detail="Flagship bomb vessel"),
+                FactSheetEntity(name="HMS Terror", type="ship", verified_role_or_detail="Escort bomb vessel"),
+                FactSheetEntity(name="King William Island", type="place", verified_role_or_detail="Area where ships became icebound"),
+            ],
+            key_dates=[
+                FactSheetDate(date="1845", event="Departure from Greenhithe, England with 129 crew"),
+                FactSheetDate(date="1848", event="Victory Point cairn note left after abandoning the ships"),
+            ],
+            confirmed_facts=["Both ships became trapped in sea ice near King William Island."],
+            disputed_or_unknown=["Exact sequence of deaths during the final march south."],
+        ),
+        visual_anchors=["Two wooden three-masted ships locked in Arctic pack ice"],
+        blocks=[
+            BlueprintBlock(
+                block_index=1,
+                title="Two Ships Into the Ice",
+                target_words=300,
+                purpose="hook_paradox",
+                beats=["Departure from England in May 1845", "Final sighting in Baffin Bay"],
+            ),
+            BlueprintBlock(
+                block_index=2,
+                title="The Victory Point Note",
+                target_words=300,
+                purpose="turning_point",
+                beats=["Cairn message dated April 1848", "105 survivors march toward Back River"],
+            ),
+        ],
+    )
+
+
+def test_validate_thumbnail_eyebrow_rejects_channel_slogans_and_excess_words() -> None:
+    channel = ChannelConfig(
+        channel_id="horror_nosleep_en",
+        name="Uncharted archive",
+        tagline="Forgotten Expeditions & Real Mysteries",
+        description="Documentary stories about real mysteries and lost expeditions.",
+        channel_mode="archive_documentary",
+        language="en",
+        niche="real_mysteries_and_lost_expeditions",
+        source=SourceConfig(type="original", min_words=100),
+        llm=LLMConfig(provider="ollama"),
+        tts=TTSConfig(provider="edge", voice="en-US-ChristopherNeural"),
+        audio=AudioConfig(),
+        visual=VisualConfig(mode="atmosphere", resolution="1920x1080"),
+        packaging=PackagingConfig(
+            thumbnail_template="templates/thumbnails/archive_documentary.html",
+            brand_colors=["#0B1116", "#D97706"],
+        ),
+    )
+
+    assert validate_thumbnail_eyebrow("REAL MYSTERIES AND LOST EXPEDITIONS", channel)
+    assert validate_thumbnail_eyebrow("UNCHARTED ARCHIVE", channel)
+    assert validate_thumbnail_eyebrow("FORGOTTEN EXPEDITIONS", channel)
+    assert validate_thumbnail_eyebrow("LOST EXPEDITIONS", channel)
+    assert validate_thumbnail_eyebrow("1845 ARCTIC EXPEDITION 129 MEN VANISHED FOREVER", channel)
+    assert validate_thumbnail_eyebrow("1845", channel)
+    assert validate_thumbnail_eyebrow("1845 · 129 MEN VANISHED", channel) == []
+    assert validate_thumbnail_eyebrow("ARCTIC · 1845", channel) == []
+
+
+def test_validate_thumbnail_hook_checks_length_blacklist_and_anchor_entities() -> None:
+    bp = _franklin_blueprint()
+
+    assert validate_thumbnail_hook("FROZEN", anchor_entities=["HMS Erebus"], blueprint=bp)
+    assert validate_thumbnail_hook("TWO ROYAL NAVY SHIPS FROZEN", anchor_entities=["HMS Erebus"], blueprint=bp)
+
+    for cliché in ("THE HIDDEN ROOM", "DON'T LOOK", "WHO IS THERE", "SECRET DOOR", "THE DARK TRUTH"):
+        errs = validate_thumbnail_hook(cliché, anchor_entities=["HMS Erebus"], blueprint=bp)
+        assert any("cliché prohibido" in e for e in errs), f"Debía rechazar {cliché}"
+
+    # Entidades ancla inexistentes en blueprint/título
+    errs_unanchored = validate_thumbnail_hook(
+        "FROZEN IN ICE",
+        anchor_entities=["Martian Colony", "Area 51"],
+        blueprint=bp,
+        title="The Lost Franklin Expedition: Two Ships, Zero Survivors",
+    )
+    assert any("thumbnail_anchor_entities" in e for e in errs_unanchored)
+
+    # Caso válido
+    assert (
+        validate_thumbnail_hook(
+            "FROZEN IN ICE",
+            anchor_entities=["Franklin Expedition", "HMS Erebus"],
+            blueprint=bp,
+            title="The Lost Franklin Expedition: Two Ships, Zero Survivors",
+        )
+        == []
+    )
+
+
+def test_generate_metadata_uses_blueprint_and_retries_once_on_validation_failure(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    job_id = "20261220_001"
+    run_dir = runs_dir / job_id
+
+    init_db(db_path)
+    bp = _franklin_blueprint()
+    script = ScriptDocument(
+        job_id=job_id,
+        channel_id="horror_nosleep_en",
+        title="The Lost Franklin Expedition",
+        language="en",
+        target_duration_sec=1200,
+        scenes=[
+            Scene(
+                scene_id=1,
+                chapter_title="Two Ships Into the Ice",
+                narration_text="In May 1845, HMS Erebus and HMS Terror left England with 129 men aboard.",
+                visual_prompt="Historic wooden ships in arctic ice",
+                mood="mysterious",
+            ),
+        ],
+    )
+    audio = AudioManifest(
+        voice_clean_path=str(run_dir / "03_voice_clean.wav"),
+        master_audio_path=str(run_dir / "03_master.wav"),
+        duration_sec=1200.0,
+        lufs_measured=-15.0,
+        scene_timings=[SceneTiming(scene_id=1, start_ms=0, end_ms=1_200_000)],
+    )
+    save_json_model(bp, run_dir / "02a_blueprint.json")
+    save_json_model(script, run_dir / "02_script.json")
+    save_json_model(audio, run_dir / "03_audio_manifest.json")
+
+    channel = ChannelConfig(
+        channel_id="horror_nosleep_en",
+        name="Uncharted archive",
+        channel_mode="archive_documentary",
+        language="en",
+        niche="real_mysteries_and_lost_expeditions",
+        source=SourceConfig(type="original", min_words=100),
+        llm=LLMConfig(provider="ollama", model="qwen3.5:9b"),
+        tts=TTSConfig(provider="edge", voice="en-US-ChristopherNeural"),
+        audio=AudioConfig(),
+        visual=VisualConfig(mode="atmosphere", resolution="1920x1080"),
+        packaging=PackagingConfig(
+            thumbnail_template="templates/thumbnails/archive_documentary.html",
+            brand_colors=["#0B1116", "#D97706", "#F8FAFC"],
+            default_tags=["real mysteries", "lost expeditions"],
+        ),
+    )
+
+    bad_attempt = {
+        "title": "The Lost Franklin Expedition: Two Ships, Zero Survivors",
+        "title_variants": [
+            "What Happened to HMS Erebus and HMS Terror in 1845?",
+            "129 Sailors Vanished in the Arctic Ice",
+        ],
+        "thumbnail_eyebrow": "REAL MYSTERIES AND LOST EXPEDITIONS",
+        "thumbnail_hook": "THE HIDDEN ROOM",
+        "thumbnail_anchor_entities": ["Haunted Attic"],
+        "thumbnail_bg_prompt": "Two 1845 wooden ships trapped in Arctic ice on the right side, atmospheric dark shadow on the left, no text",
+        "description": "In 1845 two Royal Navy ships vanished in the Arctic.\n\n#FranklinExpedition #ArcticHistory #LostShips",
+        "tags": ["franklin expedition", "hms erebus", "hms terror"],
+    }
+    good_attempt = {
+        "title": "The Lost Franklin Expedition: Two Ships, Zero Survivors",
+        "title_variants": [
+            "What Happened to HMS Erebus and HMS Terror in 1845?",
+            "129 Sailors Vanished in the Arctic Ice",
+        ],
+        "thumbnail_eyebrow": "1845 · 129 MEN VANISHED",
+        "thumbnail_hook": "FROZEN IN ICE",
+        "thumbnail_anchor_entities": ["HMS Erebus", "Sir John Franklin"],
+        "thumbnail_bg_prompt": "Wide 16:9 historical documentary scene of HMS Erebus and HMS Terror locked in sunlit Arctic sea ice on the right 60% of the frame, dark atmospheric shadow on the left 40% for text, no text, no watermark",
+        "description": "In 1845 two Royal Navy ships vanished in the Arctic.\n\n#FranklinExpedition #ArcticHistory #LostShips",
+        "tags": ["franklin expedition", "hms erebus", "hms terror"],
+    }
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(content=bad_attempt, input_tokens=300, output_tokens=120, model="qwen3.5:9b", estimated_cost_usd=0.001),  # type: ignore[arg-type]
+            LLMResponse(content=good_attempt, input_tokens=340, output_tokens=130, model="qwen3.5:9b", estimated_cost_usd=0.002),  # type: ignore[arg-type]
+        ]
+    )
+
+    result = generate_metadata(
+        job_id,
+        channel_cfg=channel,
+        runs_dir=runs_dir,
+        prompts_dir=PROMPTS_DIR,
+        db_path=db_path,
+        llm=fake_llm,
+    )
+
+    assert len(fake_llm.calls) == 2
+    system_prompt = str(fake_llm.calls[0]["system"])
+    assert "HMS Erebus" in system_prompt
+    assert "Canadian Arctic, 1845–1848" in system_prompt
+    assert "Victory Point cairn note" in system_prompt
+
+    retry_prompt = str(fake_llm.calls[1]["prompt"])
+    assert "thumbnail_eyebrow" in retry_prompt
+    assert "cliché prohibido" in retry_prompt
+
+    assert result.metadata.thumbnail_eyebrow == "1845 · 129 MEN VANISHED"
+    assert result.metadata.thumbnail_hook == "FROZEN IN ICE"
+    assert result.metadata.thumbnail_anchor_entities == ["HMS Erebus", "Sir John Franklin"]
+    assert result.metadata.thumbnail_bg_prompt is not None
+    assert "HMS Erebus" in result.metadata.thumbnail_bg_prompt
+    assert len(result.metadata.title_options) == 5
+    assert result.metadata.title_options[0] == "The Lost Franklin Expedition: Two Ships, Zero Survivors"
+    assert result.input_tokens == 640
+    assert result.output_tokens == 250
+    assert result.estimated_cost_usd == pytest.approx(0.003)
+
+
+def test_generate_metadata_raises_after_retry_exhausted(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    job_id = "20261220_002"
+    run_dir = runs_dir / job_id
+
+    init_db(db_path)
+    save_json_model(_franklin_blueprint(), run_dir / "02a_blueprint.json")
+    save_json_model(
+        ScriptDocument(
+            job_id=job_id,
+            channel_id="demo_en",
+            title="The Lost Franklin Expedition",
+            language="en",
+            target_duration_sec=60,
+            scenes=[Scene(scene_id=1, narration_text="In 1845 two ships sailed.", visual_prompt="V", mood="mysterious")],
+        ),
+        run_dir / "02_script.json",
+    )
+    save_json_model(
+        AudioManifest(
+            voice_clean_path="v.wav",
+            master_audio_path="m.wav",
+            duration_sec=60.0,
+            lufs_measured=-15.0,
+            scene_timings=[SceneTiming(scene_id=1, start_ms=0, end_ms=60_000)],
+        ),
+        run_dir / "03_audio_manifest.json",
+    )
+
+    always_bad = {
+        "title": "The Lost Franklin Expedition",
+        "title_variants": ["Franklin's Ships", "Arctic Mystery 1845"],
+        "thumbnail_eyebrow": "1845 · 129 MEN VANISHED",
+        "thumbnail_hook": "DON'T LOOK",
+        "thumbnail_anchor_entities": ["HMS Erebus"],
+        "thumbnail_bg_prompt": "Arctic ship on the right, dark shadow on the left, no text",
+        "description": "Two ships vanished in 1845.",
+        "tags": ["franklin"],
+    }
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(content=always_bad, input_tokens=100, output_tokens=50, model="local", estimated_cost_usd=0.0),  # type: ignore[arg-type]
+            LLMResponse(content=always_bad, input_tokens=100, output_tokens=50, model="local", estimated_cost_usd=0.0),  # type: ignore[arg-type]
+        ]
+    )
+
+    with pytest.raises(ValueError, match="cliché prohibido"):
+        generate_metadata(
+            job_id,
+            channel_cfg=_sample_channel(),
+            runs_dir=runs_dir,
+            prompts_dir=PROMPTS_DIR,
+            db_path=db_path,
+            llm=fake_llm,
+        )
+    assert len(fake_llm.calls) == 2

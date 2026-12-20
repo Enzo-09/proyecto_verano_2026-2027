@@ -11,6 +11,7 @@ import type {
   ChannelsAuthStatusResponse,
   CreateJobPayload,
   CreateJobResponse,
+  CuratedTTSVoice,
   ExperimentsResponse,
   JobDetailResponse,
   JobListItem,
@@ -33,6 +34,7 @@ import type {
   StartChannelAuthResponse,
   StudioCatalogResponse,
   TTSPreviewResponse,
+  TTSVoicesResponse,
   ThumbnailGenerateBgResponse,
   ThumbnailPickResponse,
   ThumbnailRenderPayload,
@@ -177,10 +179,25 @@ export async function searchRedditPostsApi(params: {
   return requestJson<RedditSearchResponse>(`/api/sources/reddit/search?${qs.toString()}`);
 }
 
+export async function fetchTtsVoices(params?: {
+  provider?: string;
+  language?: string;
+}): Promise<CuratedTTSVoice[]> {
+  const qs = new URLSearchParams();
+  if (params?.provider) qs.set("provider", params.provider);
+  if (params?.language) qs.set("language", params.language);
+  const query = qs.toString();
+  const data = await requestJson<TTSVoicesResponse>(
+    query ? `/api/tts/voices?${query}` : "/api/tts/voices",
+  );
+  return data.voices;
+}
+
 export async function requestTtsPreview(payload: {
   provider: string;
   voice: string;
   language: string;
+  speed?: number;
   text?: string;
 }): Promise<TTSPreviewResponse> {
   return requestJson<TTSPreviewResponse>("/api/tts/preview", {
