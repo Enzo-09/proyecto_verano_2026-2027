@@ -408,7 +408,8 @@ def test_continuity_handoff_passes_rolling_state_and_exact_120_words_and_resumes
     )
 
     block2_out = BlockWriterOutput(
-        narration_text=" ".join(f"beta{i}" for i in range(1, 90)),
+        narration_text=" ".join(f"beta{i}" for i in range(1, 90))
+        + " Sir John Franklin kept the Arctic expedition of HMS Erebus moving north.",
         updated_rolling_summary="Summary after block 2 continuing the voyage north.",
         updated_active_props_and_setting="Deck of HMS Erebus, dawn, frost on hemp lines, James Fitzjames.",
         new_facts_or_names_introduced=["James Fitzjames"],
@@ -479,7 +480,8 @@ def test_deterministic_qa_detects_cliches_and_ngram_overlap_and_regenerates_only
     block2_fixed = BlockWriterOutput(
         narration_text=(
             "Down the lane, a night watchman trimmed the wick of his clay oil lamp and checked the wooden latch. "
-            "Cool river air moved gently over the terraced roofs as the neighborhood grew still."
+            "Cool river air moved gently over the terraced roofs as the neighborhood grew still. "
+            "Far to the north, HMS Erebus rode quietly at anchor while Sir John Franklin slept."
         ),
         updated_rolling_summary="The watchman checks the lane as cool river air settles over the town.",
         updated_active_props_and_setting="Quiet lane, night, trimmed clay oil lamp, watchman.",
@@ -534,7 +536,7 @@ def test_qa_blocker_retries_at_most_once_per_block(tmp_path: Path) -> None:
     card = _sample_historical_card()
     blueprint = _sample_blueprint(num_blocks=1)
     bad_block = BlockWriterOutput(
-        narration_text="The silence was deafening inside the stone chamber.",
+        narration_text="The silence was deafening inside the stone chamber of HMS Erebus, where Sir John Franklin waited.",
         updated_rolling_summary="Still contains cliche.",
         updated_active_props_and_setting="Stone chamber, tallow candle.",
         new_facts_or_names_introduced=[],

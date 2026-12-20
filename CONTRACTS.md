@@ -28,6 +28,7 @@ Configuración efectiva y overrides por corrida para un job (opcional; si no exi
 | `base_channel` | `string` | Sí | No vacía (ID/slug del canal base). |
 | `resolved_channel_config` | `ChannelConfig` | Sí | Instancia completa y validada del canal con los overrides ya aplicados. |
 | `overrides` | `object (dict)` | No (`{}`) | Registro explícito de campos sobrescritos respecto al canal base. |
+| `tts_provider` | `"edge" \| "kokoro" \| "elevenlabs" \| "openai" \| null` | No (`null`) | Selector opcional de proveedor TTS a nivel de job; si está presente, sincroniza `resolved_channel_config.tts.provider`. |
 | `source_mode` | `"channel_default" \| "original" \| "reddit"` | No (`"channel_default"`) | Literal exacto. |
 | `custom_topic` | `string \| null` | No (`null`) | Si está presente, no vacía; premisa/temática obligatoria para la etapa 01. |
 | `custom_tone` | `string \| null` | No (`null`) | Si está presente, no vacía; tono/estilo narrativo para la etapa 01. |
@@ -115,11 +116,18 @@ Plano narrativo estructurado y ficha de hechos verificados generado en el Paso 1
 | --- | --- | --- | --- |
 | `working_topic` | `string` | Sí | No vacía. |
 | `era_and_setting` | `string` | Sí | No vacía. |
+| `environment` | `string \| null` | No (`null`) | Si está presente, no vacía; etiqueta temática de escenario (`snow_mountains`, `open_water`, `great_lakes_storm`, `renaissance_city`, `interior_apothecary`, `desert`, `forest`, `ancient_harbor`, `ancient_city`, `medieval_town`, `aviation_ocean`, `arctic_ice`) usada para filtrar fondos y siluetas. |
 | `core_angle` | `string` | Sí | No vacía. |
 | `tone_profile` | `"calm_sleep" \| "investigative_documentary"` | Sí | Literal exacto. |
 | `fact_sheet` | `FactSheet` | Sí | `entities` (`name`, `type`, `verified_role_or_detail`), `key_dates` (`date`, `event`), `confirmed_facts`, `disputed_or_unknown`. |
 | `visual_anchors` | `list[string]` | Sí | `min_length = 1`; cada elemento no vacío. |
 | `blocks` | `list[BlueprintBlock]` | Sí | `min_length = 1`; cada bloque tiene `block_index >= 1`, `title`, `target_words >= 50`, `purpose`, `beats` (`min_length = 1`) y `do_not_reveal_yet`. |
+
+### `02a_topic_lock.json` — candado de tema (artefacto auxiliar, no es un modelo Pydantic)
+
+JSON plano `{"topic": string, "fingerprint": string}` escrito de forma atómica por `src/topic_guard.py` en `runs/{job_id}/`. `fingerprint` es el SHA-256 del tema efectivo normalizado (`custom_topic` o `niche`) + `language` + `channel_mode`. Si en una nueva ejecución el tema cambia (sin `--force`), la Etapa 01 descarta `02a_historical_card.json`, `02a_blueprint.json`, `02a_blocks_progress.json`, `02b_script_qa.json`, `01_source.json` y `02_script.json` antes de regenerar. Sin cambios de esquema en `src/models.py`.
+
+**Validación de tema (Etapa 01 y antes del TTS en Etapa 02):** el título/tema solicitado (`custom_topic`) y al menos 2 entidades clave (`fact_sheet.entities`) deben aparecer en el guion y, en `archive_documentary` con `enable_doc_overlays`, en los textos de zócalos (`ARCHIVE LOG`) y su fuente (`02a_historical_card.json`). Si falla, la Etapa 01 reintenta 1 vez los bloques fuera de tema y luego falla el job con un error `TOPIC_MISMATCH`; la Etapa 02 falla con el mismo error sin sintetizar audio.
 
 ### `02a_blocks_progress.json` — `BlocksProgressDocument`
 
@@ -166,6 +174,7 @@ Guion estructurado y narrable.
 | `narration_text` | `string` | Sí | No vacía. |
 | `visual_prompt` | `string` | Sí | No vacía. |
 | `mood` | `string` | Sí | No vacía. |
+| `environment` | `string \| null` | No (`null`) | Si está presente, no vacía; etiqueta temática de escenario heredada del blueprint o inferida para filtrar b-roll, escenas procedurales y miniaturas. |
 | `pause_after_ms` | `integer` | No (`600`) | `>= 0`. |
 
 **Invariantes:**
@@ -379,6 +388,7 @@ Empaquetado final para publicación en YouTube.
 | `source` | `SourceConfig` | Sí | Ver abajo. |
 | `script` | `ScriptConfig` | No (`ScriptConfig()`) | Ver abajo. |
 | `llm` | `LLMConfig` | Sí | Ver abajo. |
+| `tts_provider` | `"edge" \| "kokoro" \| "elevenlabs" \| "openai" \| null` | No (`null`) | Selector opcional de proveedor TTS a nivel de canal (`"kokoro"` por defecto en `tts.provider`, o `"edge"`). Si se define, sincroniza `tts.provider`. |
 | `tts` | `TTSConfig` | Sí | Ver abajo. |
 | `audio` | `AudioConfig` | Sí | Ver abajo. |
 | `visual` | `VisualConfig` | Sí | Ver abajo. |
@@ -418,7 +428,7 @@ Empaquetado final para publicación en YouTube.
 
 | Campo | Tipo | Requerido | Restricciones |
 | --- | --- | --- | --- |
-| `provider` | `"edge" \| "kokoro" \| "elevenlabs" \| "openai"` | Sí | Literal exacto. |
+| `provider` | `"edge" \| "kokoro" \| "elevenlabs" \| "openai"` | No (`"kokoro"`) | Literal exacto. `"kokoro"` por defecto (local ONNX); `"edge"` usa `edge-tts` con fallback automático al preset equivalente de Kokoro ante errores de red o rate-limit. |
 | `voice` | `string` | Sí | No vacía. |
 | `speed` | `float` | No (`1.0`) | `0.25 < speed <= 4.0`. |
 | `voice_pool` | `list[string]` | No (`[]`) | Lista opcional de hasta 3 voces no vacías y sin duplicados para rotación de narradores del canal. |
@@ -438,7 +448,7 @@ Empaquetado final para publicación en YouTube.
 | `target_voice_lufs` | `float \| null` | No (`null`) | Si está presente, `-36.0 <= target_voice_lufs <= 0.0`. Objetivo de sonoridad para la pista de voz (ej. `-15.0`). |
 | `music_gain_db_under_voice` | `float \| null` | No (`null`) | Si está presente, `<= 0.0`. Ganancia en dB de la cama musical bajo la voz (ej. `-26` a `-30` dB en `sleep_history`, `-18` a `-22` dB en `archive_documentary`). |
 | `enable_ducking` | `bool` | No (`true`) | Habilita compresión dinámica `sidechaincompress` de la música usando la pista de voz como sidechain. |
-| `voice_postprocess_profile` | `"auto" \| "sleep_warm" \| "documentary_clear" \| "none"` | No (`"auto"`) | Perfil de post-procesamiento FFmpeg sobre la voz antes de `loudnorm` (`"auto"` usa `"sleep_warm"` en `sleep_history` y `"documentary_clear"` en `archive_documentary`). |
+| `voice_postprocess_profile` | `"auto" \| "sleep_warm" \| "documentary_clear" \| "edge_broadcast" \| "none"` | No (`"auto"`) | Perfil de post-procesamiento FFmpeg sobre la voz antes de `loudnorm` (`"auto"` usa `"sleep_warm"` en `sleep_history` y `"documentary_clear"` en `archive_documentary`; `"documentary_clear"` y `"edge_broadcast"` aplican la cadena cálida/presencia tipo broadcast antes de mezclar con música). |
 | `flatten_music_dynamics` | `bool \| null` | No (`null`) | Si es `true` (o `null` en `sleep_history`), aplica compresión y limitador sobre la pista musical para aplanar crescendos antes de atenuar su volumen. |
 | `ambient_bed_track` | `string \| null` | No (`null`) | Lecho ambiental continuo opcional ultra suave: ruta a archivo de audio o preset procedural `"wind"`, `"rain"` o `"night"`. |
 | `ambient_bed_db` | `float` | No (`-34.0`) | `<= 0.0`. Ganancia en dB del lecho ambiental continuo. |
@@ -452,13 +462,19 @@ Empaquetado final para publicación en YouTube.
 | `resolution` | `string` | Sí | Patrón `^\d{3,5}x\d{3,5}$`. |
 | `fps` | `integer` | No (`30`) | `1 <= fps <= 120`. |
 | `enable_subtitles` | `bool` | No (`true`) | Booleano (fallback retrocompatible cuando `burn_subtitles` es `null`). |
-| `burn_subtitles` | `bool \| null` | No (`null`) | Controla si los subtítulos ASS se queman en el video (`false` por defecto en perfiles largos 16:9; `true` para Shorts/Reels/TikTok). `05_captions.srt` se exporta siempre. |
+| `burn_subtitles` | `bool \| null` | No (`null`) | Controla si los subtítulos ASS se queman en el video como último filtro antes del encode (`true` por defecto en canales `archive_documentary`, `false` en `sleep_history`). `05_captions.srt` se exporta siempre; si `burn_subtitles=true` y el `.ass`/`.srt` falta o tiene 0 diálogos, el render falla explícitamente. |
 | `subtitle_style` | `string \| null` | No (`null`) | Si está presente, no vacía. |
 | `image_provider` | `string \| null` | No (`null`) | Si está presente, no vacía. Obligatoria cuando `mode == "scenes"`. |
 | `loop_asset` | `string \| null` | No (`null`) | Si está presente, no vacía. Archivo opcional dentro de `assets/loops/` (ej. `"assets/loops/rain.mp4"` o `"rain.mp4"`) usado en modo `atmosphere`; `null` selecciona automáticamente según época/atmósfera del blueprint. |
 | `fallback_loop_asset` | `string \| null` | No (`null`) | Si está presente, no vacía. Loop seguro dentro de `assets/loops/` usado cuando no hay match de época o el `loop_asset` es incompatible con `era_and_setting`. |
-| `rotation_clip_count` | `integer \| null` | No (`null`) | Si está presente, `1 <= rotation_clip_count <= 20`. Cantidad de segmentos visuales a rotar en modo `archive_documentary` (por defecto 6–10 distribuidos a lo largo del video). |
-| `crossfade_sec` | `float` | No (`1.5`) | `0.0 <= crossfade_sec <= 5.0`. Duración del crossfade suave entre clips rotados en modo `atmosphere`. |
+| `rotation_clip_count` | `integer \| null` | No (`null`) | Si está presente, `1 <= rotation_clip_count <= 20`. Cantidad base de segmentos visuales (en `archive_documentary` largos se subdivide automáticamente en segmentos de `doc_segment_min_sec`–`doc_segment_max_sec`). |
+| `crossfade_sec` | `float` | No (`1.5`) | `0.0 <= crossfade_sec <= 5.0`. Duración del crossfade suave entre clips/escenas (`0.6`–`1.0`s en `archive_documentary`, `3.0`–`4.0`s en `sleep_history`). |
+| `doc_segment_min_sec` | `float` | No (`10.0`) | `3.0 <= doc_segment_min_sec <= 18.0`. Duración mínima objetivo por segmento visual en `archive_documentary`. |
+| `doc_segment_max_sec` | `float` | No (`18.0`) | `5.0 <= doc_segment_max_sec <= 20.0` y `>= doc_segment_min_sec`. Duración máxima estricta por segmento visual en `archive_documentary` (nunca > 20s seguidos). |
+| `enable_doc_overlays` | `bool` | No (`true`) | Habilita placas minimalistas opcionales de fecha/lugar o citas de transmisión en `archive_documentary`. |
+| `sleep_dim_start_sec` | `float` | No (`300.0`) | `>= 0.0`. Segundo en que inicia el oscurecimiento gradual (`sleep dim`) en `sleep_history` (minuto 5 por defecto). |
+| `sleep_dim_end_sec` | `float` | No (`600.0`) | `>= sleep_dim_start_sec`. Segundo en que concluye el oscurecimiento gradual en `sleep_history` (minuto 10 por defecto). |
+| `sleep_dim_max_opacity` | `float` | No (`0.55`) | `0.0 <= sleep_dim_max_opacity <= 0.9`. Opacidad máxima del velo oscuro gradual en `sleep_history`. |
 
 ### `PackagingConfig`
 

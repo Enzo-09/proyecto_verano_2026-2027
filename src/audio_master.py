@@ -24,6 +24,7 @@ from src.providers.tts import (
     TTSProvider,
     get_audio_duration_sec,
 )
+from src.tts_text_normalizer import clean_single_newlines
 from src.utils import get_logger, run_cmd
 
 VOICE_CLEAN_FILENAME = "03_voice_clean.wav"
@@ -54,8 +55,8 @@ DOC_SENTENCE_PAUSE_MS = (420, 680)
 DOC_QUESTION_PAUSE_MS = (650, 900)
 DOC_QUOTE_PAUSE_MS = (850, 1200)
 DOC_PARAGRAPH_PAUSE_MS = (900, 1350)
-DOC_SCENE_PAUSE_MS = (900, 1400)
-DOC_CHAPTER_SCENE_PAUSE_MS = (1200, 1650)
+DOC_SCENE_PAUSE_MS = (600, 900)
+DOC_CHAPTER_SCENE_PAUSE_MS = (750, 900)
 
 AMBIENT_BED_PRESETS: dict[str, str] = {
     "wind": "anoisesrc=c=brown:r={sample_rate}:a=0.18,bandpass=f=220:width_type=q:w=0.6,lowpass=f=600:p=1",
@@ -64,7 +65,7 @@ AMBIENT_BED_PRESETS: dict[str, str] = {
 }
 
 _SENTENCE_BOUNDARY_RE = re.compile(r'(?:(?<=[.!?…]["”’\'\)\]])|(?<=[.!?…]))\s+')
-_PARAGRAPH_BOUNDARY_RE = re.compile(r"\n+")
+_PARAGRAPH_BOUNDARY_RE = re.compile(r"\n\n+")
 _CLAUSE_BOUNDARY_RE = re.compile(r"(?<=[;:,—])\s+")
 _QUOTE_ENDINGS = ('"', "”", ".'", "?'", "!'", "’")
 
@@ -201,12 +202,21 @@ def resolve_pacing_profile(
     return "uniform"
 
 
+EDGE_BROADCAST_VOICE_EQ_FILTER = (
+    "highpass=f=80,"
+    "equalizer=f=180:t=q:w=1.2:g=2,"
+    "equalizer=f=3500:t=q:w=1.5:g=1.5,"
+    "acompressor=threshold=-18dB:ratio=2.5:attack=20:release=200:knee=4:makeup=1"
+)
+EDGE_BROADCAST_LOUDNORM_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=11"
+
+
 def resolve_voice_postprocess_profile(
     profile: str | None,
     channel_mode: str | None = None,
 ) -> str:
     """Resuelve el perfil de post-procesamiento FFmpeg de voz."""
-    if profile in {"sleep_warm", "documentary_clear", "none"}:
+    if profile in {"sleep_warm", "documentary_clear", "edge_broadcast", "none"}:
         return profile
     if channel_mode == "sleep_history":
         return "sleep_warm"
@@ -275,7 +285,7 @@ def segment_narration_for_pauses(
     - `archive_documentary`: pausas variables según puntuación (cláusulas/comas breves,
       oraciones normales, preguntas/elipsis, citas más largas y saltos de párrafo).
     """
-    cleaned = text.strip()
+    cleaned = clean_single_newlines(text)
     if not cleaned:
         return []
     if pacing_profile == "uniform":
@@ -285,7 +295,7 @@ def segment_narration_for_pauses(
     if not paragraphs:
         return [(cleaned, 0)]
 
-    # Construir lista plana de (texto, tipo_de_pausa)
+    # Construir lista plana de (texto, tipo_de_pausa) solo en límites de oración completa
     raw_items: list[tuple[str, str]] = []
     for p_idx, paragraph in enumerate(paragraphs):
         sentences = [s.strip() for s in _SENTENCE_BOUNDARY_RE.split(paragraph) if s.strip()]
@@ -294,21 +304,13 @@ def segment_narration_for_pauses(
         is_last_para = p_idx == len(paragraphs) - 1
         for s_idx, sentence in enumerate(sentences):
             is_last_sent = s_idx == len(sentences) - 1
-            if pacing_profile == "archive_documentary":
-                clauses = _split_long_documentary_sentence(sentence)
+            if is_last_sent and not is_last_para:
+                kind = "paragraph"
+            elif is_last_sent and is_last_para:
+                kind = "end"
             else:
-                clauses = [sentence]
-            for c_idx, clause in enumerate(clauses):
-                is_last_clause = c_idx == len(clauses) - 1
-                if not is_last_clause:
-                    kind = "clause"
-                elif is_last_sent and not is_last_para:
-                    kind = "paragraph"
-                elif is_last_sent and is_last_para:
-                    kind = "end"
-                else:
-                    kind = "sentence"
-                raw_items.append((clause, kind))
+                kind = "sentence"
+            raw_items.append((sentence, kind))
 
     if len(raw_items) <= 1:
         return [(cleaned, 0)]
@@ -366,15 +368,12 @@ def resolve_scene_pause_ms(
         low, high = scene_pause_ms_range or SLEEP_SCENE_PAUSE_MS
         return _deterministic_pause_in_range(low, high, seed)
 
-    # archive_documentary: más pausa tras citas o cambios de capítulo/escena
+    # archive_documentary: pausas sutiles (~0.6s–0.9s) entre secciones/escenas
     if next_scene is not None and next_scene.chapter_title:
         low, high = DOC_CHAPTER_SCENE_PAUSE_MS
         return _deterministic_pause_in_range(low, high, seed)
     if scene_pause_ms_range is not None:
         low, high = scene_pause_ms_range
-        return _deterministic_pause_in_range(low, high, seed)
-    if scene.narration_text.rstrip().endswith(_QUOTE_ENDINGS):
-        low, high = DOC_QUOTE_PAUSE_MS
         return _deterministic_pause_in_range(low, high, seed)
     low, high = DOC_SCENE_PAUSE_MS
     return _deterministic_pause_in_range(low, high, seed)
@@ -707,11 +706,55 @@ def build_voice_postprocess_filter(profile: str) -> str | None:
             "lowpass=f=9500:p=1,"
             "acompressor=threshold=-20dB:ratio=2.2:attack=25:release=220:knee=6:makeup=1"
         )
-    if profile == "documentary_clear":
-        return "highpass=f=70:p=1"
+    if profile in {"documentary_clear", "edge_broadcast"}:
+        # Cadena liviana tipo Edge/broadcast (antes de loudnorm y mezcla con música):
+        # - highpass=f=80: limpia retumbe sub-grave
+        # - equalizer 180 Hz +2 dB: calidez/cuerpo en graves
+        # - equalizer 3500 Hz +1.5 dB: aire/claridad sutil
+        # - acompressor suave: presencia uniforme sin bombeo
+        return EDGE_BROADCAST_VOICE_EQ_FILTER
     if profile == "none":
         return None
     raise ValueError(f"Perfil de post-procesamiento de voz no soportado: {profile!r}")
+
+
+def apply_edge_broadcast_voice_chain(
+    input_wav: str | Path,
+    output_wav: str | Path,
+    *,
+    target_lufs: float = -16.0,
+    target_tp: float = -1.5,
+    target_lra: float = 11.0,
+    include_loudnorm: bool = True,
+    logger: Any = None,
+) -> Path:
+    """Aplica la cadena completa de post-procesado Edge/broadcast (EQ + compresión + loudnorm) a una pista de voz."""
+    log = logger or get_logger(__name__)
+    src = Path(input_wav)
+    dst = Path(output_wav)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    af = EDGE_BROADCAST_VOICE_EQ_FILTER
+    if include_loudnorm:
+        af = f"{af},loudnorm=I={target_lufs:g}:TP={target_tp:g}:LRA={target_lra:g}"
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(src),
+        "-af",
+        af,
+        "-ar",
+        str(TTS_SAMPLE_RATE),
+        "-ac",
+        str(TTS_CHANNELS),
+        "-c:a",
+        TTS_CODEC,
+        str(dst),
+    ]
+    run_cmd(cmd, logger=log)
+    return dst
 
 
 def apply_voice_postprocess(

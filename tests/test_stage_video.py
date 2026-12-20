@@ -471,3 +471,71 @@ def test_archive_documentary_rotation_crossfade_and_ken_burns(tmp_path: Path) ->
     assert res.output_path.is_file()
     assert res.clips_rendered == 3
     assert abs(res.duration_sec - 10.0) < 0.35
+
+
+def test_burn_subtitles_true_raises_explicit_error_when_ass_missing_or_empty(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+
+    # Caso 1: falta 04_subtitles.ass cuando burn_subtitles=True
+    job_missing = "20261220_missing_subs"
+    _seed_job(runs_dir, job_missing, with_subtitles=False)
+    channel = _make_channel(mode="scenes", enable_subtitles=True)
+    channel.visual.burn_subtitles = True
+
+    with pytest.raises(RuntimeError, match="SUBTITLES_MISSING_OR_EMPTY"):
+        stage_video.run_video_stage(
+            job_missing,
+            channel_cfg=channel,
+            test_mode=True,
+            runs_dir=runs_dir,
+            db_path=db_path,
+            image_provider=MockPlaceholderImageProvider(),
+            encoder="libx264",
+        )
+    row = get_job(job_missing, db_path=db_path)
+    assert row is not None and row["status"] == "failed"
+
+    # Caso 2: 04_subtitles.ass existe pero tiene 0 líneas de diálogo
+    job_empty = "20261220_empty_subs"
+    run_empty = _seed_job(runs_dir, job_empty, with_subtitles=False)
+    (run_empty / SUBTITLES_FILENAME).write_text(
+        "[Script Info]\nScriptType: v4.00+\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="SUBTITLES_MISSING_OR_EMPTY"):
+        stage_video.run_video_stage(
+            job_empty,
+            channel_cfg=channel,
+            test_mode=True,
+            runs_dir=runs_dir,
+            db_path=db_path,
+            image_provider=MockPlaceholderImageProvider(),
+            encoder="libx264",
+        )
+
+
+def test_uncharted_archive_channel_has_burn_subtitles_enabled_and_overlay_top_left(tmp_path: Path) -> None:
+    import numpy as np
+    from PIL import Image
+    from src.utils import load_channel_config
+    from src.visual_scenes import DocumentaryOverlay, render_documentary_overlay_png
+
+    ch, _ = load_channel_config("horror_nosleep_en")
+    assert ch.channel_mode == "archive_documentary"
+    assert ch.visual.burn_subtitles is True
+    assert ch.visual.should_burn_subtitles is True
+
+    # ARCHIVE LOG se dibuja en la esquina superior izquierda (sin píxeles en el tercio inferior)
+    ov_path = render_documentary_overlay_png(
+        DocumentaryOverlay(kind="dateline", primary_text="NOVEMBER 1975 · LAKE SUPERIOR", secondary_text="ARCHIVE LOG"),
+        tmp_path / "archive_log.png",
+        width=1280,
+        height=720,
+    )
+    arr = np.asarray(Image.open(ov_path).convert("RGBA"))
+    alpha = arr[:, :, 3]
+    top_half_pixels = int((alpha[:360, :] > 0).sum())
+    bottom_third_pixels = int((alpha[480:, :] > 0).sum())
+    assert top_half_pixels > 0
+    assert bottom_third_pixels == 0

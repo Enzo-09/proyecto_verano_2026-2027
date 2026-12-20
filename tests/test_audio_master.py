@@ -261,7 +261,6 @@ def test_master_audio_ducking_and_ebur128_no_clipping(tmp_path: Path, demo_ambie
 
 def test_segment_narration_for_pauses_sleep_vs_documentary() -> None:
     from src.audio_master import (
-        DOC_CLAUSE_PAUSE_MS,
         DOC_PARAGRAPH_PAUSE_MS,
         DOC_QUOTE_PAUSE_MS,
         DOC_SHORT_SENTENCE_PAUSE_MS,
@@ -271,11 +270,12 @@ def test_segment_narration_for_pauses_sleep_vs_documentary() -> None:
     )
 
     sleep_text = (
-        "Rain tapped gently on the stone roof. The harbor lanterns dimmed in the mist.\n\n"
+        "Rain tapped gently on the stone\nroof. The harbor lanterns dimmed in the mist.\n\n"
         "Far across the bay, the watchman closed his ledger."
     )
     sleep_segs = segment_narration_for_pauses(sleep_text, pacing_profile="sleep_history", seed_key="s1")
     assert len(sleep_segs) == 3
+    assert sleep_segs[0][0] == "Rain tapped gently on the stone roof."
     assert SLEEP_SENTENCE_PAUSE_MS[0] <= sleep_segs[0][1] <= SLEEP_SENTENCE_PAUSE_MS[1]
     assert SLEEP_PARAGRAPH_PAUSE_MS[0] <= sleep_segs[1][1] <= SLEEP_PARAGRAPH_PAUSE_MS[1]
     assert sleep_segs[2][1] == 0
@@ -287,17 +287,18 @@ def test_segment_narration_for_pauses_sleep_vs_documentary() -> None:
         "Why did they leave the boats behind?"
     )
     doc_segs = segment_narration_for_pauses(doc_text, pacing_profile="archive_documentary", seed_key="d1")
-    assert len(doc_segs) >= 5
+    assert len(doc_segs) == 4
     # Frase corta ("Nobody answered.") -> pausa corta
     assert DOC_SHORT_SENTENCE_PAUSE_MS[0] <= doc_segs[0][1] <= DOC_SHORT_SENTENCE_PAUSE_MS[1]
     # Cita ("...at dawn.\"") -> pausa más larga que frase corta
     assert DOC_QUOTE_PAUSE_MS[0] <= doc_segs[1][1] <= DOC_QUOTE_PAUSE_MS[1]
     assert doc_segs[1][1] > doc_segs[0][1]
-    # Cláusula interna dividida por coma -> pausa breve
-    assert DOC_CLAUSE_PAUSE_MS[0] <= doc_segs[2][1] <= DOC_CLAUSE_PAUSE_MS[1]
+    # Oración larga con comas se mantiene entera (nunca corta a mitad de cláusula)
+    assert doc_segs[2][0].startswith("Although the compass needle")
+    assert doc_segs[2][0].endswith("before dark.")
     # Salto de párrafo -> pausa de párrafo
-    assert DOC_PARAGRAPH_PAUSE_MS[0] <= doc_segs[-2][1] <= DOC_PARAGRAPH_PAUSE_MS[1]
-    assert doc_segs[-1][1] == 0
+    assert DOC_PARAGRAPH_PAUSE_MS[0] <= doc_segs[2][1] <= DOC_PARAGRAPH_PAUSE_MS[1]
+    assert doc_segs[3][1] == 0
 
     # Modo uniform: sin segmentación interna
     uniform_segs = segment_narration_for_pauses(sleep_text, pacing_profile="uniform")
@@ -308,6 +309,7 @@ def test_segment_narration_for_pauses_sleep_vs_documentary() -> None:
 def test_resolve_scene_pause_ms_profiles() -> None:
     from src.audio_master import (
         DOC_CHAPTER_SCENE_PAUSE_MS,
+        DOC_SCENE_PAUSE_MS,
         SLEEP_SCENE_PAUSE_MS,
         resolve_scene_pause_ms,
     )
@@ -321,13 +323,25 @@ def test_resolve_scene_pause_ms_profiles() -> None:
         mood="tense",
         pause_after_ms=0,
     )
+    s3 = Scene(
+        scene_id=3,
+        narration_text="Third scene continues.",
+        visual_prompt="v3",
+        mood="tense",
+        pause_after_ms=0,
+    )
 
     sleep_p1 = resolve_scene_pause_ms(s1, is_last=False, next_scene=s2, pacing_profile="sleep_history")
     assert SLEEP_SCENE_PAUSE_MS[0] <= sleep_p1 <= SLEEP_SCENE_PAUSE_MS[1]
     assert resolve_scene_pause_ms(s2, is_last=True, pacing_profile="sleep_history") == 0
 
-    doc_p1 = resolve_scene_pause_ms(s1, is_last=False, next_scene=s2, pacing_profile="archive_documentary")
-    assert DOC_CHAPTER_SCENE_PAUSE_MS[0] <= doc_p1 <= DOC_CHAPTER_SCENE_PAUSE_MS[1]
+    doc_chapter_p = resolve_scene_pause_ms(s1, is_last=False, next_scene=s2, pacing_profile="archive_documentary")
+    assert DOC_CHAPTER_SCENE_PAUSE_MS[0] <= doc_chapter_p <= DOC_CHAPTER_SCENE_PAUSE_MS[1]
+    assert 600 <= doc_chapter_p <= 900
+
+    doc_scene_p = resolve_scene_pause_ms(s2, is_last=False, next_scene=s3, pacing_profile="archive_documentary")
+    assert DOC_SCENE_PAUSE_MS[0] <= doc_scene_p <= DOC_SCENE_PAUSE_MS[1]
+    assert 600 <= doc_scene_p <= 900
 
 
 def test_synthesize_script_scenes_with_sleep_pauses(tmp_path: Path) -> None:
@@ -465,3 +479,28 @@ def test_voice_postprocess_filter_and_sleep_vs_doc_master_mix(tmp_path: Path, de
     _assert_standard_wav(bed_only_master)
     assert res_bed.ambient_used is None
     assert res_bed.duration_sec == pytest.approx(1.5, abs=0.05)
+
+
+def test_edge_broadcast_voice_postprocess_chain(tmp_path: Path) -> None:
+    from src.audio_master import (
+        EDGE_BROADCAST_VOICE_EQ_FILTER,
+        apply_edge_broadcast_voice_chain,
+        build_voice_postprocess_filter,
+        resolve_voice_postprocess_profile,
+    )
+
+    assert resolve_voice_postprocess_profile("edge_broadcast", "sleep_history") == "edge_broadcast"
+    edge_filter = build_voice_postprocess_filter("edge_broadcast")
+    doc_filter = build_voice_postprocess_filter("documentary_clear")
+    assert edge_filter == EDGE_BROADCAST_VOICE_EQ_FILTER
+    assert doc_filter == EDGE_BROADCAST_VOICE_EQ_FILTER
+    assert "highpass=f=80" in edge_filter
+    assert "equalizer=f=180:t=q:w=1.2:g=2" in edge_filter
+    assert "equalizer=f=3500:t=q:w=1.5:g=1.5" in edge_filter
+    assert "acompressor=" in edge_filter
+
+    raw_voice = _write_tone_wav(tmp_path / "voice_raw.wav", duration_sec=1.2, amplitude=0.25)
+    processed_voice = tmp_path / "voice_eq.wav"
+    apply_edge_broadcast_voice_chain(raw_voice, processed_voice, include_loudnorm=True)
+    _assert_standard_wav(processed_voice)
+    assert get_audio_duration_sec(processed_voice) == pytest.approx(1.2, abs=0.08)

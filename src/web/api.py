@@ -16,6 +16,7 @@ import shutil
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -85,6 +86,7 @@ from src.utils import (
     get_logger,
     load_channel_config,
     load_effective_channel_config,
+    run_cmd,
 )
 from src.web.upload_manager import UploadManager
 from src.web.worker import (
@@ -1041,6 +1043,71 @@ def _validate_job_id(job_id: str) -> str:
     if not JOB_ID_PATTERN.match(job_id) or ".." in job_id:
         raise HTTPException(status_code=400, detail="Identificador de job inválido.")
     return job_id
+
+
+def _sanitize_download_stem(title: str | None, fallback: str) -> str:
+    """Normaliza un título a un nombre de archivo ASCII seguro para Content-Disposition."""
+    raw = (title or "").strip()
+    if raw:
+        normalized = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode("ascii")
+        cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", normalized).strip("_-")
+        cleaned = re.sub(r"_+", "_", cleaned)
+        if cleaned:
+            return cleaned[:80]
+    return fallback
+
+
+def _ensure_video_preview_2m(video_path: Path, preview_path: Path) -> Path:
+    """Genera o reutiliza en caché el recorte sin re-encode de los primeros 120 segundos."""
+    if preview_path.is_file() and preview_path.stat().st_size > 0:
+        if preview_path.stat().st_mtime >= video_path.stat().st_mtime:
+            return preview_path
+
+    logger = get_logger(__name__)
+    tmp_output = preview_path.parent / f".{preview_path.stem}.{uuid.uuid4().hex[:8]}.tmp.mp4"
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-ss",
+        "0",
+        "-i",
+        str(video_path),
+        "-t",
+        "120",
+        "-c",
+        "copy",
+        "-avoid_negative_ts",
+        "make_zero",
+        "-movflags",
+        "+faststart",
+        str(tmp_output),
+    ]
+    try:
+        result = run_cmd(cmd, check=False, logger=logger)
+    except OSError as exc:
+        tmp_output.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"No se pudo ejecutar FFmpeg para generar el recorte de 2 minutos: {exc}",
+        ) from exc
+
+    if result.returncode != 0:
+        tmp_output.unlink(missing_ok=True)
+        stderr_detail = (result.stderr or "").strip() or f"FFmpeg finalizó con código {result.returncode}."
+        raise HTTPException(
+            status_code=500,
+            detail=f"Error al generar recorte de 2 minutos con FFmpeg: {stderr_detail}",
+        )
+
+    if not tmp_output.is_file() or tmp_output.stat().st_size == 0:
+        tmp_output.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=500,
+            detail="FFmpeg finalizó sin generar un archivo de recorte válido.",
+        )
+
+    os.replace(tmp_output, preview_path)
+    return preview_path
 
 
 def _try_load_model(model_cls: type[Any], path: Path) -> Any | None:
@@ -2848,6 +2915,47 @@ def create_app(
         if not video_path.is_file():
             raise HTTPException(status_code=404, detail="Archivo de video `05_final.mp4` no encontrado.")
         return FileResponse(path=video_path, media_type="video/mp4", filename=FINAL_VIDEO_FILENAME)
+
+    @api.get("/api/jobs/{job_id}/preview-2m")
+    def download_video_preview_2m(job_id: str) -> FileResponse:
+        job_row = _get_job_or_404(job_id)
+        safe_id = str(job_row["job_id"])
+        resolved_runs_root = runs_root.resolve()
+        run_dir = (runs_root / safe_id).resolve()
+        if resolved_runs_root not in run_dir.parents:
+            raise HTTPException(status_code=400, detail="Ruta de job inválida.")
+
+        video_path = (run_dir / FINAL_VIDEO_FILENAME).resolve()
+        if run_dir not in video_path.parents or not video_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail="Archivo de video `05_final.mp4` no encontrado.",
+            )
+
+        preview_path = (run_dir / f"{video_path.stem}_preview_2m.mp4").resolve()
+        if run_dir not in preview_path.parents:
+            raise HTTPException(status_code=400, detail="Ruta de caché inválida.")
+
+        _ensure_video_preview_2m(video_path, preview_path)
+
+        metadata = _try_load_model(MetadataDocument, run_dir / METADATA_FILENAME)
+        script = _try_load_model(ScriptDocument, run_dir / SCRIPT_FILENAME)
+        title: str | None = None
+        if metadata is not None and metadata.title_options:
+            idx = min(max(0, metadata.selected_title_index), len(metadata.title_options) - 1)
+            title = metadata.title_options[idx]
+        elif script is not None:
+            title = script.title
+
+        download_stem = _sanitize_download_stem(title, safe_id)
+        download_filename = f"{download_stem}_2min.mp4"
+        return FileResponse(
+            path=preview_path,
+            media_type="video/mp4",
+            headers={
+                "Content-Disposition": f'attachment; filename="{download_filename}"',
+            },
+        )
 
     @api.get("/api/jobs/{job_id}/media/audio")
     def stream_audio(job_id: str) -> FileResponse:

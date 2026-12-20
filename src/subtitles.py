@@ -30,6 +30,8 @@ DEFAULT_PLAY_RES_X = 1920
 DEFAULT_PLAY_RES_Y = 1080
 DEFAULT_MAX_WORDS_PER_LINE = 5
 DEFAULT_MAX_CHARS_PER_LINE = 32
+DEFAULT_DOC_MAX_CHARS_PER_LINE = 36
+DEFAULT_DOC_MAX_LINES = 2
 DEFAULT_PAUSE_BREAK_MS = 400
 DEFAULT_SRT_MAX_WORDS = 10
 DEFAULT_SRT_MAX_CHARS = 44
@@ -37,6 +39,10 @@ DEFAULT_SRT_PAUSE_BREAK_MS = 500
 DEFAULT_LEXICAL_MIN_SIMILARITY = 0.72
 
 _EDGE_PUNCT_RE = re.compile(r"^[^\w]+|[^\w]+$", re.UNICODE)
+_ASS_TAG_RE = re.compile(r"\{[^}]*\}")
+_ASS_DIALOGUE_LINE_RE = re.compile(
+    r"^Dialogue:\s*\d+,([^,]+),([^,]+),[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,(.*)$"
+)
 
 DEFAULT_STYLE: dict[str, Any] = {
     "style_name": "Default",
@@ -49,13 +55,62 @@ DEFAULT_STYLE: dict[str, Any] = {
     "back_color": "&H80000000",
     "bold": -1,
     "italic": 0,
+    "border_style": 1,
     "outline": 4,
     "shadow": 2,
     "alignment": 2,
     "margin_l": 120,
     "margin_r": 120,
     "margin_v": 110,
+    "karaoke": True,
 }
+
+# Estilo documental sobrio (canal oscuro/ámbar):
+# - Fuente sans-serif limpia en negrita (`Liberation Sans`)
+# - Blanco cálido `#F5F5F5` (`&H00F5F5F5` en formato ASS AABBGGRR)
+# - Contorno oscuro nítido (`Outline=2`) + sombra semitransparente sutil para legibilidad sobre agua/mapas
+# - Centrado en el tercio inferior con `MarginV=96` (sin colisión con `ARCHIVE LOG` en esquina superior izquierda)
+# - Máximo 1-2 líneas cortas (32-40 caracteres por línea) sin flash karaoke
+DOCUMENTARY_SUBTITLE_STYLE: dict[str, Any] = {
+    "style_name": "Default",
+    "font_name": "Liberation Sans",
+    "font_size": 54,
+    "primary_color": "&H00F5F5F5",
+    "secondary_color": "&H00F5F5F5",
+    "outline_color": "&H000B0F14",
+    "back_color": "&H880A0E16",
+    "bold": -1,
+    "italic": 0,
+    "border_style": 1,
+    "outline": 2,
+    "shadow": 2,
+    "alignment": 2,
+    "margin_l": 140,
+    "margin_r": 140,
+    "margin_v": 96,
+    "karaoke": False,
+    "max_chars": DEFAULT_DOC_MAX_CHARS_PER_LINE,
+    "max_lines": DEFAULT_DOC_MAX_LINES,
+    "max_words": 14,
+    "pause_break_ms": 450,
+}
+
+
+def resolve_subtitle_style(
+    subtitle_style: str | None = None,
+    channel_mode: str | None = None,
+) -> dict[str, Any]:
+    """Resuelve el diccionario de estilo ASS según el canal y `subtitle_style`."""
+    style_key = (subtitle_style or "").strip().lower()
+    if channel_mode == "archive_documentary" or style_key in {"clean_bottom", "documentary", "archive_documentary"}:
+        return dict(DOCUMENTARY_SUBTITLE_STYLE)
+    if style_key == "subtle_bottom":
+        return {
+            **DOCUMENTARY_SUBTITLE_STYLE,
+            "font_size": 48,
+            "margin_v": 84,
+        }
+    return dict(DEFAULT_STYLE)
 
 
 def _detect_whisper_device() -> tuple[str, str]:
@@ -334,24 +389,116 @@ def _build_karaoke_line(group: list[WordTimestamp]) -> tuple[str, str, str]:
     return start_ts, end_ts, "".join(parts)
 
 
+def _wrap_two_balanced_lines(text: str, max_chars_per_line: int = DEFAULT_DOC_MAX_CHARS_PER_LINE) -> str:
+    """Divide `text` en 1 o 2 líneas equilibradas (<= max_chars_per_line por línea) usando `\\N`."""
+    cleaned = " ".join(text.strip().split())
+    if len(cleaned) <= max_chars_per_line or " " not in cleaned:
+        return cleaned
+
+    words = cleaned.split(" ")
+    best_split: tuple[int, str, str] | None = None
+    for idx in range(1, len(words)):
+        left = " ".join(words[:idx])
+        right = " ".join(words[idx:])
+        if len(left) <= max_chars_per_line and len(right) <= max_chars_per_line:
+            diff = abs(len(left) - len(right))
+            if best_split is None or diff < best_split[0]:
+                best_split = (diff, left, right)
+
+    if best_split is not None:
+        return f"{best_split[1]}\\N{best_split[2]}"
+
+    # Fallback: corte lo más balanceado posible aunque una palabra larga exceda ligeramente
+    mid = max(1, len(words) // 2)
+    return f"{' '.join(words[:mid])}\\N{' '.join(words[mid:])}"
+
+
+def group_words_for_documentary_ass(
+    words: list[WordTimestamp],
+    *,
+    max_chars_per_line: int = DEFAULT_DOC_MAX_CHARS_PER_LINE,
+    max_lines: int = DEFAULT_DOC_MAX_LINES,
+    max_words: int = 14,
+    pause_break_ms: int = 450,
+) -> list[list[WordTimestamp]]:
+    """Agrupa palabras en bloques documentales de 1 a 2 líneas cortas (32–40 chars/línea)."""
+    if not words:
+        return []
+    max_total_chars = max_chars_per_line * max(1, max_lines)
+    groups: list[list[WordTimestamp]] = []
+    current: list[WordTimestamp] = []
+    current_len = 0
+
+    for word in words:
+        token_len = len(word.word)
+        if not current:
+            current = [word]
+            current_len = token_len
+            continue
+
+        gap_ms = word.start_ms - current[-1].end_ms
+        prev_ended_sentence = current[-1].word.rstrip().endswith((".", "?", "!")) and len(current) >= 3
+        too_many_words = len(current) >= max_words
+        too_long = (current_len + 1 + token_len) > max_total_chars
+        long_pause = gap_ms > pause_break_ms
+
+        if prev_ended_sentence or too_many_words or too_long or long_pause:
+            groups.append(current)
+            current = [word]
+            current_len = token_len
+        else:
+            current.append(word)
+            current_len += 1 + token_len
+
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _build_clean_dialogue_line(
+    group: list[WordTimestamp],
+    *,
+    max_chars_per_line: int = DEFAULT_DOC_MAX_CHARS_PER_LINE,
+) -> tuple[str, str, str]:
+    """Construye `(start_ts, end_ts, clean_text)` en 1-2 líneas cortas sin flash karaoke."""
+    start_ms = max(0, group[0].start_ms)
+    end_ms = max(start_ms + 100, group[-1].end_ms)
+    raw_text = " ".join(w.word.strip() for w in group if w.word.strip())
+    escaped = _escape_ass_text(raw_text)
+    wrapped = _wrap_two_balanced_lines(escaped, max_chars_per_line=max_chars_per_line)
+    return format_ass_timestamp(start_ms), format_ass_timestamp(end_ms), wrapped
+
+
 def compile_ass_subtitles(
     timestamps: TimestampsDocument,
     style_cfg: dict[str, Any] | None,
     output_ass: Path,
 ) -> Path:
-    """Compila `TimestampsDocument` en un archivo `04_subtitles.ass` con karaoke `\\kf`."""
+    """Compila `TimestampsDocument` en un archivo `04_subtitles.ass` (karaoke `\\kf` o limpio documental)."""
     cfg = {**DEFAULT_STYLE, **(style_cfg or {})}
-    max_words = int(cfg.get("max_words", DEFAULT_MAX_WORDS_PER_LINE))
-    max_chars = int(cfg.get("max_chars", DEFAULT_MAX_CHARS_PER_LINE))
+    use_karaoke = bool(cfg.get("karaoke", True))
+    max_words = int(cfg.get("max_words", DEFAULT_MAX_WORDS_PER_LINE if use_karaoke else 14))
+    max_chars = int(cfg.get("max_chars", DEFAULT_MAX_CHARS_PER_LINE if use_karaoke else DEFAULT_DOC_MAX_CHARS_PER_LINE))
+    max_lines = int(cfg.get("max_lines", 1 if use_karaoke else DEFAULT_DOC_MAX_LINES))
     pause_break_ms = int(cfg.get("pause_break_ms", DEFAULT_PAUSE_BREAK_MS))
+    border_style = int(cfg.get("border_style", 1))
     style_name = str(cfg["style_name"])
 
-    groups = group_words_for_subtitles(
-        timestamps.words,
-        max_words=max_words,
-        max_chars=max_chars,
-        pause_break_ms=pause_break_ms,
-    )
+    if use_karaoke:
+        groups = group_words_for_subtitles(
+            timestamps.words,
+            max_words=max_words,
+            max_chars=max_chars,
+            pause_break_ms=pause_break_ms,
+        )
+    else:
+        groups = group_words_for_documentary_ass(
+            timestamps.words,
+            max_chars_per_line=max_chars,
+            max_lines=max_lines,
+            max_words=max_words,
+            pause_break_ms=pause_break_ms,
+        )
 
     lines = [
         "[Script Info]",
@@ -370,7 +517,7 @@ def compile_ass_subtitles(
         (
             f"Style: {style_name},{cfg['font_name']},{int(cfg['font_size'])},"
             f"{cfg['primary_color']},{cfg['secondary_color']},{cfg['outline_color']},{cfg['back_color']},"
-            f"{int(cfg['bold'])},{int(cfg['italic'])},0,0,100,100,0,0,1,"
+            f"{int(cfg['bold'])},{int(cfg['italic'])},0,0,100,100,0,0,{border_style},"
             f"{cfg['outline']},{cfg['shadow']},{int(cfg['alignment'])},"
             f"{int(cfg['margin_l'])},{int(cfg['margin_r'])},{int(cfg['margin_v'])},1"
         ),
@@ -380,12 +527,85 @@ def compile_ass_subtitles(
     ]
 
     for group in groups:
-        start_ts, end_ts, karaoke_text = _build_karaoke_line(group)
-        lines.append(f"Dialogue: 0,{start_ts},{end_ts},{style_name},,0,0,0,,{karaoke_text}")
+        if use_karaoke:
+            start_ts, end_ts, line_text = _build_karaoke_line(group)
+        else:
+            start_ts, end_ts, line_text = _build_clean_dialogue_line(group, max_chars_per_line=max_chars)
+        lines.append(f"Dialogue: 0,{start_ts},{end_ts},{style_name},,0,0,0,,{line_text}")
 
     target = Path(output_ass)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return target
+
+
+def count_ass_dialogue_lines(ass_path: str | Path) -> int:
+    """Cuenta las líneas `Dialogue:` con texto no vacío dentro de un archivo `.ass`."""
+    path = Path(ass_path)
+    if not path.is_file() or path.stat().st_size == 0:
+        return 0
+    count = 0
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        match = _ASS_DIALOGUE_LINE_RE.match(line.strip())
+        if not match:
+            continue
+        cleaned = _ASS_TAG_RE.sub("", match.group(3)).replace(r"\N", " ").replace(r"\n", " ").strip()
+        if cleaned:
+            count += 1
+    return count
+
+
+def count_srt_cue_blocks(srt_path: str | Path) -> int:
+    """Cuenta los bloques de subtítulos válidos (con flecha `-->` y texto) en un archivo `.srt`."""
+    path = Path(srt_path)
+    if not path.is_file() or path.stat().st_size == 0:
+        return 0
+    raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return 0
+    count = 0
+    for block in re.split(r"\r?\n\r?\n+", raw):
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if len(lines) >= 3 and "-->" in lines[1]:
+            count += 1
+    return count
+
+
+def _parse_ass_ts_to_ms(ts: str) -> int:
+    parts = ts.strip().split(":")
+    if len(parts) != 3:
+        return 0
+    hours = int(parts[0])
+    minutes = int(parts[1])
+    sec_parts = parts[2].split(".")
+    seconds = int(sec_parts[0])
+    cs = int(sec_parts[1][:2].ljust(2, "0")) if len(sec_parts) > 1 else 0
+    return ((hours * 3600 + minutes * 60 + seconds) * 1000) + cs * 10
+
+
+def export_srt_from_ass(ass_path: str | Path, output_srt: str | Path) -> Path:
+    """Deriva un archivo `.srt` limpio desde un `.ass` existente cuando no hay `04_timestamps.json`."""
+    src = Path(ass_path)
+    blocks: list[str] = []
+    idx = 0
+    for line in src.read_text(encoding="utf-8", errors="replace").splitlines():
+        match = _ASS_DIALOGUE_LINE_RE.match(line.strip())
+        if not match:
+            continue
+        start_ms = _parse_ass_ts_to_ms(match.group(1))
+        end_ms = max(start_ms + 100, _parse_ass_ts_to_ms(match.group(2)))
+        text = _ASS_TAG_RE.sub("", match.group(3)).replace(r"\N", "\n").replace(r"\n", "\n").strip()
+        if not text:
+            continue
+        idx += 1
+        blocks.append(
+            f"{idx}\n"
+            f"{format_srt_timestamp(start_ms)} --> {format_srt_timestamp(end_ms)}\n"
+            f"{text}"
+        )
+    target = Path(output_srt)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("\n\n".join(blocks) + ("\n" if blocks else ""), encoding="utf-8")
     return target
 
 

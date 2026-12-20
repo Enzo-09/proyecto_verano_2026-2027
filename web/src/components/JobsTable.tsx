@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type MouseEvent } from "react";
+import { downloadVideoPreview2m } from "../api";
 import type { JobListItem } from "../types";
 import { StageBadge } from "./StageBadge";
 
@@ -28,6 +29,25 @@ export function JobsTable({
 }: JobsTableProps) {
   const [channelFilter, setChannelFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [downloadingJobId, setDownloadingJobId] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+
+  const handleDownloadPreview2m = async (e: MouseEvent, jobId: string) => {
+    e.stopPropagation();
+    setPreviewError(null);
+    setDownloadingJobId(jobId);
+    try {
+      await downloadVideoPreview2m(jobId);
+    } catch (err) {
+      setPreviewError(
+        err instanceof Error
+          ? `Error al descargar 2 min (${jobId}): ${err.message}`
+          : `Error al descargar 2 min (${jobId}).`,
+      );
+    } finally {
+      setDownloadingJobId((current) => (current === jobId ? null : current));
+    }
+  };
 
   const channels = useMemo(() => {
     const unique = new Set(jobs.map((job) => job.channel_id));
@@ -105,6 +125,20 @@ export function JobsTable({
         </div>
       )}
 
+      {previewError && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-rose-500/40 bg-rose-950/40 px-4 py-2.5 text-xs text-rose-200">
+          <span>{previewError}</span>
+          <button
+            type="button"
+            onClick={() => setPreviewError(null)}
+            className="shrink-0 text-rose-300 hover:text-rose-100"
+            aria-label="Cerrar error"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
       <div className="overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-900/50">
         <table className="w-full border-collapse text-left text-sm">
           <thead>
@@ -115,12 +149,13 @@ export function JobsTable({
               <th className="px-4 py-3 font-medium">Etapas</th>
               <th className="px-4 py-3 text-right font-medium">Duración</th>
               <th className="px-4 py-3 text-right font-medium">Costo</th>
+              <th className="px-4 py-3 text-right font-medium">Recorte</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-zinc-800/80">
             {filteredJobs.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-4 py-10 text-center text-sm text-zinc-500">
+                <td colSpan={7} className="px-4 py-10 text-center text-sm text-zinc-500">
                   {loading ? "Cargando jobs..." : "No hay jobs para los filtros seleccionados."}
                 </td>
               </tr>
@@ -189,6 +224,22 @@ export function JobsTable({
 
                   <td className="px-4 py-3 text-right font-mono text-xs text-zinc-300 tabular-nums">
                     ${job.estimated_cost_usd.toFixed(4)}
+                  </td>
+
+                  <td className="px-4 py-3 text-right">
+                    {job.video_url ? (
+                      <button
+                        type="button"
+                        disabled={downloadingJobId === job.job_id}
+                        onClick={(e) => void handleDownloadPreview2m(e, job.job_id)}
+                        title="Descargar recorte con los primeros 2 minutos sin re-encodear"
+                        className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:border-emerald-500/60 hover:text-emerald-200 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {downloadingJobId === job.job_id ? "Preparando..." : "✂ 2 min"}
+                      </button>
+                    ) : (
+                      <span className="text-xs text-zinc-600">—</span>
+                    )}
                   </td>
                 </tr>
               ))

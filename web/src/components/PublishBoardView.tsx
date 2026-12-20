@@ -3,6 +3,7 @@ import {
   ApiRequestError,
   approveJobScript,
   cancelQueueJob,
+  downloadVideoPreview2m,
   enqueueBatchUploads,
   fetchChannelsAuthStatus,
   fetchUploadsStatus,
@@ -221,6 +222,27 @@ export function PublishBoardView({
   const [titleDrafts, setTitleDrafts] = useState<Record<string, string>>({});
   const [approvingJobId, setApprovingJobId] = useState<string | null>(null);
   const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
+  const [downloadingPreviewJobId, setDownloadingPreviewJobId] = useState<string | null>(null);
+  const [previewErrorByJob, setPreviewErrorByJob] = useState<Record<string, string>>({});
+
+  const handleDownloadPreview2m = async (jobId: string) => {
+    setDownloadingPreviewJobId(jobId);
+    setPreviewErrorByJob((prev) => {
+      if (!(jobId in prev)) return prev;
+      const next = { ...prev };
+      delete next[jobId];
+      return next;
+    });
+    try {
+      await downloadVideoPreview2m(jobId);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "No se pudo descargar el recorte de 2 minutos.";
+      setPreviewErrorByJob((prev) => ({ ...prev, [jobId]: message }));
+    } finally {
+      setDownloadingPreviewJobId((current) => (current === jobId ? null : current));
+    }
+  };
 
   const loadAuthStatus = useCallback(async () => {
     try {
@@ -1591,7 +1613,7 @@ export function PublishBoardView({
 
                         {/* Acciones rápidas de la tarjeta */}
                         <div className="flex items-center justify-between gap-1.5 border-t border-zinc-800/70 pt-2">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             {job.video_url && (
                               <button
                                 type="button"
@@ -1605,6 +1627,19 @@ export function PublishBoardView({
                                 className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10px] font-medium text-zinc-200 hover:border-indigo-500/60 hover:text-indigo-200"
                               >
                                 ▶ Play
+                              </button>
+                            )}
+                            {job.video_url && (
+                              <button
+                                type="button"
+                                disabled={downloadingPreviewJobId === job.job_id}
+                                onClick={() => void handleDownloadPreview2m(job.job_id)}
+                                title="Descargar recorte con los primeros 2 minutos sin re-encodear"
+                                className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10px] font-medium text-zinc-200 hover:border-emerald-500/60 hover:text-emerald-200 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                {downloadingPreviewJobId === job.job_id
+                                  ? "Preparando..."
+                                  : "✂ 2 min"}
                               </button>
                             )}
                             <button
@@ -1632,6 +1667,28 @@ export function PublishBoardView({
                             Archivar
                           </button>
                         </div>
+
+                        {previewErrorByJob[job.job_id] && (
+                          <div className="flex items-start justify-between gap-2 rounded border border-rose-500/40 bg-rose-950/50 px-2 py-1.5 text-[10px] text-rose-200">
+                            <span className="break-words">
+                              Error al descargar 2 min: {previewErrorByJob[job.job_id]}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPreviewErrorByJob((prev) => {
+                                  const next = { ...prev };
+                                  delete next[job.job_id];
+                                  return next;
+                                })
+                              }
+                              className="shrink-0 text-rose-300 hover:text-rose-100"
+                              aria-label="Cerrar error"
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        )}
                       </article>
                     );
                   })

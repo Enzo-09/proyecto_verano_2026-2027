@@ -542,3 +542,53 @@ export async function enqueueBatchUploads(
 export async function fetchUploadsStatus(): Promise<UploadsStatusResponse> {
   return requestJson<UploadsStatusResponse>("/api/uploads/status");
 }
+
+function parseContentDispositionFilename(header: string | null): string | null {
+  if (!header) return null;
+  const quoted = header.match(/filename="([^"]+)"/i);
+  if (quoted && quoted[1]) return quoted[1];
+  const plain = header.match(/filename=([^;\s]+)/i);
+  if (plain && plain[1]) return plain[1].replace(/^["']|["']$/g, "");
+  return null;
+}
+
+export async function downloadVideoPreview2m(jobId: string): Promise<void> {
+  const url = `/api/jobs/${encodeURIComponent(jobId)}/preview-2m`;
+  const response = await fetch(url, { method: "GET" });
+
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`;
+    try {
+      const body = (await response.json()) as { detail?: unknown };
+      if (typeof body.detail === "string" && body.detail.trim()) {
+        detail = body.detail;
+      } else if (body.detail !== undefined) {
+        detail = JSON.stringify(body.detail);
+      }
+    } catch {
+      try {
+        const text = await response.text();
+        if (text.trim()) detail = text.trim();
+      } catch {
+        // ignore body read error
+      }
+    }
+    throw new ApiRequestError(detail, response.status);
+  }
+
+  const blob = await response.blob();
+  const filename =
+    parseContentDispositionFilename(response.headers.get("Content-Disposition")) ??
+    `${jobId}_2min.mp4`;
+  const objectUrl = window.URL.createObjectURL(blob);
+  try {
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    window.setTimeout(() => window.URL.revokeObjectURL(objectUrl), 1000);
+  }
+}

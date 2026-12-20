@@ -26,7 +26,7 @@ VisualMode = Literal["scenes", "atmosphere"]
 TTSProviderType = Literal["edge", "kokoro", "elevenlabs", "openai"]
 VoiceRotationMode = Literal["fixed", "round_robin", "random"]
 TTSPacingProfile = Literal["auto", "sleep_history", "archive_documentary", "uniform"]
-VoicePostProcessProfile = Literal["auto", "sleep_warm", "documentary_clear", "none"]
+VoicePostProcessProfile = Literal["auto", "sleep_warm", "documentary_clear", "edge_broadcast", "none"]
 FactSheetEntityType = Literal["person", "ship", "place", "institution", "event"]
 ToneProfile = Literal["calm_sleep", "investigative_documentary"]
 BlockPurpose = Literal[
@@ -148,6 +148,7 @@ class ScriptBlueprint(StrictModel):
 
     working_topic: NonBlankStr
     era_and_setting: NonBlankStr
+    environment: NonBlankStr | None = None
     core_angle: NonBlankStr
     tone_profile: ToneProfile
     fact_sheet: FactSheet
@@ -215,6 +216,7 @@ class Scene(StrictModel):
     narration_text: NonBlankStr
     visual_prompt: NonBlankStr
     mood: NonBlankStr
+    environment: NonBlankStr | None = None
     pause_after_ms: int = Field(default=600, ge=0)
 
 
@@ -446,7 +448,7 @@ class ScriptConfig(StrictModel):
 class TTSConfig(StrictModel):
     """Configuración del proveedor TTS de un canal."""
 
-    provider: TTSProviderType
+    provider: TTSProviderType = "kokoro"
     voice: NonBlankStr
     speed: float = Field(default=1.0, gt=0.25, le=4.0)
     voice_pool: list[NonBlankStr] = Field(default_factory=list, max_length=3)
@@ -514,6 +516,12 @@ class VisualConfig(StrictModel):
     fallback_loop_asset: NonBlankStr | None = None
     rotation_clip_count: int | None = Field(default=None, ge=1, le=20)
     crossfade_sec: float = Field(default=1.5, ge=0.0, le=5.0)
+    doc_segment_min_sec: float = Field(default=10.0, ge=3.0, le=18.0)
+    doc_segment_max_sec: float = Field(default=18.0, ge=5.0, le=20.0)
+    enable_doc_overlays: bool = True
+    sleep_dim_start_sec: float = Field(default=300.0, ge=0.0)
+    sleep_dim_end_sec: float = Field(default=600.0, ge=0.0)
+    sleep_dim_max_opacity: float = Field(default=0.55, ge=0.0, le=0.9)
 
     @property
     def should_burn_subtitles(self) -> bool:
@@ -523,6 +531,10 @@ class VisualConfig(StrictModel):
     def _validate_image_provider(self) -> VisualConfig:
         if self.mode == "scenes" and self.image_provider is None:
             raise ValueError("`image_provider` es obligatorio cuando `mode` es 'scenes'.")
+        if self.doc_segment_max_sec < self.doc_segment_min_sec:
+            raise ValueError("`doc_segment_max_sec` debe ser >= `doc_segment_min_sec`.")
+        if self.sleep_dim_end_sec < self.sleep_dim_start_sec:
+            raise ValueError("`sleep_dim_end_sec` debe ser >= `sleep_dim_start_sec`.")
         return self
 
 
@@ -547,10 +559,17 @@ class ChannelConfig(StrictModel):
     source: SourceConfig
     script: ScriptConfig = Field(default_factory=ScriptConfig)
     llm: LLMConfig
+    tts_provider: TTSProviderType | None = None
     tts: TTSConfig
     audio: AudioConfig
     visual: VisualConfig
     packaging: PackagingConfig
+
+    @model_validator(mode="after")
+    def _sync_tts_provider(self) -> ChannelConfig:
+        if self.tts_provider is not None:
+            self.tts.provider = self.tts_provider
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -569,6 +588,7 @@ class JobRunConfig(StrictModel):
     base_channel: NonBlankStr
     resolved_channel_config: ChannelConfig
     overrides: dict[str, Any] = Field(default_factory=dict)
+    tts_provider: TTSProviderType | None = None
     source_mode: JobSourceMode = "channel_default"
     custom_topic: NonBlankStr | None = None
     custom_tone: NonBlankStr | None = None
@@ -603,6 +623,13 @@ class JobRunConfig(StrictModel):
         if not isinstance(selftext, str) or not selftext.strip():
             raise ValueError("`pinned_reddit_post.selftext` debe ser una cadena no vacía.")
         return value
+
+    @model_validator(mode="after")
+    def _sync_job_tts_provider(self) -> JobRunConfig:
+        if self.tts_provider is not None:
+            self.resolved_channel_config.tts.provider = self.tts_provider
+            self.resolved_channel_config.tts_provider = self.tts_provider
+        return self
 
 
 # ---------------------------------------------------------------------------

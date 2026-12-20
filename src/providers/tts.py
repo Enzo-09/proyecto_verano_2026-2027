@@ -24,6 +24,7 @@ from typing import Any, TypeVar
 import httpx
 from dotenv import load_dotenv
 
+from src.tts_text_normalizer import clean_single_newlines, normalize_text_for_tts
 from src.utils import get_logger, run_cmd
 
 T = TypeVar("T")
@@ -62,37 +63,32 @@ _KOKORO_LANG_MAP: dict[str, str] = {
     "cmn": "cmn",
 }
 
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
-_COMMA_SPLIT_RE = re.compile(r"(?<=,)\s+")
-_PARAGRAPH_SPLIT_RE = re.compile(r"\n+")
-_WHITESPACE_RE = re.compile(r"[ \t\r\f\v]+")
+_SENTENCE_SPLIT_RE = re.compile(r'(?:(?<=[.!?]["”’\'\)\]])|(?<=[.!?]))\s+')
+_PARAGRAPH_SPLIT_RE = re.compile(r"\n\n+")
 
 
 def split_text_for_tts(text: str, max_chars: int = DEFAULT_MAX_CHARS) -> list[str]:
-    """Divide texto en fragmentos para TTS cortando solo en finales de oración o comas.
+    """Divide texto en fragmentos para TTS cortando únicamente en límites de oración completa.
 
-    Respeta finales de oración (`.`, `!`, `?`, `\\n`) y, si una oración individual
-    supera `max_chars`, divide por comas. Nunca corta a mitad de una palabra.
+    Primero une saltos de línea simples dentro de un mismo párrafo (preservando párrafos
+    separados por líneas en blanco) para evitar cortes en medio de una frase. Luego divide
+    únicamente en finales de oración completa (`.`, `?`, `!`), nunca en medio de una cláusula.
     """
     if max_chars <= 0:
         raise ValueError("`max_chars` debe ser mayor a 0.")
-    if not text or not text.strip():
+    cleaned = clean_single_newlines(text)
+    if not cleaned:
         return []
 
     units: list[str] = []
-    for raw_paragraph in _PARAGRAPH_SPLIT_RE.split(text):
-        paragraph = _WHITESPACE_RE.sub(" ", raw_paragraph).strip()
+    for paragraph in _PARAGRAPH_SPLIT_RE.split(cleaned):
+        paragraph = paragraph.strip()
         if not paragraph:
             continue
         for raw_sentence in _SENTENCE_SPLIT_RE.split(paragraph):
             sentence = raw_sentence.strip()
-            if not sentence:
-                continue
-            if len(sentence) <= max_chars:
+            if sentence:
                 units.append(sentence)
-            else:
-                clauses = [c.strip() for c in _COMMA_SPLIT_RE.split(sentence) if c.strip()]
-                units.extend(clauses)
 
     chunks: list[str] = []
     current = ""
@@ -253,11 +249,177 @@ class TTSProvider(ABC):
         """
 
 
+@dataclass(frozen=True, slots=True)
+class KokoroVoicePreset:
+    """Preset de voz blended para Kokoro ONNX inspirado en narradores de Edge."""
+
+    name: str
+    label: str
+    components: tuple[tuple[str, float], ...]
+    default_speed: float
+    lang: str
+    accent: str
+    gender: str
+    style: str
+    edge_inspiration: str
+
+
+KOKORO_VOICE_PRESETS: dict[str, KokoroVoicePreset] = {
+    "edge_like_doc_us": KokoroVoicePreset(
+        name="edge_like_doc_us",
+        label="Doc US (Edge-like)",
+        components=(("am_onyx", 0.60), ("am_michael", 0.40)),
+        default_speed=0.94,
+        lang="en-us",
+        accent="US",
+        gender="male",
+        style="Documental US / Blend Onyx+Michael (0.94x)",
+        edge_inspiration="en-US-ChristopherNeural",
+    ),
+    "edge_like_doc_uk": KokoroVoicePreset(
+        name="edge_like_doc_uk",
+        label="Doc UK (Edge-like)",
+        components=(("bm_george", 0.65), ("bm_daniel", 0.35)),
+        default_speed=0.93,
+        lang="en-gb",
+        accent="UK",
+        gender="male",
+        style="Documental UK / Blend George+Daniel (0.93x)",
+        edge_inspiration="en-GB-RyanNeural",
+    ),
+    "edge_like_calm": KokoroVoicePreset(
+        name="edge_like_calm",
+        label="Calm Narrator (Edge-like)",
+        components=(("am_michael", 0.55), ("bm_lewis", 0.45)),
+        default_speed=0.90,
+        lang="en-us",
+        accent="US/UK",
+        gender="male",
+        style="Narración Calma / Blend Michael+Lewis (0.90x)",
+        edge_inspiration="en-US-AndrewNeural",
+    ),
+}
+
+EDGE_TO_KOKORO_FALLBACK_MAP: dict[str, tuple[str, float]] = {
+    "en-us-christopherneural": ("edge_like_doc_us", 0.94),
+    "en-us-guyneural": ("edge_like_doc_us", 0.94),
+    "en-us-brianneural": ("edge_like_doc_us", 0.94),
+    "en-gb-ryanneural": ("edge_like_doc_uk", 0.93),
+    "en-gb-thomasneural": ("edge_like_doc_uk", 0.93),
+    "en-au-williamneural": ("edge_like_doc_uk", 0.93),
+    "en-us-andrewneural": ("edge_like_calm", 0.90),
+    "en-us-andrewmultilingualneural": ("edge_like_calm", 0.90),
+    "en-us-steffanneural": ("edge_like_calm", 0.90),
+    "en-gb-sonianeural": ("bf_emma", 0.94),
+    "en-us-avamultilingualneural": ("af_heart", 0.94),
+    "es-es-elviraneural": ("ef_dora", 0.96),
+    "es-es-alvaroneural": ("em_alex", 0.96),
+    "es-ar-tomasneural": ("em_alex", 0.96),
+    "es-mx-jorgeneural": ("em_alex", 0.96),
+    "es-co-gonzaloneural": ("em_alex", 0.96),
+}
+
+
+def parse_kokoro_voice_blend(voice: str) -> tuple[tuple[str, float], ...] | None:
+    """Interpreta un preset de Kokoro o una expresión de mezcla ponderada.
+
+    Formatos soportados:
+    - Nombre de preset en `KOKORO_VOICE_PRESETS` (ej. `"edge_like_doc_us"`).
+    - Sintaxis inline `"blend:am_onyx=0.60,am_michael=0.40"` o `"am_onyx:0.60+am_michael:0.40"`.
+    Devuelve `None` si corresponde a una voz simple.
+    """
+    cleaned = voice.strip()
+    if cleaned in KOKORO_VOICE_PRESETS:
+        return KOKORO_VOICE_PRESETS[cleaned].components
+
+    spec: str | None = None
+    sep_items = ","
+    sep_kv = "="
+    if cleaned.lower().startswith("blend:"):
+        spec = cleaned[6:].strip()
+    elif "+" in cleaned and (":" in cleaned or "=" in cleaned):
+        spec = cleaned
+        sep_items = "+"
+        sep_kv = ":" if ":" in cleaned else "="
+
+    if spec is None:
+        return None
+
+    parts = [p.strip() for p in spec.split(sep_items) if p.strip()]
+    if len(parts) < 2:
+        raise ValueError(
+            f"La especificación de blend `{voice}` debe incluir al menos 2 voces con pesos positivos."
+        )
+
+    components: list[tuple[str, float]] = []
+    for part in parts:
+        if sep_kv not in part:
+            raise ValueError(
+                f"Componente de blend inválido `{part}` en `{voice}`. Usá formato `voz=peso`."
+            )
+        name_raw, weight_raw = part.split(sep_kv, 1)
+        name = name_raw.strip()
+        if not name:
+            raise ValueError(f"Nombre de voz vacío en blend `{voice}`.")
+        try:
+            weight = float(weight_raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"Peso inválido `{weight_raw}` en blend `{voice}`.") from exc
+        if weight <= 0:
+            raise ValueError(f"El peso de `{name}` en blend `{voice}` debe ser mayor a 0.")
+        components.append((name, weight))
+
+    return tuple(components)
+
+
+def resolve_kokoro_fallback_for_edge_voice(
+    edge_voice: str,
+    *,
+    language: str = "en",
+) -> tuple[str, float]:
+    """Devuelve `(kokoro_voice_or_preset, recommended_speed)` equivalente a una voz Edge."""
+    norm = edge_voice.strip().lower()
+    if norm in EDGE_TO_KOKORO_FALLBACK_MAP:
+        return EDGE_TO_KOKORO_FALLBACK_MAP[norm]
+    if norm.startswith("en-gb"):
+        return ("edge_like_doc_uk", 0.93)
+    if norm.startswith("en-"):
+        return ("edge_like_doc_us", 0.94)
+    if norm.startswith("es-"):
+        if any(token in norm for token in ("elvira", "elena", "dalia", "paloma", "salome")):
+            return ("ef_dora", 0.96)
+        return ("em_alex", 0.96)
+
+    lang_base = (language or "en").strip().lower().split("-", 1)[0]
+    if lang_base == "es":
+        return ("em_alex", 0.96)
+    return ("edge_like_doc_us", 0.94)
+
+
 def _is_transient_edge_error(exc: Exception, edge_tts_mod: Any) -> bool:
-    """Detecta errores transitorios de `edge-tts` / WebSocket (red, 1006, NoAudioReceived)."""
-    if isinstance(exc, (ConnectionError, TimeoutError)):
+    """Detecta errores de red, rate-limit o transitorios de `edge-tts` / WebSocket."""
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError, httpx.HTTPError)):
         return True
-    if getattr(exc, "code", None) == 1006 or "1006" in str(exc):
+    if getattr(exc, "code", None) in {429, 1006} or getattr(exc, "status", None) == 429:
+        return True
+    msg = str(exc).lower()
+    if any(
+        marker in msg
+        for marker in (
+            "1006",
+            "429",
+            "too many requests",
+            "rate limit",
+            "rate-limit",
+            "timed out",
+            "timeout",
+            "temporarily unavailable",
+            "connection reset",
+            "name or service not known",
+            "nodename nor servname",
+            "no audio was received",
+        )
+    ):
         return True
 
     transient_types: list[type[BaseException]] = []
@@ -280,26 +442,45 @@ def _is_transient_edge_error(exc: Exception, edge_tts_mod: Any) -> bool:
 
 
 class EdgeTTSProvider(TTSProvider):
-    """Proveedor gratuito y multilingüe basado en `edge-tts` + conversión FFmpeg."""
+    """Proveedor gratuito y multilingüe basado en `edge-tts` + conversión FFmpeg.
+
+    Si `fallback_to_kokoro=True` (por defecto), ante errores de red o rate-limit
+    tras agotar los reintentos realiza fallback automático al preset equivalente
+    de `kokoro-onnx` dejando un warning en los logs.
+    """
 
     def __init__(
         self,
         *,
+        language: str = "en",
         max_chars: int = DEFAULT_MAX_CHARS,
         max_retries: int = DEFAULT_EDGE_MAX_RETRIES,
         retry_base_delay_sec: float = DEFAULT_EDGE_RETRY_BASE_DELAY_SEC,
         chunk_delay_sec: float = DEFAULT_EDGE_CHUNK_DELAY_SEC,
+        fallback_to_kokoro: bool = True,
+        kokoro_fallback: KokoroTTSProvider | None = None,
     ) -> None:
+        self.language = language
         self.max_chars = max_chars
         self.max_retries = max(0, max_retries)
         self.retry_base_delay_sec = max(0.0, retry_base_delay_sec)
         self.chunk_delay_sec = max(0.0, chunk_delay_sec)
+        self.fallback_to_kokoro = fallback_to_kokoro
+        self._kokoro_fallback = kokoro_fallback
         self._logger = get_logger(__name__)
 
     @staticmethod
     def _format_rate(speed: float) -> str:
         pct = round((speed - 1.0) * 100)
         return f"{pct:+d}%"
+
+    def _get_kokoro_fallback(self) -> KokoroTTSProvider:
+        if self._kokoro_fallback is None:
+            self._kokoro_fallback = KokoroTTSProvider(
+                language=self.language,
+                max_chars=self.max_chars,
+            )
+        return self._kokoro_fallback
 
     def synthesize(
         self,
@@ -344,24 +525,47 @@ class EdgeTTSProvider(TTSProvider):
                     if delay > 0:
                         time.sleep(delay)
 
-        with tempfile.TemporaryDirectory(prefix="edge_tts_") as tmp_dir_str:
-            tmp_dir = Path(tmp_dir_str)
-            if len(chunks) == 1:
-                raw_mp3 = tmp_dir / "chunk_000.mp3"
-                _save_chunk_with_retry(chunks[0], raw_mp3)
-                return _convert_to_standard_wav(raw_mp3, target_wav, logger=self._logger)
+        try:
+            with tempfile.TemporaryDirectory(prefix="edge_tts_") as tmp_dir_str:
+                tmp_dir = Path(tmp_dir_str)
+                if len(chunks) == 1:
+                    raw_mp3 = tmp_dir / "chunk_000.mp3"
+                    _save_chunk_with_retry(chunks[0], raw_mp3)
+                    return _convert_to_standard_wav(raw_mp3, target_wav, logger=self._logger)
 
-            wav_parts: list[Path] = []
-            for idx, chunk in enumerate(chunks):
-                raw_mp3 = tmp_dir / f"chunk_{idx:03d}.mp3"
-                part_wav = tmp_dir / f"chunk_{idx:03d}.wav"
-                _save_chunk_with_retry(chunk, raw_mp3)
-                _convert_to_standard_wav(raw_mp3, part_wav, logger=self._logger)
-                wav_parts.append(part_wav)
-                if idx < len(chunks) - 1 and self.chunk_delay_sec > 0:
-                    time.sleep(self.chunk_delay_sec)
+                wav_parts: list[Path] = []
+                for idx, chunk in enumerate(chunks):
+                    raw_mp3 = tmp_dir / f"chunk_{idx:03d}.mp3"
+                    part_wav = tmp_dir / f"chunk_{idx:03d}.wav"
+                    _save_chunk_with_retry(chunk, raw_mp3)
+                    _convert_to_standard_wav(raw_mp3, part_wav, logger=self._logger)
+                    wav_parts.append(part_wav)
+                    if idx < len(chunks) - 1 and self.chunk_delay_sec > 0:
+                        time.sleep(self.chunk_delay_sec)
 
-            return _concat_wavs(wav_parts, target_wav, logger=self._logger)
+                return _concat_wavs(wav_parts, target_wav, logger=self._logger)
+        except Exception as exc:
+            if not self.fallback_to_kokoro or not _is_transient_edge_error(exc, edge_tts):
+                raise
+            fallback_voice, fallback_default_speed = resolve_kokoro_fallback_for_edge_voice(
+                cleaned_voice,
+                language=self.language,
+            )
+            fallback_speed = fallback_default_speed if speed == 1.0 else speed
+            self._logger.warning(
+                "EdgeTTS falló por red/rate-limit (%s) usando voz `%s`; "
+                "haciendo fallback automático a Kokoro ONNX preset `%s` (speed=%.2f).",
+                exc,
+                cleaned_voice,
+                fallback_voice,
+                fallback_speed,
+            )
+            return self._get_kokoro_fallback().synthesize(
+                cleaned_text,
+                fallback_voice,
+                target_wav,
+                speed=fallback_speed,
+            )
 
 
 class KokoroLocalProvider(TTSProvider):
@@ -456,7 +660,9 @@ class KokoroLocalProvider(TTSProvider):
         speed: float = 1.0,
     ) -> float:
         cleaned_text, cleaned_voice = _validate_synthesis_args(text, voice, speed)
-        chunks = split_text_for_tts(cleaned_text, max_chars=self.max_chars)
+        lang_hint = "en" if self.lang_code in {"a", "b"} else self.lang_code
+        normalized_text = normalize_text_for_tts(cleaned_text, language=lang_hint)
+        chunks = split_text_for_tts(normalized_text, max_chars=self.max_chars)
         target_wav = Path(output_wav)
         if self.base_url:
             return self._synthesize_via_http(chunks, cleaned_voice, speed, target_wav)
@@ -519,6 +725,7 @@ class KokoroTTSProvider(TTSProvider):
         self.model_url = model_url
         self.voices_url = voices_url
         self._kokoro: Any = None
+        self._blended_style_cache: dict[str, Any] = {}
         self._logger = get_logger(__name__)
         self.last_duration_ms: int = 0
         self.last_cost_usd: float = 0.0
@@ -577,6 +784,57 @@ class KokoroTTSProvider(TTSProvider):
         self._kokoro = kokoro_onnx.Kokoro(str(model_path), str(voices_path))
         return self._kokoro
 
+    def build_blended_style(
+        self,
+        components: tuple[tuple[str, float], ...] | list[tuple[str, float]],
+        *,
+        engine: Any | None = None,
+    ) -> Any:
+        """Combina linealmente 2 o más embeddings de `voices-v1.0.bin` mediante `get_voice_style`."""
+        if len(components) < 2:
+            raise ValueError("El voice blending requiere al menos 2 voces con pesos positivos.")
+        np = importlib.import_module("numpy")
+        eng = engine or self._get_engine()
+
+        total_weight = sum(weight for _, weight in components)
+        if total_weight <= 0:
+            raise ValueError("La suma de pesos del blend debe ser mayor a 0.")
+
+        blended: Any = None
+        for voice_name, weight in components:
+            if weight <= 0:
+                raise ValueError(f"Peso inválido para `{voice_name}`: {weight}")
+            norm_weight = weight / total_weight
+            style_vec = np.asarray(eng.get_voice_style(voice_name), dtype=np.float32)
+            contribution = style_vec * np.float32(norm_weight)
+            blended = contribution if blended is None else (blended + contribution)
+
+        assert blended is not None
+        return np.asarray(blended, dtype=np.float32)
+
+    def resolve_voice_and_lang(
+        self,
+        voice: str,
+        *,
+        engine: Any | None = None,
+    ) -> tuple[str | Any, str]:
+        """Resuelve un ID de voz simple, preset o blend a `(voice_arg_para_create, lang)`."""
+        cleaned = voice.strip()
+        preset = KOKORO_VOICE_PRESETS.get(cleaned)
+        effective_lang = preset.lang if preset is not None else self.lang
+
+        blend_components = parse_kokoro_voice_blend(cleaned)
+        if blend_components is None:
+            return cleaned, effective_lang
+
+        cache_key = cleaned
+        if cache_key not in self._blended_style_cache:
+            self._blended_style_cache[cache_key] = self.build_blended_style(
+                blend_components,
+                engine=engine,
+            )
+        return self._blended_style_cache[cache_key], effective_lang
+
     def synthesize_with_metadata(
         self,
         text: str,
@@ -596,7 +854,9 @@ class KokoroTTSProvider(TTSProvider):
             ) from exc
 
         engine = self._get_engine()
-        chunks = split_text_for_tts(cleaned_text, max_chars=self.max_chars)
+        resolved_voice, effective_lang = self.resolve_voice_and_lang(cleaned_voice, engine=engine)
+        normalized_text = normalize_text_for_tts(cleaned_text, language=self.language)
+        chunks = split_text_for_tts(normalized_text, max_chars=self.max_chars)
         if not chunks:
             raise ValueError("El texto a sintetizar no produjo fragmentos válidos.")
 
@@ -604,7 +864,7 @@ class KokoroTTSProvider(TTSProvider):
         sample_rate: int | None = None
 
         for chunk in chunks:
-            samples, sr = engine.create(chunk, voice=cleaned_voice, speed=speed, lang=self.lang)
+            samples, sr = engine.create(chunk, voice=resolved_voice, speed=speed, lang=effective_lang)
             arr = np.asarray(samples, dtype=np.float32)
             if arr.ndim > 1:
                 arr = arr.mean(axis=1).astype(np.float32)
@@ -659,7 +919,7 @@ def build_tts_provider(
     """Factory centralizada para instanciar el proveedor TTS configurado en un canal."""
     normalized = provider_name.strip().lower()
     if normalized in {"edge", "edge_tts", "edge-tts"}:
-        return EdgeTTSProvider()
+        return EdgeTTSProvider(language=language, fallback_to_kokoro=True)
     if normalized == "kokoro":
         return KokoroTTSProvider(language=language)
     if normalized in {"kokoro_local", "kokoro-local"}:
@@ -809,7 +1069,35 @@ _CURATED_TTS_VOICES: tuple[dict[str, str], ...] = (
         "gender": "female",
         "style": "Femenina / Misterio",
     },
-    # Kokoro ONNX (Local) — English
+    # Kokoro ONNX (Local) — English (Blended Edge-like presets primero)
+    {
+        "id": "edge_like_doc_us",
+        "label": "Doc US (Edge-like)",
+        "provider": "kokoro",
+        "language": "en",
+        "accent": "US",
+        "gender": "male",
+        "style": "Documental US / Blend Onyx+Michael (speed 0.94)",
+    },
+    {
+        "id": "edge_like_doc_uk",
+        "label": "Doc UK (Edge-like)",
+        "provider": "kokoro",
+        "language": "en",
+        "accent": "UK",
+        "gender": "male",
+        "style": "Documental UK / Blend George+Daniel (speed 0.93)",
+    },
+    {
+        "id": "edge_like_calm",
+        "label": "Calm Narrator (Edge-like)",
+        "provider": "kokoro",
+        "language": "en",
+        "accent": "US/UK",
+        "gender": "male",
+        "style": "Narración Calma / Blend Michael+Lewis (speed 0.90)",
+    },
+    # Kokoro ONNX (Local) — English (Voces individuales)
     {
         "id": "bm_george",
         "label": "George",
@@ -939,12 +1227,13 @@ def get_curated_tts_voices(
             continue
         if norm_lang is not None and entry["language"] != norm_lang:
             continue
-        if (
-            entry["provider"] == "kokoro"
-            and installed_kokoro is not None
-            and entry["id"] not in installed_kokoro
-        ):
-            continue
+        if entry["provider"] == "kokoro" and installed_kokoro is not None:
+            preset = KOKORO_VOICE_PRESETS.get(entry["id"])
+            if preset is not None:
+                if not all(comp_name in installed_kokoro for comp_name, _ in preset.components):
+                    continue
+            elif entry["id"] not in installed_kokoro:
+                continue
         result.append(dict(entry))
     return result
 

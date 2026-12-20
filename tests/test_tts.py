@@ -81,22 +81,19 @@ def test_split_text_cuts_at_sentence_boundaries() -> None:
     assert chunks == ["Primera oración.", "¿Segunda pregunta?", "¡Tercera exclamación!"]
 
 
-def test_split_text_cuts_at_newlines() -> None:
-    text = "Primer párrafo\n\nSegundo párrafo\nTercer párrafo"
-    chunks = split_text_for_tts(text, max_chars=18)
-    assert chunks == ["Primer párrafo", "Segundo párrafo", "Tercer párrafo"]
+def test_split_text_joins_single_newlines_and_respects_paragraphs() -> None:
+    text = "The origin of each\nherb was recorded.\n\nSecond paragraph\ncontinues here."
+    chunks = split_text_for_tts(text, max_chars=45)
+    assert chunks == [
+        "The origin of each herb was recorded.",
+        "Second paragraph continues here.",
+    ]
 
 
-def test_split_text_cuts_long_sentence_only_at_commas() -> None:
+def test_split_text_never_cuts_mid_clause_even_when_over_max_chars() -> None:
     text = "En la casa vieja, cerca del río, cuando cayó la lluvia, nadie dijo una palabra."
     chunks = split_text_for_tts(text, max_chars=35)
-    assert chunks == [
-        "En la casa vieja, cerca del río,",
-        "cuando cayó la lluvia,",
-        "nadie dijo una palabra.",
-    ]
-    # Reconstrucción exacta de palabras sin cortes a mitad de palabra
-    assert " ".join(chunks) == text
+    assert chunks == [text]
 
 
 def test_split_text_never_cuts_mid_word_without_punctuation() -> None:
@@ -433,3 +430,179 @@ def test_kokoro_onnx_missing_dependency_raises_clear_error(tmp_path: Path) -> No
     with patch("src.providers.tts.importlib.import_module", side_effect=fake_import):
         with pytest.raises(RuntimeError, match="kokoro-onnx"):
             provider.synthesize("Hello.", "am_michael", tmp_path / "out.wav")
+
+
+def test_kokoro_voice_blending_presets_and_custom_spec(tmp_path: Path) -> None:
+    import numpy as np
+
+    from src.providers.tts import KOKORO_VOICE_PRESETS, parse_kokoro_voice_blend
+
+    cache_dir = tmp_path / "kokoro_cache"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / KOKORO_MODEL_FILENAME).write_bytes(b"onnx")
+    (cache_dir / KOKORO_VOICES_FILENAME).write_bytes(b"voices")
+
+    base_styles = {
+        "am_onyx": np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        "am_michael": np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+        "bm_george": np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32),
+        "bm_daniel": np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        "bm_lewis": np.array([0.5, 0.5, 0.5, 0.5], dtype=np.float32),
+    }
+    style_calls: list[str] = []
+    create_calls: list[dict[str, object]] = []
+
+    class FakeBlendedKokoro:
+        def __init__(self, model_path: str, voices_path: str) -> None:
+            pass
+
+        def get_voice_style(self, name: str) -> np.ndarray:
+            style_calls.append(name)
+            return base_styles[name]
+
+        def create(
+            self, text: str, voice: object, speed: float = 1.0, lang: str = "en-us"
+        ) -> tuple[np.ndarray, int]:
+            create_calls.append({"text": text, "voice": voice, "speed": speed, "lang": lang})
+            samples = np.zeros(TTS_SAMPLE_RATE // 5, dtype=np.float32)
+            return samples, TTS_SAMPLE_RATE
+
+    fake_kokoro_mod = SimpleNamespace(Kokoro=FakeBlendedKokoro)
+
+    with patch.dict(sys.modules, {"kokoro_onnx": fake_kokoro_mod}):
+        provider = KokoroTTSProvider(language="en", cache_dir=cache_dir)
+
+        # 1. edge_like_doc_us: 0.60 * am_onyx + 0.40 * am_michael (en-us)
+        out_us = tmp_path / "doc_us.wav"
+        provider.synthesize("First test.", "edge_like_doc_us", out_us, speed=KOKORO_VOICE_PRESETS["edge_like_doc_us"].default_speed)
+        _assert_standard_wav(out_us)
+        assert isinstance(create_calls[-1]["voice"], np.ndarray)
+        np.testing.assert_allclose(
+            create_calls[-1]["voice"],
+            np.array([0.60, 0.40, 0.0, 0.0], dtype=np.float32),
+            atol=1e-6,
+        )
+        assert create_calls[-1]["lang"] == "en-us"
+        assert create_calls[-1]["speed"] == pytest.approx(0.94)
+
+        # 2. edge_like_doc_uk: 0.65 * bm_george + 0.35 * bm_daniel (en-gb)
+        out_uk = tmp_path / "doc_uk.wav"
+        provider.synthesize("Second test.", "edge_like_doc_uk", out_uk, speed=0.93)
+        _assert_standard_wav(out_uk)
+        np.testing.assert_allclose(
+            create_calls[-1]["voice"],
+            np.array([0.0, 0.0, 0.65, 0.35], dtype=np.float32),
+            atol=1e-6,
+        )
+        assert create_calls[-1]["lang"] == "en-gb"
+
+        # 3. edge_like_calm: 0.55 * am_michael + 0.45 * bm_lewis (en-us)
+        out_calm = tmp_path / "calm.wav"
+        provider.synthesize("Third test.", "edge_like_calm", out_calm, speed=0.90)
+        _assert_standard_wav(out_calm)
+        expected_calm = 0.55 * base_styles["am_michael"] + 0.45 * base_styles["bm_lewis"]
+        np.testing.assert_allclose(create_calls[-1]["voice"], expected_calm, atol=1e-6)
+        assert create_calls[-1]["lang"] == "en-us"
+
+        # 4. Inline blend expression
+        out_custom = tmp_path / "custom_blend.wav"
+        provider.synthesize("Custom blend.", "blend:am_onyx=0.7,am_michael=0.3", out_custom, speed=0.95)
+        np.testing.assert_allclose(
+            create_calls[-1]["voice"],
+            np.array([0.70, 0.30, 0.0, 0.0], dtype=np.float32),
+            atol=1e-6,
+        )
+
+    assert parse_kokoro_voice_blend("am_michael") is None
+    with pytest.raises(ValueError, match="al menos 2 voces"):
+        parse_kokoro_voice_blend("blend:am_onyx=1.0")
+
+
+def test_edge_tts_fallback_to_kokoro_on_network_and_rate_limit_error(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from src.providers.tts import resolve_kokoro_fallback_for_edge_voice
+
+    assert resolve_kokoro_fallback_for_edge_voice("en-US-ChristopherNeural") == ("edge_like_doc_us", 0.94)
+    assert resolve_kokoro_fallback_for_edge_voice("en-GB-RyanNeural") == ("edge_like_doc_uk", 0.93)
+    assert resolve_kokoro_fallback_for_edge_voice("en-US-AndrewNeural") == ("edge_like_calm", 0.90)
+
+    fallback_calls: list[dict[str, object]] = []
+    wav_payload = _make_sine_wav_bytes(duration_sec=0.25, sample_rate=TTS_SAMPLE_RATE, channels=1)
+
+    class FakeKokoroFallback(KokoroTTSProvider):
+        def synthesize(
+            self, text: str, voice: str, output_wav: Path, speed: float = 1.0
+        ) -> float:
+            fallback_calls.append({"text": text, "voice": voice, "speed": speed})
+            Path(output_wav).write_bytes(wav_payload)
+            return 0.25
+
+    class RateLimitedCommunicate:
+        def __init__(self, text: str, voice: str, rate: str) -> None:
+            pass
+
+        async def save(self, filename: str) -> None:
+            raise RuntimeError("HTTP 429 Too Many Requests: rate limit exceeded")
+
+    fake_edge_mod = SimpleNamespace(Communicate=RateLimitedCommunicate)
+    provider = EdgeTTSProvider(
+        language="en",
+        max_retries=1,
+        retry_base_delay_sec=0.0,
+        fallback_to_kokoro=True,
+        kokoro_fallback=FakeKokoroFallback(language="en"),
+    )
+    provider._logger = logging.getLogger("test_edge_fallback")
+    provider._logger.propagate = True
+
+    with (
+        patch.dict(sys.modules, {"edge_tts": fake_edge_mod}),
+        caplog.at_level(logging.WARNING, logger="test_edge_fallback"),
+    ):
+        out_wav = tmp_path / "fallback.wav"
+        dur = provider.synthesize("A calm documentary line.", "en-GB-RyanNeural", out_wav, speed=1.0)
+
+    _assert_standard_wav(out_wav)
+    assert dur == pytest.approx(0.25)
+    assert len(fallback_calls) == 1
+    assert fallback_calls[0]["voice"] == "edge_like_doc_uk"
+    assert fallback_calls[0]["speed"] == pytest.approx(0.93)
+    assert any("fallback automático a Kokoro ONNX" in rec.message for rec in caplog.records)
+
+
+def test_curated_kokoro_blended_presets_validated_against_voices_bin(tmp_path: Path) -> None:
+    import numpy as np
+
+    from src.providers.tts import get_curated_tts_voices
+
+    # Cuando faltan voces componentes, los presets afectados se filtran
+    partial_dir = tmp_path / "partial"
+    partial_dir.mkdir()
+    with (partial_dir / KOKORO_VOICES_FILENAME).open("wb") as fh:
+        np.savez(
+            fh,
+            am_onyx=np.zeros((1, 256), dtype=np.float32),
+            am_michael=np.zeros((1, 256), dtype=np.float32),
+        )
+    partial_ids = [v["id"] for v in get_curated_tts_voices(provider="kokoro", language="en", kokoro_cache_dir=partial_dir)]
+    assert "edge_like_doc_us" in partial_ids
+    assert "edge_like_doc_uk" not in partial_ids
+    assert "edge_like_calm" not in partial_ids
+
+    # Cuando están todas las voces componentes, aparecen los 3 presets
+    full_dir = tmp_path / "full"
+    full_dir.mkdir()
+    with (full_dir / KOKORO_VOICES_FILENAME).open("wb") as fh:
+        np.savez(
+            fh,
+            am_onyx=np.zeros((1, 256), dtype=np.float32),
+            am_michael=np.zeros((1, 256), dtype=np.float32),
+            bm_george=np.zeros((1, 256), dtype=np.float32),
+            bm_daniel=np.zeros((1, 256), dtype=np.float32),
+            bm_lewis=np.zeros((1, 256), dtype=np.float32),
+        )
+    full_ids = [v["id"] for v in get_curated_tts_voices(provider="kokoro", language="en", kokoro_cache_dir=full_dir)]
+    assert {"edge_like_doc_us", "edge_like_doc_uk", "edge_like_calm"}.issubset(set(full_ids))

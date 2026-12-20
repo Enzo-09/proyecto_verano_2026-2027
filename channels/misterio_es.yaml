@@ -28,8 +28,8 @@ tts:
     - 900
     - 1350
   scene_pause_ms_range:
+    - 600
     - 900
-    - 1400
 
 audio:
   ambient_track: assets/music/demo_ambient.wav
@@ -48,13 +48,16 @@ visual:
   mode: atmosphere
   resolution: 1920x1080
   fps: 30
-  enable_subtitles: false
-  burn_subtitles: false
+  enable_subtitles: true
+  burn_subtitles: true
   subtitle_style: clean_bottom
   image_provider: null
   fallback_loop_asset: assets/loops/synthetic_dark_loop.mp4
   rotation_clip_count: 8
-  crossfade_sec: 1.5
+  crossfade_sec: 0.8
+  doc_segment_min_sec: 10.0
+  doc_segment_max_sec: 18.0
+  enable_doc_overlays: true
 
 packaging:
   thumbnail_template: templates/thumbnails/mystery_editorial.html

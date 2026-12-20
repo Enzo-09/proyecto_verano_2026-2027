@@ -21,7 +21,7 @@ import difflib
 import json
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,6 +32,7 @@ from src.db import create_job, get_job, init_db, mark_source_processed, update_j
 from src.models import (
     BlockWriterOutput,
     BlocksProgressDocument,
+    BlueprintBlock,
     ChannelConfig,
     GeneratedBlockRecord,
     HistoricalCard,
@@ -51,6 +52,22 @@ from src.sources.reddit import (
     fetch_next_reddit_story,
     fetch_reddit_story_by_id,
 )
+from src.topic_guard import (
+    BLUEPRINT_TOPIC_MIN_RATIO,
+    CARD_TOPIC_MIN_RATIO,
+    SCRIPT_TOPIC_MIN_RATIO,
+    TOPIC_LOCK_FILENAME,
+    TopicMismatchError,
+    TopicValidationResult,
+    anchor_hits,
+    collect_zocalo_texts,
+    format_topic_mismatch_message,
+    read_topic_lock,
+    topic_coverage,
+    topic_fingerprint,
+    validate_topic_alignment,
+    write_topic_lock,
+)
 from src.utils import generate_job_id, get_logger, load_effective_channel_config
 
 SOURCE_FILENAME = "01_source.json"
@@ -66,6 +83,8 @@ PROMPT_BLOCK_WRITER = "01b_block_writer.md"
 PROMPT_SCRIPT_QA = "01c_script_qa.md"
 PROMPT_POLISH = "oral_polish.md"
 PROMPT_SEGMENT = "scene_segmentation.md"
+PROMPT_REWRITE_SECTION = "01d_rewrite_section.md"
+PROMPT_TOPIC_LOCK_RETRY = "01e_topic_lock_retry.md"
 
 WORDS_PER_SECOND = 2.5
 TEST_MODE_TARGET_WORDS = 105
@@ -80,6 +99,30 @@ OVERLAP_NGRAM_SIZE = 5
 SENTENCE_SIMILARITY_THRESHOLD = 0.78
 MIN_SENTENCE_WORDS_FOR_DEDUP = 5
 DEFAULT_SCRIPT_OLLAMA_NUM_CTX = 16384
+PARAGRAPH_NGRAM_SIZE = 3
+PARAGRAPH_SIMILARITY_THRESHOLD = 0.5
+MIN_PARAGRAPH_WORDS_FOR_DEDUP = 15
+MONOLITHIC_PARAGRAPH_WORDS = 55
+MONOLITHIC_WINDOW_SENTENCES = 2
+CONTINUITY_TAIL_SENTENCES = 2
+MIN_SHARED_CONTENT_BIGRAMS = 5
+
+_DEDUP_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "that", "this", "with", "from", "into", "onto", "over", "under",
+        "about", "after", "before", "what", "when", "where", "which", "while", "who", "whom",
+        "are", "was", "were", "been", "being", "has", "have", "had", "its", "his", "her",
+        "their", "our", "your", "not", "but", "than", "then", "there", "here", "they", "them",
+        "los", "las", "una", "unos", "unas", "del", "por", "para", "con", "sin", "sobre",
+        "entre", "desde", "hasta", "que", "como", "cuando", "donde", "era", "fue", "son",
+        "sus", "pero", "esta", "este", "esto",
+    }
+)
+_APPOSITIVE_INTRO_RE = re.compile(
+    r"\b([A-ZÀ-Ý][a-zà-ÿ]+(?:\s+[A-ZÀ-Ý][a-zà-ÿ]+){0,2}),\s+"
+    r"((?:a|an|the|un|una|el|la)\s+(?:[a-zà-ÿ-]+\s+){0,3}[a-zà-ÿ-]+)\s*,",
+)
+_BOGUS_META_BLOCK_TITLE_RE = re.compile(r"^\s*visual[_\s-]*anchors?\b", re.IGNORECASE)
 
 BANNED_CLICHE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(pattern, re.IGNORECASE)
@@ -598,6 +641,413 @@ def deduplicate_blocks(
     return cleaned_blocks, removed_count
 
 
+def build_numbered_outline(plan_blocks: Sequence[BlueprintBlock], current_index: int) -> str:
+    """Outline numerado con el objetivo único de cada bloque (marca el bloque actual)."""
+    lines: list[str] = []
+    for plan in plan_blocks:
+        beats = "; ".join(beat.strip() for beat in plan.beats if beat.strip())
+        marker = " <== BLOQUE ACTUAL" if plan.block_index == current_index else ""
+        lines.append(f"{plan.block_index}. {plan.title} [{plan.purpose}] — objetivo único: {beats}{marker}")
+    return "\n".join(lines)
+
+
+def build_already_covered(
+    previous_blocks: list[GeneratedBlockRecord],
+    plan_blocks: Sequence[BlueprintBlock],
+) -> str:
+    """Resumen corto de lo ya narrado (resumen acumulado + objetivo cubierto por cada bloque previo)."""
+    if not previous_blocks:
+        return "(nada todavía — este es el primer bloque)"
+    plan_by_index = {plan.block_index: plan for plan in plan_blocks}
+    lines = [f"- Resumen acumulado: {previous_blocks[-1].updated_rolling_summary}"]
+    for rec in previous_blocks:
+        plan = plan_by_index.get(rec.block_index)
+        covered = "; ".join(plan.beats) if plan is not None else rec.title
+        lines.append(f"- Bloque {rec.block_index} «{rec.title}» ya cubrió: {covered}")
+    return "\n".join(lines)
+
+
+def last_sentences(text: str, count: int = CONTINUITY_TAIL_SENTENCES) -> str:
+    """Devuelve las últimas `count` oraciones de `text` (punto de enlace entre bloques)."""
+    sentences = _split_sentences(text)
+    if not sentences:
+        return _tail_words(text, LAST_BLOCK_TAIL_WORDS)
+    return _tail_words(" ".join(sentences[-count:]), LAST_BLOCK_TAIL_WORDS)
+
+
+@dataclass(frozen=True, slots=True)
+class DuplicateParagraph:
+    """Párrafo casi duplicado respecto de otro párrafo anterior."""
+
+    block_index: int
+    text: str
+    origin_block_index: int
+    origin_text: str
+    score: float
+
+
+def split_paragraphs_for_dedup(text: str) -> list[str]:
+    """Divide en párrafos; los párrafos monolíticos se parten en ventanas de 3 oraciones."""
+    units: list[str] = []
+    for para in re.split(r"\n\s*\n", text):
+        cleaned = para.strip()
+        if not cleaned:
+            continue
+        if _word_count(cleaned) > MONOLITHIC_PARAGRAPH_WORDS:
+            sentences = _split_sentences(cleaned)
+            for start in range(0, len(sentences), MONOLITHIC_WINDOW_SENTENCES):
+                window = " ".join(sentences[start : start + MONOLITHIC_WINDOW_SENTENCES]).strip()
+                if window:
+                    units.append(window)
+        else:
+            units.append(cleaned)
+    return units
+
+
+def _word_ngram_set(text: str, size: int) -> set[tuple[str, ...]]:
+    tokens = _WORD_TOKEN_RE.findall(text.lower())
+    if not tokens:
+        return set()
+    if len(tokens) < size:
+        return {tuple(tokens)}
+    return {tuple(tokens[i : i + size]) for i in range(len(tokens) - size + 1)}
+
+
+def _content_stem_bigrams(text: str) -> set[tuple[str, str]]:
+    tokens = [
+        (tok[:5] if len(tok) > 5 else tok)
+        for tok in _WORD_TOKEN_RE.findall(text.lower())
+        if (len(tok) >= 3 or tok.isdigit()) and tok not in _DEDUP_STOPWORDS
+    ]
+    if len(tokens) < 2:
+        return set()
+    return {(tokens[i], tokens[i + 1]) for i in range(len(tokens) - 1)}
+
+
+def paragraph_ngram_similarity(text_a: str, text_b: str, *, ngram_size: int = PARAGRAPH_NGRAM_SIZE) -> float:
+    """Similitud entre párrafos combinando contención de n-gramas exactos y bigramas de contenido (0.0–1.0)."""
+    grams_a = _word_ngram_set(text_a, ngram_size)
+    grams_b = _word_ngram_set(text_b, ngram_size)
+    if not grams_a or not grams_b:
+        return 0.0
+    exact_score = len(grams_a & grams_b) / min(len(grams_a), len(grams_b))
+
+    cgrams_a = _content_stem_bigrams(text_a)
+    cgrams_b = _content_stem_bigrams(text_b)
+    content_score = 0.0
+    if cgrams_a and cgrams_b:
+        shared = len(cgrams_a & cgrams_b)
+        if shared >= MIN_SHARED_CONTENT_BIGRAMS:
+            content_score = shared / min(len(cgrams_a), len(cgrams_b))
+    return max(exact_score, min(1.0, content_score))
+
+
+def detect_character_reintroductions(blocks: list[GeneratedBlockRecord]) -> list[tuple[int, str, int]]:
+    """Detecta fórmulas apositivas ('<Nombre>, a skilled <oficio>,') repetidas en bloques posteriores."""
+    introduced: dict[str, int] = {}
+    repeated: list[tuple[int, str, int]] = []
+    for block in blocks:
+        for match in _APPOSITIVE_INTRO_RE.finditer(block.narration_text):
+            phrase = " ".join(match.group(0).split())
+            key = _normalize_sentence(f"{match.group(1)} {match.group(2)}")
+            if len(key.split()) < 3:
+                continue
+            origin = introduced.get(key)
+            if origin is None:
+                introduced[key] = block.block_index
+            elif origin != block.block_index:
+                repeated.append((block.block_index, phrase, origin))
+    return repeated
+
+
+def sanitize_blueprint_blocks(blueprint: ScriptBlueprint) -> ScriptBlueprint:
+    """Elimina bloques duplicados o bloques meta ('Visual Anchors') generados por error en el blueprint."""
+    if len(blueprint.blocks) <= 1:
+        return blueprint
+
+    original_total_words = sum(blk.target_words for blk in blueprint.blocks)
+    non_meta = [
+        blk for blk in blueprint.blocks if not _BOGUS_META_BLOCK_TITLE_RE.search(blk.title)
+    ]
+    candidates = non_meta if non_meta else list(blueprint.blocks)
+
+    unique_blocks: list[BlueprintBlock] = []
+    seen_titles: set[str] = set()
+    seen_beats_texts: list[str] = []
+
+    for blk in candidates:
+        norm_title = _normalize_sentence(blk.title)
+        beats_joined = " ".join(blk.beats)
+        is_dup_title = bool(norm_title) and norm_title in seen_titles
+        is_dup_beats = _word_count(beats_joined) >= MIN_PARAGRAPH_WORDS_FOR_DEDUP and any(
+            paragraph_ngram_similarity(beats_joined, prev_beats) >= 0.65
+            for prev_beats in seen_beats_texts
+        )
+        if unique_blocks and (is_dup_title or is_dup_beats):
+            continue
+        if norm_title:
+            seen_titles.add(norm_title)
+        seen_beats_texts.append(beats_joined)
+        unique_blocks.append(blk)
+
+    if len(unique_blocks) == len(blueprint.blocks):
+        return blueprint
+
+    per_block_words = max(50, round(original_total_words / max(1, len(unique_blocks))))
+    reindexed = [
+        blk.model_copy(update={"block_index": idx, "target_words": max(blk.target_words, per_block_words)})
+        for idx, blk in enumerate(unique_blocks, start=1)
+    ]
+    return blueprint.model_copy(update={"blocks": reindexed})
+
+
+def detect_duplicate_paragraphs(
+    blocks: list[GeneratedBlockRecord],
+    *,
+    threshold: float = PARAGRAPH_SIMILARITY_THRESHOLD,
+    min_words: int = MIN_PARAGRAPH_WORDS_FOR_DEDUP,
+) -> list[DuplicateParagraph]:
+    """Detecta párrafos casi duplicados (similitud de trigramas >= threshold) entre secciones."""
+    seen: list[tuple[int, str]] = []
+    duplicates: list[DuplicateParagraph] = []
+    for block in blocks:
+        for paragraph in split_paragraphs_for_dedup(block.narration_text):
+            if _word_count(paragraph) < min_words:
+                continue
+            match: tuple[int, str, float] | None = None
+            for origin_block_idx, origin_text in seen:
+                score = paragraph_ngram_similarity(paragraph, origin_text)
+                if score >= threshold:
+                    match = (origin_block_idx, origin_text, score)
+                    break
+            if match is None:
+                seen.append((block.block_index, paragraph))
+            else:
+                duplicates.append(
+                    DuplicateParagraph(
+                        block_index=block.block_index,
+                        text=paragraph,
+                        origin_block_index=match[0],
+                        origin_text=match[1],
+                        score=match[2],
+                    )
+                )
+    return duplicates
+
+
+def _replace_paragraph(text: str, old: str, new: str) -> tuple[str, bool]:
+    """Reemplaza `old` por `new` tolerando diferencias de espacios/saltos de línea."""
+    tokens = old.split()
+    if not tokens:
+        return text, False
+    pattern = r"\s+".join(re.escape(tok) for tok in tokens)
+    updated, count = re.subn(pattern, lambda _m: new, text, count=1)
+    return updated, count > 0
+
+
+def _clean_rewritten_paragraph(raw: str) -> str:
+    cleaned = raw.strip()
+    cleaned = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", cleaned).strip()
+    if len(cleaned) >= 2 and cleaned[0] in "\"“«" and cleaned[-1] in "\"”»":
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+def rewrite_duplicate_paragraphs(
+    blocks: list[GeneratedBlockRecord],
+    *,
+    plan_blocks: Sequence[BlueprintBlock],
+    topic: str,
+    channel_cfg: ChannelConfig,
+    prompts_root: Path,
+    provider: LLMProvider,
+    track: Callable[[LLMResponse], LLMResponse],
+    temperature: float,
+    configured_max_tokens: int | None,
+    threshold: float = PARAGRAPH_SIMILARITY_THRESHOLD,
+) -> tuple[list[GeneratedBlockRecord], int]:
+    """Pide al LLM reescribir SOLO cada párrafo casi duplicado (1 intento por párrafo)."""
+    logger = get_logger(__name__)
+    duplicates = detect_duplicate_paragraphs(blocks, threshold=threshold)
+    if not duplicates:
+        return blocks, 0
+
+    plan_by_index = {plan.block_index: plan for plan in plan_blocks}
+    current = list(blocks)
+    rewritten = 0
+    for dup in duplicates:
+        pos = next((i for i, rec in enumerate(current) if rec.block_index == dup.block_index), None)
+        if pos is None:
+            continue
+        block = current[pos]
+        paragraphs = split_paragraphs_for_dedup(block.narration_text)
+        if dup.text not in paragraphs:
+            continue
+        idx = paragraphs.index(dup.text)
+        if idx > 0:
+            before = last_sentences(paragraphs[idx - 1])
+        elif pos > 0:
+            before = last_sentences(current[pos - 1].narration_text)
+        else:
+            before = "(inicio del episodio)"
+        after = (
+            " ".join(_split_sentences(paragraphs[idx + 1])[:1])
+            if idx + 1 < len(paragraphs)
+            else "(fin del bloque)"
+        )
+        plan = plan_by_index.get(dup.block_index)
+        objective = "; ".join(plan.beats) if plan is not None else block.title
+        approx_words = _word_count(dup.text)
+        system_prompt = _render_prompt(
+            prompts_root,
+            PROMPT_REWRITE_SECTION,
+            language=channel_cfg.language,
+            channel_mode=channel_cfg.channel_mode,
+            topic=topic,
+            numbered_outline=build_numbered_outline(plan_blocks, dup.block_index),
+            block_index=dup.block_index,
+            total_blocks=len(plan_blocks),
+            block_objective=objective,
+            repeated_paragraph=dup.text,
+            original_block_index=dup.origin_block_index,
+            original_paragraph=dup.origin_text,
+            before_context=before,
+            after_context=after,
+            approx_words=approx_words,
+        )
+        logger.warning(
+            "Bloque %d: párrafo casi duplicado (similitud %.2f con bloque %d); reescribiendo solo esa sección...",
+            dup.block_index,
+            dup.score,
+            dup.origin_block_index,
+        )
+        resp = track(
+            provider.generate(
+                system=system_prompt,
+                prompt="Rewrite the repeated paragraph and return only the new paragraph text.",
+                temperature=temperature,
+                max_tokens=_estimate_max_tokens(approx_words * 2, configured=configured_max_tokens),
+            )
+        )
+        if not isinstance(resp.content, str):
+            continue
+        new_text = _clean_rewritten_paragraph(resp.content)
+        new_words = _word_count(new_text)
+        if new_words < max(5, round(approx_words * 0.4)) or new_words > approx_words * 2.5 + 20:
+            logger.warning("Bloque %d: reescritura descartada (longitud %d vs %d palabras).", dup.block_index, new_words, approx_words)
+            continue
+        if paragraph_ngram_similarity(new_text, dup.origin_text) >= threshold:
+            logger.warning("Bloque %d: la reescritura seguía siendo casi duplicada; se descarta.", dup.block_index)
+            continue
+        updated_text, replaced = _replace_paragraph(block.narration_text, dup.text, new_text)
+        if not replaced:
+            continue
+        current[pos] = block.model_copy(update={"narration_text": updated_text})
+        rewritten += 1
+    return current, rewritten
+
+
+def _render_topic_lock_note(
+    prompts_root: Path,
+    *,
+    topic: str,
+    problems: list[str],
+    entities: list[str],
+) -> str:
+    return _render_prompt(
+        prompts_root,
+        PROMPT_TOPIC_LOCK_RETRY,
+        topic=topic,
+        problems=" ".join(problems) or "n/d",
+        entities=", ".join(entities[:8]) or "n/d",
+    ).strip()
+
+
+def _card_topic_problems(topic: str, card: HistoricalCard) -> list[str]:
+    corpus = "\n".join(
+        [
+            card.exact_period,
+            card.thumbnail_date_label,
+            card.specific_location,
+            *card.verifiable_facts,
+            *card.period_material_vocabulary,
+        ]
+    )
+    coverage = topic_coverage(topic, corpus, min_ratio=CARD_TOPIC_MIN_RATIO)
+    if coverage.ok:
+        return []
+    return [
+        f"La ficha histórica no menciona el tema '{topic}' (faltan: {', '.join(coverage.missing)})."
+    ]
+
+
+def _blueprint_topic_problems(topic: str, blueprint: ScriptBlueprint) -> list[str]:
+    corpus = "\n".join(
+        [
+            blueprint.working_topic,
+            blueprint.core_angle,
+            blueprint.era_and_setting,
+            *[f"{entity.name} {entity.verified_role_or_detail}" for entity in blueprint.fact_sheet.entities],
+            *[f"{kd.date} {kd.event}" for kd in blueprint.fact_sheet.key_dates],
+            *blueprint.fact_sheet.confirmed_facts,
+            *blueprint.fact_sheet.disputed_or_unknown,
+            *blueprint.visual_anchors,
+            *[f"{blk.title} {' '.join(blk.beats)}" for blk in blueprint.blocks],
+        ]
+    )
+    coverage = topic_coverage(topic, corpus, min_ratio=BLUEPRINT_TOPIC_MIN_RATIO)
+    if coverage.ok:
+        return []
+    return [
+        f"El blueprint no menciona el tema '{topic}' (faltan: {', '.join(coverage.missing)})."
+    ]
+
+
+def _enforce_topic_lock(
+    run_dir: Path,
+    *,
+    topic: str,
+    language: str,
+    channel_mode: str,
+    force: bool,
+) -> bool:
+    """Invalida cachés `02a_*` / guion previos si fueron generados con otro tema. Devuelve True si invalidó."""
+    logger = get_logger(__name__)
+    lock_path = run_dir / TOPIC_LOCK_FILENAME
+    fingerprint = topic_fingerprint(topic, language=language, channel_mode=channel_mode)
+    existing = read_topic_lock(lock_path)
+    invalidated = False
+    if existing is not None and existing["fingerprint"] != fingerprint and not force:
+        logger.warning(
+            "Job %s: el tema cambió ('%s' -> '%s'); se descartan ficha, blueprint, bloques, QA y guion cacheados.",
+            run_dir.name,
+            existing.get("topic", "?"),
+            topic,
+        )
+        for name in (
+            HISTORICAL_CARD_FILENAME,
+            BLUEPRINT_FILENAME,
+            BLOCKS_PROGRESS_FILENAME,
+            SCRIPT_QA_FILENAME,
+            SOURCE_FILENAME,
+            SCRIPT_FILENAME,
+        ):
+            (run_dir / name).unlink(missing_ok=True)
+        invalidated = True
+    if existing is None and not force:
+        # Cachés legadas sin candado: no se pueden atribuir al tema actual hasta completar con éxito.
+        legacy_cache = any(
+            (run_dir / name).is_file()
+            for name in (HISTORICAL_CARD_FILENAME, BLUEPRINT_FILENAME, BLOCKS_PROGRESS_FILENAME, SCRIPT_FILENAME)
+        )
+        if legacy_cache:
+            return invalidated
+    if existing is None or existing["fingerprint"] != fingerprint or force:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        write_topic_lock(lock_path, topic=topic, fingerprint=fingerprint)
+    return invalidated
+
+
 def run_deterministic_qa(
     blocks: list[GeneratedBlockRecord],
     *,
@@ -674,6 +1124,19 @@ def run_deterministic_qa(
                 ),
             )
         )
+
+    for reintro_block_idx, phrase, origin_block_idx in detect_character_reintroductions(blocks):
+        issues.append(
+            ScriptQAIssue(
+                block_index=reintro_block_idx,
+                type="continuity_reset",
+                quote=phrase,
+                fix_instruction=(
+                    f"Do not re-introduce '{phrase}' (already introduced in block {origin_block_idx}); "
+                    "refer to the character or place by name or pronoun only."
+                ),
+            )
+        )
     return issues
 
 
@@ -746,6 +1209,7 @@ def _assemble_script_document(
                     narration_text=cleaned,
                     visual_prompt=anchors[anchor_idx % len(anchors)],
                     mood=mood,
+                    environment=blueprint.environment,
                     pause_after_ms=pause_ms,
                 )
             )
@@ -802,26 +1266,74 @@ def run_script_stage(
     else:
         effective_source_type = channel_cfg.source.type
 
+    lock_topic = (
+        job_run_cfg.custom_topic
+        if job_run_cfg is not None and job_run_cfg.custom_topic
+        else channel_cfg.niche.replace("_", " ")
+    )
+    lock_fingerprint = topic_fingerprint(
+        lock_topic, language=channel_cfg.language, channel_mode=channel_cfg.channel_mode
+    )
+    if effective_source_type != "reddit":
+        _enforce_topic_lock(
+            run_dir,
+            topic=lock_topic,
+            language=channel_cfg.language,
+            channel_mode=channel_cfg.channel_mode,
+            force=force,
+        )
+
     if not force and script_path.is_file():
         try:
             existing_script = load_json_model(ScriptDocument, script_path)
-            logger.info(
-                "Etapa 01 omitida (idempotencia): %s ya existe y es válido.",
-                script_path,
-            )
-            return ScriptStageResult(
-                job_id=resolved_job_id,
-                script=existing_script,
-                script_path=script_path,
-                source_path=source_path,
-                skipped=True,
-                input_tokens=0,
-                output_tokens=0,
-                estimated_cost_usd=0.0,
-                blueprint_path=blueprint_path if blueprint_path.is_file() else None,
-                qa_report_path=qa_report_path if qa_report_path.is_file() else None,
-                historical_card_path=historical_card_path if historical_card_path.is_file() else None,
-            )
+            stale_script_topic = False
+            if (
+                effective_source_type != "reddit"
+                and job_run_cfg is not None
+                and job_run_cfg.custom_topic
+            ):
+                existing_corpus = "\n".join(
+                    [existing_script.title, *(sc.narration_text for sc in existing_script.scenes)]
+                )
+                if not topic_coverage(
+                    job_run_cfg.custom_topic,
+                    existing_corpus,
+                    min_ratio=SCRIPT_TOPIC_MIN_RATIO,
+                ).ok:
+                    stale_script_topic = True
+                    logger.warning(
+                        "Job %s: `%s` cacheado no corresponde al tema solicitado '%s'; se invalidará y regenerará.",
+                        resolved_job_id,
+                        script_path,
+                        job_run_cfg.custom_topic,
+                    )
+                    for name in (
+                        HISTORICAL_CARD_FILENAME,
+                        BLUEPRINT_FILENAME,
+                        BLOCKS_PROGRESS_FILENAME,
+                        SCRIPT_QA_FILENAME,
+                        SOURCE_FILENAME,
+                        SCRIPT_FILENAME,
+                    ):
+                        (run_dir / name).unlink(missing_ok=True)
+            if not stale_script_topic:
+                logger.info(
+                    "Etapa 01 omitida (idempotencia): %s ya existe y es válido.",
+                    script_path,
+                )
+                return ScriptStageResult(
+                    job_id=resolved_job_id,
+                    script=existing_script,
+                    script_path=script_path,
+                    source_path=source_path,
+                    skipped=True,
+                    input_tokens=0,
+                    output_tokens=0,
+                    estimated_cost_usd=0.0,
+                    blueprint_path=blueprint_path if blueprint_path.is_file() else None,
+                    qa_report_path=qa_report_path if qa_report_path.is_file() else None,
+                    historical_card_path=historical_card_path if historical_card_path.is_file() else None,
+                )
         except ValidationError as exc:
             logger.warning("`%s` existente es inválido; se regenerará: %s", script_path, exc)
 
@@ -911,6 +1423,8 @@ def run_script_stage(
             final_historical_card_path = historical_card_path if historical_card_path.is_file() else None
 
         save_json_model(script, script_path)
+        if effective_source_type != "reddit":
+            write_topic_lock(run_dir / TOPIC_LOCK_FILENAME, topic=lock_topic, fingerprint=lock_fingerprint)
 
         mark_source_processed(
             source.source_type,
@@ -1012,15 +1526,53 @@ def _run_original_three_step_pipeline(
     )
     custom_tone = job_run_cfg.custom_tone if job_run_cfg is not None else None
     topic_for_prompt = f"{base_topic} (tone: {custom_tone})" if custom_tone else base_topic
+    requested_topic = job_run_cfg.custom_topic if job_run_cfg is not None and job_run_cfg.custom_topic else None
+
+    def _discard_topic_caches() -> None:
+        for cache_path in (
+            historical_card_path,
+            blueprint_path,
+            blocks_progress_path,
+            qa_report_path,
+            source_path,
+            blueprint_path.parent / SCRIPT_FILENAME,
+        ):
+            cache_path.unlink(missing_ok=True)
+
+    def _fail_topic_mismatch(problems: list[str]) -> None:
+        _discard_topic_caches()
+        raise TopicMismatchError(
+            format_topic_mismatch_message(
+                resolved_job_id,
+                TopicValidationResult(ok=False, problems=problems),
+                requested_topic,
+            )
+        )
 
     # ------------------------------------------------------------------
     # Paso 0: Mini fact-check y ficha histórica (`02a_historical_card.json`)
     # ------------------------------------------------------------------
     blueprint = None if force else _try_load_valid_blueprint(blueprint_path)
     historical_card = None if force else _try_load_valid_historical_card(historical_card_path)
-    if historical_card is not None:
-        logger.info("Job %s: reutilizando ficha histórica existente en %s.", resolved_job_id, historical_card_path)
-    elif blueprint is None:
+    cache_reset = False
+    if requested_topic and not force:
+        stale_problems: list[str] = []
+        if historical_card is not None:
+            stale_problems += _card_topic_problems(requested_topic, historical_card)
+        if blueprint is not None:
+            stale_problems += _blueprint_topic_problems(requested_topic, blueprint)
+        if stale_problems:
+            logger.warning(
+                "Job %s: caché de otro tema detectada (%s); se descarta y se regenera.",
+                resolved_job_id,
+                " ".join(stale_problems),
+            )
+            _discard_topic_caches()
+            historical_card = None
+            blueprint = None
+            cache_reset = True
+
+    def _generate_card(extra_note: str | None) -> HistoricalCard:
         fact_check_prompt = _render_prompt(
             prompts_root,
             PROMPT_FACT_CHECK,
@@ -1029,22 +1581,43 @@ def _run_original_three_step_pipeline(
             topic=topic_for_prompt,
             language=channel_cfg.language,
         )
-        logger.info(
-            "Job %s: Paso 0 — generando ficha histórica y cultura material (modo=%s)...",
-            resolved_job_id,
-            channel_cfg.channel_mode,
-        )
+        user_msg = f"Generate the JSON HistoricalCard for topic: {topic_for_prompt}"
+        if extra_note:
+            user_msg = f"{user_msg}\n\n{extra_note}"
         card_resp = track(
             provider.generate(
                 system=fact_check_prompt,
-                prompt=f"Generate the JSON HistoricalCard for topic: {topic_for_prompt}",
+                prompt=user_msg,
                 json_schema=HistoricalCard,
                 temperature=min(temperature, 0.3),
                 max_tokens=_estimate_max_tokens(400, is_json=True, configured=configured_max_tokens),
             )
         )
-        historical_card = card_resp.content
-        assert isinstance(historical_card, HistoricalCard)
+        card = card_resp.content
+        assert isinstance(card, HistoricalCard)
+        return card
+
+    if historical_card is not None:
+        logger.info("Job %s: reutilizando ficha histórica existente en %s.", resolved_job_id, historical_card_path)
+    elif blueprint is None:
+        logger.info(
+            "Job %s: Paso 0 — generando ficha histórica y cultura material (modo=%s)...",
+            resolved_job_id,
+            channel_cfg.channel_mode,
+        )
+        historical_card = _generate_card(None)
+        if requested_topic:
+            card_problems = _card_topic_problems(requested_topic, historical_card)
+            if card_problems:
+                logger.warning("Job %s: ficha fuera de tema; reintentando 1 vez. %s", resolved_job_id, card_problems)
+                historical_card = _generate_card(
+                    _render_topic_lock_note(
+                        prompts_root, topic=requested_topic, problems=card_problems, entities=[]
+                    )
+                )
+                card_problems = _card_topic_problems(requested_topic, historical_card)
+                if card_problems:
+                    _fail_topic_mismatch(card_problems)
         save_json_model(historical_card, historical_card_path)
 
     historical_card_json = (
@@ -1056,9 +1629,21 @@ def _run_original_three_step_pipeline(
     # ------------------------------------------------------------------
     # Paso 1: Blueprint (`02a_blueprint.json`)
     # ------------------------------------------------------------------
+    blueprint_reused = blueprint is not None
     if blueprint is not None:
+        sanitized_cached = sanitize_blueprint_blocks(blueprint)
+        if len(sanitized_cached.blocks) != len(blueprint.blocks):
+            logger.warning(
+                "Job %s: se eliminaron %d bloque(s) duplicados/meta del blueprint cacheado.",
+                resolved_job_id,
+                len(blueprint.blocks) - len(sanitized_cached.blocks),
+            )
+            blueprint = sanitized_cached
+            save_json_model(blueprint, blueprint_path)
         logger.info("Job %s: reutilizando blueprint existente en %s.", resolved_job_id, blueprint_path)
     else:
+        # Un blueprint nuevo invalida cualquier progreso parcial previo de bloques.
+        blocks_progress_path.unlink(missing_ok=True)
         outline_prompt = _render_prompt(
             prompts_root,
             PROMPT_OUTLINE,
@@ -1079,23 +1664,56 @@ def _run_original_three_step_pipeline(
         outline_user_msg = (
             f"Generate the JSON blueprint with {num_blocks} block(s) totaling ~{target_words} words."
         )
-        outline_resp = track(
-            provider.generate(
-                system=outline_prompt,
-                prompt=outline_user_msg,
-                json_schema=ScriptBlueprint,
-                temperature=temperature,
-                max_tokens=_estimate_max_tokens(max(num_blocks * 250, 600), is_json=True, configured=configured_max_tokens),
+
+        def _generate_blueprint(extra_note: str | None) -> ScriptBlueprint:
+            user_msg = outline_user_msg if not extra_note else f"{outline_user_msg}\n\n{extra_note}"
+            outline_resp = track(
+                provider.generate(
+                    system=outline_prompt,
+                    prompt=user_msg,
+                    json_schema=ScriptBlueprint,
+                    temperature=temperature,
+                    max_tokens=_estimate_max_tokens(
+                        max(num_blocks * 250, 600), is_json=True, configured=configured_max_tokens
+                    ),
+                )
             )
-        )
-        blueprint = outline_resp.content
-        assert isinstance(blueprint, ScriptBlueprint)
+            generated = outline_resp.content
+            assert isinstance(generated, ScriptBlueprint)
+            return generated
+
+        blueprint = _generate_blueprint(None)
+        if requested_topic:
+            bp_problems = _blueprint_topic_problems(requested_topic, blueprint)
+            if bp_problems:
+                logger.warning("Job %s: blueprint fuera de tema; reintentando 1 vez. %s", resolved_job_id, bp_problems)
+                blueprint = _generate_blueprint(
+                    _render_topic_lock_note(
+                        prompts_root,
+                        topic=requested_topic,
+                        problems=bp_problems,
+                        entities=[],
+                    )
+                )
+                bp_problems = _blueprint_topic_problems(requested_topic, blueprint)
+                if bp_problems:
+                    _fail_topic_mismatch(bp_problems)
 
         if test_mode and len(blueprint.blocks) > 1:
             first_block = blueprint.blocks[0].model_copy(
                 update={"block_index": 1, "target_words": min(blueprint.blocks[0].target_words, TEST_MODE_TARGET_WORDS)}
             )
             blueprint = blueprint.model_copy(update={"blocks": [first_block]})
+        else:
+            sanitized_bp = sanitize_blueprint_blocks(blueprint)
+            if len(sanitized_bp.blocks) != len(blueprint.blocks):
+                logger.warning(
+                    "Job %s: blueprint contenía %d bloque(s) repetidos o meta ('Visual Anchors'); depurado a %d bloques únicos.",
+                    resolved_job_id,
+                    len(blueprint.blocks) - len(sanitized_bp.blocks),
+                    len(sanitized_bp.blocks),
+                )
+                blueprint = sanitized_bp
         save_json_model(blueprint, blueprint_path)
 
     blocks = blueprint.blocks[:1] if test_mode else blueprint.blocks
@@ -1105,8 +1723,23 @@ def _run_original_three_step_pipeline(
     # ------------------------------------------------------------------
     # Paso 2: Escritura bloque por bloque con progreso incremental
     # ------------------------------------------------------------------
-    existing_progress = None if force else _try_load_blocks_progress(blocks_progress_path)
+    existing_progress = (
+        None if (force or cache_reset or not blueprint_reused) else _try_load_blocks_progress(blocks_progress_path)
+    )
+    writer_topic = requested_topic or blueprint.working_topic
     completed_by_index: dict[int, GeneratedBlockRecord] = {}
+    if existing_progress is not None:
+        if requested_topic and existing_progress.blocks:
+            progress_corpus = "\n".join(rec.narration_text for rec in existing_progress.blocks)
+            bp_entities = [e.name for e in blueprint.fact_sheet.entities]
+            if anchor_hits(requested_topic, bp_entities, progress_corpus) == 0:
+                logger.warning(
+                    "Job %s: `02a_blocks_progress.json` no coincide con el tema '%s'; se descarta.",
+                    resolved_job_id,
+                    requested_topic,
+                )
+                blocks_progress_path.unlink(missing_ok=True)
+                existing_progress = None
     if existing_progress is not None:
         for rec in existing_progress.blocks:
             completed_by_index[rec.block_index] = rec
@@ -1134,8 +1767,39 @@ def _run_original_three_step_pipeline(
             else "(ninguno — este es el primer bloque)"
         )
         used_facts_and_quotes = build_used_facts_and_quotes_memory(prev_records)
+        numbered_outline = build_numbered_outline(blocks, block_plan.block_index)
+        already_covered = build_already_covered(prev_records, blocks)
+        last_two_sentences = (
+            last_sentences(prev_record.narration_text)
+            if prev_record is not None
+            else "(ninguna — este es el primer bloque)"
+        )
         block_target_words = TEST_MODE_TARGET_WORDS if test_mode else block_plan.target_words
-        current_block_json = json.dumps(block_plan.model_dump(), ensure_ascii=False, indent=2)
+        covered_beats_norm = {
+            _normalize_sentence(beat)
+            for plan in blocks
+            if plan.block_index <= block_plan.block_index
+            for beat in plan.beats
+        }
+        filtered_reserved = [
+            item
+            for item in block_plan.do_not_reveal_yet
+            if _normalize_sentence(item) not in covered_beats_norm
+            and not any(
+                sentence_similarity(item, beat) >= 0.75
+                for beat in block_plan.beats
+            )
+        ]
+        block_payload: dict[str, object] = {
+            "block_index": block_plan.block_index,
+            "title": block_plan.title,
+            "target_words": block_target_words,
+            "purpose": block_plan.purpose,
+            "beats": block_plan.beats,
+        }
+        if filtered_reserved:
+            block_payload["reserved_for_future_blocks_FORBIDDEN_HERE"] = filtered_reserved
+        current_block_json = json.dumps(block_payload, ensure_ascii=False, indent=2)
 
         writer_prompt = _render_prompt(
             prompts_root,
@@ -1153,6 +1817,10 @@ def _run_original_three_step_pipeline(
             historical_card_json=historical_card_json,
             fact_sheet_json=fact_sheet_json,
             target_words=block_target_words,
+            topic=writer_topic,
+            numbered_outline=numbered_outline,
+            already_covered=already_covered,
+            last_two_sentences=last_two_sentences,
         )
         user_parts = [f"Write block {block_plan.block_index} of {total_blocks} and return valid JSON."]
         if custom_tone:
@@ -1240,6 +1908,7 @@ def _run_original_three_step_pipeline(
             historical_card_json=historical_card_json,
             fact_sheet_json=fact_sheet_json,
             assembled_blocks_json=assembled_blocks_json,
+            topic=writer_topic,
         )
         qa_resp = track(
             provider.generate(
@@ -1293,6 +1962,89 @@ def _run_original_three_step_pipeline(
         logger.info("Job %s: Paso 3 — ejecutando auditoría QA final tras regeneración...", resolved_job_id)
         qa_report = _run_qa_pass(generated_blocks)
 
+    # Blindaje de tema: tema solicitado + >= 2 entidades clave en guion y zócalos (antes del TTS)
+    entity_names = [entity.name for entity in blueprint.fact_sheet.entities]
+    validation_topic = requested_topic  # sin tema solicitado explícito solo se validan entidades clave
+    topic_label = requested_topic or blueprint.working_topic
+    check_zocalos = (
+        channel_cfg.channel_mode == "archive_documentary" and channel_cfg.visual.enable_doc_overlays
+    )
+
+    def _assemble_and_validate(
+        current_blocks: list[GeneratedBlockRecord],
+    ) -> tuple[ScriptDocument, TopicValidationResult]:
+        doc = _assemble_script_document(
+            job_id=resolved_job_id,
+            channel_cfg=channel_cfg,
+            blueprint=blueprint,
+            blocks=current_blocks,
+            target_duration_sec=target_duration_sec,
+            test_mode=test_mode,
+        )
+        narrations = [scene.narration_text for scene in doc.scenes]
+        zocalos = (
+            collect_zocalo_texts(narrations, historical_card=historical_card, blueprint=blueprint)
+            if check_zocalos
+            else None
+        )
+        topic_result = validate_topic_alignment(
+            topic=validation_topic,
+            title=doc.title,
+            narrations=narrations,
+            entities=entity_names,
+            zocalo_texts=zocalos,
+        )
+        return doc, topic_result
+
+    _, topic_result = _assemble_and_validate(generated_blocks)
+    if not topic_result.ok:
+        logger.warning(
+            "Job %s: validación de tema falló (%s); regenerando bloques fuera de tema (1 reintento).",
+            resolved_job_id,
+            " ".join(topic_result.problems),
+        )
+        offenders = [
+            rec.block_index
+            for rec in generated_blocks
+            if anchor_hits(validation_topic, entity_names, rec.narration_text) == 0
+        ] or [generated_blocks[0].block_index]
+        lock_note = _render_topic_lock_note(
+            prompts_root,
+            topic=topic_label,
+            problems=topic_result.problems,
+            entities=topic_result.candidate_entities,
+        )
+        pos_by_index = {rec.block_index: pos for pos, rec in enumerate(generated_blocks)}
+        for target_idx in offenders:
+            pos = pos_by_index[target_idx]
+            logger.info("Job %s: regenerando bloque %d/%d por desvío de tema...", resolved_job_id, target_idx, total_blocks)
+            generated_blocks[pos] = _generate_single_block(
+                plan_by_index[target_idx],
+                prev_records=generated_blocks[:pos],
+                qa_fix_instructions=[lock_note],
+            )
+        save_json_model(BlocksProgressDocument(blocks=generated_blocks), blocks_progress_path)
+
+    # Anti-repetición entre secciones: reescribir SOLO los párrafos casi duplicados (trigramas)
+    generated_blocks, rewritten_paragraphs = rewrite_duplicate_paragraphs(
+        generated_blocks,
+        plan_blocks=blocks,
+        topic=topic_label,
+        channel_cfg=channel_cfg,
+        prompts_root=prompts_root,
+        provider=provider,
+        track=track,
+        temperature=temperature,
+        configured_max_tokens=configured_max_tokens,
+    )
+    if rewritten_paragraphs > 0:
+        logger.warning(
+            "Job %s: se reescribieron %d párrafo(s) casi duplicado(s) entre secciones.",
+            resolved_job_id,
+            rewritten_paragraphs,
+        )
+        save_json_model(BlocksProgressDocument(blocks=generated_blocks), blocks_progress_path)
+
     # Deduplicación automática post-generación (red de seguridad para oraciones con similitud > 0.78)
     generated_blocks, removed_dups = deduplicate_blocks(
         generated_blocks,
@@ -1306,6 +2058,19 @@ def _run_original_three_step_pipeline(
             SENTENCE_SIMILARITY_THRESHOLD,
         )
         save_json_model(BlocksProgressDocument(blocks=generated_blocks), blocks_progress_path)
+
+    script, topic_result = _assemble_and_validate(generated_blocks)
+    if not topic_result.ok:
+        logger.error("Job %s: validación de tema final falló: %s", resolved_job_id, topic_result.problems)
+        _discard_topic_caches()
+        raise TopicMismatchError(
+            format_topic_mismatch_message(resolved_job_id, topic_result, topic_label)
+        )
+    logger.info(
+        "Job %s: validación de tema OK (entidades clave presentes: %s).",
+        resolved_job_id,
+        ", ".join(topic_result.matched_entities) or "n/d",
+    )
 
     save_json_model(qa_report, qa_report_path)
 
@@ -1328,14 +2093,6 @@ def _run_original_three_step_pipeline(
         db_path=db_path,
     )
 
-    script = _assemble_script_document(
-        job_id=resolved_job_id,
-        channel_cfg=channel_cfg,
-        blueprint=blueprint,
-        blocks=generated_blocks,
-        target_duration_sec=target_duration_sec,
-        test_mode=test_mode,
-    )
     return script, source
 
 

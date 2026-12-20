@@ -1,5 +1,7 @@
 channel_id: scifi_hfy_en
 name: Bedtime History
+tagline: null
+description: null
 channel_mode: sleep_history
 language: en
 niche: relaxing_bedtime_history_for_sleep
@@ -20,10 +22,13 @@ llm:
   model: null
   temperature: 0.6
   max_tokens: 4096
+  num_ctx: null
 tts:
-  provider: edge
-  voice: en-US-AndrewMultilingualNeural
+  provider: kokoro
+  voice: am_adam
   speed: 0.88
+  voice_pool: []
+  voice_rotation: fixed
   pacing_profile: sleep_history
   sentence_pause_ms_range:
   - 1000
@@ -56,7 +61,14 @@ visual:
   image_provider: flux
   loop_asset: null
   fallback_loop_asset: assets/loops/synthetic_dark_loop.mp4
-  crossfade_sec: 1.5
+  rotation_clip_count: null
+  crossfade_sec: 3.5
+  doc_segment_min_sec: 10.0
+  doc_segment_max_sec: 18.0
+  enable_doc_overlays: true
+  sleep_dim_start_sec: 300.0
+  sleep_dim_end_sec: 600.0
+  sleep_dim_max_opacity: 0.55
 packaging:
   thumbnail_template: templates/thumbnails/sleep_history.html
   brand_colors:

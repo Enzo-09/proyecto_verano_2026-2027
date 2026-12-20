@@ -250,3 +250,57 @@ def test_align_timestamps_with_script_restores_proper_nouns_and_compiles_srt(tmp
     assert "Fitzjames" in srt_text
     assert "Inuit" in srt_text
     assert r"\kf" not in srt_text
+
+
+def test_documentary_subtitle_style_warm_white_outline_and_two_line_wrap(tmp_path: Path) -> None:
+    from src.subtitles import (
+        count_ass_dialogue_lines,
+        count_srt_cue_blocks,
+        export_srt_from_ass,
+        resolve_subtitle_style,
+    )
+
+    style = resolve_subtitle_style("clean_bottom", "archive_documentary")
+    assert style["primary_color"] == "&H00F5F5F5"
+    assert style["outline"] == 2
+    assert style["alignment"] == 2
+    assert style["margin_v"] >= 80
+    assert style["karaoke"] is False
+
+    words = [
+        _w("In", 0, 150),
+        _w("November", 160, 480),
+        _w("1975,", 500, 820),
+        _w("a", 840, 920),
+        _w("massive", 940, 1250),
+        _w("freighter", 1270, 1620),
+        _w("crossed", 1640, 1950),
+        _w("Lake", 1970, 2180),
+        _w("Superior", 2200, 2580),
+        _w("during", 2600, 2860),
+        _w("a", 2880, 2960),
+        _w("violent", 2980, 3300),
+        _w("winter", 3320, 3620),
+        _w("storm.", 3640, 4050),
+    ]
+    doc = TimestampsDocument(language="en", words=words)
+    out_ass = tmp_path / "doc_subs.ass"
+    compile_ass_subtitles(doc, style, out_ass)
+
+    content = out_ass.read_text(encoding="utf-8")
+    assert "&H00F5F5F5" in content
+    assert r"\kf" not in content
+    assert count_ass_dialogue_lines(out_ass) >= 1
+
+    for line in content.splitlines():
+        if not line.startswith("Dialogue:"):
+            continue
+        text_part = line.split(",,", 2)[-1]
+        sub_lines = text_part.split(r"\N")
+        assert 1 <= len(sub_lines) <= 2
+        for sl in sub_lines:
+            assert len(sl) <= 40
+
+    derived_srt = tmp_path / "derived.srt"
+    export_srt_from_ass(out_ass, derived_srt)
+    assert count_srt_cue_blocks(derived_srt) == count_ass_dialogue_lines(out_ass)

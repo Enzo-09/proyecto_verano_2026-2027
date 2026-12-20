@@ -24,6 +24,7 @@ from src.db import create_job, get_job, init_db, update_job_stage
 from src.models import (
     AudioManifest,
     ChannelConfig,
+    HistoricalCard,
     ScriptBlueprint,
     ScriptDocument,
     TimestampsDocument,
@@ -42,7 +43,12 @@ from src.subtitles import (
     SUBTITLES_FILENAME,
     TIMESTAMPS_FILENAME,
     align_timestamps_with_script,
+    compile_ass_subtitles,
     compile_srt_captions,
+    count_ass_dialogue_lines,
+    count_srt_cue_blocks,
+    export_srt_from_ass,
+    resolve_subtitle_style,
 )
 from src.utils import get_logger, load_effective_channel_config, run_cmd
 from src.video_render import (
@@ -58,6 +64,7 @@ from src.video_render import (
 )
 
 SCRIPT_FILENAME = "02_script.json"
+HISTORICAL_CARD_FILENAME = "02a_historical_card.json"
 BLUEPRINT_FILENAME = "02a_blueprint.json"
 AUDIO_MANIFEST_FILENAME = "03_audio_manifest.json"
 FINAL_VIDEO_FILENAME = "05_final.mp4"
@@ -99,6 +106,45 @@ def escape_ffmpeg_filter_path(path: str | Path) -> str:
     return raw
 
 
+def validate_subtitles_for_burn_in(
+    subtitles_path: str | Path | None,
+    captions_srt_path: str | Path | None = None,
+) -> tuple[Path, int]:
+    """Valida antes del render final que `.ass` (y `.srt` si se indica) existan y tengan >= 1 diálogo.
+
+    Lanza `RuntimeError` explícito en lugar de permitir un render sin subtítulos cuando `burn_subtitles=True`.
+    """
+    if subtitles_path is None:
+        raise RuntimeError(
+            "SUBTITLES_MISSING_OR_EMPTY: `burn_subtitles=True` pero no se especificó la ruta de `04_subtitles.ass`."
+        )
+    ass_file = Path(subtitles_path)
+    if not ass_file.is_file() or ass_file.stat().st_size == 0:
+        raise RuntimeError(
+            f"SUBTITLES_MISSING_OR_EMPTY: `burn_subtitles=True` pero `{ass_file}` no existe o está vacío. "
+            "Ejecutá la etapa `audio` (Whisper) o regenerá subtítulos antes de renderizar el video."
+        )
+    dialogue_count = count_ass_dialogue_lines(ass_file)
+    if dialogue_count <= 0:
+        raise RuntimeError(
+            f"SUBTITLES_MISSING_OR_EMPTY: `burn_subtitles=True` pero `{ass_file}` tiene 0 líneas de diálogo."
+        )
+
+    if captions_srt_path is not None:
+        srt_file = Path(captions_srt_path)
+        if not srt_file.is_file() or srt_file.stat().st_size == 0:
+            raise RuntimeError(
+                f"SUBTITLES_MISSING_OR_EMPTY: `burn_subtitles=True` pero `{srt_file}` no existe o está vacío."
+            )
+        srt_count = count_srt_cue_blocks(srt_file)
+        if srt_count <= 0:
+            raise RuntimeError(
+                f"SUBTITLES_MISSING_OR_EMPTY: `burn_subtitles=True` pero `{srt_file}` tiene 0 bloques de diálogo."
+            )
+
+    return ass_file, dialogue_count
+
+
 def assemble_final_video(
     base_video: str | Path,
     audio_path: str | Path,
@@ -112,8 +158,9 @@ def assemble_final_video(
 ) -> tuple[Path, bool]:
     """Une el video base sin audio con `audio_path` (AAC 192k, 48kHz) en `output_video`.
 
-    Si `enable_subtitles=True` y `subtitles_path` existe y no está vacío, quema los
-    subtítulos ASS re-encodeando video. En caso contrario realiza remux `-c:v copy`.
+    Si `enable_subtitles=True`, valida que `subtitles_path` exista y contenga líneas de diálogo
+    y quema los subtítulos ASS como último filtro de video justo antes del encode (`h264_nvenc`/`libx264`).
+    En caso contrario realiza remux `-c:v copy`.
     Devuelve `(ruta_final, subtitles_burned)`.
     """
     log = logger or get_logger(__name__)
@@ -127,17 +174,13 @@ def assemble_final_video(
 
     subs_file: Path | None = None
     if enable_subtitles:
-        if subtitles_path is not None:
-            candidate = Path(subtitles_path)
-            if candidate.is_file() and candidate.stat().st_size > 0:
-                subs_file = candidate
-            else:
-                log.warning(
-                    "Subtítulos habilitados pero `%s` no existe o está vacío; se hará remux sin subtítulos.",
-                    candidate,
-                )
-        else:
-            log.warning("Subtítulos habilitados pero no se indicó ruta ASS; se hará remux sin subtítulos.")
+        subs_file, dialogue_count = validate_subtitles_for_burn_in(subtitles_path)
+        log.info(
+            "Quemando %d línea(s) de subtítulos desde `%s` como último paso antes del encode (%s)...",
+            dialogue_count,
+            subs_file.name,
+            encoder,
+        )
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp_dst = dst.with_name(f".{dst.stem}.{uuid.uuid4().hex}.tmp.mp4")
@@ -285,6 +328,7 @@ def run_video_stage(
     captions_srt_path = run_dir / CAPTIONS_SRT_FILENAME
     timestamps_path = run_dir / TIMESTAMPS_FILENAME
     blueprint_path = run_dir / BLUEPRINT_FILENAME
+    historical_card_path = run_dir / HISTORICAL_CARD_FILENAME
     tmp_clips_dir = run_dir / TMP_CLIPS_DIRNAME
     base_video_path = tmp_clips_dir / BASE_VIDEO_FILENAME
 
@@ -295,15 +339,48 @@ def run_video_stage(
         except ValidationError as exc:
             logger.warning("Job %s: `02a_blueprint.json` inválido (%s); se continuará sin blueprint.", job_id, exc)
 
-    # Exportar siempre `05_captions.srt` limpio alineado contra `02_script.json` si hay timestamps.
-    if timestamps_path.is_file() and (force or not captions_srt_path.is_file() or captions_srt_path.stat().st_size == 0):
+    historical_card: HistoricalCard | None = None
+    if historical_card_path.is_file():
         try:
-            ts_doc = load_json_model(TimestampsDocument, timestamps_path)
-            aligned_ts = align_timestamps_with_script(ts_doc, script)
-            compile_srt_captions(aligned_ts, captions_srt_path)
-            logger.info("Job %s: subtítulos limpios exportados en %s.", job_id, captions_srt_path.name)
-        except Exception as exc:
-            logger.warning("Job %s: no se pudo exportar `%s`: %s", job_id, captions_srt_path.name, exc)
+            historical_card = load_json_model(HistoricalCard, historical_card_path)
+        except ValidationError as exc:
+            logger.warning(
+                "Job %s: `02a_historical_card.json` inválido (%s); se continuará sin ficha histórica.",
+                job_id,
+                exc,
+            )
+
+    # Exportar siempre `05_captions.srt` limpio alineado contra `02_script.json` si hay timestamps
+    # (y regenerar `04_subtitles.ass` si falta o si se fuerza regeneración).
+    if timestamps_path.is_file():
+        need_srt = force or not captions_srt_path.is_file() or captions_srt_path.stat().st_size == 0
+        need_ass = (
+            resolved_channel.visual.should_burn_subtitles
+            and (force or not subtitles_path.is_file() or count_ass_dialogue_lines(subtitles_path) == 0)
+        )
+        if need_srt or need_ass:
+            try:
+                ts_doc = load_json_model(TimestampsDocument, timestamps_path)
+                aligned_ts = align_timestamps_with_script(ts_doc, script)
+                if need_srt:
+                    compile_srt_captions(aligned_ts, captions_srt_path)
+                    logger.info("Job %s: subtítulos limpios exportados en %s.", job_id, captions_srt_path.name)
+                if need_ass:
+                    doc_style = resolve_subtitle_style(
+                        resolved_channel.visual.subtitle_style,
+                        resolved_channel.channel_mode,
+                    )
+                    compile_ass_subtitles(aligned_ts, doc_style, subtitles_path)
+                    logger.info("Job %s: subtítulos ASS compilados en %s.", job_id, subtitles_path.name)
+            except Exception as exc:
+                logger.warning("Job %s: no se pudieron preparar subtítulos desde timestamps: %s", job_id, exc)
+    elif (
+        subtitles_path.is_file()
+        and count_ass_dialogue_lines(subtitles_path) > 0
+        and (force or not captions_srt_path.is_file() or captions_srt_path.stat().st_size == 0)
+    ):
+        export_srt_from_ass(subtitles_path, captions_srt_path)
+        logger.info("Job %s: subtítulos SRT derivados desde %s en %s.", job_id, subtitles_path.name, captions_srt_path.name)
 
     if not force:
         existing = _try_load_existing_outputs(
@@ -349,6 +426,20 @@ def run_video_stage(
     image_cost_usd = 0.0
 
     try:
+        burn_subs = visual.should_burn_subtitles
+        if burn_subs:
+            _, validated_dialogue_count = validate_subtitles_for_burn_in(
+                subtitles_path,
+                captions_srt_path,
+            )
+            logger.info(
+                "Job %s: QA de subtítulos OK (%d líneas en %s, SRT presente en %s).",
+                job_id,
+                validated_dialogue_count,
+                subtitles_path.name,
+                captions_srt_path.name,
+            )
+
         if visual.mode == "scenes":
             provider = image_provider or build_image_provider(resolved_channel, fallback_to_mock=test_mode)
             logger.info(
@@ -414,9 +505,18 @@ def run_video_stage(
                 loop_asset=visual.loop_asset,
                 fallback_loop_asset=visual.fallback_loop_asset,
                 blueprint=blueprint,
+                historical_card=historical_card,
+                script=script,
+                audio_manifest=audio_manifest,
                 channel_mode=resolved_channel.channel_mode,
                 rotation_clip_count=visual.rotation_clip_count,
                 crossfade_sec=visual.crossfade_sec,
+                doc_segment_min_sec=visual.doc_segment_min_sec,
+                doc_segment_max_sec=visual.doc_segment_max_sec,
+                enable_doc_overlays=visual.enable_doc_overlays,
+                sleep_dim_start_sec=visual.sleep_dim_start_sec,
+                sleep_dim_end_sec=visual.sleep_dim_end_sec,
+                sleep_dim_max_opacity=visual.sleep_dim_max_opacity,
                 extra_visual_assets=extra_visual_assets,
                 include_audio=False,
                 resolution=visual.resolution,

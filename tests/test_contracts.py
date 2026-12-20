@@ -338,5 +338,32 @@ def test_audio_and_tts_profile_configs_and_channel_yamls() -> None:
         "`flatten_music_dynamics`",
         "`ambient_bed_track`",
         "`ambient_bed_db`",
+        "`tts_provider`",
+        "edge_broadcast",
     ):
         assert token in contracts_text
+
+
+def test_tts_provider_default_and_channel_job_sync_and_edge_broadcast_profile() -> None:
+    from src.models import JobRunConfig, TTSConfig
+
+    # TTSConfig.provider tiene default "kokoro"
+    tts_default = TTSConfig(voice="edge_like_doc_us", speed=0.94)
+    assert tts_default.provider == "kokoro"
+
+    raw_ch = yaml.safe_load((REPO_ROOT / "channels" / "demo_en.yaml").read_text(encoding="utf-8"))
+    raw_ch["tts_provider"] = "edge"
+    raw_ch["audio"]["voice_postprocess_profile"] = "edge_broadcast"
+    ch = ChannelConfig.model_validate(raw_ch)
+    assert ch.tts_provider == "edge"
+    assert ch.tts.provider == "edge"
+    assert ch.audio.voice_postprocess_profile == "edge_broadcast"
+
+    job_cfg = JobRunConfig(
+        job_id="20261220_tts_test",
+        base_channel="demo_en",
+        resolved_channel_config=ch,
+        tts_provider="kokoro",
+    )
+    assert job_cfg.tts_provider == "kokoro"
+    assert job_cfg.resolved_channel_config.tts.provider == "kokoro"

@@ -32,6 +32,8 @@ from src.db import create_job, get_job, init_db, update_job_stage
 from src.models import (
     AudioManifest,
     ChannelConfig,
+    HistoricalCard,
+    ScriptBlueprint,
     ScriptDocument,
     TimestampsDocument,
     load_json_model,
@@ -49,10 +51,19 @@ from src.subtitles import (
     align_timestamps_with_script,
     compile_ass_subtitles,
     compile_srt_captions,
+    resolve_subtitle_style,
 )
-from src.utils import get_logger, load_effective_channel_config
+from src.topic_guard import (
+    TopicMismatchError,
+    collect_zocalo_texts,
+    format_topic_mismatch_message,
+    validate_topic_alignment,
+)
+from src.utils import get_logger, load_effective_channel_config, load_job_run_config
 
 SCRIPT_FILENAME = "02_script.json"
+BLUEPRINT_FILENAME = "02a_blueprint.json"
+HISTORICAL_CARD_FILENAME = "02a_historical_card.json"
 AUDIO_MANIFEST_FILENAME = "03_audio_manifest.json"
 CLIPS_DIRNAME = "clips"
 
@@ -114,6 +125,60 @@ def _try_load_existing_outputs(
         subtitles_path=subtitles_path,
         captions_srt_path=captions_srt_path,
         skipped=True,
+    )
+
+
+def _enforce_topic_guard(
+    job_id: str,
+    run_dir: Path,
+    script: ScriptDocument,
+    channel: ChannelConfig,
+    logger: Any,
+) -> None:
+    """Aborta antes del TTS si el guion/zócalos no corresponden al tema solicitado."""
+    job_cfg = load_job_run_config(run_dir)
+    if job_cfg is not None and job_cfg.source_mode == "reddit":
+        return
+    requested_topic = job_cfg.custom_topic if job_cfg is not None and job_cfg.custom_topic else None
+
+    blueprint: ScriptBlueprint | None = None
+    blueprint_path = run_dir / BLUEPRINT_FILENAME
+    if blueprint_path.is_file():
+        try:
+            blueprint = load_json_model(ScriptBlueprint, blueprint_path)
+        except ValidationError:
+            blueprint = None
+    card: HistoricalCard | None = None
+    card_path = run_dir / HISTORICAL_CARD_FILENAME
+    if card_path.is_file():
+        try:
+            card = load_json_model(HistoricalCard, card_path)
+        except ValidationError:
+            card = None
+
+    if requested_topic is None and blueprint is None:
+        logger.info("Job %s: sin tema de referencia (ni custom_topic ni blueprint); se omite el blindaje de tema.", job_id)
+        return
+
+    narrations = [scene.narration_text for scene in script.scenes]
+    zocalos = (
+        collect_zocalo_texts(narrations, historical_card=card, blueprint=blueprint)
+        if channel.channel_mode == "archive_documentary" and channel.visual.enable_doc_overlays
+        else None
+    )
+    result = validate_topic_alignment(
+        topic=requested_topic,
+        title=script.title,
+        narrations=narrations,
+        entities=[e.name for e in blueprint.fact_sheet.entities] if blueprint is not None else [],
+        zocalo_texts=zocalos,
+    )
+    if not result.ok:
+        raise TopicMismatchError(format_topic_mismatch_message(job_id, result, requested_topic or script.title))
+    logger.info(
+        "Job %s: blindaje de tema OK antes del TTS (entidades: %s).",
+        job_id,
+        ", ".join(result.matched_entities) or "n/d",
     )
 
 
@@ -199,6 +264,8 @@ def run_audio_stage(
     align_fn = aligner or align_audio_with_whisper
 
     try:
+        _enforce_topic_guard(job_id, run_dir, script, resolved_channel, logger)
+
         effective_pacing = resolve_pacing_profile(
             resolved_channel.tts.pacing_profile,
             resolved_channel.channel_mode,
@@ -278,7 +345,15 @@ def run_audio_stage(
         save_json_model(timestamps, timestamps_path)
 
         logger.info("Job %s: compilando subtítulos ASS en %s y SRT en %s...", job_id, subtitles_path.name, captions_srt_path.name)
-        compile_ass_subtitles(timestamps, style_cfg, subtitles_path)
+        effective_style_cfg = (
+            style_cfg
+            if style_cfg is not None
+            else resolve_subtitle_style(
+                resolved_channel.visual.subtitle_style,
+                resolved_channel.channel_mode,
+            )
+        )
+        compile_ass_subtitles(timestamps, effective_style_cfg, subtitles_path)
         compile_srt_captions(timestamps, captions_srt_path)
 
         manifest = AudioManifest(

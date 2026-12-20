@@ -266,8 +266,15 @@ class PackageMetadataLLMOutput(StrictModel):
 
 
 _WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9À-ÿ]+(?:['’][A-Za-z0-9À-ÿ]+)?")
-_BC_TO_AD_RANGE_RE = re.compile(r"\b\d{1,4}\s*(?:BC|BCE)\s*[-–—]\s*\d{1,4}\s*(?:AD|CE)\b", re.IGNORECASE)
-_NUMERIC_YEAR_RANGE_RE = re.compile(r"\b(\d{3,4})\s*[-–—]\s*(\d{3,4})\b")
+_BC_TO_AD_RANGE_RE = re.compile(
+    r"\b\d{1,4}\s*(?:BC|BCE)\s*[-–—]\s*\d{1,4}\s*(?:AD|CE|BC|BCE)\b",
+    re.IGNORECASE,
+)
+_CENTURY_RANGE_RE = re.compile(
+    r"\b\d{1,2}(?:st|nd|rd|th)?\s*(?:century\s*)?(?:BC|BCE|AD|CE)?\s*[-–—]\s*\d{1,2}(?:st|nd|rd|th)?\s*centur(?:y|ies)\b",
+    re.IGNORECASE,
+)
+_NUMERIC_YEAR_RANGE_RE = re.compile(r"\b(\d{3,4})\s*(?:BC|BCE|AD|CE)?\s*[-–—]\s*(\d{3,4})\b", re.IGNORECASE)
 _ESSAY_DOCUMENTARY_TITLE_RE = re.compile(
     r":\s*(?:"
     r"theories\s+and\s+evidence|"
@@ -292,11 +299,79 @@ _ESSAY_DOCUMENTARY_TITLE_RE = re.compile(
 def _has_broad_date_range(text: str) -> bool:
     if _BC_TO_AD_RANGE_RE.search(text):
         return True
+    if _CENTURY_RANGE_RE.search(text):
+        return True
     for match in _NUMERIC_YEAR_RANGE_RE.finditer(text):
         start_yr, end_yr = int(match.group(1)), int(match.group(2))
         if abs(end_yr - start_yr) > 50:
             return True
     return False
+
+
+def _historical_date_tokens(historical_card: HistoricalCard) -> set[str]:
+    """Extrae tokens significativos de fecha/época (números o siglos) de la ficha histórica."""
+    raw = f"{historical_card.thumbnail_date_label} {historical_card.exact_period}"
+    tokens = {
+        tok.casefold()
+        for tok in _WORD_TOKEN_RE.findall(raw)
+        if any(ch.isdigit() for ch in tok)
+    }
+    if not tokens:
+        tokens = {
+            tok.casefold()
+            for tok in _WORD_TOKEN_RE.findall(raw)
+            if len(tok) >= 3 and tok.casefold() not in _TRAILING_CONNECTORS
+        }
+    return tokens
+
+
+def build_historical_eyebrow(historical_card: HistoricalCard) -> str:
+    """Construye un badge superior verificado (2–5 palabras) desde `02a_historical_card.json`.
+
+    Ejemplo: `"c. 250 BCE · ALEXANDRIA"` o `"1845 · ARCTIC CIRCLE"`.
+    """
+    date_label = " ".join(historical_card.thumbnail_date_label.strip().split())
+    if not date_label or _has_broad_date_range(date_label):
+        date_label = " ".join(historical_card.exact_period.strip().split())
+
+    loc_raw = historical_card.specific_location.strip()
+    short_loc = ""
+    if loc_raw:
+        first_part = loc_raw.split(",")[0].strip()
+        loc_words = _extract_word_tokens(first_part)
+        short_loc = " ".join(loc_words[:2]).upper()
+
+    date_words = _extract_word_tokens(date_label)
+    if short_loc and short_loc.casefold() not in date_label.casefold():
+        loc_words = _extract_word_tokens(short_loc)
+        if len(date_words) + len(loc_words) <= MAX_EYEBROW_WORDS:
+            return f"{date_label} · {short_loc}"
+        if len(date_words) + 1 <= MAX_EYEBROW_WORDS and loc_words:
+            return f"{date_label} · {loc_words[0].upper()}"
+
+    if len(date_words) >= MIN_EYEBROW_WORDS:
+        return " ".join(date_label.split()[:MAX_EYEBROW_WORDS])
+    if short_loc:
+        return f"{date_label} · {short_loc}"
+    return date_label
+
+
+def resolve_verified_eyebrow(
+    eyebrow: str | None,
+    *,
+    historical_card: HistoricalCard | None = None,
+) -> str:
+    """Garantiza que el badge superior use la fecha verificada de `historical_card` y nunca un rango genérico."""
+    cleaned = " ".join((eyebrow or "").strip().split())
+    if historical_card is None:
+        return cleaned
+    if not cleaned or _has_broad_date_range(cleaned):
+        return build_historical_eyebrow(historical_card)
+    card_tokens = _historical_date_tokens(historical_card)
+    eyebrow_tokens = {tok.casefold() for tok in _WORD_TOKEN_RE.findall(cleaned)}
+    if card_tokens and not (card_tokens & eyebrow_tokens):
+        return build_historical_eyebrow(historical_card)
+    return cleaned
 
 
 def validate_documentary_titles(titles: list[str], channel_cfg: ChannelConfig) -> list[str]:
@@ -324,8 +399,13 @@ def _normalize_match_text(text: str) -> str:
     return " ".join(tokens)
 
 
-def validate_thumbnail_eyebrow(eyebrow: str, channel_cfg: ChannelConfig) -> list[str]:
-    """Valida determinísticamente `thumbnail_eyebrow` contra largo y eslóganes del canal."""
+def validate_thumbnail_eyebrow(
+    eyebrow: str,
+    channel_cfg: ChannelConfig,
+    *,
+    historical_card: HistoricalCard | None = None,
+) -> list[str]:
+    """Valida determinísticamente `thumbnail_eyebrow` contra largo, ficha histórica y eslóganes del canal."""
     errors: list[str] = []
     words = _extract_word_tokens(eyebrow)
     if len(words) < MIN_EYEBROW_WORDS or len(words) > MAX_EYEBROW_WORDS:
@@ -339,6 +419,16 @@ def validate_thumbnail_eyebrow(eyebrow: str, channel_cfg: ChannelConfig) -> list
             f"`thumbnail_eyebrow` ({eyebrow!r}) contiene un rango temporal demasiado amplio; "
             "usá el año o siglo exacto de la ficha histórica."
         )
+
+    if historical_card is not None:
+        card_tokens = _historical_date_tokens(historical_card)
+        eyebrow_tokens = {tok.casefold() for tok in _WORD_TOKEN_RE.findall(eyebrow)}
+        if card_tokens and not (card_tokens & eyebrow_tokens):
+            errors.append(
+                f"`thumbnail_eyebrow` ({eyebrow!r}) no incluye la fecha verificada de la ficha histórica "
+                f"({historical_card.thumbnail_date_label!r}); usá algo como "
+                f"{build_historical_eyebrow(historical_card)!r}."
+            )
 
     norm_eyebrow = _normalize_match_text(eyebrow)
     if not norm_eyebrow:
@@ -430,6 +520,30 @@ def _build_anchor_corpus(
     return _normalize_match_text(" ".join(p for p in parts if p))
 
 
+_HOOK_FACT_CONFLICT_RULES: tuple[tuple[str, frozenset[str], frozenset[str]], ...] = (
+    (
+        "hielo/nieve",
+        frozenset({"frozen", "ice", "icy", "glacier", "blizzard", "avalanche", "snow", "frost", "iceberg"}),
+        frozenset({"frozen", "ice", "icy", "glacier", "blizzard", "avalanche", "snow", "frost", "iceberg", "arctic", "polar", "winter", "freeze", "freezing", "tundra", "subzero", "ural", "dyatlov"}),
+    ),
+    (
+        "fuego/incendio",
+        frozenset({"burned", "burning", "flames", "fire", "inferno", "ashes", "scorched"}),
+        frozenset({"burned", "burning", "flames", "fire", "inferno", "ash", "ashes", "volcano", "lava", "vesuvius", "blaze", "arson", "explosion"}),
+    ),
+    (
+        "naufragio/mar",
+        frozenset({"sank", "shipwreck", "drowned", "ocean", "sea", "waves", "wreck"}),
+        frozenset({"sank", "sink", "sinking", "shipwreck", "drowned", "ocean", "sea", "waves", "wreck", "ship", "vessel", "boat", "freighter", "lake", "harbor", "water", "storm", "maritime", "carrier"}),
+    ),
+    (
+        "tropos sobrenaturales",
+        frozenset({"ghost", "haunted", "cursed", "demon", "monster", "alien", "ufo"}),
+        frozenset({"ghost", "haunted", "cursed", "curse", "demon", "monster", "alien", "ufo", "paranormal"}),
+    ),
+)
+
+
 def validate_thumbnail_hook(
     hook: str,
     *,
@@ -439,7 +553,7 @@ def validate_thumbnail_hook(
     title: str = "",
     script_title: str = "",
 ) -> list[str]:
-    """Valida determinísticamente `thumbnail_hook` (largo, lista negra y entidades ancla)."""
+    """Valida determinísticamente `thumbnail_hook` (largo, lista negra, contradicciones y entidades ancla)."""
     errors: list[str] = []
     words = _extract_word_tokens(hook)
     if len(words) < MIN_HOOK_WORDS or len(words) > MAX_HOOK_WORDS:
@@ -458,17 +572,29 @@ def validate_thumbnail_hook(
             )
             break
 
+    corpus = _build_anchor_corpus(
+        blueprint=blueprint,
+        historical_card=historical_card,
+        title=title,
+        script_title=script_title,
+    )
+    corpus_tokens = set(corpus.split())
+
+    # Verificar que el hook no introduzca causas/escenarios ausentes de los hechos reales del tema
+    if corpus_tokens:
+        hook_tokens = set(norm_hook.split())
+        for label, trigger_tokens, required_corpus_tokens in _HOOK_FACT_CONFLICT_RULES:
+            hit = hook_tokens & trigger_tokens
+            if hit and not (corpus_tokens & required_corpus_tokens):
+                errors.append(
+                    f"`thumbnail_hook` ({hook!r}) menciona {label} ({', '.join(sorted(hit))}) "
+                    "que no aparece en los hechos reales verificados del episodio; usá un hecho real del tema."
+                )
+
     entities = [e.strip() for e in (anchor_entities or []) if e and e.strip()]
     if not entities:
         errors.append("`thumbnail_anchor_entities` debe incluir al menos 1 entidad real del episodio.")
     else:
-        corpus = _build_anchor_corpus(
-            blueprint=blueprint,
-            historical_card=historical_card,
-            title=title,
-            script_title=script_title,
-        )
-        corpus_tokens = set(corpus.split())
         matched = False
         for entity in entities:
             norm_entity = _normalize_match_text(entity)
@@ -502,7 +628,13 @@ def validate_package_metadata(
     """Ejecuta todas las validaciones deterministas sobre `PackageMetadataLLMOutput`."""
     errors: list[str] = []
     errors.extend(validate_documentary_titles([output.title, *output.title_variants], channel_cfg))
-    errors.extend(validate_thumbnail_eyebrow(output.thumbnail_eyebrow, channel_cfg))
+    errors.extend(
+        validate_thumbnail_eyebrow(
+            output.thumbnail_eyebrow,
+            channel_cfg,
+            historical_card=historical_card,
+        )
+    )
     errors.extend(
         validate_thumbnail_hook(
             output.thumbnail_hook,
@@ -1096,7 +1228,10 @@ def generate_metadata(
             description=final_description,
             chapters=chapters,
             tags=final_tags,
-            thumbnail_eyebrow=package_output.thumbnail_eyebrow.strip(),
+            thumbnail_eyebrow=resolve_verified_eyebrow(
+                package_output.thumbnail_eyebrow,
+                historical_card=historical_card,
+            ),
             thumbnail_hook=final_hooks[0],
             thumbnail_hooks=final_hooks,
             thumbnail_anchor_entities=[e.strip() for e in package_output.thumbnail_anchor_entities],
@@ -1130,6 +1265,9 @@ def generate_metadata(
             description=final_description,
             chapters=chapters,
             tags=final_tags,
+            thumbnail_eyebrow=(
+                build_historical_eyebrow(historical_card) if historical_card is not None else None
+            ),
             thumbnail_hook=final_hooks[0],
             thumbnail_hooks=final_hooks,
             thumbnail_path=resolved_thumb,

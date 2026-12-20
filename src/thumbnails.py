@@ -27,11 +27,18 @@ from typing import Any
 from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
 
-from src.metadata_gen import normalize_thumbnail_hooks
+from src.metadata_gen import (
+    BLUEPRINT_FILENAME,
+    HISTORICAL_CARD_FILENAME,
+    normalize_thumbnail_hooks,
+    resolve_verified_eyebrow,
+)
 from src.models import (
     ChannelConfig,
+    HistoricalCard,
     MetadataDocument,
     Scene,
+    ScriptBlueprint,
     ScriptDocument,
     ThumbnailVariantMeta,
     load_json_model,
@@ -44,6 +51,13 @@ from src.providers.image import (
     scene_image_path,
 )
 from src.utils import get_logger, load_effective_channel_config, run_cmd
+from src.visual_scenes import (
+    _is_modern_era,
+    has_right_side_visual_interest,
+    infer_environment,
+    infer_visual_theme,
+    render_thumbnail_thematic_bg,
+)
 
 THUMBNAIL_WIDTH = 1280
 THUMBNAIL_HEIGHT = 720
@@ -448,6 +462,26 @@ def _pick_most_intense_scene(script: ScriptDocument) -> Scene:
     return max(script.scenes, key=lambda scene: (_mood_score(scene.mood), scene.scene_id))
 
 
+def _load_optional_historical_context(
+    run_dir: Path,
+) -> tuple[HistoricalCard | None, ScriptBlueprint | None]:
+    historical_card: HistoricalCard | None = None
+    blueprint: ScriptBlueprint | None = None
+    card_path = run_dir / HISTORICAL_CARD_FILENAME
+    if card_path.is_file():
+        try:
+            historical_card = load_json_model(HistoricalCard, card_path)
+        except ValidationError:
+            pass
+    bp_path = run_dir / BLUEPRINT_FILENAME
+    if bp_path.is_file():
+        try:
+            blueprint = load_json_model(ScriptBlueprint, bp_path)
+        except ValidationError:
+            pass
+    return historical_card, blueprint
+
+
 def resolve_background_image(
     script: ScriptDocument,
     run_dir: str | Path,
@@ -456,10 +490,43 @@ def resolve_background_image(
     image_provider: ImageProvider | None = None,
     test_mode: bool = False,
     force_bg: bool = False,
+    bg_prompt: str | None = None,
+    historical_card: HistoricalCard | None = None,
+    blueprint: ScriptBlueprint | None = None,
 ) -> tuple[Path, int | None, float]:
-    """Devuelve `(ruta_imagen_fondo, scene_id | None, costo_usd)`."""
+    """Devuelve `(ruta_imagen_fondo, scene_id | None, costo_usd)`.
+
+    Garantiza que el fondo seleccionado tenga un elemento visual temático de alto
+    contraste en la mitad derecha (nunca un rectángulo plano).
+    """
     logger = get_logger(__name__)
     run_root = Path(run_dir)
+    if historical_card is None and blueprint is None:
+        historical_card, blueprint = _load_optional_historical_context(run_root)
+
+    env = infer_environment(
+        script.title,
+        bg_prompt,
+        blueprint=blueprint,
+        historical_card=historical_card,
+        script=script,
+    )
+    theme = (
+        env
+        if env != "generic_archive"
+        else infer_visual_theme(
+            script.title,
+            bg_prompt,
+            blueprint=blueprint,
+            historical_card=historical_card,
+        )
+    )
+    modern_era = _is_modern_era(
+        script.title,
+        bg_prompt,
+        blueprint=blueprint,
+        historical_card=historical_card,
+    )
 
     if channel_cfg.visual.mode == "scenes":
         selected = select_best_scene_image(script, run_root)
@@ -474,7 +541,7 @@ def resolve_background_image(
             return img_path, scene.scene_id, 0.0
 
     bg_path = run_root / THUMBNAIL_BG_FILENAME
-    if not force_bg and _is_valid_image_file(bg_path):
+    if not force_bg and _is_valid_image_file(bg_path) and has_right_side_visual_interest(bg_path):
         logger.info("Miniatura: reutilizando fondo dedicado existente -> %s", bg_path)
         return bg_path, None, 0.0
 
@@ -486,28 +553,46 @@ def resolve_background_image(
     else:
         provider = build_image_provider(channel_cfg, fallback_to_mock=True)
 
+    if isinstance(provider, MockPlaceholderImageProvider):
+        logger.info(
+            "Miniatura: generando fondo temático de alto contraste a la derecha (tema=%s, modo=%s)...",
+            theme,
+            channel_cfg.channel_mode,
+        )
+        saved_path = render_thumbnail_thematic_bg(
+            bg_path,
+            theme=theme,
+            channel_mode=channel_cfg.channel_mode,
+            variant_index=0,
+            width=THUMBNAIL_WIDTH,
+            height=THUMBNAIL_HEIGHT,
+            modern_era=modern_era,
+        )
+        return saved_path, target_scene.scene_id, 0.0
+
     logger.info(
         "Miniatura: generando imagen de fondo dedicada (%s, mood=%s)...",
         type(provider).__name__,
         target_scene.mood,
     )
-    if isinstance(provider, MockPlaceholderImageProvider):
-        saved_path, cost_usd = provider.generate(
-            target_scene.visual_prompt,
-            bg_path,
+    prompt_to_use = (bg_prompt or "").strip() or target_scene.visual_prompt
+    saved_path, cost_usd = provider.generate(
+        prompt_to_use,
+        bg_path,
+        width=THUMBNAIL_WIDTH,
+        height=THUMBNAIL_HEIGHT,
+        seed=target_scene.scene_id,
+    )
+    if not has_right_side_visual_interest(saved_path):
+        saved_path = render_thumbnail_thematic_bg(
+            saved_path,
+            theme=theme,
+            channel_mode=channel_cfg.channel_mode,
+            variant_index=0,
+            base_image_path=saved_path,
             width=THUMBNAIL_WIDTH,
             height=THUMBNAIL_HEIGHT,
-            seed=target_scene.scene_id,
-            mood=target_scene.mood,
-            scene_id=target_scene.scene_id,
-        )
-    else:
-        saved_path, cost_usd = provider.generate(
-            target_scene.visual_prompt,
-            bg_path,
-            width=THUMBNAIL_WIDTH,
-            height=THUMBNAIL_HEIGHT,
-            seed=target_scene.scene_id,
+            modern_era=modern_era,
         )
     return saved_path, target_scene.scene_id, float(cost_usd)
 
@@ -864,8 +949,16 @@ def _build_variant_templates_and_accents(
     count: int = 3,
 ) -> tuple[list[Path], list[str]]:
     primary_tpl = pick_template_for_channel(channel_cfg, templates_dir)
+    if channel_cfg.channel_mode == "sleep_history":
+        # Mantener identidad visual serena y diferenciada de `archive_documentary`
+        allowed_pool = ("sleep_history.html",)
+    elif channel_cfg.channel_mode == "archive_documentary":
+        allowed_pool = ("archive_documentary.html", "mystery_editorial.html", "horror_high_contrast.html")
+    else:
+        allowed_pool = AVAILABLE_TEMPLATES
+
     templates: list[Path] = [primary_tpl]
-    for tpl_name in AVAILABLE_TEMPLATES:
+    for tpl_name in allowed_pool:
         try:
             candidate = resolve_template_path(tpl_name, templates_dir)
         except FileNotFoundError:
@@ -902,9 +995,35 @@ def _resolve_variant_backgrounds(
     image_provider: ImageProvider | None = None,
     test_mode: bool = False,
     force_bg: bool = False,
+    historical_card: HistoricalCard | None = None,
+    blueprint: ScriptBlueprint | None = None,
+    bg_prompt: str | None = None,
 ) -> tuple[list[Path], float]:
-    """Resuelve `count` imágenes de fondo distintas según `visual.mode`."""
+    """Resuelve `count` imágenes de fondo distintas asegurando contraste temático a la derecha."""
     logger = get_logger(__name__)
+    env = infer_environment(
+        script.title,
+        bg_prompt,
+        blueprint=blueprint,
+        historical_card=historical_card,
+        script=script,
+    )
+    theme = (
+        env
+        if env != "generic_archive"
+        else infer_visual_theme(
+            script.title,
+            bg_prompt,
+            blueprint=blueprint,
+            historical_card=historical_card,
+        )
+    )
+    modern_era = _is_modern_era(
+        script.title,
+        bg_prompt,
+        blueprint=blueprint,
+        historical_card=historical_card,
+    )
 
     if channel_cfg.visual.mode == "scenes":
         top_scenes = select_top_scene_images(script, run_dir, count=count)
@@ -919,34 +1038,73 @@ def _resolve_variant_backgrounds(
             )
             return paths[:count], 0.0
 
+    # En `sleep_history` modo atmosphere generamos fondos dedicados limpios (nunca frames de
+    # crossfade del video que podrían mezclar dos lunas o quedar oscuros).
+    if channel_cfg.visual.mode == "atmosphere" and channel_cfg.channel_mode == "sleep_history":
+        variants_dir = run_dir / THUMB_VARIANTS_DIRNAME
+        variants_dir.mkdir(parents=True, exist_ok=True)
+        paths = []
+        for idx in range(count):
+            bg_path = variants_dir / f"bg_frame_{idx + 1}.png"
+            if force_bg or not _is_valid_image_file(bg_path) or not has_right_side_visual_interest(bg_path):
+                render_thumbnail_thematic_bg(
+                    bg_path,
+                    theme=theme,
+                    channel_mode=channel_cfg.channel_mode,
+                    variant_index=idx,
+                    width=THUMBNAIL_WIDTH,
+                    height=THUMBNAIL_HEIGHT,
+                    modern_era=modern_era,
+                )
+            paths.append(bg_path)
+        return paths, 0.0
+
     if channel_cfg.visual.mode == "atmosphere":
         frames = extract_atmosphere_frames(run_dir, loops_dir=loops_dir, count=count, force=force_bg)
         if frames:
             paths = list(frames)
             while len(paths) < count:
                 paths.append(paths[len(paths) % len(frames)])
+            enriched_seen: set[Path] = set()
+            for idx, frame_path in enumerate(paths[:count]):
+                if frame_path in enriched_seen:
+                    continue
+                enriched_seen.add(frame_path)
+                if not has_right_side_visual_interest(frame_path):
+                    logger.info(
+                        "Miniaturas (atmosphere): frame %s sin sujeto en mitad derecha; "
+                        "componiendo silueta temática (tema=%s).",
+                        frame_path.name,
+                        theme,
+                    )
+                    render_thumbnail_thematic_bg(
+                        frame_path,
+                        theme=theme,
+                        channel_mode=channel_cfg.channel_mode,
+                        variant_index=idx,
+                        base_image_path=frame_path,
+                        width=THUMBNAIL_WIDTH,
+                        height=THUMBNAIL_HEIGHT,
+                        modern_era=modern_era,
+                    )
             return paths[:count], 0.0
 
     # Fallback sin escenas previas o sin video/loop en disco:
-    # En test_mode o con MockPlaceholderImageProvider generamos 3 fondos sintéticos gratuitos.
     if (image_provider is None and test_mode) or isinstance(image_provider, MockPlaceholderImageProvider):
-        provider = image_provider if isinstance(image_provider, MockPlaceholderImageProvider) else MockPlaceholderImageProvider()
         variants_dir = run_dir / THUMB_VARIANTS_DIRNAME
         variants_dir.mkdir(parents=True, exist_ok=True)
-        fallback_moods = ("mysterious", "horror", "eerie")
-        target_scene = _pick_most_intense_scene(script)
-        paths: list[Path] = []
+        paths = []
         for idx in range(count):
             bg_path = variants_dir / f"bg_frame_{idx + 1}.png"
-            if force_bg or not _is_valid_image_file(bg_path):
-                provider.generate(
-                    target_scene.visual_prompt,
+            if force_bg or not _is_valid_image_file(bg_path) or not has_right_side_visual_interest(bg_path):
+                render_thumbnail_thematic_bg(
                     bg_path,
+                    theme=theme,
+                    channel_mode=channel_cfg.channel_mode,
+                    variant_index=idx,
                     width=THUMBNAIL_WIDTH,
                     height=THUMBNAIL_HEIGHT,
-                    seed=target_scene.scene_id + (idx * 31),
-                    mood=fallback_moods[idx % len(fallback_moods)],
-                    scene_id=target_scene.scene_id + idx,
+                    modern_era=modern_era,
                 )
             paths.append(bg_path)
         return paths, 0.0
@@ -958,6 +1116,9 @@ def _resolve_variant_backgrounds(
         image_provider=image_provider,
         test_mode=test_mode,
         force_bg=force_bg,
+        bg_prompt=bg_prompt,
+        historical_card=historical_card,
+        blueprint=blueprint,
     )
     return [bg_path] * count, image_cost
 
@@ -1023,10 +1184,13 @@ def generate_thumbnail_variants_for_job(
         or load_effective_channel_config(run_dir, script.channel_id, channels_dir=channels_dir)[0]
     )
 
+    historical_card, blueprint = _load_optional_historical_context(run_dir)
+
     metadata_hooks: list[str] = list(hooks or [])
     metadata_titles: list[str] = []
     primary_hook: str | None = None
     metadata_eyebrow: str | None = None
+    metadata_bg_prompt: str | None = None
     metadata_path = run_dir / METADATA_FILENAME
     if metadata_path.is_file():
         try:
@@ -1036,6 +1200,7 @@ def generate_thumbnail_variants_for_job(
                 metadata_titles = list(meta.title_options)
                 primary_hook = meta.thumbnail_hook
             metadata_eyebrow = meta.thumbnail_eyebrow
+            metadata_bg_prompt = meta.thumbnail_bg_prompt
         except ValidationError:
             pass
 
@@ -1057,6 +1222,9 @@ def generate_thumbnail_variants_for_job(
         image_provider=image_provider,
         test_mode=test_mode,
         force_bg=force,
+        historical_card=historical_card,
+        blueprint=blueprint,
+        bg_prompt=metadata_bg_prompt,
     )
 
     templates, accents = _build_variant_templates_and_accents(
@@ -1069,11 +1237,12 @@ def generate_thumbnail_variants_for_job(
         if resolved_channel.language.strip().lower().startswith("en")
         else _VARIANT_LABELS_ES
     )
-    resolved_badge = (
+    raw_badge = (
         subtitle_badge.strip()
         if subtitle_badge is not None
         else (metadata_eyebrow.strip() if metadata_eyebrow else "")
     )
+    resolved_badge = resolve_verified_eyebrow(raw_badge, historical_card=historical_card)
 
     variants_dir = run_dir / THUMB_VARIANTS_DIRNAME
     variants_dir.mkdir(parents=True, exist_ok=True)
@@ -1196,8 +1365,10 @@ def generate_thumbnail(
         else pick_template_for_channel(resolved_channel, templates_dir)
     )
 
+    historical_card, blueprint = _load_optional_historical_context(run_dir)
     resolved_hook = (hook_text or "").strip()
     metadata_eyebrow: str | None = None
+    metadata_bg_prompt: str | None = None
     metadata_path = run_dir / METADATA_FILENAME
     if metadata_path.is_file():
         try:
@@ -1205,16 +1376,18 @@ def generate_thumbnail(
             if not resolved_hook and metadata.thumbnail_hook:
                 resolved_hook = metadata.thumbnail_hook.strip()
             metadata_eyebrow = metadata.thumbnail_eyebrow
+            metadata_bg_prompt = metadata.thumbnail_bg_prompt
         except ValidationError:
             pass
     if not resolved_hook:
         resolved_hook = _fallback_hook_from_title(script.title)
 
-    resolved_badge = (
+    raw_badge = (
         subtitle_badge.strip()
         if subtitle_badge is not None
         else (metadata_eyebrow.strip() if metadata_eyebrow else "")
     )
+    resolved_badge = resolve_verified_eyebrow(raw_badge, historical_card=historical_card)
     resolved_accent = accent_color or _pick_accent_color(resolved_channel, template_path.name)
 
     if background_path is not None:
@@ -1229,6 +1402,9 @@ def generate_thumbnail(
             image_provider=image_provider,
             test_mode=test_mode,
             force_bg=force,
+            bg_prompt=metadata_bg_prompt,
+            historical_card=historical_card,
+            blueprint=blueprint,
         )
 
     result = render_thumbnail(

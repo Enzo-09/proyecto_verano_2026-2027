@@ -1,5 +1,5 @@
-# Catálogo de etiquetas por época/atmósfera para `assets/loops/`.
-# También se admiten subcarpetas con el nombre de la etiqueta (ej. `assets/loops/ancient_rome/*.mp4`).
+# Catálogo de etiquetas por época/escenario (`environment`) para `assets/loops/`.
+# También se admiten subcarpetas con el nombre de la etiqueta (ej. `assets/loops/snow_mountains/*.mp4`).
 assets:
   11028763-hd_1920_1080_60fps.mp4:
     tags:
@@ -10,8 +10,21 @@ assets:
       - ship
       - expedition
       - maritime
-      - timeless
+    environments:
+      - open_water
+      - great_lakes_storm
+      - arctic_ice
+      - aviation_ocean
+      - ancient_harbor
     exclude_eras: []
+    exclude_environments:
+      - snow_mountains
+      - desert
+      - forest
+      - renaissance_city
+      - interior_apothecary
+      - ancient_city
+      - medieval_town
   17474466_1920_1080_24fps.mp4:
     tags:
       - arctic_ocean
@@ -21,14 +34,28 @@ assets:
       - ship
       - expedition
       - maritime
-      - timeless
+    environments:
+      - open_water
+      - great_lakes_storm
+      - arctic_ice
+      - aviation_ocean
+      - ancient_harbor
     exclude_eras: []
+    exclude_environments:
+      - snow_mountains
+      - desert
+      - forest
+      - renaissance_city
+      - interior_apothecary
+      - ancient_city
+      - medieval_town
   15161525-uhd_3840_2160_24fps.mp4:
     tags:
       - cozy_rain
       - modern_window
       - rain
       - night_city
+    environments: []
     exclude_eras:
       - ancient_rome
       - ancient_greece
@@ -38,12 +65,23 @@ assets:
       - renaissance
       - 18th_century
       - 19th_century
+    exclude_environments:
+      - snow_mountains
+      - desert
+      - open_water
+      - great_lakes_storm
+      - arctic_ice
+      - renaissance_city
+      - ancient_harbor
+      - ancient_city
+      - medieval_town
   4381690-hd_1920_1080_25fps.mp4:
     tags:
       - cozy_rain
       - night_rain
       - modern_window
       - rain
+    environments: []
     exclude_eras:
       - ancient_rome
       - ancient_greece
@@ -51,10 +89,22 @@ assets:
       - antiquity
       - medieval
       - renaissance
+    exclude_environments:
+      - snow_mountains
+      - desert
+      - open_water
+      - great_lakes_storm
+      - arctic_ice
+      - renaissance_city
+      - ancient_harbor
+      - ancient_city
+      - medieval_town
   synthetic_dark_loop.mp4:
     tags:
       - neutral
       - timeless
       - ancient_safe
       - fallback
+    environments: []
     exclude_eras: []
+    exclude_environments: []

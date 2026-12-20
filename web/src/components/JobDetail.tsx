@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  downloadVideoPreview2m,
   fetchJobDetail,
   fetchJobTask,
   patchJobMetadata,
@@ -92,6 +93,7 @@ export function JobDetail({
   // Estado de tareas en background y cache-buster de media
   const [activeTask, setActiveTask] = useState<BackgroundTask | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [downloadingPreview, setDownloadingPreview] = useState<boolean>(false);
   const [mediaVersion, setMediaVersion] = useState<number>(() => Date.now());
   const [checklist, setChecklist] = useState<PrePublishChecklistState>(() =>
     loadStoredChecklist(jobId),
@@ -262,6 +264,20 @@ export function JobDetail({
     setChapters((prev) =>
       prev.map((ch, idx) => (idx === index ? { ...ch, start_sec: value } : ch)),
     );
+  };
+
+  const handleDownloadPreview2m = async () => {
+    setActionError(null);
+    setDownloadingPreview(true);
+    try {
+      await downloadVideoPreview2m(jobId);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "No se pudo descargar el recorte de 2 minutos.",
+      );
+    } finally {
+      setDownloadingPreview(false);
+    }
   };
 
   if (loading) {
@@ -541,6 +557,17 @@ export function JobDetail({
                 >
                   Re-generar Miniatura
                 </button>
+                {videoSrc && (
+                  <button
+                    type="button"
+                    disabled={downloadingPreview}
+                    onClick={() => void handleDownloadPreview2m()}
+                    title="Descargar recorte con los primeros 2 minutos sin re-encodear"
+                    className="rounded border border-zinc-700 bg-zinc-800 px-3 py-2 text-xs font-medium text-zinc-100 hover:border-emerald-500/60 hover:bg-zinc-700 hover:text-emerald-200 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {downloadingPreview ? "Preparando..." : "✂ Descargar 2 min"}
+                  </button>
+                )}
               </div>
 
               <button

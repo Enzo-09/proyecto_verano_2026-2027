@@ -111,6 +111,36 @@
       overflow-wrap: break-word;
     }
 
+    .archive-frame {
+      position: absolute;
+      inset: 24px;
+      border-top: 1px solid rgba(248, 250, 252, 0.14);
+      border-bottom: 1px solid rgba(248, 250, 252, 0.14);
+      pointer-events: none;
+    }
+
+    .reticle-corner {
+      position: absolute;
+      right: 36px;
+      top: 34px;
+      width: 28px;
+      height: 28px;
+      border-top: 2px solid color-mix(in srgb, var(--accent, #d97706) 70%, transparent);
+      border-right: 2px solid color-mix(in srgb, var(--accent, #d97706) 70%, transparent);
+      pointer-events: none;
+    }
+
+    .reticle-corner-bottom {
+      position: absolute;
+      right: 36px;
+      bottom: 34px;
+      width: 28px;
+      height: 28px;
+      border-bottom: 2px solid color-mix(in srgb, var(--accent, #d97706) 70%, transparent);
+      border-right: 2px solid color-mix(in srgb, var(--accent, #d97706) 70%, transparent);
+      pointer-events: none;
+    }
+
     .rule {
       width: 148px;
       height: 5px;
@@ -123,6 +153,9 @@
   <div class="canvas">
     <img class="bg-image" src="{{image_data_uri}}" alt="" />
     <div class="doc-scrim"></div>
+    <div class="archive-frame"></div>
+    <div class="reticle-corner"></div>
+    <div class="reticle-corner-bottom"></div>
     <div class="content">
       <div class="badge">{{subtitle_badge}}</div>
       <h1 class="hook">{{hook_text}}</h1>
