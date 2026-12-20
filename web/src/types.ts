@@ -81,13 +81,73 @@ export interface MetadataDocument {
   description: string;
   chapters: Chapter[];
   tags: string[];
+  thumbnail_eyebrow?: string | null;
   thumbnail_hook: string | null;
   thumbnail_hooks?: string[];
+  thumbnail_anchor_entities?: string[];
+  thumbnail_bg_prompt?: string | null;
   thumbnail_path: string;
   thumbnail_params?: ThumbnailParams | null;
   thumbnail_variants?: ThumbnailVariantMeta[];
   selected_thumbnail_index?: number;
   youtube_video_id: string | null;
+}
+
+export interface FactSheetEntity {
+  name: string;
+  type: "person" | "place" | "ship" | "object" | "event" | "organization" | string;
+  verified_role_or_detail: string;
+}
+
+export interface FactSheetDate {
+  date: string;
+  event: string;
+}
+
+export interface FactSheet {
+  entities: FactSheetEntity[];
+  key_dates: FactSheetDate[];
+  confirmed_facts: string[];
+  disputed_or_unknown: string[];
+}
+
+export interface BlueprintBlock {
+  block_index: number;
+  title: string;
+  target_words: number;
+  purpose: string;
+  beats: string[];
+  do_not_reveal_yet: string[];
+}
+
+export interface ScriptBlueprint {
+  working_topic: string;
+  era_and_setting: string;
+  core_angle: string;
+  tone_profile: "calm_sleep" | "investigative_documentary" | string;
+  fact_sheet: FactSheet;
+  visual_anchors: string[];
+  blocks: BlueprintBlock[];
+}
+
+export interface ScriptQAIssue {
+  block_index: number;
+  type:
+    | "continuity_reset"
+    | "prop_contradiction"
+    | "fact_hallucination"
+    | "tone_mismatch"
+    | "ai_cliche"
+    | string;
+  quote: string;
+  fix_instruction: string;
+}
+
+export interface ScriptQAReport {
+  pass: boolean;
+  severity: "none" | "minor" | "blocker" | string;
+  issues: ScriptQAIssue[];
+  blocks_to_regenerate: number[];
 }
 
 export interface ScriptScene {
@@ -132,6 +192,8 @@ export interface VideoManifest {
 export interface JobDetailResponse {
   job: JobListItem;
   script: ScriptDocument | null;
+  blueprint: ScriptBlueprint | null;
+  script_qa: ScriptQAReport | null;
   audio_manifest: AudioManifest | null;
   video_manifest: VideoManifest | null;
   metadata: MetadataDocument | null;
@@ -151,6 +213,8 @@ export interface MetadataPatchPayload {
   description?: string;
   tags?: string[];
   chapters?: Chapter[];
+  thumbnail_eyebrow?: string | null;
+  thumbnail_hook?: string | null;
 }
 
 export interface ExperimentGroup {

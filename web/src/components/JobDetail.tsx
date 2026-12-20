@@ -7,8 +7,46 @@ import {
   uploadJobToYouTube,
 } from "../api";
 import type { BackgroundTask, Chapter, JobDetailResponse } from "../types";
+import {
+  PrePublishCheckPanel,
+  type PrePublishChecklistState,
+} from "./PrePublishCheckPanel";
 import { ScriptScenesTab } from "./ScriptScenesTab";
 import { StageBadge } from "./StageBadge";
+
+const DEFAULT_PREPUBLISH_CHECKLIST: PrePublishChecklistState = {
+  packagingOk: false,
+  audioIntroOk: false,
+  factsToneOk: false,
+  overrideEnabled: false,
+};
+
+function loadStoredChecklist(jobId: string): PrePublishChecklistState {
+  try {
+    const raw = window.localStorage.getItem(`yt_story_lab_prepublish_${jobId}`);
+    if (!raw) return DEFAULT_PREPUBLISH_CHECKLIST;
+    const parsed = JSON.parse(raw) as Partial<PrePublishChecklistState>;
+    return {
+      packagingOk: Boolean(parsed.packagingOk),
+      audioIntroOk: Boolean(parsed.audioIntroOk),
+      factsToneOk: Boolean(parsed.factsToneOk),
+      overrideEnabled: Boolean(parsed.overrideEnabled),
+    };
+  } catch {
+    return DEFAULT_PREPUBLISH_CHECKLIST;
+  }
+}
+
+function saveStoredChecklist(jobId: string, state: PrePublishChecklistState): void {
+  try {
+    window.localStorage.setItem(
+      `yt_story_lab_prepublish_${jobId}`,
+      JSON.stringify(state),
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface JobDetailProps {
   jobId: string;
@@ -55,6 +93,9 @@ export function JobDetail({
   const [activeTask, setActiveTask] = useState<BackgroundTask | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [mediaVersion, setMediaVersion] = useState<number>(() => Date.now());
+  const [checklist, setChecklist] = useState<PrePublishChecklistState>(() =>
+    loadStoredChecklist(jobId),
+  );
 
   const syncMetadataForm = useCallback((data: JobDetailResponse) => {
     if (data.metadata) {
@@ -90,6 +131,7 @@ export function JobDetail({
 
   useEffect(() => {
     setInitialTabResolved(false);
+    setChecklist(loadStoredChecklist(jobId));
   }, [jobId]);
 
   useEffect(() => {
@@ -120,6 +162,38 @@ export function JobDetail({
   }, [activeTask, jobId, loadDetail]);
 
   const isBusy = activeTask?.status === "running";
+
+  const handleChecklistChange = (next: PrePublishChecklistState) => {
+    setChecklist(next);
+    saveStoredChecklist(jobId, next);
+  };
+
+  const handleQuickSavePackaging = async (payload: {
+    selected_title: string;
+    thumbnail_eyebrow: string | null;
+    thumbnail_hook: string | null;
+  }) => {
+    if (!detail?.metadata) return;
+    setSavingMeta(true);
+    setSaveMessage(null);
+    setActionError(null);
+    try {
+      const updated = await patchJobMetadata(jobId, {
+        selected_title_index: selectedTitleIdx,
+        selected_title: payload.selected_title,
+        thumbnail_eyebrow: payload.thumbnail_eyebrow,
+        thumbnail_hook: payload.thumbnail_hook,
+      });
+      setDetail((prev) => (prev ? { ...prev, metadata: updated } : prev));
+      setTitleOptions(updated.title_options);
+      setSelectedTitleIdx(updated.selected_title_index);
+      setSaveMessage("Textos de packaging guardados en 06_metadata.json.");
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingMeta(false);
+    }
+  };
 
   const handleSaveMetadata = async () => {
     if (!detail?.metadata) return;
@@ -215,10 +289,19 @@ export function JobDetail({
     );
   }
 
-  const { job, metadata, video_manifest, audio_manifest, media, error_log } = detail;
+  const { job, metadata, blueprint, script_qa, video_manifest, audio_manifest, media, error_log } =
+    detail;
   const videoSrc = media.video_url ? `${media.video_url}?v=${mediaVersion}` : null;
   const audioSrc = media.audio_url ? `${media.audio_url}?v=${mediaVersion}` : null;
   const thumbSrc = media.thumbnail_url ? `${media.thumbnail_url}?v=${mediaVersion}` : null;
+  const showPrePublishPanel =
+    job.status === "completed" ||
+    job.stages.packaging === "done" ||
+    (Boolean(videoSrc) && Boolean(metadata));
+  const prePublishUnlocked =
+    !showPrePublishPanel ||
+    (checklist.packagingOk && checklist.audioIntroOk && checklist.factsToneOk) ||
+    checklist.overrideEnabled;
 
   return (
     <div className="space-y-5">
@@ -383,6 +466,26 @@ export function JobDetail({
         </div>
       )}
 
+      {showPrePublishPanel && (
+        <PrePublishCheckPanel
+          job={job}
+          metadata={metadata}
+          blueprint={blueprint}
+          scriptQa={script_qa}
+          audioManifest={audio_manifest}
+          videoSrc={videoSrc}
+          thumbSrc={thumbSrc}
+          isBusy={isBusy}
+          savingPackaging={savingMeta}
+          checklist={checklist}
+          onChecklistChange={handleChecklistChange}
+          onQuickSavePackaging={handleQuickSavePackaging}
+          onRerunPackage={() => void handleRerun("package")}
+          onUpload={() => void handleUpload()}
+          onOpenThumbnailStudio={onOpenThumbnailStudio}
+        />
+      )}
+
       {/* Grid principal: Media + Acciones | Metadatos */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Columna izquierda: Reproductor, Miniatura y Botones */}
@@ -442,8 +545,13 @@ export function JobDetail({
 
               <button
                 type="button"
-                disabled={isBusy || !videoSrc || !metadata}
+                disabled={isBusy || !videoSrc || !metadata || !prePublishUnlocked}
                 onClick={() => void handleUpload()}
+                title={
+                  prePublishUnlocked
+                    ? "Subir video en modo privado a YouTube"
+                    : "Completá el Pre-Publish Check (o activá Override) para habilitar la subida"
+                }
                 className="rounded bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 Subir a Borradores (Private)

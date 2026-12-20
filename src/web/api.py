@@ -51,7 +51,9 @@ from src.models import (
     JobSourceMode,
     MetadataDocument,
     NonBlankStr,
+    ScriptBlueprint,
     ScriptDocument,
+    ScriptQAReport,
     StrictModel,
     TTSProviderType,
     ThumbnailParams,
@@ -109,6 +111,8 @@ DEFAULT_PORT = 8000
 
 SCRIPT_FILENAME = "02_script.json"
 SCRIPT_BACKUP_FILENAME = "02_script.bak.json"
+BLUEPRINT_FILENAME = "02a_blueprint.json"
+SCRIPT_QA_FILENAME = "02b_script_qa.json"
 AUDIO_MANIFEST_FILENAME = "03_audio_manifest.json"
 MASTER_AUDIO_FILENAME = "03_master.wav"
 FINAL_VIDEO_FILENAME = "05_final.mp4"
@@ -316,7 +320,7 @@ class TTSPreviewRequest(BaseModel):
 
 
 class MetadataPatchRequest(BaseModel):
-    """Payload para editar título seleccionado, texto de título, descripción, tags o capítulos."""
+    """Payload para editar título seleccionado, texto de título, descripción, tags, capítulos o packaging."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -326,6 +330,8 @@ class MetadataPatchRequest(BaseModel):
     description: str | None = Field(default=None, min_length=1)
     tags: list[str] | None = None
     chapters: list[Chapter] | None = None
+    thumbnail_eyebrow: str | None = None
+    thumbnail_hook: str | None = None
 
 
 class ScriptScenePatch(StrictModel):
@@ -2792,6 +2798,8 @@ def create_app(
         run_dir = runs_root / safe_id
 
         script = _try_load_model(ScriptDocument, run_dir / SCRIPT_FILENAME)
+        blueprint = _try_load_model(ScriptBlueprint, run_dir / BLUEPRINT_FILENAME)
+        script_qa = _try_load_model(ScriptQAReport, run_dir / SCRIPT_QA_FILENAME)
         audio_manifest = _try_load_model(AudioManifest, run_dir / AUDIO_MANIFEST_FILENAME)
         video_manifest = _try_load_model(VideoManifest, run_dir / VIDEO_MANIFEST_FILENAME)
         metadata = _try_load_model(MetadataDocument, run_dir / METADATA_FILENAME)
@@ -2806,6 +2814,10 @@ def create_app(
         return {
             "job": summary,
             "script": script.model_dump(mode="json") if script is not None else None,
+            "blueprint": blueprint.model_dump(mode="json") if blueprint is not None else None,
+            "script_qa": (
+                script_qa.model_dump(mode="json", by_alias=True) if script_qa is not None else None
+            ),
             "audio_manifest": audio_manifest.model_dump(mode="json") if audio_manifest is not None else None,
             "video_manifest": video_manifest.model_dump(mode="json") if video_manifest is not None else None,
             "metadata": metadata.model_dump(mode="json") if metadata is not None else None,
@@ -3386,6 +3398,14 @@ def create_app(
 
         if payload.chapters is not None:
             updated_data["chapters"] = [ch.model_dump() for ch in payload.chapters]
+
+        if "thumbnail_eyebrow" in payload.model_fields_set:
+            eyebrow = (payload.thumbnail_eyebrow or "").strip()
+            updated_data["thumbnail_eyebrow"] = eyebrow if eyebrow else None
+
+        if "thumbnail_hook" in payload.model_fields_set:
+            hook = (payload.thumbnail_hook or "").strip()
+            updated_data["thumbnail_hook"] = hook if hook else None
 
         try:
             validated = MetadataDocument.model_validate(updated_data)
