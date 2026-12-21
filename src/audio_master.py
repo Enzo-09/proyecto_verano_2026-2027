@@ -24,7 +24,7 @@ from src.providers.tts import (
     TTSProvider,
     get_audio_duration_sec,
 )
-from src.tts_text_normalizer import clean_single_newlines
+from src.tts_text_normalizer import clean_single_newlines, sanitize_text_for_tts
 from src.utils import get_logger, run_cmd
 
 VOICE_CLEAN_FILENAME = "03_voice_clean.wav"
@@ -285,7 +285,8 @@ def segment_narration_for_pauses(
     - `archive_documentary`: pausas variables según puntuación (cláusulas/comas breves,
       oraciones normales, preguntas/elipsis, citas más largas y saltos de párrafo).
     """
-    cleaned = clean_single_newlines(text)
+    sanitized = sanitize_text_for_tts(text)
+    cleaned = clean_single_newlines(sanitized)
     if not cleaned:
         return []
     if pacing_profile == "uniform":

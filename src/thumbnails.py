@@ -67,7 +67,7 @@ SCRIPT_FILENAME = "02_script.json"
 METADATA_FILENAME = "06_metadata.json"
 THUMBNAIL_FILENAME = "06_thumbnail.png"
 THUMBNAIL_BG_FILENAME = "06_thumbnail_bg.png"
-FINAL_VIDEO_FILENAME = "05_final.mp4"
+BASE_VIDEO_REL_PATH = Path("tmp_clips") / "video_base.mp4"
 THUMB_VARIANTS_DIRNAME = "thumb_variants"
 VARIANT_FILENAMES: tuple[str, ...] = ("variant_1.png", "variant_2.png", "variant_3.png")
 
@@ -377,7 +377,11 @@ def extract_atmosphere_frames(
     count: int = 3,
     force: bool = False,
 ) -> list[Path]:
-    """Extrae `count` frames distintos del video final o loops en modo `atmosphere` usando `ffmpeg`."""
+    """Extrae `count` frames distintos desde video base limpio (pre-subtítulos) o loops en modo `atmosphere`.
+
+    NUNCA captura frames de `05_final.mp4` para garantizar que los subtítulos quemados no se
+    filtren en las miniaturas.
+    """
     logger = get_logger(__name__)
     run_root = Path(run_dir)
     variants_dir = run_root / THUMB_VARIANTS_DIRNAME
@@ -387,15 +391,20 @@ def extract_atmosphere_frames(
         logger.info("Miniaturas (atmosphere): reutilizando %d frames extraídos.", count)
         return frame_paths
 
-    final_video = run_root / FINAL_VIDEO_FILENAME
+    # Prioridad de fuentes limpias sin capa de subtítulos:
+    # 1. `tmp_clips/video_base.mp4` (renderizado ANTES del quemado de subtítulos ASS).
+    # 2. Loops limpios en `assets/loops/*.mp4` (nunca `05_final.mp4`).
+    base_video = run_root / BASE_VIDEO_REL_PATH
     video_sources: list[Path] = []
-    if final_video.is_file() and final_video.stat().st_size > 0:
-        video_sources = [final_video]
+    if base_video.is_file() and base_video.stat().st_size > 0:
+        video_sources = [base_video]
     else:
         loops_path = Path(loops_dir)
         if loops_path.is_dir():
             video_sources = sorted(
-                p for p in loops_path.glob("*.mp4") if p.is_file() and p.stat().st_size > 0
+                p
+                for p in loops_path.glob("*.mp4")
+                if p.is_file() and p.stat().st_size > 0 and p.name != "05_final.mp4"
             )
 
     if not video_sources:

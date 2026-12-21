@@ -25,7 +25,7 @@ llm:
   num_ctx: null
 tts:
   provider: kokoro
-  voice: am_adam
+  voice: edge_like_calm
   speed: 0.88
   voice_pool: []
   voice_rotation: fixed

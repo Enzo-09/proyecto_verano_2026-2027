@@ -437,8 +437,13 @@ def test_stage_package_atmosphere_extracts_3_distinct_frames_and_logs_ffmpeg(
             Scene(scene_id=1, chapter_title="Intro", narration_text="Fog rolled in.", visual_prompt="Fog", mood="eerie"),
         ],
     )
+    # Sembrar tanto el video base limpio (pre-subtítulos) como `05_final.mp4` (subtitulado)
+    # para verificar que SIEMPRE se capture desde el asset limpio y NUNCA desde `05_final.mp4`.
+    base_video = run_dir / "tmp_clips" / "video_base.mp4"
+    base_video.parent.mkdir(parents=True, exist_ok=True)
+    base_video.write_bytes(b"clean-base-video-without-subtitles")
     fake_video = run_dir / "05_final.mp4"
-    fake_video.write_bytes(b"fake-video-content")
+    fake_video.write_bytes(b"subtitled-final-video-must-never-be-captured")
 
     logged_cmds: list[str] = []
     frame_colors = [(50, 20, 20), (20, 50, 20), (20, 20, 50)]
@@ -492,6 +497,9 @@ def test_stage_package_atmosphere_extracts_3_distinct_frames_and_logs_ffmpeg(
     assert not res.skipped
     ffmpeg_cmds = [c for c in logged_cmds if c.startswith("ffmpeg ")]
     assert len(ffmpeg_cmds) == 3
+    # Verificar que NINGÚN comando ffmpeg/ffprobe haya leído `05_final.mp4`
+    assert all("05_final.mp4" not in c for c in logged_cmds)
+    assert all("video_base.mp4" in c for c in ffmpeg_cmds)
     # Verificar timestamps distintos en los 3 comandos ffmpeg
     assert "-ss 4.500" in ffmpeg_cmds[0]
     assert "-ss 15.000" in ffmpeg_cmds[1]
@@ -504,6 +512,27 @@ def test_stage_package_atmosphere_extracts_3_distinct_frames_and_logs_ffmpeg(
         "thumb_variants/bg_frame_2.png",
         "thumb_variants/bg_frame_3.png",
     ]
+
+
+def test_extract_atmosphere_frames_never_captures_from_subtitled_final_mp4(tmp_path: Path) -> None:
+    """Si solo existe `05_final.mp4` (sin `video_base.mp4` ni loops), NUNCA captura frames de `05_final.mp4`."""
+    run_dir = tmp_path / "runs" / "20261221_clean"
+    run_dir.mkdir(parents=True)
+    (run_dir / "05_final.mp4").write_bytes(b"final-subtitled-video")
+    empty_loops = tmp_path / "empty_loops"
+    empty_loops.mkdir()
+
+    invoked: list[list[str]] = []
+
+    def _fail_if_called(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        invoked.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with patch("src.thumbnails.run_cmd", side_effect=_fail_if_called):
+        frames = extract_atmosphere_frames(run_dir, loops_dir=empty_loops, count=3, force=True)
+
+    assert frames == []
+    assert invoked == []
 
 
 # ---------------------------------------------------------------------------

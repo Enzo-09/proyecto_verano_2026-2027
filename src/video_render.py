@@ -1607,8 +1607,10 @@ def render_atmosphere_video(
             tmp_dir = Path(tmp_dir_str)
             segment_paths: list[Path] = []
             prev_shot: DocumentaryShotType | None = None
+            recent_shots: list[DocumentaryShotType] = []
             used_overlays: set[str] = set()
             last_used_src: Path | None = None
+            last_chapter_key: str | None = None
             step_sec = max(0.1, seg_dur - fade_d)
 
             for idx in range(segment_count):
@@ -1620,6 +1622,12 @@ def render_atmosphere_video(
                     segment_index=idx,
                     total_segments=segment_count,
                 )
+                chapter_title = (scene.chapter_title or "").strip() if scene else ""
+                chapter_key = chapter_title.casefold() if chapter_title else None
+                chapter_changed = bool(chapter_key) and (chapter_key != last_chapter_key)
+                if chapter_key:
+                    last_chapter_key = chapter_key
+
                 paragraph_text = " ".join(
                     part
                     for part in (
@@ -1633,18 +1641,21 @@ def render_atmosphere_video(
                     paragraph_text,
                     segment_index=idx,
                     prev_shot=prev_shot,
+                    recent_shots=recent_shots[-5:],
                 )
                 prev_shot = shot_type
+                recent_shots.append(shot_type)
 
-                # Intercalar loops de video reales como máximo 1 de cada 3 segmentos (nunca repetidos seguidos),
-                # y usar escenas/placas temáticas acordes al párrafo actual en los demás segmentos.
+                # Intercalar loops de video/imágenes reales como máximo 1 de cada 4 segmentos
+                # (nunca repetidos seguidos) y usar las 8 placas temáticas/evidencia en el resto
+                # para garantizar >= 6-8 visuales distintos cada 2 minutos.
                 chosen_src: Path | None = None
-                if real_image_assets and idx % 3 == 1:
-                    candidate_img = real_image_assets[(idx // 3) % len(real_image_assets)]
+                if real_image_assets and idx % 4 == 1:
+                    candidate_img = real_image_assets[(idx // 4) % len(real_image_assets)]
                     if candidate_img != last_used_src:
                         chosen_src = candidate_img
-                elif real_video_loops and idx % 3 == 2:
-                    candidate_vid = real_video_loops[(idx // 3) % len(real_video_loops)]
+                elif real_video_loops and idx % 4 == 3:
+                    candidate_vid = real_video_loops[(idx // 4) % len(real_video_loops)]
                     if candidate_vid != last_used_src:
                         chosen_src = candidate_vid
 
@@ -1658,6 +1669,10 @@ def render_atmosphere_video(
                         width=width,
                         height=height,
                         modern_era=modern_era,
+                        historical_card=historical_card,
+                        blueprint=blueprint,
+                        scene_text=scene.narration_text if scene else None,
+                        chapter_title=chapter_title or None,
                     )
                 last_used_src = chosen_src
 
@@ -1668,6 +1683,8 @@ def render_atmosphere_video(
                         historical_card=historical_card,
                         blueprint=blueprint,
                         used_overlays=used_overlays,
+                        chapter_title=chapter_title or None,
+                        chapter_changed=chapter_changed,
                     )
                     if ov is not None:
                         overlay_png = render_documentary_overlay_png(
@@ -1751,11 +1768,20 @@ def render_atmosphere_video(
         with tempfile.TemporaryDirectory(prefix="sleep_scenes_") as tmp_dir_str:
             tmp_dir = Path(tmp_dir_str)
             segment_paths = []
+            # Garantizar que nunca se haga crossfade entre dos segmentos con el mismo visual:
+            # si solo hay 1 segmento, se renderiza un clip continuo sin xfade; si hay varios,
+            # cada segmento usa una composición nocturna distinta a la inmediatamente anterior.
+            prev_variant_idx: int | None = None
             for idx in range(segment_count):
+                variant_idx = idx % 6
+                if prev_variant_idx is not None and variant_idx == prev_variant_idx:
+                    variant_idx = (variant_idx + 1) % 6
+                prev_variant_idx = variant_idx
+
                 plate_path = render_sleep_atmosphere_plate(
                     tmp_dir / f"sleep_plate_{idx:03d}.png",
                     theme=episode_theme,
-                    scene_index=idx,
+                    scene_index=variant_idx,
                     width=width,
                     height=height,
                     modern_era=modern_era,
@@ -1766,7 +1792,7 @@ def render_atmosphere_video(
                         plate_path,
                         seg_out,
                         segment_index=idx,
-                        duration_sec=seg_dur,
+                        duration_sec=audio_duration if segment_count == 1 else seg_dur,
                         width=width,
                         height=height,
                         fps=fps,
@@ -1783,8 +1809,8 @@ def render_atmosphere_video(
                 audio,
                 dst,
                 audio_duration=audio_duration,
-                segment_duration=seg_dur,
-                crossfade_sec=fade_d,
+                segment_duration=audio_duration if segment_count == 1 else seg_dur,
+                crossfade_sec=0.0 if segment_count == 1 else fade_d,
                 width=width,
                 height=height,
                 fps=fps,

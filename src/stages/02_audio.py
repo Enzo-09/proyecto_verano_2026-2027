@@ -43,6 +43,7 @@ from src.providers.tts import (
     TTSProvider,
     build_tts_provider,
 )
+from src.script_guards import PerspectiveViolationError, validate_script_for_audio
 from src.subtitles import (
     CAPTIONS_SRT_FILENAME,
     SUBTITLES_FILENAME,
@@ -182,6 +183,23 @@ def _enforce_topic_guard(
     )
 
 
+def _enforce_perspective_guard(
+    job_id: str,
+    script: ScriptDocument,
+    channel: ChannelConfig,
+    logger: Any,
+) -> None:
+    """Aborta antes del TTS si el guion viola la perspectiva o mezcla modos de canal."""
+    narrations = [scene.narration_text for scene in script.scenes]
+    violations = validate_script_for_audio(narrations, channel_mode=channel.channel_mode)
+    if violations:
+        detail = " | ".join(violations)
+        raise PerspectiveViolationError(
+            f"Job {job_id}: PERSPECTIVE_VIOLATION en modo '{channel.channel_mode}' antes del TTS: {detail}"
+        )
+    logger.info("Job %s: blindaje de perspectiva OK antes del TTS (modo=%s).", job_id, channel.channel_mode)
+
+
 def run_audio_stage(
     job_id: str,
     *,
@@ -265,6 +283,7 @@ def run_audio_stage(
 
     try:
         _enforce_topic_guard(job_id, run_dir, script, resolved_channel, logger)
+        _enforce_perspective_guard(job_id, script, resolved_channel, logger)
 
         effective_pacing = resolve_pacing_profile(
             resolved_channel.tts.pacing_profile,

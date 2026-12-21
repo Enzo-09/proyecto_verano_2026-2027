@@ -1119,3 +1119,111 @@ def test_generate_metadata_backwards_compatible_without_blueprint_or_historical_
     assert result.metadata_path.is_file()
     assert result.metadata.thumbnail_hook == "NOBODY ANSWERED BACK"
 
+
+def test_eyebrow_rejects_bare_numbers_without_unit_and_resolves_cleanly() -> None:
+    from src.metadata_gen import resolve_verified_eyebrow
+
+    doc_ch = _sample_channel().model_copy(update={"channel_mode": "archive_documentary"})
+    sleep_ch = _sample_channel().model_copy(update={"channel_mode": "sleep_history"})
+
+    # Números sueltos sin unidad prohibidos
+    errs_ourang = validate_thumbnail_eyebrow("1937 · 25 · OURANG MEDAN", doc_ch)
+    assert any("número suelto sin unidad" in e for e in errs_ourang)
+
+    errs_oak = validate_thumbnail_eyebrow("1795 · 3 · OAK ISLAND", sleep_ch)
+    assert any("número suelto sin unidad" in e for e in errs_oak)
+
+    # Formatos claros y legibles permitidos
+    assert validate_thumbnail_eyebrow("JUNE 1947 · MALACCA STRAIT", doc_ch) == []
+    assert validate_thumbnail_eyebrow("OAK ISLAND · 1795", sleep_ch) == []
+    assert validate_thumbnail_eyebrow("1845 · 129 MEN VANISHED", doc_ch) == []
+
+    # Resolución automática corrige badges con números sueltos
+    ourang_card = HistoricalCard(
+        exact_period="June 1947",
+        thumbnail_date_label="JUNE 1947",
+        specific_location="Malacca Strait, Indonesia",
+        verifiable_facts=["Distress signal reported from the SS Ourang Medan in the Strait of Malacca."],
+        period_material_vocabulary=["Morse telegraph", "cargo freighter"],
+    )
+    assert resolve_verified_eyebrow("1937 · 25 · OURANG MEDAN", historical_card=ourang_card) == "JUNE 1947 · MALACCA STRAIT"
+    assert resolve_verified_eyebrow("1937 · 25 · OURANG MEDAN") == "1937 · OURANG MEDAN"
+
+
+def test_validate_title_options_enforces_youtube_ctr_rules_and_channel_conventions() -> None:
+    from src.metadata_gen import _build_five_title_options, validate_title_options
+
+    doc_ch = _sample_channel().model_copy(update={"channel_mode": "archive_documentary"})
+    sleep_ch = _sample_channel().model_copy(update={"channel_mode": "sleep_history"})
+    bp = _franklin_blueprint()
+
+    # 1. Prohibir títulos con metadata concatenada con puntos medios
+    errs_meta = validate_title_options(
+        ["1937 · 25 · Ourang Medan", "1795 · 3 Men"],
+        doc_ch,
+        blueprint=bp,
+    )
+    assert len([e for e in errs_meta if "puntos medios" in e]) == 2
+
+    # 2. Prohibir duplicar exactamente el badge de la miniatura
+    errs_dup = validate_title_options(
+        ["1845 · 129 MEN VANISHED"],
+        doc_ch,
+        thumbnail_eyebrow="1845 · 129 MEN VANISHED",
+        blueprint=bp,
+    )
+    assert any("duplica exactamente" in e for e in errs_dup)
+
+    # 3. Prohibir títulos genéricos sin el sujeto principal
+    errs_generic = validate_title_options(
+        ["The Echo of 1937", "Mystery on the High Seas"],
+        doc_ch,
+        blueprint=bp,
+    )
+    assert len(errs_generic) >= 2
+
+    # 4. Prohibir guiones largos con rangos de años innecesarios en `archive_documentary`
+    errs_dash = validate_title_options(
+        ["The Lost Franklin Expedition — Canadian Arctic, 1845–1848"],
+        doc_ch,
+        blueprint=bp,
+    )
+    assert any("rango de años" in e for e in errs_dash)
+
+    # 5. Exigir `| Sleep History` consistente en `sleep_history`
+    errs_sleep = validate_title_options(
+        ["A Quiet Night on Oak Island in 1795"],
+        sleep_ch,
+        script_title="Oak Island 1795",
+    )
+    assert any("| Sleep History" in e for e in errs_sleep)
+
+    # 6. `_build_five_title_options` nunca agrega `— era_and_setting` y normaliza `| Sleep History`
+    doc_titles = _build_five_title_options(
+        "What Happened to HMS Erebus?",
+        [
+            "The Lost Franklin Expedition of 1845",
+            "Why Did 129 Sailors Vanish in the Arctic?",
+            "Alone in the Pack Ice of King William Island",
+            "Two Ships Vanished Forever",
+        ],
+        era_and_setting="Canadian Arctic, 1845–1848",
+        channel_mode="archive_documentary",
+    )
+    assert len(doc_titles) == 5
+    assert all("1845–1848" not in t for t in doc_titles)
+
+    sleep_titles = _build_five_title_options(
+        "The Quiet 1795 Mystery of Oak Island",
+        [
+            "Inside the Oak Island Money Pit | Sleep History",
+            "What Lies Beneath Oak Island?",
+            "Fog Over Oak Island in 1795",
+            "Oak Island 1795",
+        ],
+        channel_mode="sleep_history",
+    )
+    assert len(sleep_titles) == 5
+    assert all(t.endswith("| Sleep History") for t in sleep_titles)
+    assert all(t.count("| Sleep History") == 1 for t in sleep_titles)
+

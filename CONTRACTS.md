@@ -93,9 +93,9 @@ Origen de la historia capturada para un job.
 
 ---
 
-## 2a-0. `02a_historical_card.json` — `HistoricalCard`
+## 2a-0. `02a_historical_card.json` — `HistoricalCard` (y `02a_fact_sheet.json` — `FactSheet`)
 
-Ficha histórica liviana de fact-check y coherencia de época generada antes del blueprint (`prompts/01_fact_check.md`). Se utiliza tanto para anclar la generación del guion como para la etiqueta de fecha exacta en la miniatura (`06_metadata.json`).
+Ficha histórica de fact-check, coherencia de época y `fact_sheet` estructurado generada antes del blueprint (`prompts/01_fact_sheet_archive.md` para `archive_documentary`, `prompts/01_fact_check_sleep.md` para `sleep_history`, o `prompts/01_fact_check.md` como fallback). En `archive_documentary`, además se persiste `02a_fact_sheet.json` (`FactSheet`) como fuente de verdad previa al guion. También se utiliza para la etiqueta de fecha exacta en la miniatura (`06_metadata.json`).
 
 | Campo | Tipo | Requerido | Restricciones |
 | --- | --- | --- | --- |
@@ -105,12 +105,16 @@ Ficha histórica liviana de fact-check y coherencia de época generada antes del
 | `verifiable_facts` | `list[string]` | Sí | `min_length = 1` (5 a 8 hechos verificables recomendados); cada elemento no vacío. |
 | `period_material_vocabulary` | `list[string]` | Sí | `min_length = 1`; objetos, materiales, iluminación y vestimenta fieles a la época (ej. papiro, lámparas de aceite). |
 | `anachronisms_to_avoid` | `list[string]` | No (`[]`) | Lista de objetos/términos anacrónicos prohibidos para esa época y lugar. |
+| `real_entities` | `list[FactSheetEntity]` | No (`[]`) | Nombres reales de personas, barcos, lugares, instituciones o eventos verificados (`name`, `type`, `verified_role_or_detail`). |
+| `key_dates` | `list[FactSheetDate]` | No (`[]`) | Fechas reales verificadas con su evento (`date`, `event`). |
+| `verified_quotes` | `list[string]` | No (`[]`) | Citas textuales verificadas y atribuibles; cada elemento no vacío. |
+| `legend_or_unconfirmed` | `list[string]` | No (`[]`) | Partes que son leyenda, relato no confirmado o hipótesis disputada frente a hecho documentado; cada elemento no vacío. |
 
 ---
 
 ## 2a. `02a_blueprint.json` — `ScriptBlueprint`
 
-Plano narrativo estructurado y ficha de hechos verificados generado en el Paso 1 de la Etapa 01 (`prompts/01a_outline.md`).
+Plano narrativo estructurado y ficha de hechos verificados generado en el Paso 1 de la Etapa 01 (`prompts/01a_outline_archive.md` / `prompts/01a_outline_sleep.md` / `prompts/01a_outline.md`).
 
 | Campo | Tipo | Requerido | Restricciones |
 | --- | --- | --- | --- |
@@ -119,7 +123,7 @@ Plano narrativo estructurado y ficha de hechos verificados generado en el Paso 1
 | `environment` | `string \| null` | No (`null`) | Si está presente, no vacía; etiqueta temática de escenario (`snow_mountains`, `open_water`, `great_lakes_storm`, `renaissance_city`, `interior_apothecary`, `desert`, `forest`, `ancient_harbor`, `ancient_city`, `medieval_town`, `aviation_ocean`, `arctic_ice`) usada para filtrar fondos y siluetas. |
 | `core_angle` | `string` | Sí | No vacía. |
 | `tone_profile` | `"calm_sleep" \| "investigative_documentary"` | Sí | Literal exacto. |
-| `fact_sheet` | `FactSheet` | Sí | `entities` (`name`, `type`, `verified_role_or_detail`), `key_dates` (`date`, `event`), `confirmed_facts`, `disputed_or_unknown`. |
+| `fact_sheet` | `FactSheet` | Sí | `exact_location` (`string \| null`, opcional), `entities` (`name`, `type`, `verified_role_or_detail`), `key_dates` (`date`, `event`), `confirmed_facts`, `verified_quotes` (`list[string]`, opcional), `disputed_or_unknown`. |
 | `visual_anchors` | `list[string]` | Sí | `min_length = 1`; cada elemento no vacío. |
 | `blocks` | `list[BlueprintBlock]` | Sí | `min_length = 1`; cada bloque tiene `block_index >= 1`, `title`, `target_words >= 50`, `purpose`, `beats` (`min_length = 1`) y `do_not_reveal_yet`. |
 

@@ -79,6 +79,18 @@ _DAY_ORDINALS: dict[int, str] = {
 _PARAGRAPH_BREAK_RE = re.compile(r"\n[ \t]*\n+")
 _HORIZONTAL_WS_RE = re.compile(r"[ \t\f\v]+")
 
+_MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.*)$")
+_CHAPTER_SCENE_PREFIX_RE = re.compile(
+    r"^\s*(?:chapter|scene|part|act|section|block|cap[ií]tulo|escena|parte|secci[oó]n|bloque)"
+    r"\s+(?:\d+|[IVXLCDM]+)\s*(?:[:.\-–—]\s*|\s*$)",
+    re.IGNORECASE,
+)
+_NUMBERED_LINE_PREFIX_RE = re.compile(r"^\s*\d{1,3}[.)]\s+")
+_BRACKET_STAGE_DIR_RE = re.compile(r"\[[^\]\n]{1,80}\]")
+_MD_BOLD_RE = re.compile(r"\*\*([^*\n]+)\*\*|__([^_\n]+)__")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,.;:!?])")
+_SENTENCE_END_PUNCT_RE = re.compile(r"[.!?…]")
+
 _MONTH_DATE_RE = re.compile(
     r"\b("
     r"January|February|March|April|May|June|July|August|September|October|November|December"
@@ -145,6 +157,157 @@ def year_to_english_words(year: int) -> str:
     return str(year)
 
 
+def _balance_paired_quotes(text: str, open_q: str, close_q: str) -> str:
+    """Elimina comillas apareadas (`“`/`”` o `«`/`»`) mal cerradas o huérfanas."""
+    chars = list(text)
+    stack: list[int] = []
+    remove_indices: set[int] = set()
+    for idx, ch in enumerate(chars):
+        if ch == open_q:
+            stack.append(idx)
+        elif ch == close_q:
+            if stack:
+                stack.pop()
+            else:
+                remove_indices.add(idx)
+    remove_indices.update(stack)
+    if not remove_indices:
+        return text
+    return "".join(ch for idx, ch in enumerate(chars) if idx not in remove_indices)
+
+
+def _balance_straight_double_quotes(text: str) -> str:
+    """Elimina comillas dobles rectas (`"`) mal cerradas cuando la cantidad es impar."""
+    quote_positions = [idx for idx, ch in enumerate(text) if ch == '"']
+    if len(quote_positions) % 2 == 0:
+        return text
+
+    chars = list(text)
+    stack: list[int] = []
+    remove_indices: set[int] = set()
+    length = len(chars)
+    for pos in quote_positions:
+        prev_ch = chars[pos - 1] if pos > 0 else ""
+        next_ch = chars[pos + 1] if pos + 1 < length else ""
+        is_open = (pos == 0 or prev_ch.isspace() or prev_ch in "([{-—") and bool(next_ch and not next_ch.isspace())
+        is_close = (pos == length - 1 or next_ch.isspace() or next_ch in ",.;:!?)]}-—") and bool(prev_ch and not prev_ch.isspace())
+        if is_open and not is_close:
+            stack.append(pos)
+        elif is_close and not is_open:
+            if stack:
+                stack.pop()
+            else:
+                remove_indices.add(pos)
+        else:
+            if stack:
+                stack.pop()
+            else:
+                stack.append(pos)
+    remove_indices.update(stack)
+
+    if not remove_indices:
+        remove_indices.add(quote_positions[-1])
+    result = "".join(ch for idx, ch in enumerate(chars) if idx not in remove_indices)
+    # Garantizar paridad final incluso en casos ambiguos
+    if result.count('"') % 2 == 1:
+        last_pos = result.rfind('"')
+        result = result[:last_pos] + result[last_pos + 1 :]
+    return result
+
+
+def _strip_structural_markers_from_paragraph(raw_para: str, *, has_other_paragraphs: bool = False) -> str:
+    """Limpia encabezados Markdown, numeración de capítulos/escenas, corchetes y comillas rotas."""
+    lines = [line.strip() for line in raw_para.splitlines() if line.strip()]
+    if not lines:
+        return ""
+
+    kept_lines: list[str] = []
+    can_drop_heading = len(lines) > 1 or has_other_paragraphs
+
+    for line in lines:
+        # 0. Eliminar acotaciones entre corchetes antes de evaluar encabezados/puntuación
+        line = _BRACKET_STAGE_DIR_RE.sub(" ", line)
+        line = _HORIZONTAL_WS_RE.sub(" ", line).strip()
+        if not line:
+            continue
+
+        # 1. Encabezados Markdown (`#`, `##`, etc.)
+        md_match = _MARKDOWN_HEADING_RE.match(line)
+        if md_match:
+            continue
+
+        # 2. Prefijos de capítulo/escena al inicio de línea (`Chapter 2:`, `Scene 1:`, etc.)
+        chap_match = _CHAPTER_SCENE_PREFIX_RE.match(line)
+        if chap_match:
+            remainder = line[chap_match.end() :].strip()
+            if not remainder:
+                continue
+            if can_drop_heading and not _SENTENCE_END_PUNCT_RE.search(remainder) and len(remainder.split()) <= 10:
+                continue
+            line = remainder
+
+        # 3. Numeración al inicio de línea (`1.`, `2.`, `1)`, `2)`)
+        num_match = _NUMBERED_LINE_PREFIX_RE.match(line)
+        if num_match:
+            remainder = line[num_match.end() :].strip()
+            if not remainder:
+                continue
+            if can_drop_heading and not _SENTENCE_END_PUNCT_RE.search(remainder) and len(remainder.split()) <= 10:
+                continue
+            line = remainder
+
+        # Re-chequear si tras quitar numeración quedó `Chapter X:` o `Scene X:`
+        chap_match_after = _CHAPTER_SCENE_PREFIX_RE.match(line)
+        if chap_match_after:
+            remainder = line[chap_match_after.end() :].strip()
+            if not remainder:
+                continue
+            if can_drop_heading and not _SENTENCE_END_PUNCT_RE.search(remainder) and len(remainder.split()) <= 10:
+                continue
+            line = remainder
+
+        kept_lines.append(line)
+
+    if not kept_lines:
+        return ""
+
+    joined = " ".join(kept_lines)
+    # 4. Acotaciones entre corchetes (`[pause]`, `[music]`, etc.)
+    joined = _BRACKET_STAGE_DIR_RE.sub(" ", joined)
+    # 5. Negritas Markdown residuales
+    joined = _MD_BOLD_RE.sub(lambda m: m.group(1) or m.group(2) or "", joined)
+    # 6. Comillas mal cerradas
+    joined = _balance_paired_quotes(joined, "“", "”")
+    joined = _balance_paired_quotes(joined, "«", "»")
+    joined = _balance_straight_double_quotes(joined)
+    # 7. Compactar espacios y puntuación
+    joined = _HORIZONTAL_WS_RE.sub(" ", joined).strip()
+    joined = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", joined)
+    return joined.strip()
+
+
+def sanitize_text_for_tts(text: str) -> str:
+    """Post-procesador obligatorio previo al TTS.
+
+    Elimina marcadores estructurales que nunca deben locutarse:
+    - Encabezados Markdown (`#`, `##`, etc.)
+    - Numeración de capítulos/escenas al inicio de línea (`1.`, `2.`, `Chapter 2:`, `Scene 1:`)
+    - Corchetes de acotación (`[pause]`, `[music]`, etc.)
+    - Comillas mal cerradas (`"`, `“`/`”`, `«`/`»`)
+    """
+    if not text:
+        return ""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    raw_paragraphs = [p for p in _PARAGRAPH_BREAK_RE.split(normalized) if p.strip()]
+    has_other = len(raw_paragraphs) > 1
+    paragraphs: list[str] = []
+    for raw_para in raw_paragraphs:
+        cleaned = _strip_structural_markers_from_paragraph(raw_para, has_other_paragraphs=has_other)
+        if cleaned:
+            paragraphs.append(cleaned)
+    return "\n\n".join(paragraphs)
+
+
 def clean_single_newlines(text: str) -> str:
     """Une saltos de línea simples dentro de un mismo párrafo y preserva párrafos (`\\n\\n`)."""
     if not text:
@@ -185,12 +348,14 @@ def _is_english_language(language: str | None) -> bool:
 
 
 def normalize_text_for_tts(text: str, *, language: str = "en") -> str:
-    """Normaliza texto justo antes de enviarlo al motor TTS.
+    """Normaliza y sanitiza texto justo antes de enviarlo al motor TTS.
 
-    1. Une saltos de línea simples dentro de cada párrafo (preservando `\\n\\n`).
-    2. En inglés, convierte fechas con coma y años de 4 dígitos a lectura natural hablada.
+    1. Elimina encabezados Markdown, numeración de capítulos/escenas, acotaciones `[...]` y comillas rotas.
+    2. Une saltos de línea simples dentro de cada párrafo (preservando `\\n\\n`).
+    3. En inglés, convierte fechas con coma y años de 4 dígitos a lectura natural hablada.
     """
-    cleaned = clean_single_newlines(text)
+    sanitized = sanitize_text_for_tts(text)
+    cleaned = clean_single_newlines(sanitized)
     if not cleaned:
         return ""
     if _is_english_language(language):

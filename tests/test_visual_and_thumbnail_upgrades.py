@@ -708,3 +708,115 @@ def test_channel_thumbnail_templates_and_era_silhouettes_are_visually_distinct(t
     arr_snow = np.asarray(Image.open(bg_snow).convert("RGB"), dtype=np.float32)
     assert float(np.mean(np.abs(arr_fitz - arr_florence))) > 6.0
     assert float(np.mean(np.abs(arr_fitz - arr_snow))) > 4.0
+
+
+def test_oak_island_sleep_history_uses_forest_island_motif_instead_of_classical_arches(tmp_path: Path) -> None:
+    """En `bedtime_stories` (`sleep_history`), Oak Island debe inferir `forest` y no caer en arcos clásicos."""
+    import numpy as np
+
+    from src.visual_scenes import infer_environment
+
+    env = infer_environment("The Oak Island Money Pit of 1795 in Nova Scotia")
+    theme = infer_visual_theme("The Oak Island Money Pit of 1795 in Nova Scotia")
+    assert env == "forest"
+    assert theme == "forest"
+
+    bg_oak = render_thumbnail_thematic_bg(
+        tmp_path / "oak_island_bg.png",
+        theme=theme,
+        channel_mode="sleep_history",
+        variant_index=0,
+    )
+    bg_generic_arches = render_thumbnail_thematic_bg(
+        tmp_path / "generic_arches_bg.png",
+        theme="generic_archive",
+        channel_mode="sleep_history",
+        variant_index=0,
+    )
+    assert has_right_side_visual_interest(bg_oak) is True
+    arr_oak = np.asarray(Image.open(bg_oak).convert("RGB"), dtype=np.float32)
+    arr_arches = np.asarray(Image.open(bg_generic_arches).convert("RGB"), dtype=np.float32)
+    assert float(np.mean(np.abs(arr_oak - arr_arches))) > 5.0
+
+
+def test_archive_documentary_has_at_least_6_distinct_visuals_per_2min_and_dynamic_chapter_hud(tmp_path: Path) -> None:
+    """En 2 minutos de documental debe haber >= 6-8 tipos visuales distintos y HUD actualizado por capítulo."""
+    from src.models import FactSheetDate
+    from src.visual_scenes import SHOT_CYCLE
+
+    assert len(SHOT_CYCLE) >= 8
+
+    seg_count, seg_dur, _ = plan_documentary_segments(120.0, crossfade_sec=0.8)
+    assert seg_count >= 8
+    assert seg_dur <= 18.0
+
+    # Simular 9 segmentos en 2 minutos con texto repetitivo (sin keywords variados)
+    recent: list[str] = []
+    prev = None
+    chosen: list[str] = []
+    for idx in range(seg_count):
+        shot = classify_documentary_shot(
+            "Waves rolled over the steel hull in the dark strait.",
+            segment_index=idx,
+            prev_shot=prev,
+            recent_shots=recent[-5:],  # type: ignore[arg-type]
+        )
+        chosen.append(shot)
+        prev = shot
+        recent.append(shot)
+
+    # Al menos 6-8 tipos visuales distintos en 2 minutos, nunca repetidos seguidos
+    assert len(set(chosen)) >= 6
+    assert all(a != b for a, b in zip(chosen, chosen[1:]))
+
+    # Renderizar las 4 nuevas tarjetas de evidencia/timeline/extracto/radar
+    card = HistoricalCard(
+        exact_period="June 1947",
+        thumbnail_date_label="JUNE 1947",
+        specific_location="Malacca Strait, Indonesia",
+        verifiable_facts=["Distress call received by multiple ships in the Malacca Strait."],
+        period_material_vocabulary=["Morse key", "cargo freighter"],
+        key_dates=[
+            FactSheetDate(date="June 1947", event="SOS transmission received in Malacca Strait"),
+            FactSheetDate(date="1948", event="First published maritime inquiry"),
+        ],
+        verified_quotes=["All officers including captain are dead, lying in chartroom and bridge."],
+    )
+    for idx, shot_type in enumerate(("evidence_dossier", "timeline_card", "transmission_excerpt", "radar_sonar_grid")):
+        out = render_documentary_plate(
+            tmp_path / f"plate_{shot_type}.png",
+            shot_type=shot_type,  # type: ignore[arg-type]
+            theme="open_water",
+            segment_index=idx,
+            width=640,
+            height=360,
+            modern_era=True,
+            historical_card=card,
+            chapter_title=f"Chapter {idx + 1}: Malacca Strait",
+        )
+        assert out.is_file()
+        with Image.open(out) as img:
+            assert img.size == (640, 360)
+
+    # HUD ARCHIVE LOG debe reactivarse en cada cambio de capítulo con datos actualizados
+    used: set[str] = set()
+    ov_ch1 = extract_documentary_overlay(
+        "The freighter drifted silently under a humid sky.",
+        historical_card=card,
+        used_overlays=used,
+        chapter_title="The Silent Distress Call",
+        chapter_changed=True,
+    )
+    ov_ch2 = extract_documentary_overlay(
+        "Boarders stepped onto the deck without hearing an engine.",
+        historical_card=card,
+        used_overlays=used,
+        chapter_title="Boarding the Ourang Medan",
+        chapter_changed=True,
+    )
+    assert ov_ch1 is not None and ov_ch2 is not None
+    assert "ARCHIVE LOG" in ov_ch1.secondary_text
+    assert "ARCHIVE LOG" in ov_ch2.secondary_text
+    assert ov_ch1.primary_text != ov_ch2.primary_text
+    assert "SILENT DISTRESS CALL" in ov_ch1.primary_text
+    assert "BOARDING THE OURANG MEDAN" in ov_ch2.primary_text

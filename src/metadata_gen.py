@@ -48,7 +48,7 @@ MIN_HOOK_WORDS = 2
 MAX_HOOK_WORDS = 4
 EXPECTED_THUMBNAIL_HOOKS = 3
 DEFAULT_MAX_TAGS = 15
-MAX_METADATA_SCRIPT_CHARS = 8000
+MAX_METADATA_SCRIPT_CHARS = 6800
 DEFAULT_METADATA_MAX_TOKENS = 2048
 DEFAULT_METADATA_TIMEOUT_SEC = 180.0
 MAX_VALIDATION_RETRIES = 1
@@ -266,6 +266,8 @@ class PackageMetadataLLMOutput(StrictModel):
 
 
 _WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9À-ÿ]+(?:['’][A-Za-z0-9À-ÿ]+)?")
+_EYEBROW_SEGMENT_SPLIT_RE = re.compile(r"\s*(?:[·•|/]|\s[-–—]\s)\s*")
+_BARE_NUMBER_SEGMENT_RE = re.compile(r"^#?\s*(\d+(?:[.,]\d+)?)\s*$")
 _BC_TO_AD_RANGE_RE = re.compile(
     r"\b\d{1,4}\s*(?:BC|BCE)\s*[-–—]\s*\d{1,4}\s*(?:AD|CE|BC|BCE)\b",
     re.IGNORECASE,
@@ -294,6 +296,40 @@ _ESSAY_DOCUMENTARY_TITLE_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_TITLE_LEADING_META_MIDDOT_RE = re.compile(
+    r"^\s*(?:c\.\s*)?\d{1,4}(?:\s*(?:BC|BCE|AD|CE))?\s*[·•]\s*",
+    re.IGNORECASE,
+)
+_TITLE_META_MIDDOT_RE = re.compile(r"\s[·•]\s")
+_TRAILING_DASH_YEAR_RANGE_RE = re.compile(
+    r"\s*[—–-]\s*(?:[^—–-]{0,36},\s*)?(?:c\.\s*)?\d{3,4}\s*(?:BC|BCE|AD|CE)?\s*[-–—]\s*\d{2,4}(?:\s*(?:BC|BCE|AD|CE))?\s*$",
+    re.IGNORECASE,
+)
+_SLEEP_HISTORY_SUFFIX = "| Sleep History"
+_SLEEP_HISTORY_SUFFIX_RE = re.compile(r"\s*\|\s*sleep\s+history\s*$", re.IGNORECASE)
+_SLEEP_ALT_SUFFIX_RE = re.compile(r"\s*(?:\||[-–—])\s*(?:bedtime\s+history|history\s+for\s+sleep|sleep\s+story)\s*$", re.IGNORECASE)
+_GENERIC_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:the\s+)?echo(?:es)?\s+of\s+\d{3,4}\b", re.IGNORECASE),
+    re.compile(r"^(?:a\s+)?mystery\s+on\s+the\s+high\s+seas\b", re.IGNORECASE),
+    re.compile(r"^(?:an?\s+)?unsolved\s+mystery\s+(?:of|from)\s+\d{3,4}\b", re.IGNORECASE),
+    re.compile(r"^(?:the\s+)?(?:forgotten|untold|dark)\s+(?:story|mystery|secret)\s+of\s+\d{3,4}\b", re.IGNORECASE),
+)
+_GENERIC_SUBJECT_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "from", "with", "into", "over", "under", "about", "that", "this",
+        "what", "why", "how", "who", "when", "where", "did", "was", "were", "has", "have",
+        "had", "its", "their", "our", "your", "his", "her", "not", "never", "still", "only",
+        "story", "stories", "history", "sleep", "bedtime", "mystery", "mysteries", "secret",
+        "secrets", "echo", "echoes", "high", "seas", "lost", "untold", "forgotten", "true",
+        "real", "ancient", "quiet", "night", "dark", "last", "final", "strange", "eerie",
+        "unsolved", "unexplained", "vanished", "disappeared", "incident", "case", "tale",
+        "tales", "archive", "documentary", "century", "era", "period", "years", "year",
+        "los", "las", "una", "uno", "del", "con", "por", "para", "sin", "sobre", "historia",
+        "misterio", "secreto", "noche", "caso", "relato",
+    }
+)
+MAX_PRIMARY_TITLE_CHARS = 60
+MAX_SHORT_TITLE_CHARS = 45
 
 
 def _has_broad_date_range(text: str) -> bool:
@@ -356,13 +392,57 @@ def build_historical_eyebrow(historical_card: HistoricalCard) -> str:
     return date_label
 
 
+def _has_bare_number_without_unit(eyebrow: str) -> str | None:
+    """Detecta números sueltos sin unidad en el badge (ej. `'1937 · 25 · OURANG MEDAN'`).
+
+    Permite un único año calendario de 4 dígitos (`1000..2099`) como segmento propio
+    (ej. `'OAK ISLAND · 1795'`, `'1845 · 129 MEN VANISHED'`), pero rechaza cualquier número
+    suelto sin unidad (`'25'`, `'3'`, `'129'`) o múltiples segmentos puramente numéricos.
+    """
+    segments = [seg.strip() for seg in _EYEBROW_SEGMENT_SPLIT_RE.split(eyebrow.strip()) if seg.strip()]
+    bare_year_count = 0
+    for seg in segments:
+        match = _BARE_NUMBER_SEGMENT_RE.match(seg)
+        if not match:
+            continue
+        raw_num = match.group(1)
+        if raw_num.isdigit() and len(raw_num) == 4 and 1000 <= int(raw_num) <= 2099:
+            bare_year_count += 1
+            if bare_year_count > 1:
+                return seg
+            continue
+        return seg
+    return None
+
+
+def _strip_bare_number_segments(eyebrow: str) -> str:
+    """Elimina segmentos puramente numéricos sin unidad preservando fecha y lugar legibles."""
+    segments = [seg.strip() for seg in _EYEBROW_SEGMENT_SPLIT_RE.split(eyebrow.strip()) if seg.strip()]
+    kept: list[str] = []
+    bare_year_seen = False
+    for seg in segments:
+        match = _BARE_NUMBER_SEGMENT_RE.match(seg)
+        if match:
+            raw_num = match.group(1)
+            if raw_num.isdigit() and len(raw_num) == 4 and 1000 <= int(raw_num) <= 2099 and not bare_year_seen:
+                bare_year_seen = True
+                kept.append(seg)
+            continue
+        kept.append(seg)
+    return " · ".join(kept)
+
+
 def resolve_verified_eyebrow(
     eyebrow: str | None,
     *,
     historical_card: HistoricalCard | None = None,
 ) -> str:
-    """Garantiza que el badge superior use la fecha verificada de `historical_card` y nunca un rango genérico."""
+    """Garantiza que el badge superior sea legible, sin números sueltos sin unidad y con fecha verificada."""
     cleaned = " ".join((eyebrow or "").strip().split())
+    if cleaned and _has_bare_number_without_unit(cleaned) is not None:
+        if historical_card is not None:
+            return build_historical_eyebrow(historical_card)
+        cleaned = _strip_bare_number_segments(cleaned)
     if historical_card is None:
         return cleaned
     if not cleaned or _has_broad_date_range(cleaned):
@@ -374,8 +454,56 @@ def resolve_verified_eyebrow(
     return cleaned
 
 
+def _ensure_sleep_history_suffix(title: str) -> str:
+    """Garantiza que un título de `sleep_history` termine consistentemente en `| Sleep History`."""
+    cleaned = " ".join(title.strip().split())
+    if not cleaned:
+        return cleaned
+    if _SLEEP_HISTORY_SUFFIX_RE.search(cleaned):
+        base = _SLEEP_HISTORY_SUFFIX_RE.sub("", cleaned).strip(" |-—–:")
+        return f"{base} {_SLEEP_HISTORY_SUFFIX}" if base else cleaned
+    base = _SLEEP_ALT_SUFFIX_RE.sub("", cleaned).strip(" |-—–:")
+    return f"{base} {_SLEEP_HISTORY_SUFFIX}" if base else cleaned
+
+
+def _strip_trailing_dash_year_range(title: str) -> str:
+    """Elimina guiones largos con rangos de años innecesarios al final (ej. `— 1845–1848`)."""
+    cleaned = _TRAILING_DASH_YEAR_RANGE_RE.sub("", title.strip()).strip(" -–—:")
+    return cleaned or title.strip()
+
+
+def _extract_subject_tokens(
+    *,
+    blueprint: ScriptBlueprint | None = None,
+    historical_card: HistoricalCard | None = None,
+    anchor_entities: list[str] | None = None,
+    script_title: str = "",
+) -> set[str]:
+    """Extrae tokens concretos del sujeto principal para detectar títulos genéricos sin sujeto."""
+    raw_parts: list[str] = [script_title]
+    if anchor_entities:
+        raw_parts.extend(anchor_entities)
+    if historical_card is not None:
+        raw_parts.append(historical_card.specific_location)
+        for ent in historical_card.real_entities:
+            raw_parts.append(ent.name)
+    if blueprint is not None:
+        raw_parts.extend([blueprint.working_topic, blueprint.era_and_setting, blueprint.core_angle])
+        for ent in blueprint.fact_sheet.entities:
+            raw_parts.append(ent.name)
+
+    tokens: set[str] = set()
+    for part in raw_parts:
+        for tok in _WORD_TOKEN_RE.findall(part):
+            low = tok.casefold()
+            if len(low) < 3 or low.isdigit() or low in _GENERIC_SUBJECT_STOPWORDS:
+                continue
+            tokens.add(low)
+    return tokens
+
+
 def validate_documentary_titles(titles: list[str], channel_cfg: ChannelConfig) -> list[str]:
-    """Rechaza títulos tipo ensayo académico (ej. ': Theories and Evidence') en modo `archive_documentary`."""
+    """Rechaza títulos tipo ensayo académico y guiones largos con rangos de años en `archive_documentary`."""
     if channel_cfg.channel_mode != "archive_documentary":
         return []
     errors: list[str] = []
@@ -385,6 +513,82 @@ def validate_documentary_titles(titles: list[str], channel_cfg: ChannelConfig) -
                 f"El título {title!r} usa un subtítulo tipo ensayo prohibido en `archive_documentary`; "
                 "reescribilo con tensión narrativa o una pregunta concreta alineada al `thumbnail_hook`."
             )
+        if _TRAILING_DASH_YEAR_RANGE_RE.search(title):
+            errors.append(
+                f"El título {title!r} termina con un guion largo y rango de años innecesario; "
+                "eliminalo para mantener un título limpio de YouTube."
+            )
+    return errors
+
+
+def validate_title_options(
+    titles: list[str],
+    channel_cfg: ChannelConfig,
+    *,
+    thumbnail_eyebrow: str = "",
+    anchor_entities: list[str] | None = None,
+    blueprint: ScriptBlueprint | None = None,
+    historical_card: HistoricalCard | None = None,
+    script_title: str = "",
+) -> list[str]:
+    """Valida reglas de calidad editorial para las opciones de título de YouTube."""
+    errors: list[str] = []
+    errors.extend(validate_documentary_titles(titles, channel_cfg))
+
+    norm_eyebrow = _normalize_match_text(thumbnail_eyebrow) if thumbnail_eyebrow else ""
+    check_subject = blueprint is not None or historical_card is not None
+    subject_tokens = (
+        _extract_subject_tokens(
+            blueprint=blueprint,
+            historical_card=historical_card,
+            anchor_entities=anchor_entities,
+            script_title=script_title,
+        )
+        if check_subject
+        else set()
+    )
+
+    for idx, raw_title in enumerate(titles):
+        title = " ".join(raw_title.strip().split())
+        if not title:
+            continue
+
+        if _TITLE_LEADING_META_MIDDOT_RE.search(title) or _TITLE_META_MIDDOT_RE.search(title):
+            errors.append(
+                f"El título #{idx + 1} ({title!r}) parece metadata concatenada con puntos medios (`·`); "
+                "escribí un título real de YouTube orientado a CTR y búsqueda."
+            )
+
+        title_without_sleep = _SLEEP_HISTORY_SUFFIX_RE.sub("", title).strip()
+        norm_title = _normalize_match_text(title_without_sleep)
+        if norm_eyebrow and norm_title == norm_eyebrow:
+            errors.append(
+                f"El título #{idx + 1} ({title!r}) duplica exactamente `thumbnail_eyebrow` ({thumbnail_eyebrow!r}); "
+                "el título debe complementar la miniatura sin repetir el badge."
+            )
+
+        if any(pat.search(title_without_sleep) for pat in _GENERIC_TITLE_PATTERNS):
+            errors.append(
+                f"El título #{idx + 1} ({title!r}) es demasiado genérico y omite el sujeto principal del episodio."
+            )
+        elif subject_tokens:
+            title_tokens = {
+                tok.casefold()
+                for tok in _WORD_TOKEN_RE.findall(title_without_sleep)
+                if len(tok) >= 3 and not tok.isdigit() and tok.casefold() not in _GENERIC_SUBJECT_STOPWORDS
+            }
+            if not (title_tokens & subject_tokens):
+                errors.append(
+                    f"El título #{idx + 1} ({title!r}) no menciona el sujeto principal ni ninguna entidad/lugar "
+                    "concreto del episodio."
+                )
+
+        if channel_cfg.channel_mode == "sleep_history" and not _SLEEP_HISTORY_SUFFIX_RE.search(title):
+            errors.append(
+                f"El título #{idx + 1} ({title!r}) debe terminar en `| Sleep History` de forma consistente "
+                "para el canal `sleep_history`."
+            )
+
     return errors
 
 
@@ -418,6 +622,13 @@ def validate_thumbnail_eyebrow(
         errors.append(
             f"`thumbnail_eyebrow` ({eyebrow!r}) contiene un rango temporal demasiado amplio; "
             "usá el año o siglo exacto de la ficha histórica."
+        )
+
+    bare_num = _has_bare_number_without_unit(eyebrow)
+    if bare_num is not None:
+        errors.append(
+            f"`thumbnail_eyebrow` ({eyebrow!r}) contiene el número suelto sin unidad {bare_num!r}; "
+            "usá un formato legible para humanos como 'JUNE 1947 · MALACCA STRAIT' o 'OAK ISLAND · 1795'."
         )
 
     if historical_card is not None:
@@ -634,25 +845,34 @@ def _sanitize_package_output_after_retry(
     logger = get_logger(__name__)
     updates: dict[str, Any] = {}
 
-    # 1. Títulos documentales con subtítulo tipo ensayo (ej. ": Theories and Evidence")
-    if channel_cfg.channel_mode == "archive_documentary":
-        fixed_title = _ESSAY_DOCUMENTARY_TITLE_RE.sub("", candidate.title).strip(" :-—–")
-        if fixed_title and fixed_title != candidate.title:
-            logger.warning("Sanitizando título documental tipo ensayo: %r -> %r", candidate.title, fixed_title)
-            updates["title"] = fixed_title
-        fixed_variants: list[str] = []
-        variants_changed = False
-        for variant in candidate.title_variants:
-            cleaned_v = _ESSAY_DOCUMENTARY_TITLE_RE.sub("", variant).strip(" :-—–")
-            if cleaned_v and cleaned_v != variant:
-                variants_changed = True
-                fixed_variants.append(cleaned_v)
-            else:
-                fixed_variants.append(variant)
-        if variants_changed:
-            updates["title_variants"] = fixed_variants
+    # 1. Títulos documentales con subtítulo tipo ensayo o guion largo con rango de años,
+    #    y sufijo `| Sleep History` consistente en `sleep_history`.
+    def _clean_title_for_mode(raw: str) -> str:
+        text = " ".join(raw.strip().split())
+        if channel_cfg.channel_mode == "archive_documentary":
+            text = _ESSAY_DOCUMENTARY_TITLE_RE.sub("", text).strip(" :-—–")
+            text = _strip_trailing_dash_year_range(text)
+        elif channel_cfg.channel_mode == "sleep_history":
+            text = _ensure_sleep_history_suffix(text)
+        return text
 
-    # 2. `thumbnail_eyebrow`: asegurar 2-5 palabras y fecha verificada (sin eslogan del canal)
+    fixed_title = _clean_title_for_mode(candidate.title)
+    if fixed_title and fixed_title != candidate.title:
+        logger.warning("Sanitizando título principal tras reintento: %r -> %r", candidate.title, fixed_title)
+        updates["title"] = fixed_title
+    fixed_variants: list[str] = []
+    variants_changed = False
+    for variant in candidate.title_variants:
+        cleaned_v = _clean_title_for_mode(variant)
+        if cleaned_v and cleaned_v != variant:
+            variants_changed = True
+            fixed_variants.append(cleaned_v)
+        else:
+            fixed_variants.append(variant)
+    if variants_changed:
+        updates["title_variants"] = fixed_variants
+
+    # 2. `thumbnail_eyebrow`: asegurar 2-5 palabras, sin números sueltos sin unidad y fecha verificada
     eyebrow_errors = validate_thumbnail_eyebrow(
         candidate.thumbnail_eyebrow,
         channel_cfg,
@@ -663,8 +883,11 @@ def _sanitize_package_output_after_retry(
         if historical_card is not None:
             fallback_eyebrow = build_historical_eyebrow(historical_card)
         else:
-            words = _extract_word_tokens(candidate.thumbnail_eyebrow)
-            if len(words) > MAX_EYEBROW_WORDS:
+            cleaned_no_bare = _strip_bare_number_segments(candidate.thumbnail_eyebrow)
+            words = _extract_word_tokens(cleaned_no_bare)
+            if MIN_EYEBROW_WORDS <= len(words) <= MAX_EYEBROW_WORDS:
+                fallback_eyebrow = cleaned_no_bare
+            elif len(words) > MAX_EYEBROW_WORDS:
                 fallback_eyebrow = " ".join(words[:MAX_EYEBROW_WORDS]).upper()
             elif blueprint is not None and blueprint.era_and_setting.strip():
                 era_words = _extract_word_tokens(blueprint.era_and_setting)
@@ -753,7 +976,17 @@ def validate_package_metadata(
 ) -> list[str]:
     """Ejecuta todas las validaciones deterministas sobre `PackageMetadataLLMOutput`."""
     errors: list[str] = []
-    errors.extend(validate_documentary_titles([output.title, *output.title_variants], channel_cfg))
+    errors.extend(
+        validate_title_options(
+            [output.title, *output.title_variants],
+            channel_cfg,
+            thumbnail_eyebrow=output.thumbnail_eyebrow,
+            anchor_entities=output.thumbnail_anchor_entities,
+            blueprint=blueprint,
+            historical_card=historical_card,
+            script_title=script_title,
+        )
+    )
     errors.extend(
         validate_thumbnail_eyebrow(
             output.thumbnail_eyebrow,
@@ -1119,13 +1352,29 @@ def _build_five_title_options(
     *,
     story_title: str = "",
     era_and_setting: str = "",
+    channel_mode: str = "archive_documentary",
 ) -> list[str]:
-    """Normaliza `title` + `title_variants` a una lista exacta de 5 opciones para `MetadataDocument`."""
+    """Normaliza `title` + `title_variants` a una lista exacta de 5 opciones limpias para `MetadataDocument`.
+
+    Nunca concatena metadata con guiones largos y rangos de años (`— 1845–1848`), y en
+    `sleep_history` asegura el sufijo consistente `| Sleep History` en las 5 opciones.
+    """
+    del era_and_setting  # Nunca concatenar `era_and_setting` como sufijo de metadata en títulos.
     options: list[str] = []
     seen: set[str] = set()
 
-    def _push(candidate: str) -> None:
+    def _normalize_candidate(candidate: str) -> str:
         cleaned = " ".join(candidate.strip().split())
+        if not cleaned:
+            return ""
+        if channel_mode == "archive_documentary":
+            cleaned = _strip_trailing_dash_year_range(cleaned)
+        elif channel_mode == "sleep_history":
+            cleaned = _ensure_sleep_history_suffix(cleaned)
+        return cleaned
+
+    def _push(candidate: str) -> None:
+        cleaned = _normalize_candidate(candidate)
         if not cleaned:
             return
         key = cleaned.casefold()
@@ -1139,8 +1388,6 @@ def _build_five_title_options(
         _push(variant)
     if story_title:
         _push(story_title)
-    if era_and_setting and len(options) < 5:
-        _push(f"{title.strip()} — {era_and_setting.strip()[:35]}")
 
     base_idx = 0
     while len(options) < 5:
@@ -1346,7 +1593,7 @@ def generate_metadata(
             package_output.title,
             package_output.title_variants,
             story_title=script.title,
-            era_and_setting=blueprint.era_and_setting if blueprint is not None else "",
+            channel_mode=resolved_channel.channel_mode,
         )
         final_description = build_description_with_chapters(
             package_output.description,

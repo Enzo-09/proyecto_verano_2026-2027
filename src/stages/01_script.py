@@ -34,6 +34,7 @@ from src.models import (
     BlocksProgressDocument,
     BlueprintBlock,
     ChannelConfig,
+    FactSheet,
     GeneratedBlockRecord,
     HistoricalCard,
     JobRunConfig,
@@ -47,6 +48,17 @@ from src.models import (
     save_json_model,
 )
 from src.providers.llm import LLMProvider, LLMResponse, OpenAICompatibleLLM
+from src.script_guards import (
+    detect_character_name_collision,
+    detect_invented_dialogue,
+    detect_second_person_perspective,
+    detect_sleep_alert_words,
+    detect_sleep_archetype_leakage,
+    detect_sleep_fast_dialogue,
+    detect_sleep_perspective_shift,
+    detect_structural_markers,
+    normalize_channel_mode,
+)
 from src.sources.reddit import (
     build_source_from_pinned_post,
     fetch_next_reddit_story,
@@ -68,23 +80,44 @@ from src.topic_guard import (
     validate_topic_alignment,
     write_topic_lock,
 )
+from src.tts_text_normalizer import sanitize_text_for_tts
 from src.utils import generate_job_id, get_logger, load_effective_channel_config
 
 SOURCE_FILENAME = "01_source.json"
 HISTORICAL_CARD_FILENAME = "02a_historical_card.json"
+FACT_SHEET_FILENAME = "02a_fact_sheet.json"
 BLUEPRINT_FILENAME = "02a_blueprint.json"
 BLOCKS_PROGRESS_FILENAME = "02a_blocks_progress.json"
 SCRIPT_QA_FILENAME = "02b_script_qa.json"
 SCRIPT_FILENAME = "02_script.json"
 
 PROMPT_FACT_CHECK = "01_fact_check.md"
+PROMPT_FACT_SHEET_ARCHIVE = "01_fact_sheet_archive.md"
+PROMPT_FACT_CHECK_SLEEP = "01_fact_check_sleep.md"
 PROMPT_OUTLINE = "01a_outline.md"
+PROMPT_OUTLINE_ARCHIVE = "01a_outline_archive.md"
+PROMPT_OUTLINE_SLEEP = "01a_outline_sleep.md"
 PROMPT_BLOCK_WRITER = "01b_block_writer.md"
+PROMPT_BLOCK_WRITER_ARCHIVE = "01b_block_writer_archive.md"
+PROMPT_BLOCK_WRITER_SLEEP = "01b_block_writer_sleep.md"
 PROMPT_SCRIPT_QA = "01c_script_qa.md"
+PROMPT_SCRIPT_QA_ARCHIVE = "01c_script_qa_archive.md"
+PROMPT_SCRIPT_QA_SLEEP = "01c_script_qa_sleep.md"
 PROMPT_POLISH = "oral_polish.md"
 PROMPT_SEGMENT = "scene_segmentation.md"
 PROMPT_REWRITE_SECTION = "01d_rewrite_section.md"
 PROMPT_TOPIC_LOCK_RETRY = "01e_topic_lock_retry.md"
+
+_MODE_PROMPT_MAP: dict[tuple[str, str], str] = {
+    (PROMPT_FACT_CHECK, "archive_documentary"): PROMPT_FACT_SHEET_ARCHIVE,
+    (PROMPT_FACT_CHECK, "sleep_history"): PROMPT_FACT_CHECK_SLEEP,
+    (PROMPT_OUTLINE, "archive_documentary"): PROMPT_OUTLINE_ARCHIVE,
+    (PROMPT_OUTLINE, "sleep_history"): PROMPT_OUTLINE_SLEEP,
+    (PROMPT_BLOCK_WRITER, "archive_documentary"): PROMPT_BLOCK_WRITER_ARCHIVE,
+    (PROMPT_BLOCK_WRITER, "sleep_history"): PROMPT_BLOCK_WRITER_SLEEP,
+    (PROMPT_SCRIPT_QA, "archive_documentary"): PROMPT_SCRIPT_QA_ARCHIVE,
+    (PROMPT_SCRIPT_QA, "sleep_history"): PROMPT_SCRIPT_QA_SLEEP,
+}
 
 WORDS_PER_SECOND = 2.5
 TEST_MODE_TARGET_WORDS = 105
@@ -216,6 +249,79 @@ class ScriptStageResult:
     blueprint_path: Path | None = None
     qa_report_path: Path | None = None
     historical_card_path: Path | None = None
+
+
+def _resolve_mode_prompt(prompts_dir: Path, base_filename: str, channel_mode: str) -> str:
+    """Devuelve la plantilla aislada por modo si existe en `prompts_dir`, o la genérica como fallback."""
+    mode = normalize_channel_mode(channel_mode)
+    candidate = _MODE_PROMPT_MAP.get((base_filename, mode))
+    if candidate and (prompts_dir / candidate).is_file():
+        return candidate
+    return base_filename
+
+
+def _build_fact_sheet_from_card(card: HistoricalCard) -> FactSheet:
+    """Construye un `FactSheet` estructurado a partir de la ficha histórica del Paso 0."""
+    return FactSheet(
+        exact_location=card.specific_location,
+        entities=list(card.real_entities),
+        key_dates=list(card.key_dates),
+        confirmed_facts=list(card.verifiable_facts),
+        verified_quotes=list(card.verified_quotes),
+        disputed_or_unknown=list(card.legend_or_unconfirmed),
+    )
+
+
+def _merge_card_into_fact_sheet(fact_sheet: FactSheet, card: HistoricalCard | None) -> FactSheet:
+    """Enriquece el `FactSheet` del blueprint con campos verificados del Paso 0 sin duplicar."""
+    if card is None:
+        return fact_sheet
+
+    exact_location = fact_sheet.exact_location or card.specific_location
+    entities = list(fact_sheet.entities)
+    existing_entity_names = {e.name.strip().lower() for e in entities}
+    for ent in card.real_entities:
+        if ent.name.strip().lower() not in existing_entity_names:
+            entities.append(ent)
+            existing_entity_names.add(ent.name.strip().lower())
+
+    key_dates = list(fact_sheet.key_dates)
+    existing_dates = {(kd.date.strip().lower(), kd.event.strip().lower()) for kd in key_dates}
+    for kd in card.key_dates:
+        pair = (kd.date.strip().lower(), kd.event.strip().lower())
+        if pair not in existing_dates:
+            key_dates.append(kd)
+            existing_dates.add(pair)
+
+    confirmed = list(fact_sheet.confirmed_facts)
+    existing_confirmed = {f.strip().lower() for f in confirmed}
+    for fact in card.verifiable_facts:
+        if fact.strip().lower() not in existing_confirmed:
+            confirmed.append(fact)
+            existing_confirmed.add(fact.strip().lower())
+
+    verified_quotes = list(fact_sheet.verified_quotes)
+    existing_quotes = {q.strip().lower() for q in verified_quotes}
+    for quote in card.verified_quotes:
+        if quote.strip().lower() not in existing_quotes:
+            verified_quotes.append(quote)
+            existing_quotes.add(quote.strip().lower())
+
+    disputed = list(fact_sheet.disputed_or_unknown)
+    existing_disputed = {d.strip().lower() for d in disputed}
+    for item in card.legend_or_unconfirmed:
+        if item.strip().lower() not in existing_disputed:
+            disputed.append(item)
+            existing_disputed.add(item.strip().lower())
+
+    return FactSheet(
+        exact_location=exact_location,
+        entities=entities,
+        key_dates=key_dates,
+        confirmed_facts=confirmed,
+        verified_quotes=verified_quotes,
+        disputed_or_unknown=disputed,
+    )
 
 
 def _render_prompt(prompts_dir: Path, filename: str, **variables: object) -> str:
@@ -1034,6 +1140,7 @@ def _enforce_topic_lock(
         )
         for name in (
             HISTORICAL_CARD_FILENAME,
+            FACT_SHEET_FILENAME,
             BLUEPRINT_FILENAME,
             BLOCKS_PROGRESS_FILENAME,
             SCRIPT_QA_FILENAME,
@@ -1061,8 +1168,14 @@ def run_deterministic_qa(
     *,
     channel_mode: str = "archive_documentary",
     historical_card: HistoricalCard | None = None,
+    verified_quotes: Sequence[str] = (),
 ) -> list[ScriptQAIssue]:
-    """Ejecuta validaciones deterministas de clichés, repetición, anacronismos y tono por modo."""
+    """Ejecuta validaciones deterministas de clichés, repetición, anacronismos, perspectiva y tono por modo."""
+    mode = normalize_channel_mode(channel_mode)
+    effective_quotes = list(verified_quotes)
+    if historical_card is not None and historical_card.verified_quotes:
+        effective_quotes.extend(historical_card.verified_quotes)
+
     issues: list[ScriptQAIssue] = []
     for block in blocks:
         for cliche in detect_banned_cliches(block.narration_text):
@@ -1077,7 +1190,57 @@ def run_deterministic_qa(
                     ),
                 )
             )
-        if channel_mode == "sleep_history":
+        for marker in detect_structural_markers(block.narration_text):
+            issues.append(
+                ScriptQAIssue(
+                    block_index=block.block_index,
+                    type="tone_mismatch",
+                    quote=marker,
+                    fix_instruction=(
+                        f"Remove structural marker '{marker}' (Markdown headings, chapter/scene numbering, "
+                        "or bracketed stage directions) and return clean spoken prose only."
+                    ),
+                )
+            )
+        if mode == "archive_documentary":
+            second_person = detect_second_person_perspective(block.narration_text)
+            if second_person:
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="tone_mismatch",
+                        quote=", ".join(second_person[:4]),
+                        fix_instruction=(
+                            "Rewrite strictly in objective chronological 3rd-person documentary style. "
+                            "Remove all 2nd-person pronouns ('you', 'your', 'yourself')."
+                        ),
+                    )
+                )
+            for leak in detect_sleep_archetype_leakage(block.narration_text):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="tone_mismatch",
+                        quote=leak,
+                        fix_instruction=(
+                            f"Remove Sleep History archetype/phrasing '{leak}' and stick strictly to "
+                            "documented historical facts in objective 3rd-person prose."
+                        ),
+                    )
+                )
+            for dialogue in detect_invented_dialogue(block.narration_text, verified_quotes=effective_quotes):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="fact_hallucination",
+                        quote=dialogue,
+                        fix_instruction=(
+                            f"Remove invented fictional dialogue '{dialogue}'. Use only verified quotes "
+                            "from the fact_sheet or paraphrase objectively in 3rd person."
+                        ),
+                    )
+                )
+        elif mode == "sleep_history":
             for meta_phrase in detect_sleep_meta_phrases(block.narration_text):
                 issues.append(
                     ScriptQAIssue(
@@ -1086,7 +1249,31 @@ def run_deterministic_qa(
                         quote=meta_phrase,
                         fix_instruction=(
                             f"Remove academic/meta-historical phrase '{meta_phrase}' and rewrite in "
-                            "immersive present-tense or gentle second-person sensory narration."
+                            "calm, immersive sensory narration consistent from sentence 1."
+                        ),
+                    )
+                )
+            for alert_word in detect_sleep_alert_words(block.narration_text):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="tone_mismatch",
+                        quote=alert_word,
+                        fix_instruction=(
+                            f"Remove suspense/alert word '{alert_word}' and replace it with 100% calm, "
+                            "soothing, descriptive sensory language."
+                        ),
+                    )
+                )
+            for fast_dlg in detect_sleep_fast_dialogue(block.narration_text):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="tone_mismatch",
+                        quote=fast_dlg,
+                        fix_instruction=(
+                            f"Remove rapid/suspenseful dialogue '{fast_dlg}' and rewrite as calm, "
+                            "unhurried descriptive narration."
                         ),
                     )
                 )
@@ -1103,6 +1290,38 @@ def run_deterministic_qa(
                         ),
                     )
                 )
+
+    if mode == "sleep_history":
+        for shift_pos, snippet in detect_sleep_perspective_shift([b.narration_text for b in blocks]):
+            target_block = blocks[shift_pos - 1].block_index if 1 <= shift_pos <= len(blocks) else blocks[0].block_index
+            issues.append(
+                ScriptQAIssue(
+                    block_index=target_block,
+                    type="tone_mismatch",
+                    quote=snippet[:160],
+                    fix_instruction=(
+                        "Maintain one consistent narrative perspective from sentence 1 to the end. "
+                        "Do not open with a 3rd-person encyclopedic intro and jump to 2nd person later."
+                    ),
+                )
+            )
+        combined_sleep = "\n\n".join(b.narration_text for b in blocks)
+        for collision in detect_character_name_collision(combined_sleep):
+            target_block = next(
+                (b.block_index for b in blocks if collision.lower() in b.narration_text.lower()),
+                blocks[0].block_index,
+            )
+            issues.append(
+                ScriptQAIssue(
+                    block_index=target_block,
+                    type="prop_contradiction",
+                    quote=collision,
+                    fix_instruction=(
+                        f"Fix character name collision '{collision}': never assign the same name to "
+                        "the narrator and another character in the scene."
+                    ),
+                )
+            )
 
     for prev_block, curr_block in zip(blocks, blocks[1:]):
         overlaps = detect_ngram_overlaps(prev_block.narration_text, curr_block.narration_text)
@@ -1207,7 +1426,7 @@ def _assemble_script_document(
         mood = _PURPOSE_MOOD_MAP.get((blueprint.tone_profile, block.purpose), "calm" if blueprint.tone_profile == "calm_sleep" else "mysterious")
 
         for seg_idx, segment_text in enumerate(segments):
-            cleaned = segment_text.strip()
+            cleaned = sanitize_text_for_tts(segment_text).strip() or segment_text.strip()
             if not cleaned:
                 continue
             scenes.append(
@@ -1536,9 +1755,12 @@ def _run_original_three_step_pipeline(
     topic_for_prompt = f"{base_topic} (tone: {custom_tone})" if custom_tone else base_topic
     requested_topic = job_run_cfg.custom_topic if job_run_cfg is not None and job_run_cfg.custom_topic else None
 
+    fact_sheet_path = blueprint_path.parent / FACT_SHEET_FILENAME
+
     def _discard_topic_caches() -> None:
         for cache_path in (
             historical_card_path,
+            fact_sheet_path,
             blueprint_path,
             blocks_progress_path,
             qa_report_path,
@@ -1581,9 +1803,10 @@ def _run_original_three_step_pipeline(
             cache_reset = True
 
     def _generate_card(extra_note: str | None) -> HistoricalCard:
+        fact_check_file = _resolve_mode_prompt(prompts_root, PROMPT_FACT_CHECK, channel_cfg.channel_mode)
         fact_check_prompt = _render_prompt(
             prompts_root,
-            PROMPT_FACT_CHECK,
+            fact_check_file,
             channel_name=channel_cfg.name,
             channel_mode=channel_cfg.channel_mode,
             topic=topic_for_prompt,
@@ -1630,6 +1853,8 @@ def _run_original_three_step_pipeline(
                     if card_problems:
                         _fail_topic_mismatch(card_problems)
             save_json_model(historical_card, historical_card_path)
+            if normalize_channel_mode(channel_cfg.channel_mode) == "archive_documentary":
+                save_json_model(_build_fact_sheet_from_card(historical_card), fact_sheet_path)
         except TopicMismatchError:
             raise
         except Exception as exc:
@@ -1664,9 +1889,10 @@ def _run_original_three_step_pipeline(
     else:
         # Un blueprint nuevo invalida cualquier progreso parcial previo de bloques.
         blocks_progress_path.unlink(missing_ok=True)
+        outline_file = _resolve_mode_prompt(prompts_root, PROMPT_OUTLINE, channel_cfg.channel_mode)
         outline_prompt = _render_prompt(
             prompts_root,
-            PROMPT_OUTLINE,
+            outline_file,
             channel_name=channel_cfg.name,
             channel_mode=channel_cfg.channel_mode,
             target_minutes=target_minutes_str,
@@ -1734,6 +1960,11 @@ def _run_original_three_step_pipeline(
                     len(sanitized_bp.blocks),
                 )
                 blueprint = sanitized_bp
+        if historical_card is not None:
+            merged_fs = _merge_card_into_fact_sheet(blueprint.fact_sheet, historical_card)
+            blueprint = blueprint.model_copy(update={"fact_sheet": merged_fs})
+            if normalize_channel_mode(channel_cfg.channel_mode) == "archive_documentary":
+                save_json_model(merged_fs, fact_sheet_path)
         save_json_model(blueprint, blueprint_path)
 
     blocks = blueprint.blocks[:1] if test_mode else blueprint.blocks
@@ -1821,9 +2052,10 @@ def _run_original_three_step_pipeline(
             block_payload["reserved_for_future_blocks_FORBIDDEN_HERE"] = filtered_reserved
         current_block_json = json.dumps(block_payload, ensure_ascii=False, indent=2)
 
+        writer_file = _resolve_mode_prompt(prompts_root, PROMPT_BLOCK_WRITER, channel_cfg.channel_mode)
         writer_prompt = _render_prompt(
             prompts_root,
-            PROMPT_BLOCK_WRITER,
+            writer_file,
             block_index=block_plan.block_index,
             total_blocks=total_blocks,
             channel_name=channel_cfg.name,
@@ -1920,9 +2152,10 @@ def _run_original_three_step_pipeline(
             for rec in current_blocks
         ]
         assembled_blocks_json = json.dumps(assembled_payload, ensure_ascii=False, indent=2)
+        qa_file = _resolve_mode_prompt(prompts_root, PROMPT_SCRIPT_QA, channel_cfg.channel_mode)
         qa_prompt = _render_prompt(
             prompts_root,
-            PROMPT_SCRIPT_QA,
+            qa_file,
             channel_mode=channel_cfg.channel_mode,
             language=channel_cfg.language,
             historical_card_json=historical_card_json,
@@ -1945,6 +2178,7 @@ def _run_original_three_step_pipeline(
             current_blocks,
             channel_mode=channel_cfg.channel_mode,
             historical_card=historical_card,
+            verified_quotes=blueprint.fact_sheet.verified_quotes,
         )
         return merge_qa_reports(llm_qa, det_issues, valid_indices)
 

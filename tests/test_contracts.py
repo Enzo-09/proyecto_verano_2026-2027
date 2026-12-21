@@ -322,11 +322,20 @@ def test_audio_and_tts_profile_configs_and_channel_yamls() -> None:
     doc_raw = yaml.safe_load((REPO_ROOT / "channels" / "horror_nosleep_en.yaml").read_text(encoding="utf-8"))
     doc_cfg = ChannelConfig.model_validate(doc_raw)
     assert doc_cfg.channel_mode == "archive_documentary"
-    assert 0.97 <= doc_cfg.tts.speed <= 1.0
+    assert 1.05 <= doc_cfg.tts.speed <= 1.10
     assert doc_cfg.tts.pacing_profile == "archive_documentary"
     assert doc_cfg.audio.voice_postprocess_profile == "documentary_clear"
     assert -22.0 <= doc_cfg.audio.effective_music_gain_db <= -18.0
     assert doc_cfg.audio.enable_ducking is True
+
+    # Diferenciación estricta de voz, velocidad y pausas entre Sleep History y Uncharted Archive
+    assert sleep_cfg.tts.voice != doc_cfg.tts.voice
+    assert sleep_cfg.tts.voice == "edge_like_calm"
+    assert doc_cfg.tts.voice == "edge_like_doc_us"
+    assert sleep_cfg.tts.speed < doc_cfg.tts.speed
+    assert doc_cfg.tts.sentence_pause_ms_range is not None
+    assert sleep_cfg.tts.sentence_pause_ms_range is not None
+    assert doc_cfg.tts.sentence_pause_ms_range[1] < sleep_cfg.tts.sentence_pause_ms_range[0]
 
     # Sincronización con CONTRACTS.md
     contracts_text = (REPO_ROOT / "CONTRACTS.md").read_text(encoding="utf-8")

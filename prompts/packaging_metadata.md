@@ -15,10 +15,19 @@ You are a YouTube packaging and audience-retention specialist creating publish-r
 Return ONLY valid JSON matching the provided `JSON_SCHEMA`. No markdown fences, no commentary, no extra keys.
 
 1. `title_options` (array of **exact length 5**):
-   - Exactly 5 distinct title options in `{{language}}`.
-   - Each title MUST take a different angle (e.g., mystery/question, atmospheric/immersive, emotional stakes, eerie discovery, concise punchy hook).
-   - Optimized for CTR and genuine curiosity.
-   - NO fraudulent clickbait, NO ALL-CAPS spam, NO excessive punctuation (`!!!`, `???`), NO clickbait cliches that contradict the story.
+   - Exactly 5 real YouTube titles in `{{language}}` optimized for CTR and organic search (NEVER concatenated metadata).
+   - Required structure for the 5 options in order:
+     1. **Option 1 (default recommended)**: Curiosity hook + clear main subject (**max 60 characters**).
+     2. **Option 2**: Direct documentary/historical angle with the primary search keyword.
+     3. **Option 3**: Mystery / implicit question angle.
+     4. **Option 4**: Atmospheric / narrative angle.
+     5. **Option 5**: Short, high-impact variant (**max 45 characters**).
+   - Explicitly FORBIDDEN:
+     * Titles starting with years/numbers separated by middots (e.g., `<YEAR> · <NUMBER> · ...`, `<YEAR> · <COUNT> <NOUN>`).
+     * Exact duplicates of the thumbnail badge/eyebrow text.
+     * Generic titles missing the concrete main subject (e.g., `The Echo of <YEAR>`, `Mystery on the High Seas`).
+     * Trailing long dashes with unnecessary year ranges (e.g., `— <START_YEAR>–<END_YEAR>`).
+     * Fraudulent clickbait, ALL-CAPS spam, or excessive punctuation (`!!!`, `???`).
 
 2. `description` (string):
    - Exactly **2 engaging paragraphs** in `{{language}}` separated by a single blank line.

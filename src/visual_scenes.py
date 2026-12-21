@@ -31,13 +31,21 @@ DocumentaryShotType = Literal[
     "map_route",
     "radio_signal",
     "period_artifact",
+    "evidence_dossier",
+    "timeline_card",
+    "transmission_excerpt",
+    "radar_sonar_grid",
 ]
 
 SHOT_CYCLE: tuple[DocumentaryShotType, ...] = (
     "archival_landscape",
     "map_route",
-    "period_artifact",
+    "evidence_dossier",
     "radio_signal",
+    "timeline_card",
+    "period_artifact",
+    "transmission_excerpt",
+    "radar_sonar_grid",
 )
 
 SLEEP_VARIANT_COUNT = 6
@@ -311,20 +319,46 @@ _ENVIRONMENT_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "wreck",
             "shipwreck",
             "mary celeste",
+            "ourang medan",
+            "malacca",
+            "strait",
+            "cargo ship",
+            "schooner",
+            "steamer",
             "bermuda",
         ),
     ),
     (
         "forest",
         (
+            "oak island",
+            "nova scotia",
+            "money pit",
+            "misty island",
+            "oak tree",
             "forest",
             "woods",
+            "woodland",
+            "wooded",
             "cabin",
             "pine",
             "wilderness",
             "taiga",
-            "woodland",
             "timber",
+            "oak",
+            "island",
+            "grove",
+            "trees",
+            "tree",
+            "clearing",
+            "cove",
+            "shoreline",
+            "marsh",
+            "swamp",
+            "spruce",
+            "birch",
+            "cedar",
+            "foggy woods",
         ),
     ),
 )
@@ -341,9 +375,9 @@ _THEME_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("aviation_pacific", ("earhart", "amelia", "electra", "howland", "lae", "itasca", "aircraft", "airplane", "cockpit", "flight", "atoll", "runway", "navigator")),
     ("arctic_expedition", ("franklin", "erebus", "terror", "arctic", "northwest passage", "iceberg", "glacier", "polar", "pack ice")),
     ("medieval", ("medieval", "castle", "cathedral", "monastery", "knight", "feudal", "plague", "abbey")),
-    ("maritime", ("ship", "vessel", "harbor", "lighthouse", "voyage", "sailor", "captain", "atlantic", "ocean", "sea", "wreck")),
+    ("maritime", ("ship", "vessel", "harbor", "lighthouse", "voyage", "sailor", "captain", "atlantic", "ocean", "sea", "wreck", "ourang medan", "malacca", "strait")),
     ("desert", ("desert", "sahara", "dune", "caravan", "oasis", "canyon")),
-    ("forest", ("forest", "woods", "cabin", "pine", "wilderness")),
+    ("forest", ("oak island", "nova scotia", "money pit", "oak tree", "misty island", "forest", "woods", "woodland", "cabin", "pine", "wilderness", "oak", "island", "grove", "trees", "cove")),
 )
 
 _SHOT_KEYWORDS: dict[DocumentaryShotType, tuple[str, ...]] = {
@@ -356,13 +390,29 @@ _SHOT_KEYWORDS: dict[DocumentaryShotType, tuple[str, ...]] = {
     "radio_signal": (
         "radio", "frequency", "khz", "mhz", "transmission", "signal", "static", "broadcast",
         "call", "itasca", "khaqq", "morse", "telegraph", "antenna", "receiver", "message",
-        "heard", "voice", "distress", "mayday", "radar",
+        "heard", "voice", "distress", "mayday",
     ),
     "period_artifact": (
         "scroll", "papyrus", "logbook", "diary", "letter", "photograph", "clock", "watch",
         "chronometer", "lamp", "lantern", "coin", "artifact", "relic", "wreckage", "gear",
         "sextant", "instrument", "tablet", "manuscript", "ledger", "journal", "ink",
         "apothecary", "herb", "mortar", "phial", "tent", "camera",
+    ),
+    "evidence_dossier": (
+        "evidence", "investigation", "report", "inquiry", "autopsy", "record", "archive",
+        "official", "witness", "crew", "manifest", "file", "board", "finding", "clue",
+    ),
+    "timeline_card": (
+        "timeline", "hours later", "next morning", "years later", "meanwhile", "by dawn",
+        "afterward", "sequence", "chronology", "days earlier", "month", "decade",
+    ),
+    "transmission_excerpt": (
+        "quoted", "wrote", "note", "cairn", "entry", "telegram", "log", "testimony",
+        "statement", "whispered", "reported", "said",
+    ),
+    "radar_sonar_grid": (
+        "radar", "sonar", "bearing", "knots", "depth", "fathoms", "search", "rescue",
+        "sweep", "coordinates", "position", "vanished from", "blip", "tracking",
     ),
 }
 
@@ -583,9 +633,14 @@ def classify_documentary_shot(
     *,
     segment_index: int,
     prev_shot: DocumentaryShotType | None = None,
+    recent_shots: tuple[DocumentaryShotType, ...] | list[DocumentaryShotType] | None = None,
 ) -> DocumentaryShotType:
-    """Elige el tipo de plano documental acorde al párrafo actual sin repetir el plano inmediato."""
+    """Elige el tipo de plano documental acorde al párrafo actual evitando repeticiones cercanas."""
     lowered = text.lower()
+    avoid_recent = set(recent_shots or ())
+    if prev_shot is not None:
+        avoid_recent.add(prev_shot)
+
     scores: list[tuple[int, DocumentaryShotType]] = []
     for shot_type, keywords in _SHOT_KEYWORDS.items():
         hits = sum(1 for kw in keywords if kw in lowered)
@@ -595,9 +650,14 @@ def classify_documentary_shot(
     if scores:
         scores.sort(key=lambda item: (-item[0], item[1]))
         for _, candidate in scores:
-            if candidate != prev_shot:
+            if candidate not in avoid_recent:
                 return candidate
 
+    # Rotación sobre los 8 planos distintos priorizando los que no aparecieron en la ventana reciente.
+    for offset in range(len(SHOT_CYCLE)):
+        candidate = SHOT_CYCLE[(segment_index + offset) % len(SHOT_CYCLE)]
+        if candidate not in avoid_recent:
+            return candidate
     chosen = SHOT_CYCLE[segment_index % len(SHOT_CYCLE)]
     if chosen == prev_shot:
         chosen = SHOT_CYCLE[(segment_index + 1) % len(SHOT_CYCLE)]
@@ -610,48 +670,76 @@ def extract_documentary_overlay(
     historical_card: HistoricalCard | None = None,
     blueprint: ScriptBlueprint | None = None,
     used_overlays: set[str] | None = None,
+    chapter_title: str | None = None,
+    chapter_changed: bool = False,
 ) -> DocumentaryOverlay | None:
-    """Extrae una placa minimalista opcional si el párrafo menciona fecha/lugar o cita de radio."""
+    """Extrae una placa minimalista para el HUD `ARCHIVE LOG` (fechas/lugares, citas o cambio de capítulo)."""
     cleaned = " ".join(narration_text.strip().split())
-    if not cleaned:
-        return None
     seen = used_overlays if used_overlays is not None else set()
 
-    quote_match = _QUOTED_TEXT_RE.search(cleaned)
-    if quote_match:
-        quote_raw = " ".join(quote_match.group(1).strip().split())
-        if len(quote_raw) > 78:
-            quote_raw = quote_raw[:75].rsplit(" ", 1)[0].rstrip(".,;:") + "..."
-        key = f"quote:{quote_raw.casefold()}"
-        if key not in seen:
-            seen.add(key)
-            label = "RADIO TRANSMISSION" if _RADIO_HINT_RE.search(cleaned) else "ARCHIVAL RECORD"
-            return DocumentaryOverlay(
-                kind="quote",
-                primary_text=f'"{quote_raw}"',
-                secondary_text=label,
-            )
+    location = ""
+    if historical_card is not None and historical_card.specific_location.strip():
+        loc_parts = [p.strip() for p in historical_card.specific_location.split(",") if p.strip()]
+        location = loc_parts[0].upper() if loc_parts else ""
+    elif blueprint is not None and blueprint.era_and_setting.strip():
+        loc_parts = [p.strip() for p in blueprint.era_and_setting.split(",") if p.strip()]
+        if loc_parts and not any(ch.isdigit() for ch in loc_parts[0]):
+            location = loc_parts[0][:28].upper()
 
-    date_match = _DATE_MONTH_RE.search(cleaned)
-    if date_match:
-        date_str = " ".join(date_match.group(1).strip().split()).upper()
-        location = ""
-        if historical_card is not None and historical_card.specific_location.strip():
-            loc_parts = [p.strip() for p in historical_card.specific_location.split(",") if p.strip()]
-            location = loc_parts[0].upper() if loc_parts else ""
-        elif blueprint is not None and blueprint.era_and_setting.strip():
-            loc_parts = [p.strip() for p in blueprint.era_and_setting.split(",") if p.strip()]
-            if loc_parts and not any(ch.isdigit() for ch in loc_parts[0]):
-                location = loc_parts[0][:28].upper()
+    if cleaned:
+        quote_match = _QUOTED_TEXT_RE.search(cleaned)
+        if quote_match:
+            quote_raw = " ".join(quote_match.group(1).strip().split())
+            if len(quote_raw) > 78:
+                quote_raw = quote_raw[:75].rsplit(" ", 1)[0].rstrip(".,;:") + "..."
+            key = f"quote:{quote_raw.casefold()}"
+            if key not in seen:
+                seen.add(key)
+                label = "RADIO TRANSMISSION" if _RADIO_HINT_RE.search(cleaned) else "ARCHIVAL RECORD"
+                return DocumentaryOverlay(
+                    kind="quote",
+                    primary_text=f'"{quote_raw}"',
+                    secondary_text=label,
+                )
 
-        primary = f"{date_str} · {location}" if location and location not in date_str else date_str
-        key = f"date:{primary.casefold()}"
+        date_match = _DATE_MONTH_RE.search(cleaned)
+        if date_match:
+            date_str = " ".join(date_match.group(1).strip().split()).upper()
+            primary = f"{date_str} · {location}" if location and location not in date_str else date_str
+            key = f"date:{primary.casefold()}"
+            if key not in seen:
+                seen.add(key)
+                return DocumentaryOverlay(
+                    kind="dateline",
+                    primary_text=primary,
+                    secondary_text="ARCHIVE LOG",
+                )
+
+    # En cada cambio de capítulo o ubicación, refrescar el HUD `ARCHIVE LOG` con datos actualizados.
+    clean_chapter = " ".join((chapter_title or "").strip().split())
+    if chapter_changed and clean_chapter:
+        date_badge = ""
+        if historical_card is not None and historical_card.thumbnail_date_label.strip():
+            date_badge = historical_card.thumbnail_date_label.strip().upper()
+        elif blueprint is not None and blueprint.fact_sheet.key_dates:
+            date_badge = blueprint.fact_sheet.key_dates[0].date.strip().upper()
+
+        secondary = "ARCHIVE LOG"
+        if date_badge and location:
+            secondary = f"ARCHIVE LOG · {date_badge} · {location}"
+        elif location:
+            secondary = f"ARCHIVE LOG · {location}"
+        elif date_badge:
+            secondary = f"ARCHIVE LOG · {date_badge}"
+
+        primary = clean_chapter.upper()[:52]
+        key = f"chapter:{primary.casefold()}"
         if key not in seen:
             seen.add(key)
             return DocumentaryOverlay(
                 kind="dateline",
                 primary_text=primary,
-                secondary_text="ARCHIVE LOG",
+                secondary_text=secondary[:56],
             )
 
     return None
@@ -1365,18 +1453,79 @@ def _draw_silhouette_for_theme(
             draw.rectangle([tx + tw // 3, hy - int(h * (th - 0.06)), tx + 2 * tw // 3, hy - int(h * (th - 0.11))], fill=rim)
 
     elif theme == "forest":
-        _draw_radial_glow(canvas, fx, hy - int(h * 0.16), w * 0.26, rim_rgb, glow_strength)
+        # Bosque/isla brumosa nocturna: colina/orilla con niebla, gran roble silueteado, abetos y linterna cálida
+        _draw_radial_glow(canvas, fx, hy - int(h * 0.18), w * 0.28, rim_rgb, glow_strength)
+        # Orilla / loma suave de isla boscosa en primer plano
+        mound_pts = [
+            (0, hy + int(h * 0.02)),
+            (int(w * 0.22), hy - int(h * 0.03)),
+            (fx - int(w * 0.16), hy - int(h * 0.06)),
+            (fx + int(w * 0.04), hy - int(h * 0.08)),
+            (fx + int(w * 0.22), hy - int(h * 0.03)),
+            (w, hy + int(h * 0.02)),
+            (w, h),
+            (0, h),
+        ]
+        draw.polygon(mound_pts, fill=sil)
+
+        # Arboleda de pinos y abetos en segundo plano
         rng_f = random.Random(variant * 71 + 29)
         for i in range(15):
             tx = int(w * (0.04 + i * 0.068))
-            th = int(h * rng_f.uniform(0.14, 0.31))
-            tw = int(w * rng_f.uniform(0.022, 0.038))
+            if abs(tx - fx) < int(w * 0.09):
+                continue
+            th = int(h * rng_f.uniform(0.13, 0.27))
+            tw = int(w * rng_f.uniform(0.020, 0.036))
             draw.polygon([(tx - tw, hy), (tx, hy - th), (tx + tw, hy)], fill=sil)
-        # Cabaña lejana con ventana cálida
-        cab_x = fx + int(w * 0.03)
-        draw.rectangle([cab_x - int(w * 0.035), hy - int(h * 0.07), cab_x + int(w * 0.035), hy], fill=sil, outline=rim)
-        draw.polygon([(cab_x - int(w * 0.045), hy - int(h * 0.07)), (cab_x, hy - int(h * 0.12)), (cab_x + int(w * 0.045), hy - int(h * 0.07))], fill=sil)
-        draw.rectangle([cab_x - int(w * 0.01), hy - int(h * 0.045), cab_x + int(w * 0.01), hy - int(h * 0.025)], fill=rim)
+
+        # Gran árbol roble / copa orgánica en el punto focal (motivo bosque/isla)
+        trunk_w = max(8, int(w * 0.022))
+        trunk_top = hy - int(h * 0.24)
+        draw.polygon(
+            [
+                (fx - int(trunk_w * 0.9), hy),
+                (fx - int(trunk_w * 0.45), trunk_top),
+                (fx + int(trunk_w * 0.45), trunk_top),
+                (fx + int(trunk_w * 0.9), hy),
+            ],
+            fill=sil,
+            outline=rim,
+        )
+        # Ramas principales
+        draw.line([(fx, trunk_top + int(h * 0.04)), (fx - int(w * 0.07), trunk_top - int(h * 0.06))], fill=sil, width=max(4, trunk_w // 2))
+        draw.line([(fx, trunk_top + int(h * 0.03)), (fx + int(w * 0.075), trunk_top - int(h * 0.05))], fill=sil, width=max(4, trunk_w // 2))
+        # Copa frondosa en capas con borde iluminado sutil
+        canopy_blobs = (
+            (-0.085, -0.05, 0.075, 0.065),
+            (-0.03, -0.10, 0.090, 0.078),
+            (0.045, -0.09, 0.085, 0.074),
+            (0.095, -0.04, 0.068, 0.060),
+            (0.0, -0.04, 0.105, 0.072),
+        )
+        for ox, oy, rx_r, ry_r in canopy_blobs:
+            bx = fx + int(w * ox)
+            by = trunk_top + int(h * oy)
+            rx = int(w * rx_r)
+            ry = int(h * ry_r)
+            draw.ellipse([bx - rx, by - ry, bx + rx, by + ry], fill=sil)
+        draw.arc(
+            [fx - int(w * 0.12), trunk_top - int(h * 0.17), fx + int(w * 0.12), trunk_top + int(h * 0.03)],
+            195,
+            345,
+            fill=(*rim_rgb, max(70, glow_strength // 2)),
+            width=2,
+        )
+
+        # Farol cálido sutil cerca de la base del árbol / sendero entre la niebla
+        lan_x = fx - int(w * 0.06)
+        lan_y = hy - int(h * 0.055)
+        draw.line([(lan_x, hy), (lan_x, lan_y - int(h * 0.025))], fill=sil, width=max(2, w // 420))
+        draw.rounded_rectangle(
+            [lan_x - int(w * 0.008), lan_y - int(h * 0.015), lan_x + int(w * 0.008), lan_y + int(h * 0.012)],
+            radius=3,
+            fill=rim,
+        )
+        _draw_mist_bands(canvas, y_ratios=(horizon_ratio - 0.03, horizon_ratio + 0.04), color=(140, 168, 198), alpha=38)
 
     elif channel_mode == "sleep_history":
         # Fallback sereno para Sleep History: galería de arcos y linterna colgante (NUNCA 2 picos + círculo)
@@ -1413,6 +1562,28 @@ def _draw_silhouette_for_theme(
 # ---------------------------------------------------------------------------
 
 
+def _wrap_text_lines(text: str, max_chars: int, max_lines: int = 3) -> list[str]:
+    words = " ".join(text.strip().split()).split()
+    if not words:
+        return []
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        cand = f"{cur} {w}".strip()
+        if len(cand) <= max_chars or not cur:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = w
+            if len(lines) >= max_lines - 1:
+                break
+    if cur and len(lines) < max_lines:
+        lines.append(cur)
+    if len(lines) == max_lines and len(" ".join(words)) > len(" ".join(lines)):
+        lines[-1] = lines[-1][: max(4, max_chars - 3)].rstrip(".,;:") + "..."
+    return lines
+
+
 def render_documentary_plate(
     output_path: str | Path,
     *,
@@ -1422,9 +1593,14 @@ def render_documentary_plate(
     width: int = 1920,
     height: int = 1080,
     modern_era: bool = False,
+    historical_card: HistoricalCard | None = None,
+    blueprint: ScriptBlueprint | None = None,
+    scene_text: str | None = None,
+    chapter_title: str | None = None,
 ) -> Path:
-    """Genera una escena documental 16:9 variada acorde al tipo de plano y escenario."""
+    """Genera una escena documental 16:9 variada (8 tipos) acorde al plano, época y evidencia real."""
     rng = random.Random(segment_index * 7919 + hash(theme) % 997)
+    scale = height / 1080.0
 
     if shot_type == "map_route":
         canvas = _vertical_gradient(width, height, (13, 21, 30), (22, 31, 40))
@@ -1565,6 +1741,204 @@ def render_documentary_plate(
             )
         canvas.alpha_composite(overlay)
 
+    elif shot_type == "evidence_dossier":
+        # Tarjeta de evidencia limpia: ficha de archivo con fecha/ubicación y hecho verificado del episodio
+        canvas = _vertical_gradient(width, height, (12, 16, 22), (22, 27, 36))
+        _draw_radial_glow(canvas, width * 0.50, height * 0.44, width * 0.38, (217, 145, 58), 64)
+        overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        # Marco tipo expediente archivístico centrado (dejando limpio el tercio inferior para subtítulos)
+        card_x0, card_y0 = int(width * 0.16), int(height * 0.17)
+        card_x1, card_y1 = int(width * 0.84), int(height * 0.72)
+        draw.rectangle([card_x0, card_y0, card_x1, card_y1], fill=(16, 21, 30, 232), outline=(217, 155, 68, 120), width=2)
+        draw.rectangle([card_x0, card_y0, card_x0 + max(5, int(7 * scale)), card_y1], fill=(217, 119, 6, 235))
+
+        mono_f = _load_ttf(_FONT_CANDIDATES_MONO, max(12, int(round(19 * scale))))
+        bold_f = _load_ttf(_FONT_CANDIDATES_BOLD, max(18, int(round(34 * scale))))
+        body_f = _load_ttf(_FONT_CANDIDATES_SERIF, max(14, int(round(24 * scale))))
+
+        header_date = (
+            historical_card.thumbnail_date_label.upper()
+            if historical_card is not None and historical_card.thumbnail_date_label.strip()
+            else (blueprint.fact_sheet.key_dates[0].date.upper() if blueprint and blueprint.fact_sheet.key_dates else "ARCHIVAL RECORD")
+        )
+        location_txt = (
+            historical_card.specific_location
+            if historical_card is not None and historical_card.specific_location.strip()
+            else (blueprint.era_and_setting if blueprint is not None else theme.replace("_", " ").title())
+        )
+        facts_pool: list[str] = []
+        if historical_card is not None:
+            facts_pool.extend(historical_card.verifiable_facts)
+        if blueprint is not None:
+            facts_pool.extend(blueprint.fact_sheet.confirmed_facts)
+        if scene_text and scene_text.strip():
+            first_sentence = re.split(r"(?<=[.!?])\s+", scene_text.strip())[0]
+            facts_pool.append(first_sentence)
+        fact_line = facts_pool[segment_index % len(facts_pool)] if facts_pool else location_txt
+
+        tx = card_x0 + int(42 * scale)
+        ty = card_y0 + int(34 * scale)
+        draw.text((tx, ty), f"EVIDENCE FILE #{segment_index + 1:02d}  ·  {header_date}", fill=(232, 178, 96, 235), font=mono_f)
+        ty += int(42 * scale)
+        draw.line([(tx, ty), (card_x1 - int(42 * scale), ty)], fill=(217, 155, 68, 70), width=1)
+        ty += int(24 * scale)
+
+        title_txt = (chapter_title or location_txt).strip()[:52]
+        draw.text((tx, ty), title_txt, fill=(244, 246, 250, 245), font=bold_f)
+        ty += int(56 * scale)
+
+        for ln in _wrap_text_lines(fact_line, max_chars=58, max_lines=3):
+            draw.text((tx, ty), ln, fill=(210, 218, 230, 228), font=body_f)
+            ty += int(36 * scale)
+
+        # Sello sutil en esquina superior derecha de la ficha
+        stamp_w, stamp_h = int(165 * scale), int(40 * scale)
+        sx1, sy0 = card_x1 - int(36 * scale), card_y0 + int(28 * scale)
+        draw.rectangle([sx1 - stamp_w, sy0, sx1, sy0 + stamp_h], outline=(217, 155, 68, 130), width=2)
+        draw.text((sx1 - stamp_w + int(16 * scale), sy0 + int(9 * scale)), "VERIFIED LOG", fill=(217, 155, 68, 170), font=mono_f)
+        canvas.alpha_composite(overlay)
+
+    elif shot_type == "timeline_card":
+        # Línea de tiempo histórica limpia con hitos verificados del episodio
+        canvas = _vertical_gradient(width, height, (11, 17, 26), (20, 28, 40))
+        _draw_radial_glow(canvas, width * 0.50, height * 0.45, width * 0.40, (198, 144, 68), 60)
+        overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        mono_f = _load_ttf(_FONT_CANDIDATES_MONO, max(12, int(round(18 * scale))))
+        bold_f = _load_ttf(_FONT_CANDIDATES_BOLD, max(16, int(round(26 * scale))))
+        small_f = _load_ttf(_FONT_CANDIDATES_SERIF, max(12, int(round(19 * scale))))
+
+        entries: list[tuple[str, str]] = []
+        if blueprint is not None and blueprint.fact_sheet.key_dates:
+            entries.extend((kd.date, kd.event) for kd in blueprint.fact_sheet.key_dates[:3])
+        if not entries and historical_card is not None and historical_card.key_dates:
+            entries.extend((kd.date, kd.event) for kd in historical_card.key_dates[:3])
+        if not entries and historical_card is not None:
+            entries.append((historical_card.thumbnail_date_label, historical_card.specific_location))
+            if historical_card.verifiable_facts:
+                entries.append((historical_card.exact_period, historical_card.verifiable_facts[0]))
+        if not entries:
+            entries.append(("ARCHIVE RECORD", chapter_title or theme.replace("_", " ").title()))
+
+        draw.text((int(width * 0.12), int(height * 0.20)), "CHRONOLOGY  ·  KEY DATES", fill=(232, 178, 96, 225), font=mono_f)
+        line_y = int(height * 0.44)
+        x_start, x_end = int(width * 0.12), int(width * 0.88)
+        draw.line([(x_start, line_y), (x_end, line_y)], fill=(217, 155, 68, 120), width=max(2, int(3 * scale)))
+
+        n_pts = len(entries)
+        active_i = segment_index % n_pts
+        for i, (dt_label, ev_text) in enumerate(entries):
+            frac = 0.5 if n_pts == 1 else (0.12 + 0.76 * (i / float(n_pts - 1)))
+            px = int(width * frac)
+            r = int((14 if i == active_i else 9) * scale)
+            node_fill = (245, 166, 35, 245) if i == active_i else (150, 170, 195, 200)
+            if i == active_i:
+                draw.ellipse([px - r * 2, line_y - r * 2, px + r * 2, line_y + r * 2], outline=(245, 166, 35, 120), width=2)
+            draw.ellipse([px - r, line_y - r, px + r, line_y + r], fill=node_fill)
+
+            date_txt = dt_label.strip().upper()[:22]
+            draw.text((px - int(95 * scale), line_y - int(58 * scale)), date_txt, fill=(244, 246, 250, 240 if i == active_i else 170), font=bold_f)
+            ev_y = line_y + int(34 * scale)
+            for ln in _wrap_text_lines(ev_text, max_chars=26, max_lines=3):
+                draw.text((px - int(105 * scale), ev_y), ln, fill=(208, 218, 232, 225 if i == active_i else 155), font=small_f)
+                ev_y += int(26 * scale)
+
+        canvas.alpha_composite(overlay)
+
+    elif shot_type == "transmission_excerpt":
+        # Tarjeta limpia con extracto de mensaje, bitácora o cita verificada en pantalla
+        canvas = _vertical_gradient(width, height, (14, 15, 19), (24, 22, 24))
+        _draw_radial_glow(canvas, width * 0.48, height * 0.45, width * 0.36, (224, 150, 56), 72)
+        overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        mono_f = _load_ttf(_FONT_CANDIDATES_MONO, max(12, int(round(18 * scale))))
+        italic_f = _load_ttf(_FONT_CANDIDATES_ITALIC, max(18, int(round(34 * scale))))
+
+        excerpt = ""
+        if scene_text:
+            q_match = _QUOTED_TEXT_RE.search(scene_text)
+            if q_match:
+                excerpt = q_match.group(1).strip()
+        if not excerpt and blueprint is not None and blueprint.fact_sheet.verified_quotes:
+            excerpt = blueprint.fact_sheet.verified_quotes[segment_index % len(blueprint.fact_sheet.verified_quotes)]
+        if not excerpt and historical_card is not None and historical_card.verified_quotes:
+            excerpt = historical_card.verified_quotes[segment_index % len(historical_card.verified_quotes)]
+        if not excerpt and scene_text and scene_text.strip():
+            excerpt = re.split(r"(?<=[.!?])\s+", scene_text.strip())[0]
+        if not excerpt:
+            excerpt = chapter_title or "Archival log entry preserved from the original record."
+
+        bx0, by0 = int(width * 0.14), int(height * 0.22)
+        bx1, by1 = int(width * 0.86), int(height * 0.68)
+        draw.rectangle([bx0, by0, bx1, by1], fill=(15, 18, 24, 215), outline=(224, 168, 88, 90), width=1)
+        draw.rectangle([bx0, by0, bx0 + max(5, int(6 * scale)), by1], fill=(235, 152, 42, 240))
+
+        tx = bx0 + int(48 * scale)
+        ty = by0 + int(36 * scale)
+        draw.text((tx, ty), "RECORDED EXCERPT  ·  ARCHIVE TRANSCRIPT", fill=(235, 178, 92, 225), font=mono_f)
+        ty += int(58 * scale)
+        for ln in _wrap_text_lines(f'"{excerpt}"', max_chars=46, max_lines=3):
+            draw.text((tx, ty), ln, fill=(246, 244, 238, 242), font=italic_f)
+            ty += int(48 * scale)
+
+        canvas.alpha_composite(overlay)
+
+    elif shot_type == "radar_sonar_grid":
+        # Grilla polar de rastreo / coordenadas marítimas o aéreas (distinta del dial de radio)
+        canvas = _vertical_gradient(width, height, (8, 16, 22), (14, 26, 34))
+        cx, cy = int(width * 0.56), int(height * 0.46)
+        _draw_radial_glow(canvas, cx, cy, width * 0.30, (92, 188, 164), 78)
+        overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        max_r = int(min(width, height) * 0.34)
+        for ring in range(1, 5):
+            rr = int(max_r * (ring / 4.0))
+            draw.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], outline=(112, 206, 182, 95), width=2)
+        for deg in range(0, 360, 30):
+            rad = math.radians(deg)
+            draw.line(
+                [(cx, cy), (cx + math.cos(rad) * max_r, cy + math.sin(rad) * max_r)],
+                fill=(112, 206, 182, 55),
+                width=1,
+            )
+
+        sweep_deg = (segment_index * 53 + 25) % 360
+        srad = math.radians(sweep_deg)
+        draw.polygon(
+            [
+                (cx, cy),
+                (cx + math.cos(srad) * max_r, cy + math.sin(srad) * max_r),
+                (cx + math.cos(srad - 0.32) * max_r, cy + math.sin(srad - 0.32) * max_r),
+            ],
+            fill=(112, 222, 192, 42),
+        )
+        draw.line([(cx, cy), (cx + math.cos(srad) * max_r, cy + math.sin(srad) * max_r)], fill=(156, 242, 214, 215), width=3)
+
+        # Marcadores de posición / rumbos
+        for b_idx in range(3):
+            b_ang = math.radians((sweep_deg - 22 - b_idx * 48) % 360)
+            b_dist = max_r * (0.34 + b_idx * 0.22)
+            bx = cx + math.cos(b_ang) * b_dist
+            by = cy + math.sin(b_ang) * b_dist
+            br = max(4, int(6 * scale))
+            draw.ellipse([bx - br * 2, by - br * 2, bx + br * 2, by + br * 2], outline=(245, 178, 72, 150), width=2)
+            draw.ellipse([bx - br, by - br, bx + br, by + br], fill=(252, 210, 118, 240))
+
+        mono_f = _load_ttf(_FONT_CANDIDATES_MONO, max(12, int(round(17 * scale))))
+        loc_tag = (
+            historical_card.specific_location.split(",")[0].upper()
+            if historical_card is not None and historical_card.specific_location.strip()
+            else theme.replace("_", " ").upper()
+        )
+        draw.text((int(width * 0.10), int(height * 0.22)), f"TRACKING SECTOR  ·  {loc_tag}", fill=(156, 226, 206, 210), font=mono_f)
+        draw.text((int(width * 0.10), int(height * 0.27)), f"BEARING {sweep_deg:03d}°  ·  SCAN ACTIVE", fill=(235, 184, 98, 195), font=mono_f)
+        canvas.alpha_composite(overlay)
+
     else:
         canvas = _vertical_gradient(width, height, (11, 18, 28), (24, 34, 48))
         if theme not in _INTERIOR_ENVIRONMENTS:
@@ -1591,8 +1965,9 @@ def render_documentary_plate(
 # ---------------------------------------------------------------------------
 
 _SLEEP_VARIANT_SPECS: tuple[dict[str, object], ...] = (
-    # 0: Plano general nocturno clásico con una única luna creciente a la izquierda
+    # 0: Paisaje nocturno amplio con silueta temática y una única luna creciente
     {
+        "composition": "wide_landscape",
         "top_rgb": (11, 19, 36),
         "bottom_rgb": (27, 35, 54),
         "amber_xy": (0.62, 0.56),
@@ -1606,80 +1981,85 @@ _SLEEP_VARIANT_SPECS: tuple[dict[str, object], ...] = (
         "star_count": 95,
         "mote_count": 32,
     },
-    # 1: Plano más íntimo y neblinoso con acento ámbar suave (sin luna)
+    # 1: Bóveda celeste nocturna + niebla ascendente y motas doradas (sin silueta duplicada)
     {
-        "top_rgb": (14, 22, 38),
-        "bottom_rgb": (36, 34, 44),
-        "amber_xy": (0.52, 0.62),
-        "cool_xy": (0.74, 0.26),
-        "focus_x": 0.61,
-        "horizon": 0.67,
-        "rim_rgb": (224, 170, 96),
-        "mist": (0.64, 0.74),
+        "composition": "starfield_canopy",
+        "top_rgb": (9, 15, 32),
+        "bottom_rgb": (24, 30, 46),
+        "amber_xy": (0.50, 0.82),
+        "cool_xy": (0.68, 0.24),
+        "focus_x": 0.60,
+        "horizon": 0.88,
+        "rim_rgb": (220, 170, 98),
+        "mist": (0.62, 0.78),
         "draw_moon": False,
         "moon_xy": (0.19, 0.20),
-        "star_count": 55,
-        "mote_count": 44,
+        "star_count": 160,
+        "mote_count": 58,
     },
-    # 2: Cielo despejado y horizonte bajo con constelaciones y luna única sutil
+    # 2: Luz cálida de linterna/hogar con bokeh suave y viñeta íntima (sin luna ni horizonte repetido)
     {
-        "top_rgb": (9, 16, 34),
-        "bottom_rgb": (22, 31, 52),
-        "amber_xy": (0.48, 0.68),
-        "cool_xy": (0.30, 0.20),
-        "focus_x": 0.49,
-        "horizon": 0.79,
-        "rim_rgb": (198, 152, 92),
-        "mist": (0.76,),
-        "draw_moon": True,
+        "composition": "warm_hearth_lantern",
+        "top_rgb": (15, 19, 32),
+        "bottom_rgb": (38, 29, 34),
+        "amber_xy": (0.54, 0.54),
+        "cool_xy": (0.22, 0.24),
+        "focus_x": 0.54,
+        "horizon": 0.76,
+        "rim_rgb": (236, 176, 94),
+        "mist": (0.68,),
+        "draw_moon": False,
         "moon_xy": (0.22, 0.22),
-        "star_count": 135,
-        "mote_count": 22,
+        "star_count": 35,
+        "mote_count": 72,
     },
-    # 3: Capas de niebla crepuscular azul-pizarra y luz lateral cálida (sin luna)
+    # 3: Niebla crepuscular baja sobre agua/suelo sereno con reflejos ámbar y luna única sutil
     {
-        "top_rgb": (13, 24, 40),
-        "bottom_rgb": (30, 38, 52),
-        "amber_xy": (0.68, 0.50),
-        "cool_xy": (0.20, 0.34),
+        "composition": "mist_reflection",
+        "top_rgb": (10, 18, 35),
+        "bottom_rgb": (26, 36, 52),
+        "amber_xy": (0.48, 0.64),
+        "cool_xy": (0.76, 0.26),
         "focus_x": 0.52,
-        "horizon": 0.71,
-        "rim_rgb": (205, 164, 104),
-        "mist": (0.56, 0.68, 0.78),
-        "draw_moon": False,
-        "moon_xy": (0.19, 0.20),
-        "star_count": 70,
-        "mote_count": 38,
-    },
-    # 4: Atmósfera de linterna / velas cálidas en la oscuridad (sin luna)
-    {
-        "top_rgb": (16, 20, 34),
-        "bottom_rgb": (38, 30, 34),
-        "amber_xy": (0.58, 0.60),
-        "cool_xy": (0.28, 0.22),
-        "focus_x": 0.58,
-        "horizon": 0.72,
-        "rim_rgb": (232, 174, 92),
-        "mist": (0.70,),
-        "draw_moon": False,
-        "moon_xy": (0.19, 0.20),
-        "star_count": 45,
-        "mote_count": 56,
-    },
-    # 5: Horizonte sereno con reflejos suaves y neblina nocturna (sin luna)
-    {
-        "top_rgb": (10, 18, 36),
-        "bottom_rgb": (25, 34, 48),
-        "amber_xy": (0.44, 0.56),
-        "cool_xy": (0.70, 0.28),
-        "focus_x": 0.50,
-        "horizon": 0.65,
-        "rim_rgb": (196, 158, 102),
-        "mist": (0.62, 0.72),
-        "draw_moon": False,
-        "moon_xy": (0.19, 0.20),
+        "horizon": 0.62,
+        "rim_rgb": (206, 162, 102),
+        "mist": (0.56, 0.66, 0.78),
+        "draw_moon": True,
+        "moon_xy": (0.24, 0.22),
         "star_count": 85,
-        "mote_count": 30,
+        "mote_count": 34,
+    },
+    # 4: Silueta temática distante enmarcada por neblina nocturna fría (sin luna)
+    {
+        "composition": "distant_silhouette",
+        "top_rgb": (13, 22, 39),
+        "bottom_rgb": (30, 35, 50),
+        "amber_xy": (0.42, 0.58),
+        "cool_xy": (0.72, 0.28),
+        "focus_x": 0.44,
+        "horizon": 0.72,
+        "rim_rgb": (218, 168, 96),
+        "mist": (0.68, 0.76),
+        "draw_moon": False,
+        "moon_xy": (0.19, 0.20),
+        "star_count": 75,
+        "mote_count": 40,
+    },
+    # 5: Nubes nocturnas suaves y resplandor cálido en el horizonte con polvo luminoso (sin luna)
+    {
+        "composition": "twilight_clouds",
+        "top_rgb": (12, 20, 38),
+        "bottom_rgb": (34, 34, 46),
+        "amber_xy": (0.66, 0.72),
+        "cool_xy": (0.28, 0.26),
+        "focus_x": 0.50,
+        "horizon": 0.80,
+        "rim_rgb": (210, 164, 104),
+        "mist": (0.44, 0.58, 0.74),
+        "draw_moon": False,
+        "moon_xy": (0.19, 0.20),
+        "star_count": 90,
+        "mote_count": 50,
     },
 )
 
@@ -1693,9 +2073,15 @@ def render_sleep_atmosphere_plate(
     height: int = 1080,
     modern_era: bool = False,
 ) -> Path:
-    """Genera una de 6 variantes nocturnas distintas (20%–30% luminancia, sin espejado ni doble luna)."""
+    """Genera una de 6 composiciones nocturnas genuinamente distintas (20%–30% luminancia).
+
+    Alterna encuadres diferentes (paisaje temático, cielo estrellado, linterna cálida,
+    reflejos en niebla, silueta distante y nubes nocturnas) para evitar efecto fantasma
+    en transiciones largas `xfade` y nunca duplica lunas ni espeja horizontalmente.
+    """
     variant_idx = scene_index % SLEEP_VARIANT_COUNT
     spec = _SLEEP_VARIANT_SPECS[variant_idx]
+    composition = str(spec["composition"])
     rng = random.Random(scene_index * 4999 + hash(theme) % 991)
 
     top_rgb = spec["top_rgb"]  # type: ignore[assignment]
@@ -1717,32 +2103,74 @@ def render_sleep_atmosphere_plate(
             rng=rng,
             count=int(spec["star_count"]),
             color=(210, 224, 245),
-            max_alpha=110,
-            y_max_ratio=0.64,
+            max_alpha=115,
+            y_max_ratio=0.72 if composition == "starfield_canopy" else 0.64,
         )
     _draw_stars_and_particles(
         canvas,
         rng=rng,
         count=int(spec["mote_count"]),
         color=(232, 186, 118),
-        max_alpha=78,
+        max_alpha=82,
         y_max_ratio=0.88,
     )
 
-    _draw_mist_bands(canvas, y_ratios=mist_ratios, color=(120, 146, 182), alpha=26)
+    _draw_mist_bands(canvas, y_ratios=mist_ratios, color=(120, 146, 182), alpha=30)
 
-    _draw_silhouette_for_theme(
-        canvas,
-        theme=theme,
-        focus_x_ratio=float(spec["focus_x"]),
-        horizon_ratio=float(spec["horizon"]),
-        silhouette_rgb=(10, 15, 27),
-        rim_rgb=rim_rgb,
-        glow_strength=108,
-        variant=variant_idx,
-        channel_mode="sleep_history",
-        modern_era=modern_era,
-    )
+    if composition in {"wide_landscape", "distant_silhouette"}:
+        _draw_silhouette_for_theme(
+            canvas,
+            theme=theme,
+            focus_x_ratio=float(spec["focus_x"]),
+            horizon_ratio=float(spec["horizon"]),
+            silhouette_rgb=(10, 15, 27),
+            rim_rgb=rim_rgb,
+            glow_strength=108,
+            variant=variant_idx,
+            channel_mode="sleep_history",
+            modern_era=modern_era,
+        )
+    elif composition == "warm_hearth_lantern":
+        # Composición íntima de luz cálida y bokeh suave (sin silueta de paisaje repetida)
+        bokeh = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        bdraw = ImageDraw.Draw(bokeh)
+        for _ in range(18):
+            bx = rng.randint(int(width * 0.14), int(width * 0.86))
+            by = rng.randint(int(height * 0.20), int(height * 0.80))
+            br = rng.randint(max(12, width // 65), max(24, width // 26))
+            bdraw.ellipse([bx - br, by - br, bx + br, by + br], fill=(236, 178, 96, rng.randint(24, 62)))
+        canvas.alpha_composite(bokeh.filter(ImageFilter.GaussianBlur(radius=max(8, width // 85))))
+        _draw_radial_glow(canvas, width * 0.54, height * 0.52, width * 0.18, (248, 198, 118), 115)
+    elif composition == "mist_reflection":
+        # Horizonte sereno sobre agua/llanura con reflejos horizontales suaves
+        hy = int(height * float(spec["horizon"]))
+        refl = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        rdraw = ImageDraw.Draw(refl)
+        rdraw.rectangle([0, hy, width, height], fill=(10, 16, 28, 225))
+        for k in range(14):
+            ry = hy + int((height - hy) * (0.06 + k * 0.065))
+            rw = int(width * (0.34 - k * 0.016))
+            cx = int(width * 0.48) + rng.randint(-int(width * 0.03), int(width * 0.03))
+            rdraw.rectangle([cx - rw // 2, ry, cx + rw // 2, ry + max(2, height // 240)], fill=(*rim_rgb, max(20, 92 - k * 5)))
+        canvas.alpha_composite(refl.filter(ImageFilter.GaussianBlur(radius=2.0)))
+    elif composition == "twilight_clouds":
+        # Capas de nubes nocturnas suaves sobre el horizonte iluminado
+        clouds = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        cdraw = ImageDraw.Draw(clouds)
+        for _ in range(9):
+            cx = rng.randint(int(width * 0.05), int(width * 0.95))
+            cy = rng.randint(int(height * 0.28), int(height * 0.74))
+            rx = rng.randint(int(width * 0.14), int(width * 0.30))
+            ry = rng.randint(int(height * 0.04), int(height * 0.09))
+            cdraw.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=(24, 34, 52, rng.randint(75, 130)))
+        canvas.alpha_composite(clouds.filter(ImageFilter.GaussianBlur(radius=max(12, width // 48))))
+    else:
+        # `starfield_canopy`: cielo estrellado con silueta muy baja en el borde inferior
+        low_hill = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        hdraw = ImageDraw.Draw(low_hill)
+        hy = int(height * 0.88)
+        hdraw.polygon([(0, height), (0, hy), (int(width * 0.35), hy - int(height * 0.04)), (int(width * 0.72), hy - int(height * 0.02)), (width, hy - int(height * 0.05)), (width, height)], fill=(8, 12, 22, 235))
+        canvas.alpha_composite(low_hill)
 
     # Como máximo UNA luna creciente sutil y solo en variantes exteriores seleccionadas
     if not is_interior and bool(spec["draw_moon"]):

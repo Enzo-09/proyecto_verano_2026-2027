@@ -97,17 +97,6 @@ class SourceDocument(StrictModel):
 # ---------------------------------------------------------------------------
 
 
-class HistoricalCard(StrictModel):
-    """Ficha histórica liviana previa al guion (`runs/{job_id}/02a_historical_card.json`)."""
-
-    exact_period: NonBlankStr
-    thumbnail_date_label: NonBlankStr
-    specific_location: NonBlankStr
-    verifiable_facts: list[NonBlankStr] = Field(min_length=1)
-    period_material_vocabulary: list[NonBlankStr] = Field(min_length=1)
-    anachronisms_to_avoid: list[NonBlankStr] = Field(default_factory=list)
-
-
 class FactSheetEntity(StrictModel):
     """Entidad verificada en el fact sheet del blueprint."""
 
@@ -123,12 +112,29 @@ class FactSheetDate(StrictModel):
     event: NonBlankStr
 
 
-class FactSheet(StrictModel):
-    """Ficha de hechos verificados que actúa como fuente de verdad."""
+class HistoricalCard(StrictModel):
+    """Ficha histórica liviana y fact sheet previo al guion (`runs/{job_id}/02a_historical_card.json`)."""
 
+    exact_period: NonBlankStr
+    thumbnail_date_label: NonBlankStr
+    specific_location: NonBlankStr
+    verifiable_facts: list[NonBlankStr] = Field(min_length=1)
+    period_material_vocabulary: list[NonBlankStr] = Field(min_length=1)
+    anachronisms_to_avoid: list[NonBlankStr] = Field(default_factory=list)
+    real_entities: list[FactSheetEntity] = Field(default_factory=list)
+    key_dates: list[FactSheetDate] = Field(default_factory=list)
+    verified_quotes: list[NonBlankStr] = Field(default_factory=list)
+    legend_or_unconfirmed: list[NonBlankStr] = Field(default_factory=list)
+
+
+class FactSheet(StrictModel):
+    """Ficha de hechos verificados que actúa como fuente de verdad (`02a_fact_sheet.json` y `blueprint.fact_sheet`)."""
+
+    exact_location: NonBlankStr | None = None
     entities: list[FactSheetEntity] = Field(default_factory=list)
     key_dates: list[FactSheetDate] = Field(default_factory=list)
     confirmed_facts: list[NonBlankStr] = Field(default_factory=list)
+    verified_quotes: list[NonBlankStr] = Field(default_factory=list)
     disputed_or_unknown: list[NonBlankStr] = Field(default_factory=list)
 
 

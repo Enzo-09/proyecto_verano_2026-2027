@@ -27,20 +27,20 @@ llm:
   num_ctx: null
 tts:
   provider: kokoro
-  voice: am_adam
-  speed: 0.98
+  voice: edge_like_doc_us
+  speed: 1.07
   voice_pool: []
   voice_rotation: fixed
   pacing_profile: archive_documentary
   sentence_pause_ms_range:
-  - 420
-  - 680
+  - 240
+  - 380
   paragraph_pause_ms_range:
-  - 900
-  - 1350
+  - 620
+  - 920
   scene_pause_ms_range:
-  - 600
-  - 900
+  - 480
+  - 720
 audio:
   ambient_track: assets/music/silent_partner_-_court_and_page.mp3
   ambient_db: -20.0
