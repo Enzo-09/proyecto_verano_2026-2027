@@ -730,3 +730,98 @@ def test_retry_failed_job_endpoint_resumes_from_failed_stage_without_deleting_ar
     assert (run_dir / "03_audio_manifest.json").is_file()
     assert (run_dir / "05_video_manifest.json").is_file()
     assert (run_dir / "05_final.mp4").read_bytes() == b"fake-mp4-video-bytes"
+
+
+def test_failed_stage_captures_stage_log_and_exposes_real_error_in_api(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Al fallar `script`, guarda `logs/script.log`, expone el error real en detail/script y permite leer el log."""
+    db_path = tmp_path / "studio.db"
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    init_db(db_path)
+
+    job_id = "20261221_err01"
+    create_job(job_id, "horror_nosleep_en", test_mode=True, db_path=db_path)
+
+    async def _run_failing_worker() -> None:
+        worker = StudioWorker(
+            runs_dir=runs_dir,
+            db_path=db_path,
+            gpu_slots=1,
+            audio_slots=1,
+            render_slots=1,
+            package_slots=1,
+        )
+
+        def _failing_cmd(
+            stage: str, *, job_id: str, channel_id: str, test_mode: bool = False, force: bool = False
+        ) -> list[str]:
+            code = (
+                "import sys; "
+                "print('INFO starting script stage'); "
+                "sys.stderr.write('Traceback (most recent call last):\\n'); "
+                "sys.stderr.write('  File \"src/stages/01_script.py\", line 99, in run\\n'); "
+                "sys.stderr.write('ValueError: Real failure from local LLM\\n'); "
+                "sys.exit(1)"
+            )
+            return [sys.executable, "-c", code]
+
+        monkeypatch.setattr(worker, "build_stage_command", _failing_cmd)
+        await worker.start()
+        try:
+            await worker.enqueue(job_id=job_id, channel_id="horror_nosleep_en", test_mode=True)
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                state = worker.get_job_state(job_id) or {}
+                if state.get("status") == "failed":
+                    break
+                await asyncio.sleep(0.05)
+        finally:
+            await worker.stop()
+
+    asyncio.run(_run_failing_worker())
+
+    stage_log = runs_dir / job_id / "logs" / "script.log"
+    assert stage_log.is_file()
+    log_text = stage_log.read_text(encoding="utf-8")
+    assert "INFO starting script stage" in log_text
+    assert "ValueError: Real failure from local LLM" in log_text
+
+    row = get_job(job_id, db_path=db_path)
+    assert row is not None and row["status"] == "failed"
+    assert "ValueError: Real failure from local LLM" in str(row["error_message"])
+
+    from fastapi.testclient import TestClient
+    from src.web.api import create_app
+
+    app = create_app(
+        runs_dir=runs_dir,
+        channels_dir=REPO_ROOT / "channels",
+        db_path=db_path,
+    )
+    with TestClient(app) as client:
+        detail_resp = client.get(f"/api/jobs/{job_id}")
+        assert detail_resp.status_code == 200
+        detail = detail_resp.json()
+        assert detail["error_detail"] is not None
+        assert detail["error_detail"]["stage"] == "script"
+        assert detail["error_detail"]["exit_code"] == 1
+        assert "ValueError: Real failure from local LLM" in detail["error_detail"]["summary"]
+        assert "script" in detail["error_detail"]["available_stage_logs"]
+        assert "ValueError: Real failure from local LLM" in detail["error_log"]
+
+        # Abrir /script cuando 02_script.json no existe debe devolver el error real de script
+        script_resp = client.get(f"/api/jobs/{job_id}/script")
+        assert script_resp.status_code == 404
+        assert "ValueError: Real failure from local LLM" in script_resp.json()["detail"]
+
+        # Leer log completo del stage y bloquear nombres inválidos
+        log_resp = client.get(f"/api/jobs/{job_id}/logs/script")
+        assert log_resp.status_code == 200
+        assert "ValueError: Real failure from local LLM" in log_resp.json()["content"]
+
+        bad_log_resp = client.get(f"/api/jobs/{job_id}/logs/..bad")
+        assert bad_log_resp.status_code == 400
+

@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   downloadVideoPreview2m,
   fetchJobDetail,
+  fetchJobStageLog,
   fetchJobTask,
   patchJobMetadata,
   rerunJobStage,
+  retryJob,
   uploadJobToYouTube,
 } from "../api";
 import type { BackgroundTask, Chapter, JobDetailResponse } from "../types";
@@ -98,6 +100,15 @@ export function JobDetail({
   const [checklist, setChecklist] = useState<PrePublishChecklistState>(() =>
     loadStoredChecklist(jobId),
   );
+
+  // Estado del panel de error real (colapsable, copiar, log completo y reintento desde etapa fallida)
+  const [errorExpanded, setErrorExpanded] = useState<boolean>(true);
+  const [copiedError, setCopiedError] = useState<boolean>(false);
+  const [retryingFailed, setRetryingFailed] = useState<boolean>(false);
+  const [fullLogStage, setFullLogStage] = useState<string | null>(null);
+  const [fullLogContent, setFullLogContent] = useState<string | null>(null);
+  const [loadingFullLog, setLoadingFullLog] = useState<boolean>(false);
+  const errorPanelRef = useRef<HTMLDivElement | null>(null);
 
   const syncMetadataForm = useCallback((data: JobDetailResponse) => {
     if (data.metadata) {
@@ -280,6 +291,62 @@ export function JobDetail({
     }
   };
 
+  const handleCopyError = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedError(true);
+      window.setTimeout(() => setCopiedError(false), 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleRetryFromFailedStage = async () => {
+    setActionError(null);
+    setSaveMessage(null);
+    setRetryingFailed(true);
+    try {
+      const res = await retryJob(jobId);
+      setSaveMessage(
+        `Job ${jobId} reencolado desde \`${res.from_stage}\` conservando las etapas ya completadas.`,
+      );
+      if (onNavigateToMonitor) {
+        onNavigateToMonitor(jobId);
+      } else {
+        await loadDetail();
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRetryingFailed(false);
+    }
+  };
+
+  const handleToggleFullStageLog = async (stageName: string) => {
+    if (fullLogStage === stageName && fullLogContent !== null) {
+      setFullLogStage(null);
+      setFullLogContent(null);
+      return;
+    }
+    setLoadingFullLog(true);
+    try {
+      const res = await fetchJobStageLog(jobId, stageName);
+      setFullLogStage(stageName);
+      setFullLogContent(res.content);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingFullLog(false);
+    }
+  };
+
+  const focusErrorPanel = () => {
+    setErrorExpanded(true);
+    window.setTimeout(() => {
+      errorPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }, 30);
+  };
+
   if (loading) {
     return (
       <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-8 text-center text-sm text-zinc-400">
@@ -305,8 +372,27 @@ export function JobDetail({
     );
   }
 
-  const { job, metadata, blueprint, script_qa, video_manifest, audio_manifest, media, error_log } =
-    detail;
+  const {
+    job,
+    metadata,
+    blueprint,
+    script_qa,
+    video_manifest,
+    audio_manifest,
+    media,
+    error_log,
+    error_detail,
+  } = detail;
+  const realErrorText = error_detail?.summary ?? error_log ?? job.error_message ?? null;
+  const failedStageName = error_detail?.stage ?? null;
+  const failedExitCode = error_detail?.exit_code ?? null;
+  const availableStageLogs = error_detail?.available_stage_logs ?? [];
+  const primaryLogToView =
+    failedStageName && availableStageLogs.includes(failedStageName)
+      ? failedStageName
+      : availableStageLogs.includes("worker")
+        ? "worker"
+        : (availableStageLogs[0] ?? null);
   const videoSrc = media.video_url ? `${media.video_url}?v=${mediaVersion}` : null;
   const audioSrc = media.audio_url ? `${media.audio_url}?v=${mediaVersion}` : null;
   const thumbSrc = media.thumbnail_url ? `${media.thumbnail_url}?v=${mediaVersion}` : null;
@@ -376,13 +462,111 @@ export function JobDetail({
         </div>
 
         <div className="flex flex-wrap gap-1.5">
-          <StageBadge label="Script" state={job.stages.script} />
-          <StageBadge label="Audio" state={job.stages.audio} />
-          <StageBadge label="Video" state={job.stages.video} />
-          <StageBadge label="Packaging" state={job.stages.packaging} />
-          <StageBadge label="Subido" state={job.stages.uploaded} />
+          <StageBadge
+            label="Script"
+            state={job.stages.script}
+            onClick={job.stages.script === "failed" ? focusErrorPanel : undefined}
+            title={job.stages.script === "failed" ? "Ver error real de Script" : undefined}
+          />
+          <StageBadge
+            label="Audio"
+            state={job.stages.audio}
+            onClick={job.stages.audio === "failed" ? focusErrorPanel : undefined}
+            title={job.stages.audio === "failed" ? "Ver error real de Audio" : undefined}
+          />
+          <StageBadge
+            label="Video"
+            state={job.stages.video}
+            onClick={job.stages.video === "failed" ? focusErrorPanel : undefined}
+            title={job.stages.video === "failed" ? "Ver error real de Video" : undefined}
+          />
+          <StageBadge
+            label="Packaging"
+            state={job.stages.packaging}
+            onClick={job.stages.packaging === "failed" ? focusErrorPanel : undefined}
+            title={job.stages.packaging === "failed" ? "Ver error real de Packaging" : undefined}
+          />
+          <StageBadge
+            label="Subido"
+            state={job.stages.uploaded}
+            onClick={job.stages.uploaded === "failed" ? focusErrorPanel : undefined}
+            title={job.stages.uploaded === "failed" ? "Ver error real de Subida" : undefined}
+          />
         </div>
       </div>
+
+      {/* Panel de error real (visible en ambas pestañas cuando hay fallo) */}
+      {realErrorText && (
+        <div
+          ref={errorPanelRef}
+          className="rounded-lg border border-rose-500/45 bg-rose-950/30 p-4 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setErrorExpanded((prev) => !prev)}
+              className="flex items-center gap-2 text-left text-xs font-semibold uppercase tracking-wider text-rose-200 hover:text-white"
+            >
+              <span>{errorExpanded ? "▾" : "▸"}</span>
+              <span>Error real del pipeline</span>
+              {failedStageName && (
+                <span className="rounded border border-rose-400/40 bg-rose-500/20 px-1.5 py-0.5 font-mono text-[10px] normal-case text-rose-100">
+                  {failedStageName}
+                </span>
+              )}
+              {failedExitCode !== null && (
+                <span className="rounded border border-rose-500/40 bg-zinc-950/70 px-1.5 py-0.5 font-mono text-[10px] normal-case text-rose-300">
+                  exit {failedExitCode}
+                </span>
+              )}
+            </button>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCopyError(fullLogContent ?? realErrorText)}
+                className="rounded border border-rose-400/40 bg-zinc-950/70 px-2.5 py-1 text-[11px] font-medium text-rose-100 hover:bg-rose-900/40"
+              >
+                {copiedError ? "Copiado ✓" : "Copiar error"}
+              </button>
+              {primaryLogToView && (
+                <button
+                  type="button"
+                  onClick={() => void handleToggleFullStageLog(primaryLogToView)}
+                  disabled={loadingFullLog}
+                  className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  {loadingFullLog
+                    ? "Cargando log..."
+                    : fullLogStage === primaryLogToView
+                      ? "Ver resumen"
+                      : `Ver log completo (${primaryLogToView})`}
+                </button>
+              )}
+              {job.status === "failed" && (
+                <button
+                  type="button"
+                  onClick={() => void handleRetryFromFailedStage()}
+                  disabled={retryingFailed}
+                  className="rounded bg-rose-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                >
+                  {retryingFailed
+                    ? "Reencolando..."
+                    : failedStageName
+                      ? `Reintentar desde ${failedStageName}`
+                      : "Reintentar etapa fallida"}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {errorExpanded && (
+            <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded border border-rose-500/20 bg-zinc-950 p-3 font-mono text-[11px] leading-relaxed text-rose-200">
+              {fullLogContent ?? realErrorText}
+            </pre>
+          )}
+        </div>
+      )}
 
       {/* Selector de pestañas del Inspector */}
       <div className="flex items-center gap-2 border-b border-zinc-800 pb-2">
@@ -751,17 +935,7 @@ export function JobDetail({
             )}
           </div>
 
-          {/* Logs de error si existen */}
-          {(error_log || job.error_message) && (
-            <div className="rounded-lg border border-rose-500/40 bg-rose-950/30 p-4">
-              <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-rose-300">
-                Log de error
-              </h3>
-              <pre className="max-h-60 overflow-auto whitespace-pre-wrap rounded bg-zinc-950 p-3 font-mono text-[11px] text-rose-200">
-                {error_log ?? job.error_message}
-              </pre>
-            </div>
-          )}
+          {/* Panel de error real ya visible en la cabecera superior */}
         </div>
       </div>
         </>

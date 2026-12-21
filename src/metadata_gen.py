@@ -617,6 +617,132 @@ def validate_thumbnail_hook(
     return errors
 
 
+def _sanitize_package_output_after_retry(
+    candidate: PackageMetadataLLMOutput,
+    *,
+    channel_cfg: ChannelConfig,
+    blueprint: ScriptBlueprint | None = None,
+    historical_card: HistoricalCard | None = None,
+    script_title: str = "",
+) -> PackageMetadataLLMOutput:
+    """Sanitiza automáticamente límites de longitud/formato en `PackageMetadataLLMOutput` tras agotar reintento.
+
+    Corrige violaciones mecánicas frecuentes de LLMs locales (hooks de 1 palabra o >4 palabras,
+    eyebrows fuera de rango o sin fecha verificada, subtítulos de ensayo en títulos documentales
+    o entidades ancla vacías) preservando el rechazo estricto de clichés prohibidos y contradicciones factuales.
+    """
+    logger = get_logger(__name__)
+    updates: dict[str, Any] = {}
+
+    # 1. Títulos documentales con subtítulo tipo ensayo (ej. ": Theories and Evidence")
+    if channel_cfg.channel_mode == "archive_documentary":
+        fixed_title = _ESSAY_DOCUMENTARY_TITLE_RE.sub("", candidate.title).strip(" :-—–")
+        if fixed_title and fixed_title != candidate.title:
+            logger.warning("Sanitizando título documental tipo ensayo: %r -> %r", candidate.title, fixed_title)
+            updates["title"] = fixed_title
+        fixed_variants: list[str] = []
+        variants_changed = False
+        for variant in candidate.title_variants:
+            cleaned_v = _ESSAY_DOCUMENTARY_TITLE_RE.sub("", variant).strip(" :-—–")
+            if cleaned_v and cleaned_v != variant:
+                variants_changed = True
+                fixed_variants.append(cleaned_v)
+            else:
+                fixed_variants.append(variant)
+        if variants_changed:
+            updates["title_variants"] = fixed_variants
+
+    # 2. `thumbnail_eyebrow`: asegurar 2-5 palabras y fecha verificada (sin eslogan del canal)
+    eyebrow_errors = validate_thumbnail_eyebrow(
+        candidate.thumbnail_eyebrow,
+        channel_cfg,
+        historical_card=historical_card,
+    )
+    if eyebrow_errors:
+        fallback_eyebrow = ""
+        if historical_card is not None:
+            fallback_eyebrow = build_historical_eyebrow(historical_card)
+        else:
+            words = _extract_word_tokens(candidate.thumbnail_eyebrow)
+            if len(words) > MAX_EYEBROW_WORDS:
+                fallback_eyebrow = " ".join(words[:MAX_EYEBROW_WORDS]).upper()
+            elif blueprint is not None and blueprint.era_and_setting.strip():
+                era_words = _extract_word_tokens(blueprint.era_and_setting)
+                if len(era_words) >= MIN_EYEBROW_WORDS:
+                    fallback_eyebrow = " ".join(era_words[:MAX_EYEBROW_WORDS]).upper()
+            if not fallback_eyebrow:
+                title_words = _extract_word_tokens(script_title or candidate.title)
+                if len(title_words) >= MIN_EYEBROW_WORDS:
+                    fallback_eyebrow = " ".join(title_words[:MAX_EYEBROW_WORDS]).upper()
+        if fallback_eyebrow and not validate_thumbnail_eyebrow(
+            fallback_eyebrow, channel_cfg, historical_card=historical_card
+        ):
+            logger.warning(
+                "Sanitizando `thumbnail_eyebrow` tras reintento: %r -> %r",
+                candidate.thumbnail_eyebrow,
+                fallback_eyebrow,
+            )
+            updates["thumbnail_eyebrow"] = fallback_eyebrow
+
+    # 3. `thumbnail_anchor_entities`: asegurar al menos 1 entidad presente en el corpus
+    corpus = _build_anchor_corpus(
+        blueprint=blueprint,
+        historical_card=historical_card,
+        title=updates.get("title", candidate.title),
+        script_title=script_title,
+    )
+    corpus_tokens = set(corpus.split())
+    entity_matched = False
+    for entity in candidate.thumbnail_anchor_entities:
+        norm_entity = _normalize_match_text(entity)
+        if not norm_entity:
+            continue
+        sig_tokens = [tok for tok in norm_entity.split() if tok not in _TRAILING_CONNECTORS]
+        if norm_entity in corpus or (sig_tokens and all(tok in corpus_tokens for tok in sig_tokens)):
+            entity_matched = True
+            break
+    if not entity_matched:
+        fallback_entities: list[str] = []
+        if blueprint is not None and blueprint.fact_sheet.entities:
+            fallback_entities = [e.name.strip() for e in blueprint.fact_sheet.entities[:3] if e.name.strip()]
+        elif script_title.strip():
+            fallback_entities = [script_title.strip()]
+        elif candidate.title.strip():
+            fallback_entities = [candidate.title.strip()]
+        if fallback_entities:
+            logger.warning(
+                "Sanitizando `thumbnail_anchor_entities` tras reintento: %r -> %r",
+                candidate.thumbnail_anchor_entities,
+                fallback_entities,
+            )
+            updates["thumbnail_anchor_entities"] = fallback_entities
+
+    # 4. `thumbnail_hook`: corregir solo longitud (<2 o >4 palabras), sin ocultar clichés prohibidos
+    hook_words = _extract_word_tokens(candidate.thumbnail_hook)
+    if len(hook_words) < MIN_HOOK_WORDS or len(hook_words) > MAX_HOOK_WORDS:
+        sanitized = sanitize_thumbnail_hook(candidate.thumbnail_hook)
+        if _is_valid_hook_length(sanitized):
+            replacement_hook = sanitized
+        else:
+            derived_hooks = normalize_thumbnail_hooks(
+                [],
+                title_options=[updates.get("title", candidate.title), *updates.get("title_variants", candidate.title_variants)],
+                story_title=script_title,
+                language=channel_cfg.language,
+                count=1,
+            )
+            replacement_hook = derived_hooks[0] if derived_hooks else candidate.thumbnail_hook
+        if replacement_hook != candidate.thumbnail_hook:
+            logger.warning(
+                "Sanitizando `thumbnail_hook` fuera de límite tras reintento: %r -> %r",
+                candidate.thumbnail_hook,
+                replacement_hook,
+            )
+            updates["thumbnail_hook"] = replacement_hook
+
+    return candidate.model_copy(update=updates) if updates else candidate
+
+
 def validate_package_metadata(
     output: PackageMetadataLLMOutput,
     *,
@@ -1184,9 +1310,26 @@ def generate_metadata(
             " | ".join(violations),
         )
         if attempt >= MAX_VALIDATION_RETRIES:
+            sanitized_candidate = _sanitize_package_output_after_retry(
+                candidate,
+                channel_cfg=resolved_channel,
+                blueprint=blueprint,
+                historical_card=historical_card,
+                script_title=script.title,
+            )
+            remaining_violations = validate_package_metadata(
+                sanitized_candidate,
+                channel_cfg=resolved_channel,
+                blueprint=blueprint,
+                historical_card=historical_card,
+                script_title=script.title,
+            )
+            if not remaining_violations:
+                package_output = sanitized_candidate
+                break
             raise ValueError(
                 "Validación determinista de metadatos falló tras reintento: "
-                + "; ".join(violations)
+                + "; ".join(remaining_violations)
             )
         user_prompt = (
             "Tu respuesta anterior violó estas reglas obligatorias:\n- "

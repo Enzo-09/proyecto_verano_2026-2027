@@ -30,6 +30,7 @@ BLUEPRINT_TOPIC_MIN_RATIO = 0.34
 CARD_TOPIC_MIN_RATIO = 0.0
 ZOCALO_TOPIC_MIN_RATIO = 0.25
 MAX_REQUIRED_TOPIC_KEYWORDS = 4
+ZOCALO_MAX_REQUIRED_TOPIC_KEYWORDS = 2
 MIN_KEYWORD_LEN = 3
 MIN_ENTITY_KEY_LEN = 4
 STEM_LEN = 5
@@ -116,12 +117,18 @@ def extract_topic_keywords(topic: str) -> list[str]:
     return keywords
 
 
-def topic_coverage(topic: str, text: str, *, min_ratio: float = SCRIPT_TOPIC_MIN_RATIO) -> TopicCoverage:
+def topic_coverage(
+    topic: str,
+    text: str,
+    *,
+    min_ratio: float = SCRIPT_TOPIC_MIN_RATIO,
+    max_required: int = MAX_REQUIRED_TOPIC_KEYWORDS,
+) -> TopicCoverage:
     """Mide cuántas palabras clave del tema aparecen en `text` (match por raíz de 5 letras)."""
     keywords = extract_topic_keywords(topic)
     if not keywords:
         return TopicCoverage(required=0, matched=[], missing=[])
-    required = max(1, min(MAX_REQUIRED_TOPIC_KEYWORDS, math.ceil(min_ratio * len(keywords))))
+    required = max(1, min(max_required, math.ceil(min_ratio * len(keywords))))
     stems = _stem_set(text)
     matched = [kw for kw in keywords if _stem(kw) in stems]
     missing = [kw for kw in keywords if _stem(kw) not in stems]
@@ -187,10 +194,11 @@ def _check_corpus(
     candidates: list[str],
     min_entities: int,
     min_ratio: float,
+    max_required: int = MAX_REQUIRED_TOPIC_KEYWORDS,
     result: TopicValidationResult,
 ) -> None:
     if topic:
-        coverage = topic_coverage(topic, corpus, min_ratio=min_ratio)
+        coverage = topic_coverage(topic, corpus, min_ratio=min_ratio, max_required=max_required)
         if not coverage.ok:
             result.problems.append(
                 f"{label} no menciona el tema solicitado '{topic}': "
@@ -260,8 +268,9 @@ def validate_topic_alignment(
             topic=topic,
             corpus="\n".join(zocalo_list),
             candidates=candidates,
-            min_entities=min_entities,
+            min_entities=min(1, min_entities),
             min_ratio=ZOCALO_TOPIC_MIN_RATIO,
+            max_required=ZOCALO_MAX_REQUIRED_TOPIC_KEYWORDS,
             result=result,
         )
 

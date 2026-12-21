@@ -358,9 +358,15 @@ export function ScriptScenesTab({
   }
 
   if (error || !savedScript) {
+    const errText = error ?? "El guión `02_script.json` todavía no fue generado para este job.";
     return (
-      <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 p-5 text-sm text-amber-200">
-        {error ?? "El guión `02_script.json` todavía no fue generado para este job."}
+      <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 p-5 text-sm text-amber-200 space-y-2">
+        <div className="font-semibold text-xs uppercase tracking-wider text-amber-300">
+          Guión no disponible
+        </div>
+        <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded bg-zinc-950/80 p-3 font-mono text-[11px] leading-relaxed text-amber-100">
+          {errText}
+        </pre>
       </div>
     );
   }

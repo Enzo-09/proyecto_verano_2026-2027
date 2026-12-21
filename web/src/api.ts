@@ -246,6 +246,20 @@ export async function retryJob(jobId: string): Promise<{
   });
 }
 
+export async function fetchJobStageLog(
+  jobId: string,
+  stage: string,
+): Promise<{
+  job_id: string;
+  stage: string;
+  content: string;
+  line_count: number;
+}> {
+  return requestJson(
+    `/api/jobs/${encodeURIComponent(jobId)}/logs/${encodeURIComponent(stage)}`,
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Fase C — Thumbnail Studio Interactivo
 // ---------------------------------------------------------------------------

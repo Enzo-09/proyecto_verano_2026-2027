@@ -189,6 +189,15 @@ export interface VideoManifest {
   visual_mode: "scenes" | "atmosphere";
 }
 
+export interface JobErrorDetail {
+  stage: string | null;
+  exit_code: number | null;
+  summary: string;
+  log_file: string | null;
+  timestamp?: string | null;
+  available_stage_logs: string[];
+}
+
 export interface JobDetailResponse {
   job: JobListItem;
   script: ScriptDocument | null;
@@ -198,6 +207,7 @@ export interface JobDetailResponse {
   video_manifest: VideoManifest | null;
   metadata: MetadataDocument | null;
   error_log: string | null;
+  error_detail?: JobErrorDetail | null;
   media: {
     video_url: string | null;
     audio_url: string | null;

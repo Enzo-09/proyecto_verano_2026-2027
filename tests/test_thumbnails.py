@@ -103,6 +103,21 @@ def test_all_three_templates_exist_and_escape_html() -> None:
         )
 
 
+def test_render_thumbnail_html_handles_none_badge_and_extra_css() -> None:
+    dummy_uri = "data:image/png;base64,iVBORw0KGgo="
+    for tpl_name in AVAILABLE_TEMPLATES:
+        rendered = render_thumbnail_html(
+            TEMPLATES_DIR / tpl_name,
+            image_data_uri=dummy_uri,
+            hook_text="NIGHT & FOG'S END",
+            subtitle_badge=None,
+            accent_color="#D97706",
+            extra_css=None,
+        )
+        assert "None" not in rendered
+        assert "NIGHT &amp; FOG&#x27;S END" in rendered
+
+
 def test_select_best_scene_image_prefers_most_intense_mood(tmp_path: Path) -> None:
     run_dir = tmp_path / "20261218_001"
     script = _sample_script("20261218_001")

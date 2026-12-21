@@ -1001,3 +1001,121 @@ def test_generate_metadata_uses_historical_card_and_retries_essay_title(tmp_path
     assert "MAY 1845" in str(fake_llm.calls[0]["system"])
     assert "Theories and Evidence" in str(fake_llm.calls[1]["prompt"])
     assert result.metadata.title_options[0] == "Why Did 129 Men Vanish on the Franklin Expedition?"
+
+
+def test_generate_metadata_sanitizes_single_word_hook_after_retry(tmp_path: Path) -> None:
+    """Regresión 20261221_002: si el LLM local devuelve 1 palabra ('DISCOVERED') incluso tras reintento, sanitiza/fallback."""
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    job_id = "20261221_002"
+    run_dir = runs_dir / job_id
+
+    init_db(db_path)
+    save_json_model(_franklin_blueprint(), run_dir / "02a_blueprint.json")
+    save_json_model(
+        ScriptDocument(
+            job_id=job_id,
+            channel_id="demo_en",
+            title="The Oak Island Money Pit",
+            language="en",
+            target_duration_sec=60,
+            scenes=[Scene(scene_id=1, narration_text="In 1795 a pit was dug on Oak Island.", visual_prompt="V", mood="calm")],
+        ),
+        run_dir / "02_script.json",
+    )
+    save_json_model(
+        AudioManifest(
+            voice_clean_path="v.wav",
+            master_audio_path="m.wav",
+            duration_sec=60.0,
+            lufs_measured=-15.0,
+            scene_timings=[SceneTiming(scene_id=1, start_ms=0, end_ms=60_000)],
+        ),
+        run_dir / "03_audio_manifest.json",
+    )
+
+    one_word_hook = {
+        "title": "The Oak Island Money Pit: 1795 Mystery",
+        "title_variants": ["What Lies Beneath Oak Island", "The 1795 Nova Scotia Pit"],
+        "thumbnail_eyebrow": "1795 · NOVA SCOTIA",
+        "thumbnail_hook": "DISCOVERED",
+        "thumbnail_anchor_entities": ["HMS Erebus"],
+        "thumbnail_bg_prompt": "Misty island shoreline at twilight on the right, dark shadow on the left, no text",
+        "description": "A calm nocturnal history of the 1795 discovery.",
+        "tags": ["oak island", "sleep history"],
+    }
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(content=one_word_hook, input_tokens=100, output_tokens=50, model="local", estimated_cost_usd=0.0),  # type: ignore[arg-type]
+            LLMResponse(content=one_word_hook, input_tokens=100, output_tokens=50, model="local", estimated_cost_usd=0.0),  # type: ignore[arg-type]
+        ]
+    )
+
+    result = generate_metadata(
+        job_id,
+        channel_cfg=_sample_channel().model_copy(update={"channel_mode": "sleep_history"}),
+        runs_dir=runs_dir,
+        prompts_dir=PROMPTS_DIR,
+        db_path=db_path,
+        llm=fake_llm,
+    )
+    assert len(fake_llm.calls) == 2
+    assert result.metadata_path.is_file()
+    assert result.metadata.thumbnail_hook is not None
+    assert 2 <= len(result.metadata.thumbnail_hook.split()) <= 4
+    assert len(result.metadata.thumbnail_hooks) == 3
+
+
+def test_generate_metadata_backwards_compatible_without_blueprint_or_historical_card(tmp_path: Path) -> None:
+    """`02_script.json` sin `02a_blueprint.json` ni `02a_historical_card.json` ni `environment` debe empaquetar bien."""
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    job_id = "20261221_099"
+    run_dir = runs_dir / job_id
+
+    init_db(db_path)
+    save_json_model(
+        ScriptDocument(
+            job_id=job_id,
+            channel_id="demo_en",
+            title="The Silent Lighthouse Keeper",
+            language="en",
+            target_duration_sec=45,
+            scenes=[Scene(scene_id=1, narration_text="Fog rolled across the stone tower at dusk.", visual_prompt="Lighthouse", mood="mysterious")],
+        ),
+        run_dir / "02_script.json",
+    )
+    save_json_model(
+        AudioManifest(
+            voice_clean_path="v.wav",
+            master_audio_path="m.wav",
+            duration_sec=45.0,
+            lufs_measured=-16.0,
+            scene_timings=[SceneTiming(scene_id=1, start_ms=0, end_ms=45_000)],
+        ),
+        run_dir / "03_audio_manifest.json",
+    )
+    payload = {
+        "title": "The Silent Lighthouse Keeper",
+        "title_variants": ["Alone in the Fog", "The Abandoned Stone Tower"],
+        "thumbnail_eyebrow": "STONE TOWER · DUSK",
+        "thumbnail_hook": "NOBODY ANSWERED BACK",
+        "thumbnail_anchor_entities": ["Lighthouse Keeper"],
+        "thumbnail_bg_prompt": "Foggy stone lighthouse on the right, dark shadow on the left, no text",
+        "description": "A quiet mystery on the coast.",
+        "tags": ["lighthouse"],
+    }
+    fake_llm = FakeLLM(
+        [LLMResponse(content=payload, input_tokens=80, output_tokens=40, model="local", estimated_cost_usd=0.0)]  # type: ignore[arg-type]
+    )
+    result = generate_metadata(
+        job_id,
+        channel_cfg=_sample_channel(),
+        runs_dir=runs_dir,
+        prompts_dir=PROMPTS_DIR,
+        db_path=db_path,
+        llm=fake_llm,
+    )
+    assert result.metadata_path.is_file()
+    assert result.metadata.thumbnail_hook == "NOBODY ANSWERED BACK"
+

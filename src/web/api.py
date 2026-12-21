@@ -90,9 +90,13 @@ from src.utils import (
 )
 from src.web.upload_manager import UploadManager
 from src.web.worker import (
+    LAST_ERROR_FILENAME,
+    STAGE_LOGS_DIRNAME,
     TERMINAL_JOB_STATUSES,
+    WORKER_LOG_FILENAME,
     StudioWorker,
     detect_mixed_ollama_models,
+    extract_subprocess_error_summary,
 )
 from src.youtube_uploader import (
     DEFAULT_CREDENTIALS_DIR,
@@ -412,6 +416,118 @@ def _build_script_scenes_media(
             }
         )
     return media_items
+
+
+_STAGE_LOG_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_WORKER_LOG_PREFIX_RE = re.compile(r"^\[[^\]]+\]\s+\[[^\]]+\]\s+\[(stdout|stderr|system)\]\s?(.*)$")
+_EXIT_CODE_RE = re.compile(r"c[oó]digo\s+(-?\d+)|exit\s+code\s+(-?\d+)", re.IGNORECASE)
+_DB_STAGE_TO_SHORT: dict[str, str] = {
+    "01_script": "script",
+    "02_audio": "audio",
+    "03_video": "video",
+    "04_package_metadata": "package_metadata",
+    "04_package_thumbnails": "package_thumbnails",
+    "04_package": "package",
+    "05_upload": "upload",
+}
+
+
+def _list_available_stage_logs(run_dir: Path) -> list[str]:
+    logs_dir = run_dir / STAGE_LOGS_DIRNAME
+    stages: list[str] = []
+    if logs_dir.is_dir():
+        for entry in sorted(logs_dir.iterdir()):
+            if entry.is_file() and entry.suffix == ".log" and _STAGE_LOG_NAME_RE.match(entry.stem):
+                stages.append(entry.stem)
+    if (run_dir / WORKER_LOG_FILENAME).is_file():
+        stages.append("worker")
+    return stages
+
+
+def _read_job_error_detail(run_dir: Path, job_row: dict[str, Any]) -> dict[str, Any] | None:
+    """Construye el detalle de error real desde `logs/last_error.json`, `error.log`, `worker.log` o SQLite."""
+    available_logs = _list_available_stage_logs(run_dir)
+    last_error_path = run_dir / STAGE_LOGS_DIRNAME / LAST_ERROR_FILENAME
+    if last_error_path.is_file():
+        try:
+            raw = json.loads(last_error_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("summary"), str) and raw["summary"].strip():
+                return {
+                    "stage": raw.get("stage"),
+                    "exit_code": raw.get("exit_code"),
+                    "summary": raw["summary"],
+                    "log_file": raw.get("log_file"),
+                    "timestamp": raw.get("timestamp"),
+                    "available_stage_logs": available_logs,
+                }
+        except (OSError, ValueError):
+            pass
+
+    status = str(job_row.get("status") or "")
+    db_error = str(job_row.get("error_message") or "").strip()
+    error_log_file = run_dir / ERROR_LOG_FILENAME
+    error_log_text = (
+        error_log_file.read_text(encoding="utf-8", errors="replace").strip()
+        if error_log_file.is_file()
+        else ""
+    )
+
+    if status != "failed" and not db_error and not error_log_text:
+        return None
+
+    raw_stage = str(job_row.get("current_stage") or "").strip()
+    stage = _DB_STAGE_TO_SHORT.get(raw_stage, raw_stage or None)
+    exit_code: int | None = None
+    match_code = _EXIT_CODE_RE.search(db_error)
+    if match_code:
+        raw_num = match_code.group(1) or match_code.group(2)
+        if raw_num is not None:
+            exit_code = int(raw_num)
+
+    summary = error_log_text or db_error
+    # Si SQLite solo tiene el mensaje genérico ("El subproceso (...) terminó con código 1"),
+    # intentar enriquecer con las últimas líneas reales de `worker.log` (jobs previos al cambio).
+    worker_log_file = run_dir / WORKER_LOG_FILENAME
+    if (not summary or (len(summary.splitlines()) <= 1 and "terminó con código" in summary)) and worker_log_file.is_file():
+        try:
+            raw_lines = worker_log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-120:]
+            stderr_lines: list[str] = []
+            combined_lines: list[str] = []
+            for line in raw_lines:
+                m = _WORKER_LOG_PREFIX_RE.match(line)
+                if m:
+                    stream_name, content = m.group(1), m.group(2)
+                    combined_lines.append(content)
+                    if stream_name == "stderr":
+                        stderr_lines.append(content)
+                else:
+                    combined_lines.append(line)
+            if combined_lines or stderr_lines:
+                summary = extract_subprocess_error_summary(
+                    stage or "pipeline",
+                    exit_code if exit_code is not None else 1,
+                    stderr_lines,
+                    combined_lines,
+                )
+        except OSError:
+            pass
+
+    if not summary:
+        summary = f"El job falló en la etapa `{stage or 'desconocida'}`."
+
+    log_file = (
+        f"{STAGE_LOGS_DIRNAME}/{stage}.log"
+        if stage and stage in available_logs
+        else (WORKER_LOG_FILENAME if "worker" in available_logs else None)
+    )
+    return {
+        "stage": stage,
+        "exit_code": exit_code,
+        "summary": summary,
+        "log_file": log_file,
+        "timestamp": job_row.get("updated_at"),
+        "available_stage_logs": available_logs,
+    }
 
 
 def _ensure_script_backup(run_dir: Path, script_path: Path) -> bool:
@@ -1608,6 +1724,16 @@ def create_app(
         run_dir = runs_root / safe_id
         script_path = run_dir / SCRIPT_FILENAME
         if not script_path.is_file():
+            error_detail = _read_job_error_detail(run_dir, job_row)
+            if error_detail is not None:
+                failed_stage = error_detail.get("stage") or "script"
+                raise HTTPException(
+                    status_code=404,
+                    detail=(
+                        f"El guión `{SCRIPT_FILENAME}` no se generó porque falló la etapa `{failed_stage}`:\n"
+                        f"{error_detail['summary']}"
+                    ),
+                )
             raise HTTPException(
                 status_code=404,
                 detail=f"El guión `{SCRIPT_FILENAME}` todavía no existe para el job `{safe_id}`.",
@@ -2882,8 +3008,20 @@ def create_app(
         thumb_file = _resolve_thumbnail_file(run_dir, metadata)
         error_log_file = run_dir / ERROR_LOG_FILENAME
         error_log = error_log_file.read_text(encoding="utf-8") if error_log_file.is_file() else None
+        error_detail = _read_job_error_detail(run_dir, job_row)
+        if not error_log and error_detail is not None:
+            error_log = error_detail["summary"]
 
         summary = _build_job_list_item(job_row)
+        if error_detail is not None and (
+            not summary.get("error_message")
+            or (
+                len(str(summary.get("error_message") or "").splitlines()) <= 1
+                and "terminó con código" in str(summary.get("error_message") or "")
+            )
+        ):
+            summary["error_message"] = error_detail["summary"]
+
         return {
             "job": summary,
             "script": script.model_dump(mode="json") if script is not None else None,
@@ -2895,12 +3033,42 @@ def create_app(
             "video_manifest": video_manifest.model_dump(mode="json") if video_manifest is not None else None,
             "metadata": metadata.model_dump(mode="json") if metadata is not None else None,
             "error_log": error_log,
+            "error_detail": error_detail,
             "media": {
                 "video_url": f"/api/jobs/{safe_id}/media/video" if video_file.is_file() else None,
                 "audio_url": f"/api/jobs/{safe_id}/media/audio" if audio_file.is_file() else None,
                 "thumbnail_url": f"/api/jobs/{safe_id}/media/thumbnail" if thumb_file is not None else None,
             },
             "active_task": tasks.get(safe_id),
+        }
+
+    @api.get("/api/jobs/{job_id}/logs/{stage}")
+    def get_job_stage_log(job_id: str, stage: str) -> dict[str, Any]:
+        """Devuelve el log completo (`stdout` + `stderr`) de una etapa o `worker` de forma path-safe."""
+        job_row = _get_job_or_404(job_id)
+        safe_id = str(job_row["job_id"])
+        clean_stage = stage.strip().lower()
+        if not _STAGE_LOG_NAME_RE.match(clean_stage):
+            raise HTTPException(status_code=400, detail="Nombre de etapa inválido.")
+
+        run_dir = (runs_root / safe_id).resolve()
+        if clean_stage == "worker":
+            target = (run_dir / WORKER_LOG_FILENAME).resolve()
+        else:
+            target = (run_dir / STAGE_LOGS_DIRNAME / f"{clean_stage}.log").resolve()
+
+        if run_dir not in target.parents or not target.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Log de etapa `{clean_stage}` no encontrado para el job `{safe_id}`.",
+            )
+
+        content = target.read_text(encoding="utf-8", errors="replace")
+        return {
+            "job_id": safe_id,
+            "stage": clean_stage,
+            "content": content,
+            "line_count": len(content.splitlines()),
         }
 
     @api.get("/api/jobs/{job_id}/task")

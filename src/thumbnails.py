@@ -261,9 +261,9 @@ def render_thumbnail_html(
     *,
     image_data_uri: str,
     hook_text: str,
-    subtitle_badge: str = "",
+    subtitle_badge: str | None = "",
     accent_color: str = "#F59E0B",
-    extra_css: str = "",
+    extra_css: str | None = "",
 ) -> str:
     """Inyecta variables de forma segura en una plantilla HTML+CSS."""
     path = Path(template_path)
@@ -274,10 +274,10 @@ def render_thumbnail_html(
     if not _HEX_COLOR_RE.match(accent_color.strip()):
         raise ValueError(f"`accent_color` debe tener formato hexadecimal #RRGGBB: {accent_color!r}")
 
-    cleaned_hook = " ".join(hook_text.strip().split())
+    cleaned_hook = " ".join((hook_text or "").strip().split())
     if not cleaned_hook:
         raise ValueError("`hook_text` no puede estar vacío.")
-    cleaned_badge = " ".join(subtitle_badge.strip().split())
+    cleaned_badge = " ".join((subtitle_badge or "").strip().split())
 
     raw_html = path.read_text(encoding="utf-8")
     replacements = {
@@ -289,7 +289,7 @@ def render_thumbnail_html(
     for placeholder, value in replacements.items():
         raw_html = raw_html.replace(placeholder, value)
 
-    cleaned_css = extra_css.strip()
+    cleaned_css = (extra_css or "").strip()
     if cleaned_css and "</style>" in raw_html:
         raw_html = raw_html.replace("</style>", f"\n    {cleaned_css}\n  </style>", 1)
     return raw_html

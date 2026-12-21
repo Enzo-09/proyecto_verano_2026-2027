@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import re
 import signal
 import sys
+import tempfile
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -48,7 +50,94 @@ from src.utils import get_logger, load_effective_channel_config, load_job_run_co
 T = TypeVar("T")
 
 WORKER_LOG_FILENAME = "worker.log"
+STAGE_LOGS_DIRNAME = "logs"
+LAST_ERROR_FILENAME = "last_error.json"
+ERROR_TAIL_LINES = 30
 DEFAULT_LOG_BUFFER_SIZE = 500
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+def extract_subprocess_error_summary(
+    stage: str,
+    return_code: int,
+    stderr_lines: list[str],
+    combined_lines: list[str],
+    *,
+    max_lines: int = ERROR_TAIL_LINES,
+) -> str:
+    """Extrae el resumen del error real (traceback de Python o últimas 20-30 líneas de stderr/salida)."""
+    clean_stderr = [_strip_ansi(line).rstrip() for line in stderr_lines if _strip_ansi(line).strip()]
+    clean_combined = [_strip_ansi(line).rstrip() for line in combined_lines if _strip_ansi(line).strip()]
+
+    def _slice_from_traceback(lines: list[str]) -> list[str] | None:
+        for idx in range(len(lines) - 1, -1, -1):
+            if "Traceback (most recent call last):" in lines[idx]:
+                return lines[idx:][-max_lines:]
+        return None
+
+    selected: list[str] = []
+    if clean_stderr:
+        selected = _slice_from_traceback(clean_stderr) or clean_stderr[-max_lines:]
+    elif clean_combined:
+        tb = _slice_from_traceback(clean_combined)
+        if tb:
+            selected = tb
+        else:
+            # Rich/Typer suele imprimir errores de etapa a stdout ("Error en etapa ..." / "ERROR ...")
+            err_idx: int | None = None
+            for idx in range(len(clean_combined) - 1, -1, -1):
+                low = clean_combined[idx].lower()
+                if "error en etapa" in low or " error " in f" {low} " or "exception" in low:
+                    err_idx = idx
+                    break
+            if err_idx is not None:
+                start = max(0, err_idx - 5)
+                selected = clean_combined[start:][-max_lines:]
+            else:
+                selected = clean_combined[-max_lines:]
+
+    header = f"El subproceso ({stage}) terminó con código {return_code}."
+    if not selected:
+        return header
+    body = "\n".join(selected).strip()
+    if len(body) > 4000:
+        body = "...\n" + body[-3996:]
+    return f"{header}\n{body}"
+
+
+def _write_stage_error_state(
+    run_dir: Path,
+    *,
+    stage: str,
+    return_code: int,
+    summary: str,
+    log_rel_path: str,
+) -> None:
+    logs_dir = run_dir / STAGE_LOGS_DIRNAME
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    target = logs_dir / LAST_ERROR_FILENAME
+    payload = {
+        "stage": stage,
+        "exit_code": int(return_code),
+        "summary": summary,
+        "log_file": log_rel_path,
+        "timestamp": _utc_now_iso(),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=str(logs_dir), prefix=".last_error.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
 DEFAULT_RECENT_JOBS_LIMIT = 20
 DEFAULT_GRACE_KILL_TIMEOUT_SEC = 3.0
 DEFAULT_HEARTBEAT_INTERVAL_SEC = 15.0
@@ -1185,7 +1274,14 @@ class StudioWorker:
                 for note in guard_notes:
                     self._append_system_log(job_id, lane, log_path, note)
 
-                last_error_line: str | None = None
+                stage_logs_dir = run_dir / STAGE_LOGS_DIRNAME
+                stage_logs_dir.mkdir(parents=True, exist_ok=True)
+                safe_stage_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", stage).strip("_") or "stage"
+                stage_log_path = stage_logs_dir / f"{safe_stage_name}.log"
+                stage_log_rel = f"{STAGE_LOGS_DIRNAME}/{safe_stage_name}.log"
+
+                stderr_tail: deque[str] = deque(maxlen=200)
+                combined_tail: deque[str] = deque(maxlen=200)
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdout=asyncio.subprocess.PIPE,
@@ -1199,9 +1295,11 @@ class StudioWorker:
                     self._active_jobs_by_id[job_id]["pid"] = proc.pid
                     self._job_states[job_id] = dict(self._active_jobs_by_id[job_id])
 
-                with log_path.open("a", encoding="utf-8") as log_fh:
+                with (
+                    log_path.open("a", encoding="utf-8") as log_fh,
+                    stage_log_path.open("w", encoding="utf-8") as stage_log_fh,
+                ):
                     async def _pump(stream: asyncio.StreamReader | None, stream_name: str) -> None:
-                        nonlocal last_error_line
                         if stream is None:
                             return
                         while True:
@@ -1210,8 +1308,11 @@ class StudioWorker:
                                 break
                             text_line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
                             ts = _utc_now_iso()
-                            log_fh.write(f"[{ts}] [{lane}] [{stream_name}] {text_line}\n")
+                            formatted_line = f"[{ts}] [{lane}] [{stream_name}] {text_line}\n"
+                            log_fh.write(formatted_line)
                             log_fh.flush()
+                            stage_log_fh.write(formatted_line)
+                            stage_log_fh.flush()
 
                             entry = {
                                 "job_id": job_id,
@@ -1223,8 +1324,10 @@ class StudioWorker:
                             self._logs_by_job[job_id].append(entry)
                             self._emit(job_id, "log", entry)
 
-                            if stream_name == "stderr" and text_line.strip():
-                                last_error_line = text_line.strip()
+                            if text_line.strip():
+                                combined_tail.append(text_line)
+                                if stream_name == "stderr":
+                                    stderr_tail.append(text_line)
 
                             detected = detect_stage_from_log_line(text_line)
                             active_info = self._active_jobs_by_id.get(job_id)
@@ -1270,9 +1373,24 @@ class StudioWorker:
                     return
 
                 if return_code != 0:
-                    err_msg = last_error_line or f"El subproceso ({stage}) terminó con código {return_code}."
+                    err_msg = extract_subprocess_error_summary(
+                        stage,
+                        return_code,
+                        list(stderr_tail),
+                        list(combined_tail),
+                    )
+                    _write_stage_error_state(
+                        run_dir,
+                        stage=stage,
+                        return_code=return_code,
+                        summary=err_msg,
+                        log_rel_path=stage_log_rel,
+                    )
                     await self._finalize_job(req, lane, "failed", return_code=return_code, error_msg=err_msg)
                     return
+
+                # Etapa exitosa: limpiar estado de error previo si existía
+                (stage_logs_dir / LAST_ERROR_FILENAME).unlink(missing_ok=True)
 
                 # Etapa exitosa: determinar si pausa tras script, avanza a la siguiente etapa o termina el job
                 if stage == "script" and req.pause_after_script:

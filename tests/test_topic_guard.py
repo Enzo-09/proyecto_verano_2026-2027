@@ -565,3 +565,101 @@ def test_sanitize_blueprint_blocks_and_character_reintroduction_and_paraphrased_
     assert any("Giovanni, a skilled herbalist," in issue.quote for issue in issues)
     dups = stage_script.detect_duplicate_paragraphs([b1, b2])
     assert len(dups) >= 1 and dups[0].block_index == 2
+
+
+def test_zocalo_validation_allows_long_youtube_topic_when_core_keywords_and_entities_match() -> None:
+    """Regresión 20261221_001: un título largo con subtítulo no debe hacer fallar los zócalos ARCHIVE LOG."""
+    topic = "The Voynich Manuscript: The 600-Year-Old Book Nobody Can Read"
+    entities = ["Voynich Manuscript", "Wilfrid Voynich", "Beinecke Library"]
+    good = validate_topic_alignment(
+        topic=topic,
+        title="The Voynich Manuscript: The 600-Year-Old Book Nobody Can Read",
+        narrations=[
+            "In 1912 Wilfrid Voynich acquired the Voynich Manuscript, a 600-year-old book nobody can read, "
+            "now preserved at the Beinecke Library."
+        ],
+        entities=entities,
+        zocalo_texts=[
+            "1404 · NORTHERN ITALY ARCHIVE LOG",
+            "The Voynich Manuscript was acquired by Wilfrid Voynich in 1912 and later housed at the Beinecke Library.",
+        ],
+    )
+    assert good.ok, good.problems
+
+    off_topic = validate_topic_alignment(
+        topic=topic,
+        title="The Voynich Manuscript",
+        narrations=[
+            "In 1912 Wilfrid Voynich acquired the Voynich Manuscript, a 600-year-old book nobody can read, "
+            "now preserved at the Beinecke Library."
+        ],
+        entities=entities,
+        zocalo_texts=[
+            "1845 · ARCTIC CIRCLE ARCHIVE LOG",
+            "Two Royal Navy ships vanished in the frozen northern sea.",
+        ],
+    )
+    assert not off_topic.ok
+    assert any("zócalos" in p.lower() for p in off_topic.problems)
+
+
+def test_historical_card_failure_falls_back_cleanly_in_script_stage(tmp_path: Path) -> None:
+    """Si la generación de la ficha histórica opcional falla en el LLM local, debe hacer fallback limpio."""
+    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "demo_en.yaml")
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "t.db"
+
+    on_topic_block = BlockWriterOutput(
+        narration_text=(
+            "In 1901 Keeper Angus Reid climbed the stairs of Cape Wren Lighthouse "
+            "and logged the extinguished lamp for the Northern Lighthouse Board."
+        ),
+        updated_rolling_summary="Angus Reid logs the extinguished lamp at Cape Wren.",
+        updated_active_props_and_setting="Cape Wren Lighthouse lantern room, 1901.",
+        new_facts_or_names_introduced=["Keeper Angus Reid", "Cape Wren Lighthouse"],
+    )
+    qa_pass = ScriptQAReport(passed=True, severity="none", issues=[], blocks_to_regenerate=[])
+
+    class FailingCardLLM(FakeLLM):
+        def generate(
+            self,
+            system: str,
+            prompt: str,
+            json_schema: type[BaseModel] | None = None,
+            temperature: float = 0.7,
+            max_tokens: int | None = None,
+        ) -> LLMResponse:
+            if json_schema is HistoricalCard:
+                raise ValueError("Simulated truncated JSON from local LLM")
+            return super().generate(
+                system=system,
+                prompt=prompt,
+                json_schema=json_schema,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+
+    llm = FailingCardLLM([_resp(_blueprint()), _resp(on_topic_block), _resp(qa_pass)])
+    res = stage_script.run_script_stage(
+        channel_cfg,
+        job_id="20261221_901",
+        test_mode=True,
+        runs_dir=runs_dir,
+        prompts_dir=PROMPTS_DIR,
+        db_path=db_path,
+        llm=llm,
+    )
+    assert res.script_path.is_file()
+    assert res.historical_card_path is None
+    assert len(res.script.scenes) >= 1
+
+
+def test_deduplicate_blocks_never_leaves_empty_narration_text() -> None:
+    sentence = "Keeper Angus Reid climbed the cold stone stairs of Cape Wren Lighthouse under the heavy storm."
+    b1 = _record(1, sentence)
+    b2 = _record(2, sentence)
+    cleaned, removed = stage_script.deduplicate_blocks([b1, b2])
+    assert len(cleaned) == 2
+    assert all(block.narration_text.strip() for block in cleaned)
+    assert removed == 0
+

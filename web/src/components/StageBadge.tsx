@@ -3,6 +3,8 @@ import type { StageState } from "../types";
 interface StageBadgeProps {
   label: string;
   state: StageState;
+  onClick?: () => void;
+  title?: string;
 }
 
 const STATE_STYLES: Record<StageState, string> = {
@@ -19,11 +21,23 @@ const DOT_STYLES: Record<StageState, string> = {
   pending: "bg-zinc-600",
 };
 
-export function StageBadge({ label, state }: StageBadgeProps) {
+export function StageBadge({ label, state, onClick, title }: StageBadgeProps) {
+  const baseClasses = `inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-[11px] font-medium tracking-wide ${STATE_STYLES[state]}`;
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        title={title}
+        className={`${baseClasses} cursor-pointer transition hover:brightness-125 focus:outline-none`}
+      >
+        <span className={`h-1.5 w-1.5 rounded-full ${DOT_STYLES[state]}`} />
+        {label}
+      </button>
+    );
+  }
   return (
-    <span
-      className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-[11px] font-medium tracking-wide ${STATE_STYLES[state]}`}
-    >
+    <span title={title} className={baseClasses}>
       <span className={`h-1.5 w-1.5 rounded-full ${DOT_STYLES[state]}`} />
       {label}
     </span>

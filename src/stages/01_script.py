@@ -921,14 +921,22 @@ def rewrite_duplicate_paragraphs(
             dup.score,
             dup.origin_block_index,
         )
-        resp = track(
-            provider.generate(
-                system=system_prompt,
-                prompt="Rewrite the repeated paragraph and return only the new paragraph text.",
-                temperature=temperature,
-                max_tokens=_estimate_max_tokens(approx_words * 2, configured=configured_max_tokens),
+        try:
+            resp = track(
+                provider.generate(
+                    system=system_prompt,
+                    prompt="Rewrite the repeated paragraph and return only the new paragraph text.",
+                    temperature=temperature,
+                    max_tokens=_estimate_max_tokens(approx_words * 2, configured=configured_max_tokens),
+                )
             )
-        )
+        except Exception as exc:
+            logger.warning(
+                "Bloque %d: error al reescribir párrafo duplicado (%s); se conserva texto original.",
+                dup.block_index,
+                exc,
+            )
+            continue
         if not isinstance(resp.content, str):
             continue
         new_text = _clean_rewritten_paragraph(resp.content)
@@ -1605,20 +1613,32 @@ def _run_original_three_step_pipeline(
             resolved_job_id,
             channel_cfg.channel_mode,
         )
-        historical_card = _generate_card(None)
-        if requested_topic:
-            card_problems = _card_topic_problems(requested_topic, historical_card)
-            if card_problems:
-                logger.warning("Job %s: ficha fuera de tema; reintentando 1 vez. %s", resolved_job_id, card_problems)
-                historical_card = _generate_card(
-                    _render_topic_lock_note(
-                        prompts_root, topic=requested_topic, problems=card_problems, entities=[]
-                    )
-                )
+        try:
+            historical_card = _generate_card(None)
+            if requested_topic:
                 card_problems = _card_topic_problems(requested_topic, historical_card)
                 if card_problems:
-                    _fail_topic_mismatch(card_problems)
-        save_json_model(historical_card, historical_card_path)
+                    logger.warning(
+                        "Job %s: ficha fuera de tema; reintentando 1 vez. %s", resolved_job_id, card_problems
+                    )
+                    historical_card = _generate_card(
+                        _render_topic_lock_note(
+                            prompts_root, topic=requested_topic, problems=card_problems, entities=[]
+                        )
+                    )
+                    card_problems = _card_topic_problems(requested_topic, historical_card)
+                    if card_problems:
+                        _fail_topic_mismatch(card_problems)
+            save_json_model(historical_card, historical_card_path)
+        except TopicMismatchError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Job %s: fallo generando ficha histórica opcional (%s); continuando con fallback sin ficha previa.",
+                resolved_job_id,
+                exc,
+            )
+            historical_card = None
 
     historical_card_json = (
         json.dumps(historical_card.model_dump(), ensure_ascii=False, indent=2)
