@@ -372,11 +372,11 @@ def test_synthesize_script_scenes_with_sleep_pauses(tmp_path: Path) -> None:
     )
     assert len(clips) == 2
     assert len(tts.calls) == 3  # 2 oraciones en escena 1 + 1 en escena 2
-    # Escena 1 = 0.25s + (1.0s..1.4s) + 0.25s => >= 1.45s
+    # Escena 1 = 0.25s + (0.85s..1.2s) + 0.25s => >= 1.30s
     dur_scene_1 = get_audio_duration_sec(clips[0].wav_path)
-    assert 1.45 <= dur_scene_1 <= 1.95
-    # Pausa entre escena 1 y 2 en rango sleep (2000..2800ms)
-    assert 2000 <= clips[0].pause_after_ms <= 2800
+    assert 1.30 <= dur_scene_1 <= 1.75
+    # Pausa entre escena 1 y 2 en rango sleep (1800..2500ms)
+    assert 1800 <= clips[0].pause_after_ms <= 2500
     assert clips[1].pause_after_ms == 0
 
 
@@ -390,8 +390,9 @@ def test_voice_postprocess_filter_and_sleep_vs_doc_master_mix(tmp_path: Path, de
 
     sleep_filter = build_voice_postprocess_filter("sleep_warm")
     assert sleep_filter is not None
+    assert "equalizer=f=4200" in sleep_filter
     assert "highshelf=f=6500" in sleep_filter
-    assert "lowpass=" in sleep_filter
+    assert "lowpass=f=6500" in sleep_filter
     assert "acompressor=" in sleep_filter
 
     doc_filter = build_voice_postprocess_filter("documentary_clear")
@@ -504,3 +505,90 @@ def test_edge_broadcast_voice_postprocess_chain(tmp_path: Path) -> None:
     apply_edge_broadcast_voice_chain(raw_voice, processed_voice, include_loudnorm=True)
     _assert_standard_wav(processed_voice)
     assert get_audio_duration_sec(processed_voice) == pytest.approx(1.2, abs=0.08)
+
+
+def test_documentary_ducking_strength_and_sleep_ambient_bed_features(tmp_path: Path) -> None:
+    from src.audio_master import (
+        DEFAULT_DUCKING_RATIO,
+        DEFAULT_DUCKING_THRESHOLD,
+        build_crossfaded_loop_tile,
+        build_master_mix_filter,
+        measure_ebur128,
+        resolve_scene_ambient_bed,
+    )
+
+    # 1. Ducking documental más marcado por defecto
+    assert DEFAULT_DUCKING_THRESHOLD <= 0.015
+    assert DEFAULT_DUCKING_RATIO >= 8.0
+    doc_mix = build_master_mix_filter(
+        voice_duration=25.0,
+        music_gain_db=-24.0,
+        fade_sec=2.0,
+        enable_ducking=True,
+    )
+    assert "volume=-24.0dB" in doc_mix
+    assert f"threshold={DEFAULT_DUCKING_THRESHOLD}" in doc_mix
+    assert f"ratio={DEFAULT_DUCKING_RATIO}" in doc_mix
+
+    # 2. Resolución coherente con la escena para ambient_bed_track="auto"
+    assert resolve_scene_ambient_bed("auto", environment="cabin_woods", channel_mode="sleep_history") == "fireplace"
+    assert resolve_scene_ambient_bed("auto", environment="great_lakes_storm", channel_mode="sleep_history") == "rain"
+    assert resolve_scene_ambient_bed("auto", environment="snow_mountains", channel_mode="sleep_history") == "wind"
+    assert resolve_scene_ambient_bed("auto", text_hint="A cozy cabin hearth in winter", channel_mode="sleep_history") == "fireplace"
+    assert resolve_scene_ambient_bed("auto", text_hint="Gentle rain over old harbor", channel_mode="sleep_history") == "rain"
+    assert resolve_scene_ambient_bed("auto", channel_mode="sleep_history") == "night"
+    assert resolve_scene_ambient_bed("fireplace", environment="snow_mountains") == "fireplace"
+    assert resolve_scene_ambient_bed(None, environment="cabin_woods") is None
+
+    # 3. Preset procedural fireplace en filtro y ejecución real FFmpeg
+    fire_filter = build_master_mix_filter(
+        voice_duration=10.0,
+        music_gain_db=-28.0,
+        fade_sec=1.5,
+        enable_ducking=False,
+        has_music=False,
+        ambient_bed_preset="fireplace",
+        ambient_bed_db=-28.0,
+    )
+    assert "[bed_fire_low]" in fire_filter
+    assert "[bed_fire_crackle]" in fire_filter
+    assert "volume=-28.0dB" in fire_filter
+
+    voice_clean = _write_tone_wav(tmp_path / "voice.wav", duration_sec=2.0, amplitude=0.3)
+    fire_master = tmp_path / "fire_master.wav"
+    res_fire = master_audio(
+        voice_clean,
+        fire_master,
+        target_voice_lufs=-16.0,
+        ambient_track=None,
+        voice_postprocess_profile="sleep_warm",
+        ambient_bed_track="fireplace",
+        ambient_bed_db=-28.0,
+        two_pass=False,
+    )
+    _assert_standard_wav(fire_master)
+    integrated, peak = measure_ebur128(fire_master)
+    assert integrated is not None and -20.0 <= integrated <= -12.0
+    assert peak is not None and peak <= -0.5
+    assert res_fire.duration_sec == pytest.approx(2.0, abs=0.05)
+
+    # 4. Archivo de cama ambiental loopeado con crossfade (tile de duración D - xfade)
+    short_bed = _write_tone_wav(tmp_path / "short_bed.wav", duration_sec=0.9, freq_hz=180.0, amplitude=0.15)
+    tile = build_crossfaded_loop_tile(short_bed, tmp_path / "tile.wav", crossfade_sec=0.25)
+    _assert_standard_wav(tile)
+    tile_dur = get_audio_duration_sec(tile)
+    assert tile_dur == pytest.approx(0.65, abs=0.05)
+
+    file_bed_master = tmp_path / "file_bed_master.wav"
+    res_file_bed = master_audio(
+        voice_clean,
+        file_bed_master,
+        target_voice_lufs=-16.0,
+        ambient_track=None,
+        ambient_bed_track=short_bed,
+        ambient_bed_db=-28.0,
+        ambient_bed_crossfade_sec=0.25,
+        two_pass=False,
+    )
+    _assert_standard_wav(file_bed_master)
+    assert res_file_bed.duration_sec == pytest.approx(2.0, abs=0.05)

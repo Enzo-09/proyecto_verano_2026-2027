@@ -10,6 +10,7 @@ estimado en SQLite.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
@@ -40,15 +41,20 @@ AUDIO_MANIFEST_FILENAME = "03_audio_manifest.json"
 METADATA_FILENAME = "06_metadata.json"
 DEFAULT_THUMBNAIL_FILENAME = "thumbnail.png"
 PROMPT_PACKAGING_METADATA = "04_package_metadata.md"
+PROMPT_PACKAGING_METADATA_RETRY = "04_package_metadata_retry.md"
 
 DEFAULT_AUTO_CHAPTER_INTERVAL_SEC = 300
 MIN_EYEBROW_WORDS = 2
 MAX_EYEBROW_WORDS = 5
 MIN_HOOK_WORDS = 2
 MAX_HOOK_WORDS = 4
+FALLBACK_HOOK_MIN_WORDS = 2
+FALLBACK_HOOK_MAX_WORDS = 3
+FALLBACK_HOOK_MAX_CHARS = 20
+MAX_YOUTUBE_TITLE_CHARS = 100
 EXPECTED_THUMBNAIL_HOOKS = 3
 DEFAULT_MAX_TAGS = 15
-MAX_METADATA_SCRIPT_CHARS = 6800
+MAX_METADATA_SCRIPT_CHARS = 6400
 DEFAULT_METADATA_MAX_TOKENS = 2048
 DEFAULT_METADATA_TIMEOUT_SEC = 180.0
 MAX_VALIDATION_RETRIES = 1
@@ -63,14 +69,19 @@ BLACKLISTED_THUMBNAIL_HOOKS: tuple[str, ...] = (
 )
 
 _FALLBACK_HOOKS_EN: tuple[str, ...] = (
-    "WHAT REALLY HAPPENED",
+    "UNSOLVED MYSTERY",
+    "NO EXPLANATION",
+    "STILL UNSOLVED",
     "LOST IN TIME",
     "THE UNTOLD STORY",
+    "WHAT REALLY HAPPENED",
 )
 _FALLBACK_HOOKS_ES: tuple[str, ...] = (
+    "SIN EXPLICACIÓN",
+    "CASO SIN RESOLVER",
     "QUÉ PASÓ REALMENTE",
-    "PERDIDO EN EL TIEMPO",
     "LA HISTORIA REAL",
+    "MISTERIO SIN FIN",
 )
 
 _TIMESTAMP_LINE_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?\s+\S")
@@ -185,14 +196,136 @@ def _is_valid_hook_length(cleaned: str) -> bool:
     return MIN_HOOK_WORDS <= len(words) <= MAX_HOOK_WORDS
 
 
-def _hook_candidates_from_text(text: str) -> list[str]:
-    """Extrae candidatos de hook cortos (2–4 palabras) a partir de un título o frase."""
-    segments = re.split(r"[:—–\-|?!]+", text)
+_EYEBROW_DANGLING_TOKENS = _TRAILING_CONNECTORS | frozenset(
+    {
+        "do",
+        "da",
+        "dos",
+        "das",
+        "du",
+        "des",
+        "di",
+        "della",
+        "delle",
+        "von",
+        "van",
+        "san",
+        "santa",
+        "sao",
+        "são",
+        "st",
+        "saint",
+        "new",
+        "mount",
+        "mt",
+        "fort",
+        "port",
+        "cape",
+        "isle",
+        "lake",
+        "rio",
+    }
+)
+_YEAR_OR_ERA_TOKEN_RE = re.compile(r"^(?:\d{3,4}|bc|bce|ad|ce|c)$", re.IGNORECASE)
+_FOUR_DIGIT_YEAR_RE = re.compile(r"\b(\d{4})\b")
+
+
+def _extract_eyebrow_excluded_tokens(
+    *,
+    eyebrow: str | None = None,
+    historical_card: HistoricalCard | None = None,
+) -> set[str]:
+    """Extrae tokens de años/lugares ya presentes en el eyebrow para no arrastrarlos al fallback del hook."""
+    parts: list[str] = []
+    if eyebrow:
+        parts.append(eyebrow)
+    if historical_card is not None:
+        parts.extend(
+            [
+                historical_card.thumbnail_date_label,
+                historical_card.exact_period,
+                historical_card.specific_location,
+            ]
+        )
+    excluded: set[str] = set()
+    for part in parts:
+        for tok in _WORD_TOKEN_RE.findall(part):
+            low = tok.casefold()
+            if low in _TRAILING_CONNECTORS:
+                continue
+            if len(low) >= 2:
+                excluded.add(low)
+    return excluded
+
+
+def _is_valid_fallback_hook(cleaned: str, *, excluded_tokens: set[str] | None = None) -> bool:
+    """Valida que un hook de fallback tenga 2–3 palabras, <= 20 caracteres, sin años/eyebrow ni clichés."""
+    if not cleaned or len(cleaned) > FALLBACK_HOOK_MAX_CHARS:
+        return False
+    words = [tok for tok in cleaned.split(" ") if tok]
+    if not (FALLBACK_HOOK_MIN_WORDS <= len(words) <= FALLBACK_HOOK_MAX_WORDS):
+        return False
+    norm_hook = _normalize_match_text(cleaned)
+    norm_no_apos = norm_hook.replace("'", "")
+    for banned in BLACKLISTED_THUMBNAIL_HOOKS:
+        norm_banned = _normalize_match_text(banned)
+        if norm_banned in norm_hook or norm_banned.replace("'", "") in norm_no_apos:
+            return False
+    excluded = excluded_tokens or set()
+    for tok in _WORD_TOKEN_RE.findall(cleaned):
+        low = tok.casefold()
+        if _YEAR_OR_ERA_TOKEN_RE.match(low) or any(ch.isdigit() for ch in low):
+            return False
+        if low in excluded:
+            return False
+    return True
+
+
+def _hook_candidates_from_text(
+    text: str,
+    *,
+    excluded_tokens: set[str] | None = None,
+) -> list[str]:
+    """Extrae candidatos cortos de alto impacto (2–3 palabras, <= 20 chars) sin años ni ciudades del eyebrow."""
+    excluded = excluded_tokens or set()
+    raw_segments = [seg.strip() for seg in re.split(r"[:—–\-|?!·•,]+", text) if seg.strip()]
     candidates: list[str] = []
-    for seg in (text, *segments):
-        cleaned = sanitize_thumbnail_hook(seg)
-        if _is_valid_hook_length(cleaned):
-            candidates.append(cleaned.upper())
+    seen: set[str] = set()
+
+    for seg in raw_segments:
+        raw_words = _WORD_TOKEN_RE.findall(re.sub(r"_+", " ", seg))
+        # Descartar segmentos que contengan años o ciudades/palabras ya presentes en el eyebrow
+        filtered: list[str] = []
+        for tok in raw_words:
+            low = tok.casefold()
+            if _YEAR_OR_ERA_TOKEN_RE.match(low) or any(ch.isdigit() for ch in low):
+                continue
+            if low in excluded:
+                continue
+            filtered.append(tok)
+
+        while filtered and filtered[0].casefold() in _TRAILING_CONNECTORS:
+            filtered.pop(0)
+        while filtered and filtered[-1].casefold() in _TRAILING_CONNECTORS:
+            filtered.pop()
+
+        if len(filtered) < FALLBACK_HOOK_MIN_WORDS:
+            continue
+
+        for max_w in range(min(FALLBACK_HOOK_MAX_WORDS, len(filtered)), FALLBACK_HOOK_MIN_WORDS - 1, -1):
+            slice_words = list(filtered[:max_w])
+            while len(slice_words) > FALLBACK_HOOK_MIN_WORDS and slice_words[-1].casefold() in _TRAILING_CONNECTORS:
+                slice_words.pop()
+            if slice_words and slice_words[-1].casefold() in _TRAILING_CONNECTORS:
+                continue
+            candidate = " ".join(slice_words).upper()
+            if _is_valid_fallback_hook(candidate, excluded_tokens=excluded):
+                key = candidate.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    candidates.append(candidate)
+                break
+
     return candidates
 
 
@@ -204,17 +337,26 @@ def normalize_thumbnail_hooks(
     story_title: str = "",
     language: str = "en",
     count: int = EXPECTED_THUMBNAIL_HOOKS,
+    eyebrow: str | None = None,
+    historical_card: HistoricalCard | None = None,
 ) -> list[str]:
     """Sanitiza hooks con `sanitize_thumbnail_hook()` y garantiza exactamente `count` hooks únicos."""
     logger = get_logger(__name__)
     result: list[str] = []
     seen: set[str] = set()
+    excluded_tokens = _extract_eyebrow_excluded_tokens(
+        eyebrow=eyebrow,
+        historical_card=historical_card,
+    )
 
-    def _add(raw_value: str | None) -> bool:
+    def _add(raw_value: str | None, *, fallback_mode: bool = False) -> bool:
         if not raw_value:
             return False
         cleaned = sanitize_thumbnail_hook(raw_value)
-        if not _is_valid_hook_length(cleaned):
+        if fallback_mode:
+            if not _is_valid_fallback_hook(cleaned, excluded_tokens=excluded_tokens):
+                return False
+        elif not _is_valid_hook_length(cleaned):
             return False
         key = cleaned.casefold()
         if key in seen:
@@ -240,13 +382,13 @@ def normalize_thumbnail_hooks(
             count,
         )
         for title in (*(title_options or ()), story_title):
-            for derived in _hook_candidates_from_text(title):
-                if _add(derived):
+            for derived in _hook_candidates_from_text(title, excluded_tokens=excluded_tokens):
+                if _add(derived, fallback_mode=True):
                     return result
 
         defaults = _FALLBACK_HOOKS_EN if language.strip().lower().startswith("en") else _FALLBACK_HOOKS_ES
         for fallback in defaults:
-            if _add(fallback):
+            if _add(fallback, fallback_mode=True):
                 return result
 
     return result[:count]
@@ -300,7 +442,7 @@ _TITLE_LEADING_META_MIDDOT_RE = re.compile(
     r"^\s*(?:c\.\s*)?\d{1,4}(?:\s*(?:BC|BCE|AD|CE))?\s*[·•]\s*",
     re.IGNORECASE,
 )
-_TITLE_META_MIDDOT_RE = re.compile(r"\s[·•]\s")
+_TITLE_META_MIDDOT_RE = re.compile(r"[·•]")
 _TRAILING_DASH_YEAR_RANGE_RE = re.compile(
     r"\s*[—–-]\s*(?:[^—–-]{0,36},\s*)?(?:c\.\s*)?\d{3,4}\s*(?:BC|BCE|AD|CE)?\s*[-–—]\s*\d{2,4}(?:\s*(?:BC|BCE|AD|CE))?\s*$",
     re.IGNORECASE,
@@ -361,34 +503,96 @@ def _historical_date_tokens(historical_card: HistoricalCard) -> set[str]:
     return tokens
 
 
+def _truncate_eyebrow_words(text: str, max_words: int = MAX_EYEBROW_WORDS) -> str:
+    """Recorta palabras del eyebrow sin cortar palabras ni dejar preposiciones/prefijos de ciudad colgando."""
+    words = _extract_word_tokens(text)
+    if not words:
+        return ""
+    kept = list(words[:max_words])
+    while len(kept) > MIN_EYEBROW_WORDS and kept[-1].casefold() in _EYEBROW_DANGLING_TOKENS:
+        kept.pop()
+    if len(kept) == MIN_EYEBROW_WORDS and kept[-1].casefold() in _EYEBROW_DANGLING_TOKENS:
+        kept.pop()
+    return " ".join(kept)
+
+
+def _truncate_eyebrow_safely(eyebrow: str, max_words: int = MAX_EYEBROW_WORDS) -> str:
+    """Recorta `thumbnail_eyebrow` preservando segmentos/ciudades completas (nunca `'1966 · RIO DE'`)."""
+    cleaned = " ".join(eyebrow.strip().split())
+    if not cleaned:
+        return ""
+    if len(_extract_word_tokens(cleaned)) <= max_words:
+        return cleaned
+
+    if "·" in cleaned or "•" in cleaned:
+        segments = [seg.strip() for seg in re.split(r"\s*[·•]\s*", cleaned) if seg.strip()]
+        kept_segments: list[str] = []
+        used_words = 0
+        for seg in segments:
+            seg_words = _extract_word_tokens(seg)
+            if not seg_words:
+                continue
+            if used_words + len(seg_words) <= max_words:
+                kept_segments.append(seg)
+                used_words += len(seg_words)
+            elif not kept_segments:
+                trimmed = _truncate_eyebrow_words(seg, max_words)
+                if trimmed:
+                    kept_segments.append(trimmed)
+                    used_words += len(_extract_word_tokens(trimmed))
+                break
+            else:
+                # Si el segmento es una ubicación con coma, probar alguna parte completa que quepa
+                if "," in seg:
+                    for sub in (p.strip() for p in seg.split(",") if p.strip()):
+                        sub_words = _extract_word_tokens(sub)
+                        if sub_words and used_words + len(sub_words) <= max_words:
+                            kept_segments.append(sub)
+                            used_words += len(sub_words)
+                            break
+                break
+        if kept_segments:
+            return " · ".join(kept_segments)
+
+    return _truncate_eyebrow_words(cleaned, max_words).upper()
+
+
 def build_historical_eyebrow(historical_card: HistoricalCard) -> str:
     """Construye un badge superior verificado (2–5 palabras) desde `02a_historical_card.json`.
 
-    Ejemplo: `"c. 250 BCE · ALEXANDRIA"` o `"1845 · ARCTIC CIRCLE"`.
+    Preserva nombres de ciudades/lugares completos sin cortarlos por la mitad
+    (ej. `"1966 · RIO DE JANEIRO"`, `"c. 250 BCE · ALEXANDRIA"`, `"JUNE 1947 · MALACCA STRAIT"`).
     """
     date_label = " ".join(historical_card.thumbnail_date_label.strip().split())
     if not date_label or _has_broad_date_range(date_label):
         date_label = " ".join(historical_card.exact_period.strip().split())
 
-    loc_raw = historical_card.specific_location.strip()
-    short_loc = ""
-    if loc_raw:
-        first_part = loc_raw.split(",")[0].strip()
-        loc_words = _extract_word_tokens(first_part)
-        short_loc = " ".join(loc_words[:2]).upper()
-
+    loc_parts = [part.strip() for part in historical_card.specific_location.split(",") if part.strip()]
     date_words = _extract_word_tokens(date_label)
-    if short_loc and short_loc.casefold() not in date_label.casefold():
-        loc_words = _extract_word_tokens(short_loc)
-        if len(date_words) + len(loc_words) <= MAX_EYEBROW_WORDS:
-            return f"{date_label} · {short_loc}"
-        if len(date_words) + 1 <= MAX_EYEBROW_WORDS and loc_words:
-            return f"{date_label} · {loc_words[0].upper()}"
+
+    # 1. Intentar combinar `date_label` con la primera parte completa de `specific_location` que quepa entera
+    for part in loc_parts:
+        part_words = _extract_word_tokens(part)
+        if not part_words:
+            continue
+        candidate_loc = " ".join(part_words).upper()
+        if candidate_loc.casefold() in date_label.casefold():
+            continue
+        if len(date_words) + len(part_words) <= MAX_EYEBROW_WORDS:
+            return f"{date_label} · {candidate_loc}"
+
+    # 2. Si `date_label` era largo (ej. "AUGUST 17 1966") y no cupo la ciudad completa,
+    #    usar el año calendario de 4 dígitos para mantener la ciudad entera sin truncarla.
+    year_match = _FOUR_DIGIT_YEAR_RE.search(f"{date_label} {historical_card.exact_period}")
+    if year_match and loc_parts:
+        short_year = year_match.group(1)
+        for part in loc_parts:
+            part_words = _extract_word_tokens(part)
+            if part_words and 1 + len(part_words) <= MAX_EYEBROW_WORDS:
+                return f"{short_year} · {' '.join(part_words).upper()}"
 
     if len(date_words) >= MIN_EYEBROW_WORDS:
-        return " ".join(date_label.split()[:MAX_EYEBROW_WORDS])
-    if short_loc:
-        return f"{date_label} · {short_loc}"
+        return _truncate_eyebrow_words(date_label, MAX_EYEBROW_WORDS) or date_label
     return date_label
 
 
@@ -432,17 +636,29 @@ def _strip_bare_number_segments(eyebrow: str) -> str:
     return " · ".join(kept)
 
 
+def _has_dangling_eyebrow_ending(eyebrow: str) -> bool:
+    """Detecta si el eyebrow termina en una preposición o prefijo truncado (ej. `'1966 · RIO DE'`)."""
+    words = _extract_word_tokens(eyebrow)
+    if not words:
+        return False
+    return words[-1].casefold() in _EYEBROW_DANGLING_TOKENS
+
+
 def resolve_verified_eyebrow(
     eyebrow: str | None,
     *,
     historical_card: HistoricalCard | None = None,
 ) -> str:
-    """Garantiza que el badge superior sea legible, sin números sueltos sin unidad y con fecha verificada."""
+    """Garantiza que el badge superior sea legible, sin números sueltos ni ciudades cortadas y con fecha verificada."""
     cleaned = " ".join((eyebrow or "").strip().split())
     if cleaned and _has_bare_number_without_unit(cleaned) is not None:
         if historical_card is not None:
             return build_historical_eyebrow(historical_card)
         cleaned = _strip_bare_number_segments(cleaned)
+    if cleaned and _has_dangling_eyebrow_ending(cleaned):
+        if historical_card is not None:
+            return build_historical_eyebrow(historical_card)
+        cleaned = _truncate_eyebrow_safely(cleaned, MAX_EYEBROW_WORDS)
     if historical_card is None:
         return cleaned
     if not cleaned or _has_broad_date_range(cleaned):
@@ -472,6 +688,125 @@ def _strip_trailing_dash_year_range(title: str) -> str:
     return cleaned or title.strip()
 
 
+_POSSESSIVE_APOS_S_RE = re.compile(r"['’]s\b", re.IGNORECASE)
+_POSSESSIVE_TRAILING_S_RE = re.compile(r"s['’](?![a-z0-9])", re.IGNORECASE)
+_NON_ALNUM_SPACE_RE = re.compile(r"[^a-z0-9]+")
+
+_ENTITY_ALIAS_MAP: dict[str, tuple[str, ...]] = {
+    "rio de janeiro": ("Rio", "Niteroi", "Morro do Vintem", "Vintem", "Brazil", "Brazilian"),
+    "lead masks": ("Lead Masks", "Brazil", "Rio", "Rio de Janeiro", "Niteroi", "Morro do Vintem", "Vintem"),
+    "niteroi": ("Rio", "Rio de Janeiro", "Brazil", "Morro do Vintem", "Vintem"),
+    "morro do vintem": ("Vintem", "Niteroi", "Rio", "Rio de Janeiro", "Brazil"),
+    "vintem hill": ("Vintem", "Morro do Vintem", "Niteroi", "Rio", "Rio de Janeiro", "Brazil"),
+    "new york city": ("New York", "NYC", "Manhattan"),
+    "los angeles": ("Angeles", "California"),
+    "san francisco": ("Francisco", "California"),
+    "washington dc": ("Washington",),
+    "united states": ("America", "American", "USA"),
+    "united kingdom": ("Britain", "British", "England", "English"),
+    "great britain": ("Britain", "British", "England", "English"),
+    "soviet union": ("USSR", "Russia", "Russian"),
+    "ancient egypt": ("Egypt", "Egyptian"),
+    "ancient rome": ("Rome", "Roman"),
+    "ancient greece": ("Greece", "Greek"),
+    "king william island": ("King William", "Arctic", "Franklin"),
+    "canadian arctic": ("Arctic", "Canada", "Canadian"),
+}
+
+
+def normalize_entity_text(text: str) -> str:
+    """Normaliza texto/entidad: quita tildes, pasa a minúsculas, elimina posesivos ingleses (`'s`/`’s`) y puntuación."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    ascii_folded = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    lowered = ascii_folded.casefold()
+    no_poss = _POSSESSIVE_APOS_S_RE.sub("", lowered)
+    no_poss = _POSSESSIVE_TRAILING_S_RE.sub("s", no_poss)
+    cleaned = _NON_ALNUM_SPACE_RE.sub(" ", no_poss)
+    return " ".join(cleaned.split())
+
+
+def _significant_entity_tokens(text: str) -> set[str]:
+    """Devuelve tokens significativos normalizados (>= 3 chars, no dígitos ni stopwords genéricas)."""
+    norm = normalize_entity_text(text)
+    tokens: set[str] = set()
+    for tok in norm.split():
+        if len(tok) < 3 or tok.isdigit() or tok in _GENERIC_SUBJECT_STOPWORDS or tok in _TRAILING_CONNECTORS:
+            continue
+        tokens.add(tok)
+    return tokens
+
+
+def _collect_raw_entity_strings(
+    *,
+    blueprint: ScriptBlueprint | None = None,
+    historical_card: HistoricalCard | None = None,
+    anchor_entities: list[str] | None = None,
+    script_title: str = "",
+) -> list[str]:
+    """Recolecta strings crudas de sujeto, lugares y entidades verificadas del episodio."""
+    raw_parts: list[str] = []
+    if script_title and script_title.strip():
+        raw_parts.append(script_title.strip())
+    if anchor_entities:
+        raw_parts.extend(e.strip() for e in anchor_entities if e and e.strip())
+    if historical_card is not None:
+        if historical_card.specific_location.strip():
+            raw_parts.append(historical_card.specific_location.strip())
+        for ent in historical_card.real_entities:
+            if ent.name.strip():
+                raw_parts.append(ent.name.strip())
+    if blueprint is not None:
+        for item in (blueprint.working_topic, blueprint.era_and_setting, blueprint.core_angle):
+            if item and item.strip():
+                raw_parts.append(item.strip())
+        if blueprint.fact_sheet.exact_location and blueprint.fact_sheet.exact_location.strip():
+            raw_parts.append(blueprint.fact_sheet.exact_location.strip())
+        for ent in blueprint.fact_sheet.entities:
+            if ent.name.strip():
+                raw_parts.append(ent.name.strip())
+    return raw_parts
+
+
+def extract_allowed_entities(
+    *,
+    blueprint: ScriptBlueprint | None = None,
+    historical_card: HistoricalCard | None = None,
+    anchor_entities: list[str] | None = None,
+    script_title: str = "",
+) -> list[str]:
+    """Devuelve una lista legible y deduplicada de entidades/alias permitidos para los títulos."""
+    raw_parts = _collect_raw_entity_strings(
+        blueprint=blueprint,
+        historical_card=historical_card,
+        anchor_entities=anchor_entities,
+        script_title=script_title,
+    )
+    allowed: list[str] = []
+    seen: set[str] = set()
+
+    def _add(label: str) -> None:
+        cleaned = " ".join(label.strip().split())
+        if not cleaned or len(cleaned) > 80:
+            return
+        key = normalize_entity_text(cleaned)
+        if not key or key in seen:
+            return
+        seen.add(key)
+        allowed.append(cleaned)
+
+    for part in raw_parts:
+        # Evitar meter oraciones largas como `core_angle` en la lista corta de entidades mostradas al LLM
+        if len(part.split()) <= 10:
+            _add(part)
+        norm_part = normalize_entity_text(part)
+        for key_phrase, aliases in _ENTITY_ALIAS_MAP.items():
+            if key_phrase in norm_part:
+                for alias in aliases:
+                    _add(alias)
+
+    return allowed[:20]
+
+
 def _extract_subject_tokens(
     *,
     blueprint: ScriptBlueprint | None = None,
@@ -479,26 +814,23 @@ def _extract_subject_tokens(
     anchor_entities: list[str] | None = None,
     script_title: str = "",
 ) -> set[str]:
-    """Extrae tokens concretos del sujeto principal para detectar títulos genéricos sin sujeto."""
-    raw_parts: list[str] = [script_title]
-    if anchor_entities:
-        raw_parts.extend(anchor_entities)
-    if historical_card is not None:
-        raw_parts.append(historical_card.specific_location)
-        for ent in historical_card.real_entities:
-            raw_parts.append(ent.name)
-    if blueprint is not None:
-        raw_parts.extend([blueprint.working_topic, blueprint.era_and_setting, blueprint.core_angle])
-        for ent in blueprint.fact_sheet.entities:
-            raw_parts.append(ent.name)
+    """Extrae tokens normalizados del sujeto principal y alias de lugares/sujetos compuestos."""
+    raw_parts = _collect_raw_entity_strings(
+        blueprint=blueprint,
+        historical_card=historical_card,
+        anchor_entities=anchor_entities,
+        script_title=script_title,
+    )
 
     tokens: set[str] = set()
     for part in raw_parts:
-        for tok in _WORD_TOKEN_RE.findall(part):
-            low = tok.casefold()
-            if len(low) < 3 or low.isdigit() or low in _GENERIC_SUBJECT_STOPWORDS:
-                continue
-            tokens.add(low)
+        tokens.update(_significant_entity_tokens(part))
+        norm_part = normalize_entity_text(part)
+        for key_phrase, aliases in _ENTITY_ALIAS_MAP.items():
+            if key_phrase in norm_part:
+                tokens.update(_significant_entity_tokens(key_phrase))
+                for alias in aliases:
+                    tokens.update(_significant_entity_tokens(alias))
     return tokens
 
 
@@ -521,7 +853,7 @@ def validate_documentary_titles(titles: list[str], channel_cfg: ChannelConfig) -
     return errors
 
 
-def validate_title_options(
+def validate_titles_individually(
     titles: list[str],
     channel_cfg: ChannelConfig,
     *,
@@ -530,12 +862,10 @@ def validate_title_options(
     blueprint: ScriptBlueprint | None = None,
     historical_card: HistoricalCard | None = None,
     script_title: str = "",
-) -> list[str]:
-    """Valida reglas de calidad editorial para las opciones de título de YouTube."""
-    errors: list[str] = []
-    errors.extend(validate_documentary_titles(titles, channel_cfg))
-
-    norm_eyebrow = _normalize_match_text(thumbnail_eyebrow) if thumbnail_eyebrow else ""
+) -> dict[int, list[str]]:
+    """Valida cada título por índice y devuelve `{idx: [errores]}` solo para los títulos inválidos."""
+    errors_by_idx: dict[int, list[str]] = {}
+    norm_eyebrow = normalize_entity_text(thumbnail_eyebrow) if thumbnail_eyebrow else ""
     check_subject = blueprint is not None or historical_card is not None
     subject_tokens = (
         _extract_subject_tokens(
@@ -553,42 +883,80 @@ def validate_title_options(
         if not title:
             continue
 
+        item_errors: list[str] = []
+        if channel_cfg.channel_mode == "archive_documentary":
+            if _ESSAY_DOCUMENTARY_TITLE_RE.search(title):
+                item_errors.append(
+                    f"El título {title!r} usa un subtítulo tipo ensayo prohibido en `archive_documentary`; "
+                    "reescribilo con tensión narrativa o una pregunta concreta alineada al `thumbnail_hook`."
+                )
+            if _TRAILING_DASH_YEAR_RANGE_RE.search(title):
+                item_errors.append(
+                    f"El título {title!r} termina con un guion largo y rango de años innecesario; "
+                    "eliminalo para mantener un título limpio de YouTube."
+                )
+
         if _TITLE_LEADING_META_MIDDOT_RE.search(title) or _TITLE_META_MIDDOT_RE.search(title):
-            errors.append(
+            item_errors.append(
                 f"El título #{idx + 1} ({title!r}) parece metadata concatenada con puntos medios (`·`); "
                 "escribí un título real de YouTube orientado a CTR y búsqueda."
             )
 
         title_without_sleep = _SLEEP_HISTORY_SUFFIX_RE.sub("", title).strip()
-        norm_title = _normalize_match_text(title_without_sleep)
+        norm_title = normalize_entity_text(title_without_sleep)
         if norm_eyebrow and norm_title == norm_eyebrow:
-            errors.append(
+            item_errors.append(
                 f"El título #{idx + 1} ({title!r}) duplica exactamente `thumbnail_eyebrow` ({thumbnail_eyebrow!r}); "
                 "el título debe complementar la miniatura sin repetir el badge."
             )
 
         if any(pat.search(title_without_sleep) for pat in _GENERIC_TITLE_PATTERNS):
-            errors.append(
+            item_errors.append(
                 f"El título #{idx + 1} ({title!r}) es demasiado genérico y omite el sujeto principal del episodio."
             )
         elif subject_tokens:
-            title_tokens = {
-                tok.casefold()
-                for tok in _WORD_TOKEN_RE.findall(title_without_sleep)
-                if len(tok) >= 3 and not tok.isdigit() and tok.casefold() not in _GENERIC_SUBJECT_STOPWORDS
-            }
+            title_tokens = _significant_entity_tokens(title_without_sleep)
             if not (title_tokens & subject_tokens):
-                errors.append(
+                item_errors.append(
                     f"El título #{idx + 1} ({title!r}) no menciona el sujeto principal ni ninguna entidad/lugar "
                     "concreto del episodio."
                 )
 
         if channel_cfg.channel_mode == "sleep_history" and not _SLEEP_HISTORY_SUFFIX_RE.search(title):
-            errors.append(
+            item_errors.append(
                 f"El título #{idx + 1} ({title!r}) debe terminar en `| Sleep History` de forma consistente "
                 "para el canal `sleep_history`."
             )
 
+        if item_errors:
+            errors_by_idx[idx] = item_errors
+
+    return errors_by_idx
+
+
+def validate_title_options(
+    titles: list[str],
+    channel_cfg: ChannelConfig,
+    *,
+    thumbnail_eyebrow: str = "",
+    anchor_entities: list[str] | None = None,
+    blueprint: ScriptBlueprint | None = None,
+    historical_card: HistoricalCard | None = None,
+    script_title: str = "",
+) -> list[str]:
+    """Valida reglas de calidad editorial para las opciones de título de YouTube."""
+    errors_by_idx = validate_titles_individually(
+        titles,
+        channel_cfg,
+        thumbnail_eyebrow=thumbnail_eyebrow,
+        anchor_entities=anchor_entities,
+        blueprint=blueprint,
+        historical_card=historical_card,
+        script_title=script_title,
+    )
+    errors: list[str] = []
+    for idx in sorted(errors_by_idx):
+        errors.extend(errors_by_idx[idx])
     return errors
 
 
@@ -629,6 +997,12 @@ def validate_thumbnail_eyebrow(
         errors.append(
             f"`thumbnail_eyebrow` ({eyebrow!r}) contiene el número suelto sin unidad {bare_num!r}; "
             "usá un formato legible para humanos como 'JUNE 1947 · MALACCA STRAIT' o 'OAK ISLAND · 1795'."
+        )
+
+    if _has_dangling_eyebrow_ending(eyebrow):
+        errors.append(
+            f"`thumbnail_eyebrow` ({eyebrow!r}) parece truncado a mitad de una ciudad o frase; "
+            "escribí el nombre completo del lugar sin cortarlo."
         )
 
     if historical_card is not None:
@@ -828,6 +1202,57 @@ def validate_thumbnail_hook(
     return errors
 
 
+def _sanitize_title_middots(title: str) -> str:
+    """Reemplaza patrones con punto medio (`·`/`•`) en un título por separadores válidos (`:` o `—`)."""
+    cleaned = " ".join(title.strip().split())
+    if not cleaned or not _TITLE_META_MIDDOT_RE.search(cleaned):
+        return cleaned
+
+    parts = [part.strip(" :—–-·•") for part in re.split(r"\s*[·•]\s*", cleaned) if part.strip(" :—–-·•")]
+    if not parts:
+        return ""
+    if len(parts) == 1:
+        return parts[0]
+
+    # Si algún fragmento ya usa `:`, evitar dobles `:` y unir con ` — `.
+    if any(":" in part for part in parts):
+        rebuilt = " — ".join(parts)
+    elif len(parts) == 2:
+        rebuilt = f"{parts[0]}: {parts[1]}"
+    else:
+        rebuilt = f"{parts[0]}: {parts[1]} — " + " — ".join(parts[2:])
+
+    return " ".join(rebuilt.strip(" :—–-·•").split())
+
+
+def _truncate_title_cleanly(title: str, max_chars: int = MAX_YOUTUBE_TITLE_CHARS) -> str:
+    """Recorta un título por límite de palabra sin cortar palabras a la mitad ni perder `| Sleep History`."""
+    cleaned = " ".join(title.strip().split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+
+    suffix = ""
+    base = cleaned
+    if _SLEEP_HISTORY_SUFFIX_RE.search(cleaned):
+        suffix = f" {_SLEEP_HISTORY_SUFFIX}"
+        base = _SLEEP_HISTORY_SUFFIX_RE.sub("", cleaned).strip(" |-—–:")
+
+    budget = max(12, max_chars - len(suffix))
+    words = base.split()
+    kept: list[str] = []
+    for word in words:
+        candidate = " ".join([*kept, word])
+        if len(candidate) > budget:
+            break
+        kept.append(word)
+
+    while len(kept) > 2 and kept[-1].rstrip(_TRAILING_HOOK_PUNCT).casefold() in _TRAILING_CONNECTORS:
+        kept.pop()
+
+    trimmed = " ".join(kept).rstrip(" :—–-·•,;") if kept else base[:budget].rstrip()
+    return f"{trimmed}{suffix}".strip()
+
+
 def _sanitize_package_output_after_retry(
     candidate: PackageMetadataLLMOutput,
     *,
@@ -838,41 +1263,14 @@ def _sanitize_package_output_after_retry(
 ) -> PackageMetadataLLMOutput:
     """Sanitiza automáticamente límites de longitud/formato en `PackageMetadataLLMOutput` tras agotar reintento.
 
-    Corrige violaciones mecánicas frecuentes de LLMs locales (hooks de 1 palabra o >4 palabras,
+    Corrige violaciones mecánicas frecuentes de LLMs locales (títulos con `·`, hooks de 1 palabra o >4 palabras,
     eyebrows fuera de rango o sin fecha verificada, subtítulos de ensayo en títulos documentales
     o entidades ancla vacías) preservando el rechazo estricto de clichés prohibidos y contradicciones factuales.
     """
     logger = get_logger(__name__)
     updates: dict[str, Any] = {}
 
-    # 1. Títulos documentales con subtítulo tipo ensayo o guion largo con rango de años,
-    #    y sufijo `| Sleep History` consistente en `sleep_history`.
-    def _clean_title_for_mode(raw: str) -> str:
-        text = " ".join(raw.strip().split())
-        if channel_cfg.channel_mode == "archive_documentary":
-            text = _ESSAY_DOCUMENTARY_TITLE_RE.sub("", text).strip(" :-—–")
-            text = _strip_trailing_dash_year_range(text)
-        elif channel_cfg.channel_mode == "sleep_history":
-            text = _ensure_sleep_history_suffix(text)
-        return text
-
-    fixed_title = _clean_title_for_mode(candidate.title)
-    if fixed_title and fixed_title != candidate.title:
-        logger.warning("Sanitizando título principal tras reintento: %r -> %r", candidate.title, fixed_title)
-        updates["title"] = fixed_title
-    fixed_variants: list[str] = []
-    variants_changed = False
-    for variant in candidate.title_variants:
-        cleaned_v = _clean_title_for_mode(variant)
-        if cleaned_v and cleaned_v != variant:
-            variants_changed = True
-            fixed_variants.append(cleaned_v)
-        else:
-            fixed_variants.append(variant)
-    if variants_changed:
-        updates["title_variants"] = fixed_variants
-
-    # 2. `thumbnail_eyebrow`: asegurar 2-5 palabras, sin números sueltos sin unidad y fecha verificada
+    # 1. `thumbnail_eyebrow`: asegurar 2-5 palabras, sin números sueltos sin unidad, sin cortar ciudades y con fecha verificada
     eyebrow_errors = validate_thumbnail_eyebrow(
         candidate.thumbnail_eyebrow,
         channel_cfg,
@@ -888,15 +1286,15 @@ def _sanitize_package_output_after_retry(
             if MIN_EYEBROW_WORDS <= len(words) <= MAX_EYEBROW_WORDS:
                 fallback_eyebrow = cleaned_no_bare
             elif len(words) > MAX_EYEBROW_WORDS:
-                fallback_eyebrow = " ".join(words[:MAX_EYEBROW_WORDS]).upper()
+                fallback_eyebrow = _truncate_eyebrow_safely(cleaned_no_bare, MAX_EYEBROW_WORDS)
             elif blueprint is not None and blueprint.era_and_setting.strip():
-                era_words = _extract_word_tokens(blueprint.era_and_setting)
-                if len(era_words) >= MIN_EYEBROW_WORDS:
-                    fallback_eyebrow = " ".join(era_words[:MAX_EYEBROW_WORDS]).upper()
+                era_trimmed = _truncate_eyebrow_safely(blueprint.era_and_setting, MAX_EYEBROW_WORDS)
+                if len(_extract_word_tokens(era_trimmed)) >= MIN_EYEBROW_WORDS:
+                    fallback_eyebrow = era_trimmed
             if not fallback_eyebrow:
-                title_words = _extract_word_tokens(script_title or candidate.title)
-                if len(title_words) >= MIN_EYEBROW_WORDS:
-                    fallback_eyebrow = " ".join(title_words[:MAX_EYEBROW_WORDS]).upper()
+                title_trimmed = _truncate_eyebrow_safely(script_title or candidate.title, MAX_EYEBROW_WORDS)
+                if len(_extract_word_tokens(title_trimmed)) >= MIN_EYEBROW_WORDS:
+                    fallback_eyebrow = title_trimmed
         if fallback_eyebrow and not validate_thumbnail_eyebrow(
             fallback_eyebrow, channel_cfg, historical_card=historical_card
         ):
@@ -906,6 +1304,75 @@ def _sanitize_package_output_after_retry(
                 fallback_eyebrow,
             )
             updates["thumbnail_eyebrow"] = fallback_eyebrow
+
+    effective_eyebrow = str(updates.get("thumbnail_eyebrow", candidate.thumbnail_eyebrow))
+    norm_effective_eyebrow = _normalize_match_text(effective_eyebrow)
+
+    # 2. Títulos: reemplazar `·` por separador válido (`:` o `—`), limpiar modo y validar longitud y unicidad.
+    def _clean_title_for_mode(raw: str) -> str:
+        text = _sanitize_title_middots(raw)
+        if channel_cfg.channel_mode == "archive_documentary":
+            text = _ESSAY_DOCUMENTARY_TITLE_RE.sub("", text).strip(" :-—–")
+            text = _strip_trailing_dash_year_range(text)
+        elif channel_cfg.channel_mode == "sleep_history":
+            text = _ensure_sleep_history_suffix(text)
+        return _truncate_title_cleanly(text, MAX_YOUTUBE_TITLE_CHARS)
+
+    def _rebuild_unique_title(base_seed: str, seen_keys: set[str], slot_idx: int) -> str:
+        subject = _sanitize_title_middots(script_title or (blueprint.working_topic if blueprint is not None else "") or base_seed)
+        subject = _SLEEP_HISTORY_SUFFIX_RE.sub("", subject).strip(" :-—–") or "The Unsolved Case"
+        if channel_cfg.language.strip().lower().startswith("es"):
+            templates = (
+                f"El Misterio de {subject}",
+                f"Qué Pasó Realmente en {subject}",
+                f"El Caso Sin Resolver: {subject}",
+                f"La Historia Real de {subject}",
+                f"Secretos de {subject}",
+            )
+        else:
+            templates = (
+                f"The Unsolved Mystery of {subject}",
+                f"What Really Happened in {subject}?",
+                f"The Untold Case of {subject}",
+                f"Inside the {subject} Mystery",
+                f"The Real Story Behind {subject}",
+            )
+        for offset in range(len(templates)):
+            rebuilt = _clean_title_for_mode(templates[(slot_idx + offset) % len(templates)])
+            key = rebuilt.casefold()
+            if rebuilt and key not in seen_keys and _normalize_match_text(_SLEEP_HISTORY_SUFFIX_RE.sub("", rebuilt)) != norm_effective_eyebrow:
+                return rebuilt
+        return _clean_title_for_mode(f"{subject} ({slot_idx + 1})")
+
+    seen_titles: set[str] = set()
+    fixed_title = _clean_title_for_mode(candidate.title)
+    if (
+        not fixed_title
+        or _normalize_match_text(_SLEEP_HISTORY_SUFFIX_RE.sub("", fixed_title)) == norm_effective_eyebrow
+    ):
+        fixed_title = _rebuild_unique_title(candidate.title, seen_titles, 0)
+    seen_titles.add(fixed_title.casefold())
+    if fixed_title != candidate.title:
+        logger.warning("Sanitizando título principal tras reintento: %r -> %r", candidate.title, fixed_title)
+        updates["title"] = fixed_title
+
+    fixed_variants: list[str] = []
+    variants_changed = False
+    for idx, variant in enumerate(candidate.title_variants, start=1):
+        cleaned_v = _clean_title_for_mode(variant)
+        if (
+            not cleaned_v
+            or cleaned_v.casefold() in seen_titles
+            or _normalize_match_text(_SLEEP_HISTORY_SUFFIX_RE.sub("", cleaned_v)) == norm_effective_eyebrow
+        ):
+            cleaned_v = _rebuild_unique_title(variant, seen_titles, idx)
+        seen_titles.add(cleaned_v.casefold())
+        if cleaned_v != variant:
+            variants_changed = True
+            logger.warning("Sanitizando variante de título #%d tras reintento: %r -> %r", idx, variant, cleaned_v)
+        fixed_variants.append(cleaned_v)
+    if variants_changed:
+        updates["title_variants"] = fixed_variants
 
     # 3. `thumbnail_anchor_entities`: asegurar al menos 1 entidad presente en el corpus
     corpus = _build_anchor_corpus(
@@ -953,6 +1420,8 @@ def _sanitize_package_output_after_retry(
                 story_title=script_title,
                 language=channel_cfg.language,
                 count=1,
+                eyebrow=effective_eyebrow,
+                historical_card=historical_card,
             )
             replacement_hook = derived_hooks[0] if derived_hooks else candidate.thumbnail_hook
         if replacement_hook != candidate.thumbnail_hook:
@@ -964,6 +1433,315 @@ def _sanitize_package_output_after_retry(
             updates["thumbnail_hook"] = replacement_hook
 
     return candidate.model_copy(update=updates) if updates else candidate
+
+
+def _extract_base_subject_parts(
+    *,
+    blueprint: ScriptBlueprint | None = None,
+    historical_card: HistoricalCard | None = None,
+    script_title: str = "",
+) -> tuple[str, str, str]:
+    """Extrae `(subject, location, year)` limpios del episodio para plantillas deterministas de título."""
+    subject = ""
+    for raw_subj in (
+        blueprint.working_topic if blueprint is not None else "",
+        script_title,
+        historical_card.real_entities[0].name if (historical_card is not None and historical_card.real_entities) else "",
+        blueprint.fact_sheet.entities[0].name if (blueprint is not None and blueprint.fact_sheet.entities) else "",
+        historical_card.specific_location if historical_card is not None else "",
+    ):
+        cleaned = _sanitize_title_middots(raw_subj or "")
+        cleaned = _SLEEP_HISTORY_SUFFIX_RE.sub("", cleaned).strip(" :-—–|")
+        if cleaned and _significant_entity_tokens(cleaned):
+            subject = cleaned
+            break
+
+    location = ""
+    raw_loc = ""
+    if historical_card is not None and historical_card.specific_location.strip():
+        raw_loc = historical_card.specific_location.strip()
+    elif blueprint is not None and blueprint.fact_sheet.exact_location and blueprint.fact_sheet.exact_location.strip():
+        raw_loc = blueprint.fact_sheet.exact_location.strip()
+    elif blueprint is not None and blueprint.era_and_setting.strip():
+        raw_loc = blueprint.era_and_setting.strip()
+    if raw_loc:
+        loc_part = raw_loc.split(",")[0].strip(" :-—–·•")
+        loc_part = _FOUR_DIGIT_YEAR_RE.sub("", loc_part).strip(" ,:-—–·•")
+        if loc_part and _significant_entity_tokens(loc_part):
+            location = loc_part
+
+    year = ""
+    for raw_date in (
+        historical_card.thumbnail_date_label if historical_card is not None else "",
+        historical_card.exact_period if historical_card is not None else "",
+        blueprint.era_and_setting if blueprint is not None else "",
+        blueprint.fact_sheet.key_dates[0].date if (blueprint is not None and blueprint.fact_sheet.key_dates) else "",
+        script_title,
+    ):
+        match = _FOUR_DIGIT_YEAR_RE.search(raw_date or "")
+        if match:
+            year = match.group(1)
+            break
+
+    return subject, location, year
+
+
+def _generate_deterministic_fallback_titles(
+    *,
+    subject: str,
+    location: str,
+    year: str,
+    channel_cfg: ChannelConfig,
+    existing_titles: list[str],
+    target_count: int = 5,
+    thumbnail_eyebrow: str = "",
+) -> list[str]:
+    """Completa títulos faltantes con plantillas limpias usando sujeto, lugar y año (sin `·`)."""
+    if not subject:
+        return list(existing_titles)
+
+    clean_subject = _sanitize_title_middots(subject)
+    clean_subject = _SLEEP_HISTORY_SUFFIX_RE.sub("", clean_subject).strip(" :-—–|")
+    subject_no_article = re.sub(r"^(?:the|a|an|el|la|los|las)\s+", "", clean_subject, flags=re.IGNORECASE).strip() or clean_subject
+    norm_subject = normalize_entity_text(clean_subject)
+    norm_eyebrow = normalize_entity_text(thumbnail_eyebrow) if thumbnail_eyebrow else ""
+
+    has_year_in_subject = bool(year and year in clean_subject)
+    has_loc_in_subject = bool(location and normalize_entity_text(location) in norm_subject)
+
+    if channel_cfg.language.strip().lower().startswith("es"):
+        raw_templates: list[str] = []
+        if year and location and not has_year_in_subject and not has_loc_in_subject:
+            raw_templates.append(f"El Misterio de {subject_no_article} en {location} ({year})")
+        if location and not has_loc_in_subject:
+            raw_templates.append(f"Qué Pasó Realmente con {subject_no_article} en {location}")
+        if year and not has_year_in_subject:
+            raw_templates.append(f"{year}: El Caso Sin Resolver de {subject_no_article}")
+        raw_templates.extend(
+            [
+                f"El Misterio Sin Resolver de {subject_no_article}",
+                f"Qué Pasó Realmente en {subject_no_article}",
+                f"La Historia Real Detrás de {subject_no_article}",
+                f"El Caso Olvidado de {subject_no_article}",
+                f"Secretos de {subject_no_article}",
+            ]
+        )
+    else:
+        raw_templates = []
+        if year and location and not has_year_in_subject and not has_loc_in_subject:
+            raw_templates.append(f"The {year} {subject_no_article} Mystery in {location}")
+        if location and not has_loc_in_subject:
+            raw_templates.append(f"What Really Happened in {location}: {clean_subject}")
+        if year and not has_year_in_subject:
+            raw_templates.append(f"{year}: The Unsolved Case of {subject_no_article}")
+        raw_templates.extend(
+            [
+                f"What Really Happened During the {subject_no_article}?",
+                f"Inside the Unsolved {subject_no_article}",
+                f"The Real Story Behind {clean_subject}",
+                f"Why the {subject_no_article} Remains Unsolved",
+                f"The Untold Case of {subject_no_article}",
+            ]
+        )
+
+    result: list[str] = list(existing_titles)
+    seen: set[str] = {normalize_entity_text(_SLEEP_HISTORY_SUFFIX_RE.sub("", t)) for t in result}
+
+    for tmpl in raw_templates:
+        if len(result) >= target_count:
+            break
+        candidate = _sanitize_title_middots(tmpl)
+        if channel_cfg.channel_mode == "archive_documentary":
+            candidate = _ESSAY_DOCUMENTARY_TITLE_RE.sub("", candidate).strip(" :-—–")
+            candidate = _strip_trailing_dash_year_range(candidate)
+        elif channel_cfg.channel_mode == "sleep_history":
+            candidate = _ensure_sleep_history_suffix(candidate)
+        candidate = _truncate_title_cleanly(candidate, MAX_YOUTUBE_TITLE_CHARS)
+        if not candidate or "·" in candidate or "•" in candidate:
+            continue
+        norm_cand = normalize_entity_text(_SLEEP_HISTORY_SUFFIX_RE.sub("", candidate))
+        if not norm_cand or norm_cand in seen or (norm_eyebrow and norm_cand == norm_eyebrow):
+            continue
+        seen.add(norm_cand)
+        result.append(candidate)
+
+    return result[:target_count]
+
+
+def _build_retry_user_prompt(
+    *,
+    prompts_dir: Path,
+    all_titles: list[str],
+    title_errors_by_idx: dict[int, list[str]],
+    other_errors: list[str],
+    allowed_entities: list[str],
+) -> str:
+    """Construye el prompt de reintento desde `prompts/04_package_metadata_retry.md`, soportando reparación parcial de títulos."""
+    all_violations: list[str] = []
+    for idx in sorted(title_errors_by_idx):
+        all_violations.extend(title_errors_by_idx[idx])
+    all_violations.extend(other_errors)
+    violations_block = "\n".join(f"- {v}" for v in all_violations)
+
+    valid_indices = [i for i in range(len(all_titles)) if i not in title_errors_by_idx]
+    invalid_indices = sorted(title_errors_by_idx)
+
+    partial_lines: list[str] = []
+    if invalid_indices and valid_indices:
+        partial_lines.append("REPARACIÓN PARCIAL DE TÍTULOS (regenerá SOLO los títulos inválidos):")
+        partial_lines.append("Títulos VÁLIDOS que debés CONSERVAR intactos en su misma posición:")
+        for i in valid_indices:
+            slot_name = "title" if i == 0 else f"title_variants[{i - 1}]"
+            partial_lines.append(f"  - #{i + 1} ({slot_name}): {all_titles[i]!r}")
+        partial_lines.append("Títulos INVÁLIDOS que debés REGENERAR (solo estos):")
+        for i in invalid_indices:
+            slot_name = "title" if i == 0 else f"title_variants[{i - 1}]"
+            reasons = "; ".join(title_errors_by_idx[i])
+            partial_lines.append(f"  - #{i + 1} ({slot_name}): {all_titles[i]!r} -> Motivo: {reasons}")
+    partial_title_instructions = "\n".join(partial_lines)
+
+    allowed_entities_block = ""
+    if invalid_indices and allowed_entities:
+        allowed_entities_block = (
+            "Entidades/lugares permitidos que podés mencionar en los títulos:\n- "
+            + ", ".join(allowed_entities)
+            + "\n"
+        )
+
+    retry_template_path = prompts_dir / PROMPT_PACKAGING_METADATA_RETRY
+    if retry_template_path.is_file():
+        return _render_prompt(
+            prompts_dir,
+            PROMPT_PACKAGING_METADATA_RETRY,
+            violations_block=violations_block,
+            partial_title_instructions=partial_title_instructions,
+            allowed_entities_block=allowed_entities_block,
+        )
+
+    return (
+        f"Tu respuesta anterior violó estas reglas obligatorias:\n{violations_block}\n"
+        f"{partial_title_instructions}\n{allowed_entities_block}"
+        "Corregí únicamente esos errores y devolvé el JSON válido completo."
+    )
+
+
+def _merge_partial_repaired_titles(
+    candidate: PackageMetadataLLMOutput,
+    *,
+    first_attempt_valid_titles: dict[int, str],
+    channel_cfg: ChannelConfig,
+    blueprint: ScriptBlueprint | None,
+    historical_card: HistoricalCard | None,
+    script_title: str,
+) -> PackageMetadataLLMOutput:
+    """Preserva los títulos que ya pasaron en el intento 1 si el reintento los dañó accidentalmente."""
+    if not first_attempt_valid_titles:
+        return candidate
+    current_titles = [candidate.title, *candidate.title_variants]
+    current_errors = validate_titles_individually(
+        current_titles,
+        channel_cfg,
+        thumbnail_eyebrow=candidate.thumbnail_eyebrow,
+        anchor_entities=candidate.thumbnail_anchor_entities,
+        blueprint=blueprint,
+        historical_card=historical_card,
+        script_title=script_title,
+    )
+    merged = list(current_titles)
+    changed = False
+    for idx, prev_valid in first_attempt_valid_titles.items():
+        if idx < len(merged) and idx in current_errors:
+            merged[idx] = prev_valid
+            changed = True
+    if not changed:
+        return candidate
+    return candidate.model_copy(update={"title": merged[0], "title_variants": merged[1:]})
+
+
+def _recover_titles_with_deterministic_fallback(
+    candidate: PackageMetadataLLMOutput,
+    *,
+    job_id: str,
+    channel_cfg: ChannelConfig,
+    blueprint: ScriptBlueprint | None,
+    historical_card: HistoricalCard | None,
+    script_title: str,
+) -> PackageMetadataLLMOutput:
+    """Descarta títulos inválidos tras el reintento y completa los faltantes con plantillas limpias.
+
+    - Si hay >= 3 títulos válidos, descarta los inválidos y completa los faltantes con plantillas limpias
+      usando sujeto, lugar y año (sin `·`), logueando WARNING.
+    - Si hay < 3 títulos válidos pero existe al menos 1 título recuperable o un sujeto/tema base,
+      también recupera completando con plantillas limpias y loguea WARNING.
+    - Solo deja los errores sin recuperar (para abortar con código 1) si hay 0 títulos recuperables
+      y ni siquiera existe sujeto/tema base.
+    """
+    logger = get_logger(__name__)
+    all_titles = [candidate.title, *candidate.title_variants]
+    title_errors = validate_titles_individually(
+        all_titles,
+        channel_cfg,
+        thumbnail_eyebrow=candidate.thumbnail_eyebrow,
+        anchor_entities=candidate.thumbnail_anchor_entities,
+        blueprint=blueprint,
+        historical_card=historical_card,
+        script_title=script_title,
+    )
+    if not title_errors:
+        return candidate
+
+    valid_titles = [t for i, t in enumerate(all_titles) if i not in title_errors]
+    subject, location, year = _extract_base_subject_parts(
+        blueprint=blueprint,
+        historical_card=historical_card,
+        script_title=script_title,
+    )
+
+    if not valid_titles and not subject:
+        return candidate
+
+    invalid_count = len(all_titles) - len(valid_titles)
+    logger.warning(
+        "Job %s: %d/%d título(s) inválido(s) descartado(s) tras reintento (%d válidos conservados); "
+        "completando faltantes con generador determinista (subject=%r, location=%r, year=%r).",
+        job_id,
+        invalid_count,
+        len(all_titles),
+        len(valid_titles),
+        subject,
+        location,
+        year,
+    )
+
+    target_total = max(5, len(all_titles))
+    if subject:
+        repaired_titles = _generate_deterministic_fallback_titles(
+            subject=subject,
+            location=location,
+            year=year,
+            channel_cfg=channel_cfg,
+            existing_titles=valid_titles,
+            target_count=target_total,
+            thumbnail_eyebrow=candidate.thumbnail_eyebrow,
+        )
+    else:
+        repaired_titles = list(valid_titles)
+
+    # Asegurar mínimo 3 títulos (1 `title` + 2..4 `title_variants`) para `PackageMetadataLLMOutput`
+    base_idx = 0
+    while len(repaired_titles) < 3 and valid_titles:
+        repaired_titles.append(valid_titles[base_idx % len(valid_titles)])
+        base_idx += 1
+
+    if len(repaired_titles) < 3:
+        return candidate
+
+    return candidate.model_copy(
+        update={
+            "title": repaired_titles[0],
+            "title_variants": repaired_titles[1:5],
+        }
+    )
 
 
 def validate_package_metadata(
@@ -1364,14 +2142,14 @@ def _build_five_title_options(
     seen: set[str] = set()
 
     def _normalize_candidate(candidate: str) -> str:
-        cleaned = " ".join(candidate.strip().split())
+        cleaned = _sanitize_title_middots(candidate)
         if not cleaned:
             return ""
         if channel_mode == "archive_documentary":
             cleaned = _strip_trailing_dash_year_range(cleaned)
         elif channel_mode == "sleep_history":
             cleaned = _ensure_sleep_history_suffix(cleaned)
-        return cleaned
+        return _truncate_title_cleanly(cleaned, MAX_YOUTUBE_TITLE_CHARS)
 
     def _push(candidate: str) -> None:
         cleaned = _normalize_candidate(candidate)
@@ -1506,6 +2284,7 @@ def generate_metadata(
     user_prompt = "Devolvé únicamente el JSON válido con los metadatos del episodio."
     package_output: PackageMetadataLLMOutput | None = None
     legacy_output: MetadataLLMOutput | None = None
+    first_attempt_valid_titles: dict[int, str] = {}
 
     for attempt in range(MAX_VALIDATION_RETRIES + 1):
         logger.info(
@@ -1538,13 +2317,49 @@ def generate_metadata(
             if isinstance(raw_content, PackageMetadataLLMOutput)
             else PackageMetadataLLMOutput.model_validate(raw_content)
         )
-        violations = validate_package_metadata(
-            candidate,
-            channel_cfg=resolved_channel,
+        if attempt > 0 and first_attempt_valid_titles:
+            candidate = _merge_partial_repaired_titles(
+                candidate,
+                first_attempt_valid_titles=first_attempt_valid_titles,
+                channel_cfg=resolved_channel,
+                blueprint=blueprint,
+                historical_card=historical_card,
+                script_title=script.title,
+            )
+
+        all_candidate_titles = [candidate.title, *candidate.title_variants]
+        title_errors_by_idx = validate_titles_individually(
+            all_candidate_titles,
+            resolved_channel,
+            thumbnail_eyebrow=candidate.thumbnail_eyebrow,
+            anchor_entities=candidate.thumbnail_anchor_entities,
             blueprint=blueprint,
             historical_card=historical_card,
             script_title=script.title,
         )
+        other_errors: list[str] = []
+        other_errors.extend(
+            validate_thumbnail_eyebrow(
+                candidate.thumbnail_eyebrow,
+                resolved_channel,
+                historical_card=historical_card,
+            )
+        )
+        other_errors.extend(
+            validate_thumbnail_hook(
+                candidate.thumbnail_hook,
+                anchor_entities=candidate.thumbnail_anchor_entities,
+                blueprint=blueprint,
+                historical_card=historical_card,
+                title=candidate.title,
+                script_title=script.title,
+            )
+        )
+        violations: list[str] = []
+        for idx in sorted(title_errors_by_idx):
+            violations.extend(title_errors_by_idx[idx])
+        violations.extend(other_errors)
+
         if not violations:
             package_output = candidate
             break
@@ -1564,6 +2379,14 @@ def generate_metadata(
                 historical_card=historical_card,
                 script_title=script.title,
             )
+            sanitized_candidate = _recover_titles_with_deterministic_fallback(
+                sanitized_candidate,
+                job_id=job_id,
+                channel_cfg=resolved_channel,
+                blueprint=blueprint,
+                historical_card=historical_card,
+                script_title=script.title,
+            )
             remaining_violations = validate_package_metadata(
                 sanitized_candidate,
                 channel_cfg=resolved_channel,
@@ -1578,10 +2401,24 @@ def generate_metadata(
                 "Validación determinista de metadatos falló tras reintento: "
                 + "; ".join(remaining_violations)
             )
-        user_prompt = (
-            "Tu respuesta anterior violó estas reglas obligatorias:\n- "
-            + "\n- ".join(violations)
-            + "\nCorregí únicamente esos errores y devolvé el JSON válido completo."
+
+        first_attempt_valid_titles = {
+            i: all_candidate_titles[i]
+            for i in range(len(all_candidate_titles))
+            if i not in title_errors_by_idx
+        }
+        allowed_entities = extract_allowed_entities(
+            blueprint=blueprint,
+            historical_card=historical_card,
+            anchor_entities=candidate.thumbnail_anchor_entities,
+            script_title=script.title,
+        )
+        user_prompt = _build_retry_user_prompt(
+            prompts_dir=Path(prompts_dir),
+            all_titles=all_candidate_titles,
+            title_errors_by_idx=title_errors_by_idx,
+            other_errors=other_errors,
+            allowed_entities=allowed_entities,
         )
 
     resolved_thumb = (
@@ -1605,12 +2442,18 @@ def generate_metadata(
             resolved_channel.packaging.default_tags,
             max_tags=max_tags,
         )
+        resolved_eyebrow = resolve_verified_eyebrow(
+            package_output.thumbnail_eyebrow,
+            historical_card=historical_card,
+        )
         final_hooks = normalize_thumbnail_hooks(
             [package_output.thumbnail_hook],
             primary_hook=package_output.thumbnail_hook,
             title_options=title_options,
             story_title=script.title,
             language=resolved_channel.language,
+            eyebrow=resolved_eyebrow,
+            historical_card=historical_card,
         )
         metadata = MetadataDocument(
             title_options=title_options,
@@ -1618,10 +2461,7 @@ def generate_metadata(
             description=final_description,
             chapters=chapters,
             tags=final_tags,
-            thumbnail_eyebrow=resolve_verified_eyebrow(
-                package_output.thumbnail_eyebrow,
-                historical_card=historical_card,
-            ),
+            thumbnail_eyebrow=resolved_eyebrow,
             thumbnail_hook=final_hooks[0],
             thumbnail_hooks=final_hooks,
             thumbnail_anchor_entities=[e.strip() for e in package_output.thumbnail_anchor_entities],
@@ -1642,22 +2482,23 @@ def generate_metadata(
             resolved_channel.packaging.default_tags,
             max_tags=max_tags,
         )
+        legacy_eyebrow = build_historical_eyebrow(historical_card) if historical_card is not None else None
         final_hooks = normalize_thumbnail_hooks(
             legacy_output.thumbnail_hooks,
             primary_hook=legacy_output.thumbnail_hook,
             title_options=legacy_output.title_options,
             story_title=script.title,
             language=resolved_channel.language,
+            eyebrow=legacy_eyebrow,
+            historical_card=historical_card,
         )
         metadata = MetadataDocument(
-            title_options=[title.strip() for title in legacy_output.title_options],
+            title_options=[_sanitize_title_middots(title) for title in legacy_output.title_options],
             selected_title_index=0,
             description=final_description,
             chapters=chapters,
             tags=final_tags,
-            thumbnail_eyebrow=(
-                build_historical_eyebrow(historical_card) if historical_card is not None else None
-            ),
+            thumbnail_eyebrow=legacy_eyebrow,
             thumbnail_hook=final_hooks[0],
             thumbnail_hooks=final_hooks,
             thumbnail_path=resolved_thumb,

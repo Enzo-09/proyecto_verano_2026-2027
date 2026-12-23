@@ -24,7 +24,12 @@ from typing import Any, TypeVar
 import httpx
 from dotenv import load_dotenv
 
-from src.tts_text_normalizer import clean_single_newlines, normalize_text_for_tts
+from src.tts_text_normalizer import (
+    clean_single_newlines,
+    normalize_text_for_tts,
+    sanitize_text_for_tts,
+    split_sentences_safe,
+)
 from src.utils import get_logger, run_cmd
 
 T = TypeVar("T")
@@ -33,6 +38,7 @@ TTS_SAMPLE_RATE = 24000
 TTS_CHANNELS = 1
 TTS_CODEC = "pcm_s16le"
 DEFAULT_MAX_CHARS = 350
+DEFAULT_CHUNK_FADE_MS = 20
 DEFAULT_EDGE_MAX_RETRIES = 3
 DEFAULT_EDGE_RETRY_BASE_DELAY_SEC = 2.0
 DEFAULT_EDGE_CHUNK_DELAY_SEC = 0.5
@@ -85,8 +91,7 @@ def split_text_for_tts(text: str, max_chars: int = DEFAULT_MAX_CHARS) -> list[st
         paragraph = paragraph.strip()
         if not paragraph:
             continue
-        for raw_sentence in _SENTENCE_SPLIT_RE.split(paragraph):
-            sentence = raw_sentence.strip()
+        for sentence in split_sentences_safe(paragraph):
             if sentence:
                 units.append(sentence)
 
@@ -165,17 +170,96 @@ def _convert_to_standard_wav(input_path: Path, output_wav: Path, *, logger: Any 
     return get_audio_duration_sec(output_wav, logger=logger)
 
 
-def _concat_wavs(wav_paths: list[Path], output_wav: Path, *, logger: Any = None) -> float:
-    """Concatena uno o más WAV ya normalizados y devuelve la duración total en segundos."""
+def _apply_wav_edge_fades(
+    input_wav: Path,
+    output_wav: Path,
+    *,
+    fade_ms: int = DEFAULT_CHUNK_FADE_MS,
+    logger: Any = None,
+) -> Path:
+    """Aplica micro fade-in/fade-out (15–30 ms) a un chunk WAV con FFmpeg para evitar clics/cortes."""
+    duration_sec = get_audio_duration_sec(input_wav, logger=logger)
+    fade_sec = min(max(0, fade_ms) / 1000.0, duration_sec / 2.0)
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    if fade_sec <= 0:
+        _convert_to_standard_wav(input_wav, output_wav, logger=logger)
+        return output_wav
+
+    fade_out_start = max(0.0, duration_sec - fade_sec)
+    af = f"afade=t=in:st=0:d={fade_sec:.6f},afade=t=out:st={fade_out_start:.6f}:d={fade_sec:.6f}"
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(input_wav),
+        "-af",
+        af,
+        "-ar",
+        str(TTS_SAMPLE_RATE),
+        "-ac",
+        str(TTS_CHANNELS),
+        "-c:a",
+        TTS_CODEC,
+        str(output_wav),
+    ]
+    run_cmd(cmd, logger=logger)
+    return output_wav
+
+
+def _apply_pcm_chunk_fade_and_trim(
+    samples: Any,
+    sample_rate: int,
+    *,
+    fade_ms: int = DEFAULT_CHUNK_FADE_MS,
+    trim_silence: bool = True,
+) -> Any:
+    """Recorta silencio digital excedente (conservando margen seguro) y aplica micro fade-in/out."""
+    np = importlib.import_module("numpy")
+    arr = np.asarray(samples, dtype=np.float32).copy()
+    if arr.size == 0 or sample_rate <= 0:
+        return arr
+
+    if trim_silence and arr.size > int(sample_rate * 0.06):
+        non_silent = np.flatnonzero(np.abs(arr) > 1e-4)
+        if non_silent.size > 0:
+            margin = int(sample_rate * 0.025)
+            start = max(0, int(non_silent[0]) - margin)
+            end = min(arr.size, int(non_silent[-1]) + 1 + margin)
+            if end > start:
+                arr = arr[start:end]
+
+    fade_samples = min(int(round(sample_rate * (max(0, fade_ms) / 1000.0))), arr.size // 2)
+    if fade_samples > 1:
+        ramp_in = np.linspace(0.0, 1.0, fade_samples, dtype=np.float32)
+        ramp_out = np.linspace(1.0, 0.0, fade_samples, dtype=np.float32)
+        arr[:fade_samples] *= ramp_in
+        arr[-fade_samples:] *= ramp_out
+    return arr
+
+
+def _concat_wavs(
+    wav_paths: list[Path],
+    output_wav: Path,
+    *,
+    fade_ms: int = DEFAULT_CHUNK_FADE_MS,
+    logger: Any = None,
+) -> float:
+    """Concatena uno o más WAV aplicando micro fade-in/fade-out por segmento y devuelve la duración."""
     if not wav_paths:
         raise ValueError("No hay archivos WAV para concatenar.")
     output_wav.parent.mkdir(parents=True, exist_ok=True)
     if len(wav_paths) == 1:
         return _convert_to_standard_wav(wav_paths[0], output_wav, logger=logger)
 
+    faded_paths: list[Path] = []
+    for idx, wav_path in enumerate(wav_paths):
+        faded = wav_path.parent / f"{wav_path.stem}_faded_{idx:03d}.wav"
+        _apply_wav_edge_fades(wav_path, faded, fade_ms=fade_ms, logger=logger)
+        faded_paths.append(faded)
+
     list_file = wav_paths[0].parent / "concat_list.txt"
     lines = []
-    for wav_path in wav_paths:
+    for wav_path in faded_paths:
         escaped = str(wav_path.resolve()).replace("'", "'\\''")
         lines.append(f"file '{escaped}'")
     list_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -497,7 +581,8 @@ class EdgeTTSProvider(TTSProvider):
                 "Falta la dependencia `edge-tts`. Instalala con `uv add edge-tts`."
             ) from exc
 
-        chunks = split_text_for_tts(cleaned_text, max_chars=self.max_chars)
+        sanitized_text = sanitize_text_for_tts(cleaned_text) or cleaned_text
+        chunks = split_text_for_tts(sanitized_text, max_chars=self.max_chars)
         rate = self._format_rate(speed)
         target_wav = Path(output_wav)
         max_attempts = self.max_retries + 1
@@ -881,6 +966,11 @@ class KokoroTTSProvider(TTSProvider):
         if not audio_parts or sample_rate is None or sample_rate <= 0:
             raise RuntimeError("Kokoro ONNX no devolvió muestras de audio para el texto provisto.")
 
+        if len(audio_parts) > 1:
+            audio_parts = [
+                _apply_pcm_chunk_fade_and_trim(part, sample_rate, fade_ms=DEFAULT_CHUNK_FADE_MS)
+                for part in audio_parts
+            ]
         merged = np.concatenate(audio_parts)
         merged = np.clip(merged, -1.0, 1.0)
         target_wav = Path(output_wav)

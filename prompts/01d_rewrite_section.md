@@ -24,7 +24,8 @@ CONTEXTO INMEDIATO (no lo incluyas en la salida):
 - Lo que viene justo después: {{after_context}}
 
 REGLAS:
-1. Reescribí el párrafo para que avance la narración con información NUEVA acorde al objetivo único del bloque actual, sin reutilizar frases, imágenes, citas ni listas del párrafo original.
-2. No reinicies la historia ni vuelvas a presentar al protagonista o al lugar; no recapitules lo ya narrado.
-3. Mantené el mismo tono, tiempo verbal y largo aproximado (~{{approx_words}} palabras) y que empalme con el contexto inmediato.
-4. Devolvé ÚNICAMENTE el párrafo reescrito en prosa hablada, sin títulos, sin viñetas, sin comillas envolventes ni comentarios.
+1. Reescribí el párrafo para que avance la narración con información NUEVA acorde al objetivo único del bloque actual, sin reutilizar frases, fechas, ubicaciones, objetos, descripciones sensoriales ni citas del párrafo original.
+2. No re-introduzcas la premisa principal ni vuelvas a presentar al protagonista o al lugar; no recapitules lo ya narrado.
+3. Evitá todos los clichés de IA y frases recicladas ("lullaby for the mind", "balm to the soul", "symphony of sensory delights", "comforting cocoon", "exudes a homely atmosphere", "fills your nostrils", "gentle embrace", "snug embrace", "testament to", "tapestry", "delve", "shrouded in mystery", "network of tunnels", "intricate patterns") y no abuses de "soothing", "comforting", "gentle".
+4. Mantené el mismo tono, perspectiva, tiempo verbal (en `sleep_history`, estrictamente segunda persona presente: "You step...", "You notice...") y largo aproximado (~{{approx_words}} palabras) y que empalme con el contexto inmediato.
+5. Devolvé ÚNICAMENTE el párrafo reescrito en prosa hablada, sin títulos, sin viñetas, sin comillas envolventes ni comentarios.

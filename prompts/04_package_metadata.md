@@ -20,26 +20,22 @@ REGLAS CRÍTICAS:
      * Opción 4 (`title_variants[2]`): Enfoque atmosférico/narrativo.
      * Opción 5 (`title_variants[3]`): Variante corta de alto impacto (MÁXIMO 45 caracteres).
    - PROHIBICIONES ESTRICTAS EN TODAS LAS OPCIONES:
-     * PROHIBIDO empezar títulos con años o números separados por puntos medios (formato prohibido: `<AÑO> · <NÚMERO> · ...` o `<AÑO> · <CIFRA> <PALABRA>`).
-     * PROHIBIDO duplicar exactamente el texto de `thumbnail_eyebrow` (el badge de la miniatura).
-     * PROHIBIDO títulos genéricos sin el sujeto principal concreto del episodio (formatos prohibidos: `The Echo of <AÑO>`, `Mystery on the High Seas`).
+     * PROHIBIDO `·` (middle dot) o `•` en CUALQUIER parte de los títulos (`title` y `title_variants`), p. ej. `Mystery Masks: 1966 · Rio de Janeiro` o `<AÑO> · <LUGAR>`. Ese formato queda reservado SOLO para `thumbnail_eyebrow`.
+     * Usá frases naturales de YouTube (ej. `"The 1966 Lead Masks Case: Rio de Janeiro's Creepiest Unsolved Mystery"`), con puntuación natural (`:`, `—`, `?`).
+     * PROHIBIDO duplicar `thumbnail_eyebrow` o usar títulos genéricos sin sujeto (`The Echo of <AÑO>`, `Mystery on the High Seas`).
    - En `archive_documentary`:
-     * Usá únicamente entidades, cifras, fechas y lugares de la ENTRADA VERIFICADA.
-     * PROHIBIDO títulos tipo ensayo académico o enciclopedia con ": Theories and Evidence", ": History and Theories", ": Facts and Theories", ": Mystery Explained", ": Analysis" (ni equivalentes en español como ": Teorías y Evidencias").
-     * PROHIBIDO agregar guiones largos con rangos de años innecesarios al final (formato prohibido: `— <AÑO_INICIO>–<AÑO_FIN>` o `— <LUGAR>, <AÑO_INICIO>–<AÑO_FIN>`).
+     * Usá solo entidades, cifras, fechas y lugares de la ENTRADA VERIFICADA.
+     * PROHIBIDO subtítulos tipo ensayo (": Theories and Evidence", ": History and Theories", ": Facts and Theories", ": Mystery Explained", ": Analysis", ": Teorías y Evidencias") y guiones largos con rangos de años al final (`— <AÑO_INICIO>–<AÑO_FIN>`).
    - En `sleep_history`:
-     * Incluí `| Sleep History` de forma consistente al final de LAS 5 OPCIONES (ej. `<sujeto y escena histórica calma> | Sleep History`), respetando la longitud máxima y dejando clara la época/tema histórico.
+     * Incluí `| Sleep History` al final de LAS 5 OPCIONES, dejando clara la época/tema.
 2. EYEBROW (`thumbnail_eyebrow`):
-   - De 2 a 5 palabras MÁXIMO, legible para un humano sin contexto interno.
-   - Usá formatos claros de 2 partes como `<MES AÑO> · <LUGAR REAL>` o `<LUGAR REAL> · <AÑO>`, usando la fecha/época EXACTA de la ficha histórica (`{{historical_card_date_label}}`) más un lugar concreto o una cifra CON UNIDAD de la ENTRADA VERIFICADA (formato: `<AÑO> · <CIFRA> <UNIDAD>`).
-   - PROHIBIDO números sueltos sin unidad ni contexto (formato prohibido: `<AÑO> · <NÚMERO SUELTO> · <NOMBRE>`). Todo número que no sea un año calendario debe llevar su unidad explícita (ej. `<CIFRA> CREW`, `<CIFRA> MEN`).
-   - PROHIBIDO rangos amplios de siglos (formato prohibido: "<AÑO_INICIO> - <AÑO_FIN>").
-   - PROHIBIDO usar el eslogan o la descripción del canal, el nombre del canal o etiquetas genéricas de categoría/nicho en lugar de un dato concreto del episodio.
+   - 2 a 5 palabras MÁXIMO (`<MES AÑO> · <LUGAR REAL>`, `<LUGAR REAL> · <AÑO>` o `<AÑO> · <CIFRA> <UNIDAD>`), usando `{{historical_card_date_label}}`.
+   - PROHIBIDO números sueltos sin unidad (`<AÑO> · <NÚMERO> · <NOMBRE>`), rangos de siglos (`<AÑO_INICIO> - <AÑO_FIN>`), o nombre/eslogan/nicho del canal.
 3. HOOK DE MINIATURA (`thumbnail_hook`):
-   - De 2 a 4 palabras con impacto.
-   - Debe generarse ESTRICTAMENTE a partir de los hechos reales verificados en `fact_sheet` / `verifiable_facts` / `era_and_setting`: usá palabras del hecho central o desenlace real (por ejemplo, si un barco se hundió en tormenta sin enviar señal de socorro, algo fiel como "SANK WITHOUT A TRACE" o "LAST TRANSMISSION").
-   - PROHIBIDO inventar causas físicas, climas o escenarios ajenos a los hechos reales (por ejemplo, nunca mencionar hielo, congelamiento o nieve si el caso no involucra hielo/nieve; nunca mencionar fantasmas o maldiciones si no figuran en los hechos).
-   - Complementario al título (sin copiarlo entero) y alineado a la tensión/pregunta del título. PROHIBIDO tirar clichés desconectados ("THE HIDDEN ROOM", "WHO IS THERE", "DON'T LOOK", "SECRET DOOR").
+   - ESTRICTAMENTE entre 2 y 4 palabras en MAYÚSCULAS (nunca 1 palabra ni 5+).
+   - Ejemplos VÁLIDOS: `TWO DEAD MEN`, `THE LEAD MASKS`, `1966 RIO MYSTERY`.
+   - Ejemplos INVÁLIDOS: `Unearthed` (1 palabra), `THE STRANGE CASE OF BRAZIL` (5 palabras).
+   - Basado estrictamente en los hechos verificados (sin inventar hielo, nieve, fantasmas o maldiciones ausentes en los hechos). Complementario al título; PROHIBIDO clichés ("THE HIDDEN ROOM", "WHO IS THERE", "DON'T LOOK", "SECRET DOOR").
 4. PROMPT DE FONDO (`thumbnail_bg_prompt`):
    - Escena 16:9 fiel a la época y al entorno real del episodio (ej. bosque/árbol/isla con niebla para una isla boscosa; nunca reutilizar arcos arquitectónicos clásicos en temas naturales o insulares), con el sujeto principal bien iluminado y visible en el 60% DERECHO del encuadre y sombra atmosférica en el 40% izquierdo para que el texto se lea nítido. Sin texto, sin marcas de agua, sin fondos negros vacíos, sin elementos modernos en temas históricos.
 5. DESCRIPCIÓN Y CAPÍTULOS:

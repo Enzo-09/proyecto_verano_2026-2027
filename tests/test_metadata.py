@@ -1227,3 +1227,363 @@ def test_validate_title_options_enforces_youtube_ctr_rules_and_channel_conventio
     assert all(t.endswith("| Sleep History") for t in sleep_titles)
     assert all(t.count("| Sleep History") == 1 for t in sleep_titles)
 
+
+def test_lead_masks_middot_title_unearthed_hook_and_full_city_eyebrow_regression(tmp_path: Path) -> None:
+    """Regresión Lead Masks 1966: título con `·`, hook de 1 palabra (`Unearthed`) y eyebrow sin cortar `RIO DE JANEIRO`."""
+    from src.metadata_gen import (
+        _truncate_eyebrow_safely,
+        build_historical_eyebrow,
+        normalize_thumbnail_hooks,
+    )
+
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    job_id = "20261222_lead_masks"
+    run_dir = runs_dir / job_id
+    init_db(db_path)
+
+    historical_card = HistoricalCard(
+        exact_period="1966",
+        thumbnail_date_label="1966",
+        specific_location="Rio de Janeiro, Brazil",
+        verifiable_facts=[
+            "Two Brazilian electronic technicians were found dead on Vintém Hill wearing lead masks in August 1966."
+        ],
+        period_material_vocabulary=["lead eye masks", "raincoats", "handwritten notebook"],
+        anachronisms_to_avoid=["smartphones"],
+    )
+    # 1. `build_historical_eyebrow` nunca debe cortar 'Rio de Janeiro' a '1966 · RIO DE'
+    assert build_historical_eyebrow(historical_card) == "1966 · RIO DE JANEIRO"
+    assert _truncate_eyebrow_safely("AUGUST 17 1966 · RIO DE JANEIRO") != "AUGUST 17 1966 · RIO DE"
+    assert not _truncate_eyebrow_safely("1966 · RIO DE JANEIRO · MORRO DO VINTEM").endswith(" DE")
+
+    # 2. Fallback de `thumbnail_hook` con 0/1 hooks válidos ('Unearthed'): 2-3 palabras, <= 20 chars, sin año ni ciudad del eyebrow
+    fallback_hooks = normalize_thumbnail_hooks(
+        ["Unearthed"],
+        title_options=["Mystery Masks: 1966 — Rio de Janeiro"],
+        story_title="The 1966 Lead Masks Case in Rio de Janeiro",
+        language="en",
+        count=3,
+        eyebrow="1966 · RIO DE JANEIRO",
+        historical_card=historical_card,
+    )
+    assert len(fallback_hooks) == 3
+    for hook in fallback_hooks:
+        words = hook.split()
+        assert 2 <= len(words) <= 3
+        assert len(hook) <= 20
+        low = hook.casefold()
+        assert "1966" not in low
+        assert "rio" not in low
+        assert "janeiro" not in low
+
+    # 3. End-to-end en `generate_metadata`: incluso si tras el reintento el LLM insiste con
+    #    'Mystery Masks: 1966 · Rio de Janeiro' y 'Unearthed', sanitiza deterministamente y pasa sin romper el pipeline.
+    lead_masks_bp = ScriptBlueprint(
+        working_topic="The 1966 Lead Masks Case",
+        era_and_setting="Niterói, Rio de Janeiro, August 1966",
+        core_angle="Two electronics technicians found dead on Vintém Hill wearing handmade lead masks and carrying a cryptic note.",
+        tone_profile="investigative_documentary",
+        fact_sheet=FactSheet(
+            entities=[
+                FactSheetEntity(name="Manoel Pereira da Cruz", type="person", verified_role_or_detail="Technician"),
+                FactSheetEntity(name="Miguel José Viana", type="person", verified_role_or_detail="Technician"),
+                FactSheetEntity(name="Vintém Hill", type="place", verified_role_or_detail="Hill near Niterói, Rio de Janeiro"),
+            ],
+            key_dates=[
+                FactSheetDate(date="August 1966", event="Discovery of both bodies on Vintém Hill"),
+            ],
+            confirmed_facts=["Both men were found wearing lead eye masks on Vintém Hill in August 1966."],
+            disputed_or_unknown=["Cause of death and purpose of the lead masks."],
+        ),
+        visual_anchors=["Handmade lead eye masks beside a weathered notebook on a misty hillside"],
+        blocks=[
+            BlueprintBlock(
+                block_index=1,
+                title="Two Men on Vintém Hill",
+                target_words=300,
+                purpose="hook_paradox",
+                beats=["Discovery on August 20, 1966", "Cryptic note mentioning capsules and masks"],
+            ),
+        ],
+    )
+    save_json_model(historical_card, run_dir / "02a_historical_card.json")
+    save_json_model(lead_masks_bp, run_dir / "02a_blueprint.json")
+    save_json_model(
+        ScriptDocument(
+            job_id=job_id,
+            channel_id="horror_nosleep_en",
+            title="The 1966 Lead Masks Case",
+            language="en",
+            target_duration_sec=60,
+            scenes=[
+                Scene(
+                    scene_id=1,
+                    chapter_title="Vintém Hill",
+                    narration_text="In August 1966, two technicians were found on Vintém Hill near Rio de Janeiro wearing lead masks.",
+                    visual_prompt="Misty hillside in 1966 Brazil",
+                    mood="mysterious",
+                )
+            ],
+        ),
+        run_dir / "02_script.json",
+    )
+    save_json_model(
+        AudioManifest(
+            voice_clean_path="v.wav",
+            master_audio_path="m.wav",
+            duration_sec=60.0,
+            lufs_measured=-15.0,
+            scene_timings=[SceneTiming(scene_id=1, start_ms=0, end_ms=60_000)],
+        ),
+        run_dir / "03_audio_manifest.json",
+    )
+
+    stubborn_llm_payload = {
+        "title": "Mystery Masks: 1966 · Rio de Janeiro",
+        "title_variants": [
+            "Lead Masks Case · 1966 · Rio de Janeiro",
+            "Mystery Masks: 1966 · Rio de Janeiro",
+            "What Happened on Vintém Hill in 1966?",
+        ],
+        "thumbnail_eyebrow": "1966 · RIO DE",
+        "thumbnail_hook": "Unearthed",
+        "thumbnail_anchor_entities": ["Vintém Hill", "Lead Masks"],
+        "thumbnail_bg_prompt": "Misty 1966 Brazilian hillside with metallic lead masks on the right 60% of the frame, dark atmospheric shadow on the left, no text",
+        "description": "In August 1966 two technicians were found dead wearing lead masks near Rio de Janeiro.",
+        "tags": ["lead masks case", "rio de janeiro", "unsolved mystery"],
+    }
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(content=stubborn_llm_payload, input_tokens=200, output_tokens=100, model="local", estimated_cost_usd=0.0),  # type: ignore[arg-type]
+            LLMResponse(content=stubborn_llm_payload, input_tokens=200, output_tokens=100, model="local", estimated_cost_usd=0.0),  # type: ignore[arg-type]
+        ]
+    )
+
+    doc_channel = _sample_channel().model_copy(update={"channel_mode": "archive_documentary"})
+    result = generate_metadata(
+        job_id,
+        channel_cfg=doc_channel,
+        runs_dir=runs_dir,
+        prompts_dir=PROMPTS_DIR,
+        db_path=db_path,
+        llm=fake_llm,
+    )
+
+    assert len(fake_llm.calls) == 2
+    system_prompt = str(fake_llm.calls[0]["system"])
+    assert "The 1966 Lead Masks Case: Rio de Janeiro's Creepiest Unsolved Mystery" in system_prompt
+    assert "middle dot" in system_prompt
+
+    assert result.metadata_path.is_file()
+    assert len(result.metadata.title_options) == 5
+    for title in result.metadata.title_options:
+        assert "·" not in title
+        assert "•" not in title
+        assert len(title) <= 100
+    assert result.metadata.title_options[0] == "Mystery Masks: 1966 — Rio de Janeiro"
+    assert len({t.casefold() for t in result.metadata.title_options}) == 5
+
+    assert result.metadata.thumbnail_eyebrow == "1966 · RIO DE JANEIRO"
+    assert result.metadata.thumbnail_hook is not None
+    assert 2 <= len(result.metadata.thumbnail_hook.split()) <= 3
+    assert len(result.metadata.thumbnail_hook) <= 20
+    assert "1966" not in result.metadata.thumbnail_hook
+    assert "rio" not in result.metadata.thumbnail_hook.casefold()
+    assert "janeiro" not in result.metadata.thumbnail_hook.casefold()
+    assert len(result.metadata.thumbnail_hooks) == 3
+    for hook in result.metadata.thumbnail_hooks:
+        assert 2 <= len(hook.split()) <= 3
+        assert len(hook) <= 20
+        assert "1966" not in hook
+        assert "rio" not in hook.casefold()
+        assert "janeiro" not in hook.casefold()
+
+
+def test_title_entity_validation_normalizes_possessives_punctuation_and_aliases() -> None:
+    """Regresión job 20261223_002: `'1966: Rio's Unsolved Riddle'` y alias de lugares/sujetos compuestos."""
+    from src.metadata_gen import normalize_entity_text, validate_title_options
+
+    assert normalize_entity_text("1966: Rio's Unsolved Riddle") == "1966 rio unsolved riddle"
+    assert normalize_entity_text("Niterói’s 1966 Case!") == "niteroi 1966 case"
+
+    doc_ch = _sample_channel().model_copy(update={"channel_mode": "archive_documentary"})
+    historical_card = HistoricalCard(
+        exact_period="1966",
+        thumbnail_date_label="1966",
+        specific_location="Rio de Janeiro, Brazil",
+        verifiable_facts=["Lead masks found in 1966."],
+        period_material_vocabulary=["lead masks"],
+    )
+
+    # Caso exacto del job 20261223_002: posesivo inglés `'s` y `’s` + alias "Rio" desde "Rio de Janeiro"
+    assert (
+        validate_title_options(
+            [
+                "1966: Rio's Unsolved Riddle",
+                "1966: Rio’s Unsolved Riddle",
+                "The Lead Masks Case of Brazil",
+                "What Happened in Niteroi in 1966?",
+                "Morro do Vintem: The 1966 Mystery",
+            ],
+            doc_ch,
+            historical_card=historical_card,
+            script_title="The Lead Masks Case of Brazil",
+        )
+        == []
+    )
+
+    # Un título completamente genérico sin entidad/alias sigue siendo rechazado
+    errs = validate_title_options(
+        ["An Unexplained Phenomenon of the Century"],
+        doc_ch,
+        historical_card=historical_card,
+        script_title="The Lead Masks Case of Brazil",
+    )
+    assert len(errs) == 1
+    assert "no menciona el sujeto principal" in errs[0]
+
+
+def test_partial_title_repair_and_fallback_when_one_of_five_titles_fails(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Si 1 de 5 títulos falla en intento 1 y sigue fallando tras reintento, descarta el inválido y completa con fallback."""
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    job_id = "20261223_002"
+    run_dir = runs_dir / job_id
+    init_db(db_path)
+
+    historical_card = HistoricalCard(
+        exact_period="1966",
+        thumbnail_date_label="1966",
+        specific_location="Rio de Janeiro, Brazil",
+        verifiable_facts=[
+            "Two technicians were found dead wearing handmade lead masks in August 1966 near Rio de Janeiro."
+        ],
+        period_material_vocabulary=["lead masks", "raincoats"],
+    )
+    bp = ScriptBlueprint(
+        working_topic="The Lead Masks Case of Brazil",
+        era_and_setting="Rio de Janeiro, Brazil, 1966",
+        core_angle="Two Brazilian technicians found dead on Morro do Vintem wearing lead masks.",
+        tone_profile="investigative_documentary",
+        fact_sheet=FactSheet(
+            entities=[
+                FactSheetEntity(name="Rio de Janeiro", type="place", verified_role_or_detail="Location of the 1966 case"),
+                FactSheetEntity(name="Lead Masks Case", type="event", verified_role_or_detail="1966 mystery on Morro do Vintem"),
+            ],
+            key_dates=[FactSheetDate(date="1966", event="Discovery of the lead masks case")],
+            confirmed_facts=["Two bodies found wearing lead masks in 1966."],
+            disputed_or_unknown=["Exact cause of death."],
+        ),
+        visual_anchors=["Handmade lead eye masks on a hillside near Rio de Janeiro"],
+        blocks=[
+            BlueprintBlock(
+                block_index=1,
+                title="Discovery on the Hill",
+                target_words=300,
+                purpose="hook_paradox",
+                beats=["Discovery in August 1966"],
+            )
+        ],
+    )
+    save_json_model(historical_card, run_dir / "02a_historical_card.json")
+    save_json_model(bp, run_dir / "02a_blueprint.json")
+    save_json_model(
+        ScriptDocument(
+            job_id=job_id,
+            channel_id="horror_nosleep_en",
+            title="The Lead Masks Case of Brazil",
+            language="en",
+            target_duration_sec=60,
+            scenes=[
+                Scene(
+                    scene_id=1,
+                    chapter_title="Discovery",
+                    narration_text="In August 1966 two men were found wearing lead masks near Rio de Janeiro.",
+                    visual_prompt="Hillside in 1966 Brazil",
+                    mood="mysterious",
+                )
+            ],
+        ),
+        run_dir / "02_script.json",
+    )
+    save_json_model(
+        AudioManifest(
+            voice_clean_path="v.wav",
+            master_audio_path="m.wav",
+            duration_sec=60.0,
+            lufs_measured=-15.0,
+            scene_timings=[SceneTiming(scene_id=1, start_ms=0, end_ms=60_000)],
+        ),
+        run_dir / "03_audio_manifest.json",
+    )
+
+    # 4 títulos válidos + 1 título inválido (#5 genérico sin sujeto) y hook de 5 palabras
+    payload_one_bad_title = {
+        "title": "The 1966 Lead Masks Case: What Happened in Rio?",
+        "title_variants": [
+            "Lead Masks of Brazil: The Unsolved 1966 Investigation",
+            "Why Were Two Men Wearing Lead Masks in Rio de Janeiro?",
+            "1966: Rio's Unsolved Riddle",
+            "An Unexplained Phenomenon of the Century",  # Inválido: sin entidad/sujeto
+        ],
+        "thumbnail_eyebrow": "1966 · RIO DE JANEIRO",
+        "thumbnail_hook": "THE STRANGE CASE OF BRAZIL",  # Inválido: 5 palabras
+        "thumbnail_anchor_entities": ["Rio de Janeiro", "Lead Masks"],
+        "thumbnail_bg_prompt": "Misty 1966 Brazilian hillside with lead masks on the right, dark shadow on the left, no text",
+        "description": "In 1966 two men were found wearing lead masks near Rio de Janeiro.",
+        "tags": ["lead masks", "rio de janeiro", "unsolved mystery"],
+    }
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(content=payload_one_bad_title, input_tokens=200, output_tokens=100, model="local", estimated_cost_usd=0.0),  # type: ignore[arg-type]
+            LLMResponse(content=payload_one_bad_title, input_tokens=200, output_tokens=100, model="local", estimated_cost_usd=0.0),  # type: ignore[arg-type]
+        ]
+    )
+
+    doc_channel = _sample_channel().model_copy(update={"channel_mode": "archive_documentary"})
+    with caplog.at_level("WARNING"):
+        result = generate_metadata(
+            job_id,
+            channel_cfg=doc_channel,
+            runs_dir=runs_dir,
+            prompts_dir=PROMPTS_DIR,
+            db_path=db_path,
+            llm=fake_llm,
+        )
+
+    # 1. El prompt inicial y el de reintento exigen explícitamente 2-4 palabras en MAYÚSCULAS con ejemplos válidos e inválidos
+    system_prompt = str(fake_llm.calls[0]["system"])
+    for expected in ("TWO DEAD MEN", "THE LEAD MASKS", "1966 RIO MYSTERY", "Unearthed", "THE STRANGE CASE OF BRAZIL"):
+        assert expected in system_prompt
+
+    assert len(fake_llm.calls) == 2
+    retry_prompt = str(fake_llm.calls[1]["prompt"])
+    assert "REPARACIÓN PARCIAL DE TÍTULOS" in retry_prompt
+    assert "An Unexplained Phenomenon of the Century" in retry_prompt
+    assert "Entidades/lugares permitidos" in retry_prompt
+    assert "Rio de Janeiro" in retry_prompt
+    for expected in ("TWO DEAD MEN", "THE LEAD MASKS", "1966 RIO MYSTERY", "Unearthed", "THE STRANGE CASE OF BRAZIL"):
+        assert expected in retry_prompt
+
+    # 2. No abortó: conservó los 4 títulos válidos (incluido "1966: Rio's Unsolved Riddle"),
+    #    descartó el inválido y completó el 5.º con plantilla limpia sin `·`, logueando WARNING.
+    assert result.metadata_path.is_file()
+    assert len(result.metadata.title_options) == 5
+    assert "1966: Rio's Unsolved Riddle" in result.metadata.title_options
+    assert "An Unexplained Phenomenon of the Century" not in result.metadata.title_options
+    for title in result.metadata.title_options:
+        assert "·" not in title
+        assert "•" not in title
+    assert len({t.casefold() for t in result.metadata.title_options}) == 5
+    assert any("descartado(s) tras reintento" in rec.message for rec in caplog.records)
+
+    # 3. `thumbnail_hook` de 5 palabras cayó en fallback limpio de 2 a 4 palabras
+    assert result.metadata.thumbnail_hook is not None
+    assert 2 <= len(result.metadata.thumbnail_hook.split()) <= 4
+
+
+

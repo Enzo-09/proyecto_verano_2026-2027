@@ -14,6 +14,7 @@ import numpy as np
 from dotenv import load_dotenv
 
 from src.models import ScriptDocument, TimestampsDocument, WordTimestamp, save_json_model
+from src.tts_text_normalizer import sanitize_text_for_tts
 from src.utils import get_logger, run_cmd
 
 # Alias compatible con el contrato `TimestampsDocument` de `src/models.py` y `CONTRACTS.md`.
@@ -661,43 +662,36 @@ def _align_replace_span(
     *,
     min_similarity: float,
 ) -> list[WordTimestamp]:
-    if not whisper_span or not script_span:
-        return list(whisper_span)
+    """Alinea forzosamente un bloque `replace` al texto real del guion usando los timestamps de Whisper.
+
+    Nunca devuelve texto ASR crudo (ej. "light" en vez de "lead"): preserva los timestamps
+    exactos de Whisper palabra por palabra o distribuidos proporcionalmente sobre el span.
+    """
+    if not script_span or not whisper_span:
+        return []
 
     w_norms = [_normalize_lexical_token(w.word) for w in whisper_span]
     s_norms = [_normalize_lexical_token(s) for s in script_span]
 
+    # Caso 1: misma cantidad de tokens -> asignación 1-a-1 directa del texto del guion.
     if len(whisper_span) == len(script_span):
+        return [
+            WordTimestamp(
+                word=s,
+                start_ms=w.start_ms,
+                end_ms=w.end_ms,
+                probability=w.probability,
+            )
+            for w, s in zip(whisper_span, script_span)
+        ]
+
+    # Caso 2: sub-spans locales de alta similitud (ej. "Fitz James" -> "Fitzjames") +
+    # distribución forzada del remanente al guion (sin emitir texto ASR crudo).
+    if len(whisper_span) <= 12 and len(script_span) <= 12:
         out: list[WordTimestamp] = []
-        for w, w_n, s, s_n in zip(whisper_span, w_norms, script_span, s_norms):
-            if _token_similarity(w_n, s_n) >= min_similarity:
-                out.append(
-                    WordTimestamp(
-                        word=s,
-                        start_ms=w.start_ms,
-                        end_ms=w.end_ms,
-                        probability=w.probability,
-                    )
-                )
-            else:
-                out.append(w)
-        return out
-
-    w_joined = "".join(w_norms)
-    s_joined = "".join(s_norms)
-    if _token_similarity(w_joined, s_joined) >= min_similarity:
-        return _distribute_span_to_script_tokens(whisper_span, script_span)
-
-    # Búsqueda local de sub-spans (ej. "Fitz James" -> "Fitzjames" dentro de un bloque replace mayor).
-    if len(whisper_span) <= 8 and len(script_span) <= 8:
-        out = []
         wi = 0
         si = 0
-        while wi < len(whisper_span):
-            if si >= len(script_span):
-                out.extend(whisper_span[wi:])
-                break
-
+        while wi < len(whisper_span) and si < len(script_span):
             best: tuple[float, int, int] | None = None
             for w_len in (1, 2, 3):
                 if wi + w_len > len(whisper_span):
@@ -723,23 +717,56 @@ def _align_replace_span(
                 si += s_len
                 continue
 
-            # Probar si avanzar si en 1 destraba un match de alta similitud en la posición actual.
-            if si + 1 < len(script_span):
-                lookahead_match = False
-                for w_len in (1, 2):
-                    if wi + w_len <= len(whisper_span):
-                        if _token_similarity("".join(w_norms[wi : wi + w_len]), s_norms[si + 1]) >= min_similarity:
-                            lookahead_match = True
-                            break
-                if lookahead_match:
-                    si += 1
-                    continue
+            next_anchor: tuple[int, int] | None = None
+            for w_off in range(wi, len(whisper_span)):
+                for s_off in range(si, len(script_span)):
+                    if w_off == wi and s_off == si:
+                        continue
+                    if _token_similarity(w_norms[w_off], s_norms[s_off]) >= min_similarity:
+                        next_anchor = (w_off, s_off)
+                        break
+                if next_anchor is not None:
+                    break
 
-            out.append(whisper_span[wi])
-            wi += 1
+            if next_anchor is not None:
+                w_end, s_end = next_anchor
+                if w_end > wi and s_end > si:
+                    out.extend(
+                        _distribute_span_to_script_tokens(
+                            whisper_span[wi:w_end],
+                            script_span[si:s_end],
+                        )
+                    )
+                elif s_end > si:
+                    anchor_ts = whisper_span[min(wi, len(whisper_span) - 1)]
+                    out.extend(
+                        _distribute_span_to_script_tokens(
+                            [WordTimestamp(word=anchor_ts.word, start_ms=anchor_ts.start_ms, end_ms=anchor_ts.start_ms, probability=anchor_ts.probability)],
+                            script_span[si:s_end],
+                        )
+                    )
+                wi, si = w_end, s_end
+            else:
+                out.extend(
+                    _distribute_span_to_script_tokens(
+                        whisper_span[wi:],
+                        script_span[si:],
+                    )
+                )
+                wi = len(whisper_span)
+                si = len(script_span)
+
+        if si < len(script_span):
+            last_ts = whisper_span[-1]
+            out.extend(
+                _distribute_span_to_script_tokens(
+                    [WordTimestamp(word=last_ts.word, start_ms=last_ts.end_ms, end_ms=last_ts.end_ms, probability=last_ts.probability)],
+                    script_span[si:],
+                )
+            )
         return out
 
-    return list(whisper_span)
+    return _distribute_span_to_script_tokens(whisper_span, script_span)
 
 
 def align_timestamps_with_script(
@@ -748,11 +775,15 @@ def align_timestamps_with_script(
     *,
     min_similarity: float = DEFAULT_LEXICAL_MIN_SIMILARITY,
 ) -> TimestampsDocument:
-    """Restaura ortografía y nombres propios desde `02_script.json` preservando timestamps de Whisper."""
+    """Alinea forzosamente los timestamps de Whisper contra el texto normalizado de `02_script.json`.
+
+    Garantiza que el texto impreso en subtítulos respete siempre el guion real (nunca errores
+    ASR crudos como `"made of light"` en vez de `"made of lead"`), preservando el timing de Whisper.
+    """
     if isinstance(script, ScriptDocument):
-        script_text = " ".join(scene.narration_text for scene in script.scenes)
+        script_text = " ".join(sanitize_text_for_tts(scene.narration_text) for scene in script.scenes)
     else:
-        script_text = str(script)
+        script_text = sanitize_text_for_tts(str(script))
 
     script_tokens = script_text.split()
     if not script_tokens or not timestamps.words:
@@ -785,9 +816,30 @@ def align_timestamps_with_script(
                 )
             )
         elif tag == "delete":
-            aligned.extend(whisper_words[i1:i2])
+            if aligned and i2 > i1:
+                extra_end = whisper_words[i2 - 1].end_ms
+                prev = aligned[-1]
+                if extra_end > prev.end_ms:
+                    aligned[-1] = WordTimestamp(
+                        word=prev.word,
+                        start_ms=prev.start_ms,
+                        end_ms=extra_end,
+                        probability=prev.probability,
+                    )
+            continue
         elif tag == "insert":
-            # Palabras del guion no pronunciadas en audio: omitir para no inventar timestamps.
+            ins_tokens = script_tokens[j1:j2]
+            if len(ins_tokens) <= 8:
+                prev_end = aligned[-1].end_ms if aligned else (whisper_words[i1].start_ms if i1 < len(whisper_words) else 0)
+                next_start = whisper_words[i1].start_ms if i1 < len(whisper_words) else prev_end
+                span_start = min(prev_end, next_start)
+                span_end = max(prev_end, next_start)
+                aligned.extend(
+                    _distribute_span_to_script_tokens(
+                        [WordTimestamp(word="x", start_ms=span_start, end_ms=span_end, probability=0.8)],
+                        ins_tokens,
+                    )
+                )
             continue
 
     if not aligned:

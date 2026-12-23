@@ -276,9 +276,11 @@ def test_sleep_atmosphere_plate_luminance_and_living_structure(tmp_path: Path) -
 
 
 def test_sleep_segments_and_gradual_sleep_dim_darkens_over_time(tmp_path: Path) -> None:
-    count, seg_dur, fade_d = plan_sleep_segments(600.0, crossfade_sec=3.5)
-    assert count >= 3
-    assert 3.0 <= fade_d <= 4.0
+    count, seg_dur, fade_d = plan_sleep_segments(600.0, crossfade_sec=5.0)
+    assert count >= 6
+    assert 4.0 <= fade_d <= 6.0
+    # Ciclo de 6 variantes nunca recicla un mismo loop en menos de 2 minutos (120s)
+    assert 6 * (seg_dur - fade_d) >= 120.0
 
     # Antes del minuto 5 no debe activarse el velo
     assert build_sleep_dim_filter_chain("v0", "v1", width=320, height=180, fps=15, audio_duration=240.0) == []
@@ -820,3 +822,270 @@ def test_archive_documentary_has_at_least_6_distinct_visuals_per_2min_and_dynami
     assert ov_ch1.primary_text != ov_ch2.primary_text
     assert "SILENT DISTRESS CALL" in ov_ch1.primary_text
     assert "BOARDING THE OURANG MEDAN" in ov_ch2.primary_text
+
+
+# ---------------------------------------------------------------------------
+# 5. Regresiones: fugas de beats internos, citas reales, selección temática y sleep coherente
+# ---------------------------------------------------------------------------
+
+
+def test_internal_beat_labels_never_leak_and_evidence_counter_is_strictly_incremental(tmp_path: Path) -> None:
+    from src.models import FactSheetDate
+    from src.visual_scenes import (
+        build_diegetic_card_title,
+        is_internal_structure_label,
+    )
+
+    for bad_label in (
+        "Hook Paradox",
+        "hook_paradox",
+        "Setting Scene",
+        "Setting the Scene",
+        "Act 1",
+        "Act II",
+        "Chapter 1: Hook Paradox",
+        "Block 2 - Rising Action",
+        "Resolution",
+        "Intro",
+    ):
+        assert is_internal_structure_label(bad_label) is True
+
+    assert is_internal_structure_label("Vermont Frost Log") is False
+    assert is_internal_structure_label("April 1815 · Sumbawa") is False
+
+    tambora_card = HistoricalCard(
+        exact_period="April 1815",
+        thumbnail_date_label="APRIL 1815",
+        specific_location="Sumbawa, Dutch East Indies",
+        verifiable_facts=[
+            "Mount Tambora erupted in April 1815, ejecting massive stratospheric ash.",
+            "In June 1816, killing frosts struck Vermont and New England.",
+        ],
+        period_material_vocabulary=["barometer", "farm almanac", "parish register"],
+        key_dates=[
+            FactSheetDate(date="April 1815", event="Mount Tambora eruption on Sumbawa"),
+            FactSheetDate(date="June 1816", event="Vermont Frost Log recorded snow in summer"),
+        ],
+    )
+
+    # Títulos diegéticos generados cuando chapter_title es un beat interno
+    title_1 = build_diegetic_card_title(
+        scene_text="In April 1815, ash darkened the sky over Sumbawa.",
+        chapter_title="Hook Paradox",
+        historical_card=tambora_card,
+        theme="volcanic_climate",
+        card_index=0,
+    )
+    assert "HOOK" not in title_1.upper()
+    assert "APRIL 1815" in title_1.upper()
+    assert "SUMBAWA" in title_1.upper()
+
+    # Overlays HUD tampoco filtran beats internos
+    used: set[str] = set()
+    ov_beat = extract_documentary_overlay(
+        "The sky turned copper over distant valleys.",
+        historical_card=tambora_card,
+        used_overlays=used,
+        chapter_title="Setting Scene",
+        chapter_changed=True,
+        theme="volcanic_climate",
+        segment_index=0,
+    )
+    assert ov_beat is not None
+    assert "SETTING SCENE" not in ov_beat.primary_text.upper()
+    assert "APRIL 1815" in ov_beat.primary_text.upper()
+
+    # Verificar que el contador EVIDENCE FILE #01, #02, #03 es estrictamente incremental y único
+    drawn_texts: list[str] = []
+    orig_text = ImageDraw.ImageDraw.text if hasattr(Image, "ImageDraw") else None
+    from PIL import ImageDraw as _ID
+
+    orig_draw_text = _ID.ImageDraw.text
+
+    def _capture_text(self: object, xy: object, text: str, *args: object, **kwargs: object) -> None:
+        drawn_texts.append(str(text))
+        orig_draw_text(self, xy, text, *args, **kwargs)  # type: ignore[arg-type]
+
+    with patch.object(_ID.ImageDraw, "text", _capture_text):
+        for card_num, seg_idx in ((1, 2), (2, 7), (3, 12)):
+            render_documentary_plate(
+                tmp_path / f"ev_{card_num}.png",
+                shot_type="evidence_dossier",
+                theme="volcanic_climate",
+                segment_index=seg_idx,
+                width=640,
+                height=360,
+                historical_card=tambora_card,
+                chapter_title="Act 1: Hook Paradox",
+                evidence_card_number=card_num,
+            )
+
+    headers = [t for t in drawn_texts if t.startswith("EVIDENCE FILE #")]
+    assert [h.split("·")[0].strip() for h in headers] == [
+        "EVIDENCE FILE #01",
+        "EVIDENCE FILE #02",
+        "EVIDENCE FILE #03",
+    ]
+    assert not any("HOOK PARADOX" in t.upper() or "ACT 1" in t.upper() for t in drawn_texts)
+
+
+def test_transmission_excerpt_never_quotes_intro_script_without_primary_quote(tmp_path: Path) -> None:
+    from PIL import ImageDraw as _ID
+
+    from src.visual_scenes import extract_primary_quote
+
+    intro_narration = "In the spring of 1816, farmers across New England watched their fields freeze in June."
+    card_no_quotes = HistoricalCard(
+        exact_period="June 1816",
+        thumbnail_date_label="JUNE 1816",
+        specific_location="Vermont, United States",
+        verifiable_facts=["Heavy frost and snow fell across Vermont in June 1816."],
+        period_material_vocabulary=["farm ledger", "mercury thermometer"],
+        verified_quotes=[],
+    )
+
+    assert extract_primary_quote(intro_narration, historical_card=card_no_quotes) is None
+
+    # classify_documentary_shot debe omitir `transmission_excerpt` si no hay cita primaria real
+    for idx in range(12):
+        shot = classify_documentary_shot(
+            "He wrote a note in the diary and reported the testimony about frost.",
+            segment_index=idx,
+            theme="volcanic_climate",
+            has_primary_quote=False,
+        )
+        assert shot != "transmission_excerpt"
+
+    # Si se invoca directamente `render_documentary_plate(..., shot_type="transmission_excerpt")`
+    # sin cita primaria real, debe redirigir a otro layout y NUNCA renderizar RECORDED EXCERPT
+    drawn_texts: list[str] = []
+    orig_draw_text = _ID.ImageDraw.text
+
+    def _capture_text(self: object, xy: object, text: str, *args: object, **kwargs: object) -> None:
+        drawn_texts.append(str(text))
+        orig_draw_text(self, xy, text, *args, **kwargs)  # type: ignore[arg-type]
+
+    with patch.object(_ID.ImageDraw, "text", _capture_text):
+        render_documentary_plate(
+            tmp_path / "no_fake_quote.png",
+            shot_type="transmission_excerpt",
+            theme="volcanic_climate",
+            segment_index=0,
+            width=640,
+            height=360,
+            historical_card=card_no_quotes,
+            scene_text=intro_narration,
+        )
+
+    assert not any("RECORDED EXCERPT" in t or "ARCHIVE TRANSCRIPT" in t for t in drawn_texts)
+    assert any("EVIDENCE FILE #" in t for t in drawn_texts)
+
+
+def test_documentary_thematic_filtering_blocks_naval_radar_and_ocean_broll_for_climate_and_urban(tmp_path: Path) -> None:
+    from src.video_render import select_era_coherent_loops
+    from src.visual_scenes import infer_environment, infer_theme_category
+
+    env_tambora = infer_environment("The Year Without a Summer: Mount Tambora Eruption of 1815 in Sumbawa")
+    assert env_tambora == "volcanic_climate"
+    assert infer_theme_category(env_tambora) == "geological_climate"
+    assert infer_theme_category("renaissance_city") == "urban_historical"
+    assert infer_theme_category("open_water") == "maritime"
+    assert infer_theme_category("aviation_ocean") == "aerial"
+
+    # Para temas geológicos/climáticos o urbanos/históricos: NUNCA elegir radar_sonar_grid ni radio_signal
+    for non_maritime_theme in ("volcanic_climate", "snow_mountains", "renaissance_city", "ancient_city"):
+        chosen = []
+        recent = []
+        prev = None
+        for idx in range(12):
+            shot = classify_documentary_shot(
+                "Radar bearing tracking coordinates sweep search radio transmission khz.",
+                segment_index=idx,
+                prev_shot=prev,
+                recent_shots=recent[-5:],
+                theme=non_maritime_theme,
+                has_primary_quote=False,
+            )
+            chosen.append(shot)
+            prev = shot
+            recent.append(shot)
+        assert "radar_sonar_grid" not in chosen
+        assert "radio_signal" not in chosen
+        assert len(set(chosen)) >= 6
+
+    # B-roll de océano oscuro debe bloquearse para volcanic_climate y también para generic_archive
+    loops_dir = tmp_path / "loops"
+    loops_dir.mkdir()
+    ocean_clip = loops_dir / "11028763-hd_1920_1080_60fps.mp4"
+    ocean_clip.write_bytes(b"fake-ocean")
+    neutral_clip = loops_dir / "synthetic_dark_loop.mp4"
+    neutral_clip.write_bytes(b"fake-neutral")
+    (loops_dir / "catalog.yaml").write_text(
+        """assets:
+  11028763-hd_1920_1080_60fps.mp4:
+    tags: [dark_ocean, ocean, sea, maritime]
+    environments: [open_water, great_lakes_storm, arctic_ice, aviation_ocean]
+    exclude_environments: [volcanic_climate, cabin_woods, snow_mountains]
+  synthetic_dark_loop.mp4:
+    tags: [neutral, fallback]
+    environments: []
+    exclude_environments: []
+""",
+        encoding="utf-8",
+    )
+
+    for env_name in ("volcanic_climate", "generic_archive", "cabin_woods"):
+        selected = select_era_coherent_loops(
+            loops_dir=loops_dir,
+            environment=env_name,
+            fallback_loop_asset="11028763-hd_1920_1080_60fps.mp4",
+        )
+        assert ocean_clip.resolve() not in selected
+
+
+def test_sleep_cabin_mode_coherent_variations_long_crossfades_and_no_2min_recycle(tmp_path: Path) -> None:
+    import numpy as np
+
+    from src.visual_scenes import SLEEP_VARIANT_COUNT, infer_environment
+
+    env_cabin = infer_environment("A Quiet Winter Night in a Log Cabin by the Hearth")
+    assert env_cabin == "cabin_woods"
+
+    # Crossfade largo de 4 a 6 segundos y ciclo >= 120s para videos >= 2 min
+    for dur in (180.0, 600.0, 1200.0):
+        count, seg_dur, fade_d = plan_sleep_segments(dur, crossfade_sec=5.0)
+        assert 4.0 <= fade_d <= 6.0
+        step_sec = seg_dur - fade_d
+        assert SLEEP_VARIANT_COUNT * step_sec >= 120.0
+
+    # Renderizar las 6 variaciones de cabaña: todas válidas, 20%-30% luminancia, distintas entre sí,
+    # y la variante 3 (ventana/bosque) distinta de los reflejos de océano de `open_water`
+    cabin_v3 = render_sleep_atmosphere_plate(
+        tmp_path / "cabin_v3.png",
+        theme="cabin_woods",
+        scene_index=3,
+        width=480,
+        height=270,
+    )
+    ocean_v3 = render_sleep_atmosphere_plate(
+        tmp_path / "ocean_v3.png",
+        theme="open_water",
+        scene_index=3,
+        width=480,
+        height=270,
+    )
+    arr_cabin = np.asarray(Image.open(cabin_v3).convert("RGB"), dtype=np.float32)
+    arr_ocean = np.asarray(Image.open(ocean_v3).convert("RGB"), dtype=np.float32)
+    assert float(np.mean(np.abs(arr_cabin - arr_ocean))) > 5.0
+
+    for idx in range(SLEEP_VARIANT_COUNT):
+        p = render_sleep_atmosphere_plate(
+            tmp_path / f"cabin_{idx}.png",
+            theme="cabin_woods",
+            scene_index=idx,
+            width=480,
+            height=270,
+        )
+        with Image.open(p) as img:
+            luma = float(ImageStat.Stat(img.convert("L")).mean[0])
+            assert 48.0 <= luma <= 80.0

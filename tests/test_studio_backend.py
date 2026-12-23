@@ -271,7 +271,7 @@ def test_stage_01_injects_custom_topic_and_tone_from_job_config(tmp_path: Path) 
     )
 
     assert result.skipped is False
-    assert len(fake_llm.calls) == 4
+    assert len(fake_llm.calls) == 5
     outline_system = str(fake_llm.calls[1]["system"])
     block_prompt = str(fake_llm.calls[2]["prompt"])
     assert "A subway train that stops at a station built in 1924" in outline_system

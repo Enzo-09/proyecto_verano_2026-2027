@@ -233,7 +233,17 @@ def test_stage_fails_with_clear_error_instead_of_rendering_other_topic(tmp_path:
         new_facts_or_names_introduced=[],
     )
     qa_pass = ScriptQAReport(passed=True, severity="none", issues=[], blocks_to_regenerate=[])
-    llm = FakeLLM([_resp(_card()), _resp(_blueprint()), _resp(off_topic), _resp(qa_pass), _resp(off_topic)])
+    llm = FakeLLM(
+        [
+            _resp(_card()),
+            _resp(_blueprint()),
+            _resp(off_topic),  # Paso 2 intento inicial
+            _resp(off_topic),  # Paso 2 reintento por deriva
+            _resp(qa_pass),    # Paso 3 QA
+            _resp(off_topic),  # TOPIC_MISMATCH reintento 1/2
+            _resp(off_topic),  # TOPIC_MISMATCH reintento 2/2
+        ]
+    )
 
     with pytest.raises(TopicMismatchError) as exc_info:
         stage_script.run_script_stage(
@@ -251,8 +261,13 @@ def test_stage_fails_with_clear_error_instead_of_rendering_other_topic(tmp_path:
     run_dir = runs_dir / "20261220_900"
     assert not (run_dir / "02_script.json").exists()
     assert not (run_dir / stage_script.BLUEPRINT_FILENAME).exists()  # caché envenenada descartada
-    # El reintento de tema incluyó el bloqueo de tema en el prompt del escritor
-    assert "BLOQUEO DE TEMA" in str(llm.calls[-1]["prompt"]) or "BLOQUEO DE TEMA" in str(llm.calls[-1]["system"])
+    # Los 2 reintentos de tema incluyeron el bloqueo de tema y las entidades faltantes en el prompt
+    topic_retry_calls = [
+        call for call in llm.calls
+        if "TOPIC_MISMATCH" in str(call["prompt"]) and "Entidades clave que FALTARON" in str(call["prompt"])
+    ]
+    assert len(topic_retry_calls) >= 2
+    assert any("Cape Wren Lighthouse" in str(call["prompt"]) for call in topic_retry_calls)
 
 
 def test_audio_stage_guard_blocks_script_from_another_topic(tmp_path: Path) -> None:
@@ -662,4 +677,196 @@ def test_deduplicate_blocks_never_leaves_empty_narration_text() -> None:
     assert len(cleaned) == 2
     assert all(block.narration_text.strip() for block in cleaned)
     assert removed == 0
+
+
+def test_script_prompts_neutralized_and_inject_mandatory_anchors() -> None:
+    maritime_bias = re.compile(
+        r"the crew,\s*the vessel|la tripulaci[oó]n,\s*el barco|bit[aá]cora|AUGUST 1966|\b1845\b",
+        re.IGNORECASE,
+    )
+    for filename in (
+        "01_fact_sheet_archive.md",
+        "01a_outline_archive.md",
+        "01b_block_writer_archive.md",
+        "01b_block_writer.md",
+        "01c_script_qa_archive.md",
+    ):
+        text = (PROMPTS_DIR / filename).read_text(encoding="utf-8")
+        assert not maritime_bias.search(text), f"Sesgo marítimo/histórico detectado en {filename}"
+
+    for filename in ("01b_block_writer_archive.md", "01b_block_writer_sleep.md", "01b_block_writer.md"):
+        text = (PROMPTS_DIR / filename).read_text(encoding="utf-8")
+        assert "{{topic}}" in text
+        assert "{{protagonist_entity}}" in text
+        assert "{{era_and_setting}}" in text
+        assert "{{scene_beats}}" in text
+        assert "{{scene_key_facts}}" in text
+        assert "PROHIBIDO cambiar de escenario, época o protagonista" in text
+
+
+def test_script_stage_topic_mismatch_retries_up_to_two_times_with_missing_keywords_and_entities(
+    tmp_path: Path,
+) -> None:
+    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "horror_nosleep_en.yaml")
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "t.db"
+    job_id = "20261223_904"
+    run_dir = runs_dir / job_id
+    run_dir.mkdir(parents=True)
+
+    custom_topic = "The Kaspar Hauser Mystery: The Boy Who Appeared Out of Nowhere"
+    save_json_model(
+        JobRunConfig(
+            job_id=job_id,
+            base_channel=channel_cfg.channel_id,
+            resolved_channel_config=channel_cfg,
+            custom_topic=custom_topic,
+            test_mode=True,
+        ),
+        run_dir / "00_job_config.json",
+    )
+
+    kaspar_card = HistoricalCard(
+        canonical_subject="Kaspar Hauser",
+        real_year="1828",
+        real_location="Nuremberg, Bavaria",
+        setting_type="urban_archive",
+        exact_period="1828",
+        thumbnail_date_label="1828",
+        specific_location="Nuremberg, Bavaria",
+        key_people=["Kaspar Hauser", "Johann Jakob Schwabe"],
+        real_entities=[
+            FactSheetEntity(name="Kaspar Hauser", type="person", verified_role_or_detail="Mysterious boy"),
+            FactSheetEntity(name="Johann Jakob Schwabe", type="person", verified_role_or_detail="Caretaker"),
+        ],
+        verifiable_facts=[
+            "Kaspar Hauser appeared in Nuremberg in 1828 barely able to speak.",
+            "He carried a letter addressed to a cavalry captain.",
+        ],
+        period_material_vocabulary=["ink letter", "cobblestone square"],
+        anachronisms_to_avoid=["sonar", "wireless radio"],
+    )
+    kaspar_bp = ScriptBlueprint(
+        working_topic=custom_topic,
+        era_and_setting="Nuremberg, Bavaria, 1828",
+        core_angle="Unraveling how a teenage boy appeared in Nuremberg with no documented past.",
+        tone_profile="investigative_documentary",
+        fact_sheet=FactSheet(
+            canonical_subject="Kaspar Hauser",
+            real_year="1828",
+            real_location="Nuremberg, Bavaria",
+            setting_type="urban_archive",
+            key_people=["Kaspar Hauser", "Johann Jakob Schwabe"],
+            entities=[
+                FactSheetEntity(name="Kaspar Hauser", type="person", verified_role_or_detail="Mysterious boy"),
+                FactSheetEntity(name="Johann Jakob Schwabe", type="person", verified_role_or_detail="Caretaker"),
+            ],
+            confirmed_facts=["Kaspar Hauser appeared in Nuremberg in 1828 barely able to walk or speak."],
+            disputed_or_unknown=["Kaspar Hauser's true parentage remains unknown."],
+        ),
+        visual_anchors=["Cobblestone square in Nuremberg", "Folded ink letter"],
+        blocks=[
+            BlueprintBlock(
+                block_index=1,
+                title="The Boy's Arrival",
+                target_words=100,
+                purpose="hook_paradox",
+                beats=[
+                    "A teenage boy appears in Nuremberg on May 26, 1828.",
+                    "He carries a letter and struggles to speak.",
+                ],
+                exclusive_facts=["Kaspar Hauser appeared in Nuremberg in 1828."],
+                do_not_reveal_yet=[],
+            )
+        ],
+    )
+
+    off_topic_titanic = BlockWriterOutput(
+        narration_text="The RMS Titanic struck an iceberg in the North Atlantic while the HMS Endeavour logged strange lights.",
+        updated_rolling_summary="Shipwreck in the Atlantic.",
+        updated_active_props_and_setting="North Atlantic, 1912.",
+        new_facts_or_names_introduced=["RMS Titanic"],
+    )
+    on_topic_kaspar = BlockWriterOutput(
+        narration_text=(
+            "In Nuremberg in 1828, Kaspar Hauser, a bewildered boy who appeared out of nowhere, "
+            "stood clutching a folded letter until Johann Jakob Schwabe took him into care."
+        ),
+        updated_rolling_summary="Kaspar Hauser appeared in Nuremberg in 1828.",
+        updated_active_props_and_setting="Nuremberg, 1828, Kaspar Hauser, Johann Jakob Schwabe.",
+        new_facts_or_names_introduced=["Kaspar Hauser", "Johann Jakob Schwabe"],
+    )
+    qa_pass = ScriptQAReport(passed=True, severity="none", issues=[], blocks_to_regenerate=[])
+    preflight_bad_drop = json.dumps(
+        {
+            "job_id": job_id,
+            "channel_id": channel_cfg.channel_id,
+            "title": custom_topic,
+            "language": "en",
+            "target_duration_sec": 40,
+            "scenes": [
+                {
+                    "scene_id": 1,
+                    "chapter_title": "The Boy's Arrival",
+                    "narration_text": "The RMS Titanic sank in 1912 in the icy Atlantic ocean.",
+                    "visual_prompt": "Cobblestone square in Nuremberg",
+                    "mood": "mysterious",
+                    "environment": None,
+                    "pause_after_ms": 600,
+                }
+            ],
+            "qa_fixes_applied": ["Replaced script with unrelated ship story"],
+            "tts_pronunciation_flags": [],
+        }
+    )
+
+    llm = FakeLLM(
+        [
+            _resp(kaspar_card),          # Paso 0
+            _resp(kaspar_bp),            # Paso 1
+            _resp(off_topic_titanic),    # Paso 2 intento inicial
+            _resp(off_topic_titanic),    # Paso 2 reintento por deriva
+            _resp(qa_pass),              # Paso 3 QA
+            _resp(off_topic_titanic),    # TOPIC_MISMATCH reintento 1/2 (sigue fuera de tema)
+            _resp(on_topic_kaspar),      # TOPIC_MISMATCH reintento 2/2 (recupera el tema)
+            _resp(preflight_bad_drop),   # Preflight QA intenta desviar el tema -> debe rechazarse (fallback)
+        ]
+    )
+
+    res = stage_script.run_script_stage(
+        channel_cfg,
+        job_id=job_id,
+        test_mode=True,
+        runs_dir=runs_dir,
+        prompts_dir=PROMPTS_DIR,
+        db_path=db_path,
+        llm=llm,
+    )
+
+    # Verifica que se inyectó el protagonista, beats y regla dura en el prompt del escritor
+    writer_calls = [c for c in llm.calls if c["json_schema"] is BlockWriterOutput]
+    assert len(writer_calls) == 4
+    first_writer_sys = str(writer_calls[0]["system"])
+    assert "Kaspar Hauser" in first_writer_sys
+    assert "A teenage boy appears in Nuremberg on May 26, 1828." in first_writer_sys
+    assert "PROHIBIDO cambiar de escenario, época o protagonista" in first_writer_sys
+
+    # Verifica que los 2 reintentos de TOPIC_MISMATCH informaron exactamente qué keywords y entidades faltaron
+    retry1_prompt = str(writer_calls[2]["prompt"])
+    retry2_prompt = str(writer_calls[3]["prompt"])
+    for retry_prompt in (retry1_prompt, retry2_prompt):
+        assert "TOPIC_MISMATCH" in retry_prompt
+        assert "kaspar" in retry_prompt.lower()
+        assert "hauser" in retry_prompt.lower()
+        assert "Kaspar Hauser" in retry_prompt
+        assert "Johann Jakob Schwabe" in retry_prompt
+
+    # Verifica que el guion final guardado corresponde a Kaspar Hauser y rechazó el desvío del preflight QA
+    assert res.script_path.is_file()
+    final_text = " ".join(sc.narration_text for sc in res.script.scenes)
+    assert "Kaspar Hauser" in final_text
+    assert "Titanic" not in final_text
+    preflight_report = json.loads((run_dir / stage_script.SCRIPT_PREFLIGHT_QA_REPORT_FILENAME).read_text(encoding="utf-8"))
+    assert preflight_report["status"] == "fallback"
+    assert "TOPIC_MISMATCH" in preflight_report["error"]
 

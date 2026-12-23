@@ -25,6 +25,7 @@ from src.audio_master import (
     master_audio,
     resolve_flatten_music_dynamics,
     resolve_pacing_profile,
+    resolve_scene_ambient_bed,
     resolve_voice_postprocess_profile,
     synthesize_script_scenes,
 )
@@ -43,7 +44,12 @@ from src.providers.tts import (
     TTSProvider,
     build_tts_provider,
 )
-from src.script_guards import PerspectiveViolationError, validate_script_for_audio
+from src.script_guards import (
+    PerspectiveViolationError,
+    log_script_console_qa_report,
+    run_script_console_qa_gate,
+    validate_script_for_audio,
+)
 from src.subtitles import (
     CAPTIONS_SRT_FILENAME,
     SUBTITLES_FILENAME,
@@ -282,6 +288,36 @@ def run_audio_stage(
     align_fn = aligner or align_audio_with_whisper
 
     try:
+        job_cfg = load_job_run_config(run_dir)
+        requested_topic = (
+            job_cfg.custom_topic
+            if job_cfg is not None and job_cfg.source_mode != "reddit" and job_cfg.custom_topic
+            else None
+        )
+        qa_blueprint: ScriptBlueprint | None = None
+        qa_bp_path = run_dir / BLUEPRINT_FILENAME
+        if qa_bp_path.is_file():
+            try:
+                qa_blueprint = load_json_model(ScriptBlueprint, qa_bp_path)
+            except ValidationError:
+                qa_blueprint = None
+        qa_card: HistoricalCard | None = None
+        qa_card_path = run_dir / HISTORICAL_CARD_FILENAME
+        if qa_card_path.is_file():
+            try:
+                qa_card = load_json_model(HistoricalCard, qa_card_path)
+            except ValidationError:
+                qa_card = None
+        qa_report = run_script_console_qa_gate(
+            script,
+            channel_cfg=resolved_channel,
+            blueprint=qa_blueprint,
+            historical_card=qa_card,
+            requested_topic=requested_topic,
+            test_mode=test_mode,
+        )
+        log_script_console_qa_report(job_id, qa_report, stage_label="PRE-TTS", logger=logger)
+
         _enforce_topic_guard(job_id, run_dir, script, resolved_channel, logger)
         _enforce_perspective_guard(job_id, script, resolved_channel, logger)
 
@@ -296,6 +332,40 @@ def run_audio_stage(
         effective_flatten_music = resolve_flatten_music_dynamics(
             resolved_channel.audio.flatten_music_dynamics,
             resolved_channel.channel_mode,
+        )
+
+        scene_env: str | None = None
+        era_hint = ""
+        lock_weather: str | None = None
+        lock_ambient_profile: str | None = None
+        blueprint_path = run_dir / BLUEPRINT_FILENAME
+        if blueprint_path.is_file():
+            try:
+                bp = load_json_model(ScriptBlueprint, blueprint_path)
+                scene_env = bp.environment
+                era_hint = bp.era_and_setting
+                if bp.environment_lock is not None:
+                    lock_weather = bp.environment_lock.weather
+                    lock_ambient_profile = bp.environment_lock.ambient_sound_profile
+            except ValidationError:
+                pass
+        if scene_env is None:
+            for sc in script.scenes:
+                if sc.environment:
+                    scene_env = sc.environment
+                    break
+        sample_scenes = script.scenes[:2]
+        scene_hint = " ".join(
+            [script.title, era_hint]
+            + [f"{sc.visual_prompt} {sc.narration_text[:240]}" for sc in sample_scenes]
+        )
+        effective_ambient_bed = resolve_scene_ambient_bed(
+            resolved_channel.audio.ambient_bed_track,
+            environment=scene_env,
+            text_hint=scene_hint,
+            channel_mode=resolved_channel.channel_mode,
+            weather_hint=lock_weather,
+            ambient_sound_profile=lock_ambient_profile,
         )
 
         logger.info(
@@ -324,7 +394,7 @@ def run_audio_stage(
         scene_timings, _voice_dur = concat_scene_clips(clips, voice_clean_path, logger=logger)
 
         logger.info(
-            "Job %s: masterizando audio en %s (voice_lufs=%.1f, voice_post=%s, music_db=%.1f, ducking=%s, flatten=%s, bed=%s, two_pass=%s)...",
+            "Job %s: masterizando audio en %s (voice_lufs=%.1f, voice_post=%s, music_db=%.1f, ducking=%s, flatten=%s, bed=%s, bed_db=%.1f, two_pass=%s)...",
             job_id,
             master_path.name,
             resolved_channel.audio.effective_voice_lufs,
@@ -332,7 +402,8 @@ def run_audio_stage(
             resolved_channel.audio.effective_music_gain_db,
             resolved_channel.audio.enable_ducking,
             effective_flatten_music,
-            resolved_channel.audio.ambient_bed_track,
+            effective_ambient_bed,
+            resolved_channel.audio.ambient_bed_db,
             not test_mode,
         )
         master_res = master_audio(
@@ -346,7 +417,7 @@ def run_audio_stage(
             enable_ducking=resolved_channel.audio.enable_ducking,
             voice_postprocess_profile=effective_voice_post,
             flatten_music_dynamics=effective_flatten_music,
-            ambient_bed_track=resolved_channel.audio.ambient_bed_track,
+            ambient_bed_track=effective_ambient_bed,
             ambient_bed_db=resolved_channel.audio.ambient_bed_db,
             ambient_dir=ambient_dir,
             two_pass=not test_mode,

@@ -21,12 +21,14 @@ import difflib
 import json
 import os
 import re
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from src.db import create_job, get_job, init_db, mark_source_processed, update_job_stage
 from src.models import (
@@ -34,30 +36,60 @@ from src.models import (
     BlocksProgressDocument,
     BlueprintBlock,
     ChannelConfig,
+    EnvironmentLock,
     FactSheet,
+    FactSheetDate,
     GeneratedBlockRecord,
     HistoricalCard,
     JobRunConfig,
     Scene,
+    SceneRegenerationOutput,
     ScriptBlueprint,
     ScriptDocument,
     ScriptQAIssue,
     ScriptQAReport,
+    SleepSceneBible,
     SourceDocument,
+    StoryBible,
+    StoryBibleSceneOutlineItem,
+    StoryBibleTimelineEntry,
     load_json_model,
     save_json_model,
 )
-from src.providers.llm import LLMProvider, LLMResponse, OpenAICompatibleLLM
+from src.providers.llm import LLMProvider, LLMResponse, OpenAICompatibleLLM, extract_json_payload
 from src.script_guards import (
+    SceneStoryBibleError,
+    SceneStoryBibleIssue,
     detect_character_name_collision,
+    detect_date_premise_reintroduction,
+    detect_early_resolution_spoiler,
+    detect_foreign_language_and_charset,
+    detect_generic_documentary_opening,
     detect_invented_dialogue,
+    detect_repetitive_in_year_openings,
+    detect_rhetorical_contradictions,
     detect_second_person_perspective,
+    detect_sleep_abrupt_scene_jump,
     detect_sleep_alert_words,
     detect_sleep_archetype_leakage,
+    detect_sleep_daytime_contradictions,
+    detect_sleep_environment_contradictions,
     detect_sleep_fast_dialogue,
+    detect_sleep_intra_block_scene_jump,
+    detect_sleep_past_tense_shift,
     detect_sleep_perspective_shift,
+    detect_sleep_physical_illogic,
+    detect_sleep_procedural_transitions,
+    detect_sleep_repeated_objects,
+    detect_sleep_sensory_adjective_overuse,
+    detect_sleep_you_anaphora,
     detect_structural_markers,
+    extract_concrete_object_phrases,
     normalize_channel_mode,
+    paragraph_starts_with_in_year,
+    validate_scene_against_story_bible,
+    validate_script_scenes_against_story_bible,
+    validate_section_against_fact_sheet,
 )
 from src.sources.reddit import (
     build_source_from_pinned_post,
@@ -86,10 +118,13 @@ from src.utils import generate_job_id, get_logger, load_effective_channel_config
 SOURCE_FILENAME = "01_source.json"
 HISTORICAL_CARD_FILENAME = "02a_historical_card.json"
 FACT_SHEET_FILENAME = "02a_fact_sheet.json"
+SLEEP_SCENE_BIBLE_FILENAME = "02a_sleep_scene_bible.json"
+STORY_BIBLE_FILENAME = "02a_story_bible.json"
 BLUEPRINT_FILENAME = "02a_blueprint.json"
 BLOCKS_PROGRESS_FILENAME = "02a_blocks_progress.json"
 SCRIPT_QA_FILENAME = "02b_script_qa.json"
 SCRIPT_FILENAME = "02_script.json"
+SCRIPT_PREFLIGHT_QA_REPORT_FILENAME = "02_script_qa_report.json"
 
 PROMPT_FACT_CHECK = "01_fact_check.md"
 PROMPT_FACT_SHEET_ARCHIVE = "01_fact_sheet_archive.md"
@@ -107,6 +142,9 @@ PROMPT_POLISH = "oral_polish.md"
 PROMPT_SEGMENT = "scene_segmentation.md"
 PROMPT_REWRITE_SECTION = "01d_rewrite_section.md"
 PROMPT_TOPIC_LOCK_RETRY = "01e_topic_lock_retry.md"
+PROMPT_SCRIPT_PREFLIGHT_QA = "01f_script_preflight_qa.md"
+PROMPT_FIX_LANGUAGE_PARAGRAPH = "01g_fix_language_paragraph.md"
+PROMPT_REGENERATE_SCENE_ARCHIVE = "01h_regenerate_scene_archive.md"
 
 _MODE_PROMPT_MAP: dict[tuple[str, str], str] = {
     (PROMPT_FACT_CHECK, "archive_documentary"): PROMPT_FACT_SHEET_ARCHIVE,
@@ -134,11 +172,17 @@ MIN_SENTENCE_WORDS_FOR_DEDUP = 5
 DEFAULT_SCRIPT_OLLAMA_NUM_CTX = 16384
 PARAGRAPH_NGRAM_SIZE = 3
 PARAGRAPH_SIMILARITY_THRESHOLD = 0.5
+CONSECUTIVE_PARAGRAPH_NGRAM_SIZE = 4
+CONSECUTIVE_PARAGRAPH_SIMILARITY_THRESHOLD = 0.35
+CONSECUTIVE_PARAGRAPH_MIN_SHARED_NGRAMS = 2
+CONSECUTIVE_PARAGRAPH_MIN_WORDS = 12
 MIN_PARAGRAPH_WORDS_FOR_DEDUP = 15
 MONOLITHIC_PARAGRAPH_WORDS = 55
 MONOLITHIC_WINDOW_SENTENCES = 2
 CONTINUITY_TAIL_SENTENCES = 2
 MIN_SHARED_CONTENT_BIGRAMS = 5
+MAX_TOPIC_MISMATCH_RETRIES = 2
+MAX_SCENE_QA_RETRIES = 2
 
 _DEDUP_STOPWORDS = frozenset(
     {
@@ -189,10 +233,18 @@ BANNED_CLICHE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"\bel silencio era ensordecedor\b",
         r"\bechoed through the halls\b",
         r"\bunbeknownst to\b",
-        r"\btapestry of\b",
+        r"\btapestry\b",
         r"\btestament to\b",
         r"\bdelve(?:s|d|ing)?\b",
         r"\bwhispering shadows\b",
+        r"\bsymphony\s+of\s+sensory\s+delights\b",
+        r"\bcomforting\s+cocoon\b",
+        r"\bexudes\s+a\s+homely\s+atmosphere\b",
+        r"\bfill(?:s|ed|ing)?\s+your\s+nostrils\b",
+        r"\bgentle\s+embrace\b",
+        r"\bsnug\s+embrace\b",
+        r"\blullaby\s+for\s+the\s+mind\b",
+        r"\bbalm\s+(?:to|for)\s+the\s+soul\b",
     )
 )
 
@@ -217,6 +269,18 @@ SLEEP_BANNED_META_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
 _WORD_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
 _DIRECT_QUOTE_RE = re.compile(r'["“«]([^"”»]{8,240})["”»]')
+_DATE_MENTION_RE = re.compile(
+    r"\b(?:"
+    r"(?:january|february|march|april|may|june|july|august|september|october|november|december|"
+    r"enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)"
+    r"\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{3,4}|"
+    r"\d{1,2}\s+(?:de\s+)?(?:january|february|march|april|may|june|july|august|september|october|november|december|"
+    r"enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)"
+    r"(?:\s+de)?\s+\d{3,4}|"
+    r"(?:1[0-9]{3}|20[0-2][0-9])"
+    r")\b",
+    re.IGNORECASE,
+)
 
 _PURPOSE_MOOD_MAP: dict[tuple[str, str], str] = {
     ("calm_sleep", "hook_paradox"): "calm",
@@ -249,6 +313,7 @@ class ScriptStageResult:
     blueprint_path: Path | None = None
     qa_report_path: Path | None = None
     historical_card_path: Path | None = None
+    preflight_qa_report_path: Path | None = None
 
 
 def _resolve_mode_prompt(prompts_dir: Path, base_filename: str, channel_mode: str) -> str:
@@ -262,11 +327,24 @@ def _resolve_mode_prompt(prompts_dir: Path, base_filename: str, channel_mode: st
 
 def _build_fact_sheet_from_card(card: HistoricalCard) -> FactSheet:
     """Construye un `FactSheet` estructurado a partir de la ficha histórica del Paso 0."""
+    timeline = list(card.verified_timeline) if card.verified_timeline else list(card.key_dates)
+    key_dates = list(card.key_dates) if card.key_dates else list(card.verified_timeline)
+    key_people = list(card.key_people)
+    if not key_people:
+        key_people = [ent.name for ent in card.real_entities if ent.type == "person"]
     return FactSheet(
-        exact_location=card.specific_location,
+        canonical_subject=card.canonical_subject,
+        real_year=card.real_year or card.exact_period,
+        real_location=card.real_location or card.specific_location,
+        setting_type=card.setting_type,
+        exact_location=card.real_location or card.specific_location,
+        key_people=key_people,
         entities=list(card.real_entities),
-        key_dates=list(card.key_dates),
+        verified_timeline=timeline,
+        key_dates=key_dates,
         confirmed_facts=list(card.verifiable_facts),
+        core_mysteries=list(card.core_mysteries),
+        forbidden_tangents=list(card.forbidden_tangents),
         verified_quotes=list(card.verified_quotes),
         disputed_or_unknown=list(card.legend_or_unconfirmed),
     )
@@ -277,7 +355,12 @@ def _merge_card_into_fact_sheet(fact_sheet: FactSheet, card: HistoricalCard | No
     if card is None:
         return fact_sheet
 
-    exact_location = fact_sheet.exact_location or card.specific_location
+    canonical_subject = fact_sheet.canonical_subject or card.canonical_subject
+    real_year = fact_sheet.real_year or card.real_year or card.exact_period
+    real_location = fact_sheet.real_location or card.real_location or fact_sheet.exact_location or card.specific_location
+    setting_type = fact_sheet.setting_type or card.setting_type
+    exact_location = fact_sheet.exact_location or real_location or card.specific_location
+
     entities = list(fact_sheet.entities)
     existing_entity_names = {e.name.strip().lower() for e in entities}
     for ent in card.real_entities:
@@ -285,13 +368,30 @@ def _merge_card_into_fact_sheet(fact_sheet: FactSheet, card: HistoricalCard | No
             entities.append(ent)
             existing_entity_names.add(ent.name.strip().lower())
 
+    key_people = list(fact_sheet.key_people)
+    existing_people = {p.strip().lower() for p in key_people}
+    for person in card.key_people:
+        if person.strip().lower() not in existing_people:
+            key_people.append(person)
+            existing_people.add(person.strip().lower())
+    if not key_people:
+        key_people = [ent.name for ent in entities if ent.type == "person"]
+
     key_dates = list(fact_sheet.key_dates)
     existing_dates = {(kd.date.strip().lower(), kd.event.strip().lower()) for kd in key_dates}
-    for kd in card.key_dates:
+    for kd in (*card.key_dates, *card.verified_timeline):
         pair = (kd.date.strip().lower(), kd.event.strip().lower())
         if pair not in existing_dates:
             key_dates.append(kd)
             existing_dates.add(pair)
+
+    verified_timeline = list(fact_sheet.verified_timeline)
+    existing_tl = {(kd.date.strip().lower(), kd.event.strip().lower()) for kd in verified_timeline}
+    for kd in (*card.verified_timeline, *key_dates):
+        pair = (kd.date.strip().lower(), kd.event.strip().lower())
+        if pair not in existing_tl:
+            verified_timeline.append(kd)
+            existing_tl.add(pair)
 
     confirmed = list(fact_sheet.confirmed_facts)
     existing_confirmed = {f.strip().lower() for f in confirmed}
@@ -299,6 +399,20 @@ def _merge_card_into_fact_sheet(fact_sheet: FactSheet, card: HistoricalCard | No
         if fact.strip().lower() not in existing_confirmed:
             confirmed.append(fact)
             existing_confirmed.add(fact.strip().lower())
+
+    core_mysteries = list(fact_sheet.core_mysteries)
+    existing_mysteries = {m.strip().lower() for m in core_mysteries}
+    for mystery in card.core_mysteries:
+        if mystery.strip().lower() not in existing_mysteries:
+            core_mysteries.append(mystery)
+            existing_mysteries.add(mystery.strip().lower())
+
+    forbidden_tangents = list(fact_sheet.forbidden_tangents)
+    existing_tangents = {t.strip().lower() for t in forbidden_tangents}
+    for tangent in card.forbidden_tangents:
+        if tangent.strip().lower() not in existing_tangents:
+            forbidden_tangents.append(tangent)
+            existing_tangents.add(tangent.strip().lower())
 
     verified_quotes = list(fact_sheet.verified_quotes)
     existing_quotes = {q.strip().lower() for q in verified_quotes}
@@ -315,12 +429,57 @@ def _merge_card_into_fact_sheet(fact_sheet: FactSheet, card: HistoricalCard | No
             existing_disputed.add(item.strip().lower())
 
     return FactSheet(
+        canonical_subject=canonical_subject,
+        real_year=real_year,
+        real_location=real_location,
+        setting_type=setting_type,
         exact_location=exact_location,
+        key_people=key_people,
         entities=entities,
+        verified_timeline=verified_timeline,
         key_dates=key_dates,
         confirmed_facts=confirmed,
+        core_mysteries=core_mysteries,
+        forbidden_tangents=forbidden_tangents,
         verified_quotes=verified_quotes,
         disputed_or_unknown=disputed,
+    )
+
+
+_DOC_ARC_LABELS: dict[str, str] = {
+    "hook_paradox": "HOOK (primeros 15s en el caso real + tensión inicial sin spoilers)",
+    "setting_scene": "CONTEXTO (escenario histórico/geográfico y personas reales)",
+    "rising_detail": "DESCUBRIMIENTO (hallazgo inicial y secuencia cronológica)",
+    "turning_point": "EVIDENCIA (evidencia física, registros oficiales e investigación)",
+    "aftermath": "TEORÍAS (hipótesis principales basadas en evidencia y misterios abiertos)",
+    "reflection_outro": "LEGADO (impacto duradero y pregunta final sin resolver)",
+}
+
+
+def build_previous_section_summary(prev_record: GeneratedBlockRecord | None) -> str:
+    """Devuelve un resumen compacto de 2 líneas de la sección inmediatamente anterior."""
+    if prev_record is None:
+        return "(ninguno — esta es la primera sección del episodio)"
+    raw = (prev_record.updated_rolling_summary or "").strip()
+    if not raw:
+        sentences = _split_sentences(prev_record.narration_text)
+        raw = " ".join(sentences[:2]).strip()
+    sentences = _split_sentences(raw)
+    if len(sentences) >= 2:
+        line1 = sentences[0].strip()
+        line2 = sentences[1].strip()
+        return f"Línea 1: {line1}\nLínea 2: {line2}"
+    setting_line = (prev_record.updated_active_props_and_setting or prev_record.title).strip()
+    return f"Línea 1: {raw}\nLínea 2: Estado activo: {setting_line}"
+
+
+def resolve_section_arc_objective(block_plan: BlueprintBlock, total_blocks: int) -> str:
+    """Devuelve el objetivo narrativo explícito de la sección dentro del arco documental."""
+    stage_label = _DOC_ARC_LABELS.get(block_plan.purpose, block_plan.purpose.upper())
+    beats_txt = "; ".join(b.strip() for b in block_plan.beats if b.strip())
+    return (
+        f"Bloque {block_plan.block_index}/{total_blocks} — {stage_label}. "
+        f"Título: {block_plan.title}. Puntos clave: {beats_txt}"
     )
 
 
@@ -368,6 +527,15 @@ def _try_load_valid_blueprint(blueprint_path: Path) -> ScriptBlueprint | None:
         return None
     try:
         return load_json_model(ScriptBlueprint, blueprint_path)
+    except ValidationError:
+        return None
+
+
+def _try_load_valid_story_bible(story_bible_path: Path) -> StoryBible | None:
+    if not story_bible_path.is_file():
+        return None
+    try:
+        return load_json_model(StoryBible, story_bible_path)
     except ValidationError:
         return None
 
@@ -773,12 +941,398 @@ def build_already_covered(
     return "\n".join(lines)
 
 
+def build_covered_facts_memory(
+    previous_blocks: Sequence[GeneratedBlockRecord],
+    plan_blocks: Sequence[BlueprintBlock],
+) -> str:
+    """Construye la lista explícita `covered_facts` de hechos, fechas, ubicaciones y citas ya cubiertos."""
+    if not previous_blocks:
+        return "(ninguno todavía — este es el primer bloque)"
+
+    plan_by_index = {plan.block_index: plan for plan in plan_blocks}
+    items: list[str] = []
+    seen: set[str] = set()
+
+    def _add(entry: str) -> None:
+        cleaned = " ".join(entry.split()).strip()
+        key = _normalize_sentence(cleaned)
+        if cleaned and key and key not in seen:
+            seen.add(key)
+            items.append(cleaned)
+
+    for rec in previous_blocks:
+        plan = plan_by_index.get(rec.block_index)
+        if plan is not None:
+            for fact in plan.exclusive_facts:
+                _add(f"[Bloque {rec.block_index}] {fact}")
+            for beat in plan.beats:
+                _add(f"[Bloque {rec.block_index}] {beat}")
+        for fact in rec.new_facts_or_names_introduced:
+            _add(f"[Bloque {rec.block_index}] {fact}")
+        for date_match in _DATE_MENTION_RE.finditer(rec.narration_text):
+            _add(f"[Fecha ya mencionada en bloque {rec.block_index}] {date_match.group(0)}")
+        for quote_match in _DIRECT_QUOTE_RE.finditer(rec.narration_text):
+            quote_text = " ".join(quote_match.group(1).split()).strip()
+            if len(_WORD_TOKEN_RE.findall(quote_text)) >= 3:
+                _add(f'[Cita ya usada en bloque {rec.block_index}] "{quote_text}"')
+
+    if not items:
+        return "(ninguno registrado todavía)"
+    return "\n".join(f"- {item}" for item in items[-40:])
+
+
+def build_used_imagery_memory(previous_blocks: Sequence[GeneratedBlockRecord]) -> str:
+    """Construye la lista explícita `used_imagery` de objetos, escenas y descripciones sensoriales ya usadas."""
+    if not previous_blocks:
+        return "(ninguna todavía — este es el primer bloque)"
+
+    items: list[str] = []
+    seen: set[str] = set()
+
+    def _add(entry: str) -> None:
+        cleaned = " ".join(entry.split()).strip()
+        key = _normalize_sentence(cleaned)
+        if cleaned and key and key not in seen:
+            seen.add(key)
+            items.append(cleaned)
+
+    for rec in previous_blocks:
+        for img in rec.used_imagery:
+            _add(f"[Bloque {rec.block_index}] {img}")
+        if rec.updated_active_props_and_setting.strip():
+            _add(f"[Escenario bloque {rec.block_index}] {rec.updated_active_props_and_setting.strip()}")
+        for obj_phrase in extract_concrete_object_phrases(rec.narration_text):
+            _add(f"[Objeto ya descrito en bloque {rec.block_index}] {obj_phrase}")
+
+    if not items:
+        return "(ninguna registrada todavía)"
+    return "\n".join(f"- {item}" for item in items[-35:])
+
+
+def build_assigned_exclusive_facts(
+    block_plan: BlueprintBlock,
+    all_plan_blocks: Sequence[BlueprintBlock],
+    fact_sheet: FactSheet,
+    previous_blocks: Sequence[GeneratedBlockRecord],
+) -> str:
+    """Devuelve la lista de hechos concretos exclusivos asignados SOLO al bloque actual."""
+    prev_corpus = "\n".join(
+        [
+            *(rec.narration_text for rec in previous_blocks),
+            *(fact for rec in previous_blocks for fact in rec.new_facts_or_names_introduced),
+        ]
+    )
+    prev_norm_sentences = [_normalize_sentence(s) for s in _split_sentences(prev_corpus)]
+
+    def _already_covered_text(candidate: str) -> bool:
+        norm = _normalize_sentence(candidate)
+        if not norm or len(norm.split()) < 3:
+            return False
+        return any(
+            norm == prev_s or difflib.SequenceMatcher(None, norm, prev_s).ratio() >= 0.78
+            for prev_s in prev_norm_sentences
+        )
+
+    assigned: list[str] = []
+    seen: set[str] = set()
+
+    def _push(text: str) -> None:
+        cleaned = " ".join(text.split()).strip()
+        key = _normalize_sentence(cleaned)
+        if cleaned and key and key not in seen and not _already_covered_text(cleaned):
+            seen.add(key)
+            assigned.append(cleaned)
+
+    for fact in block_plan.exclusive_facts:
+        _push(fact)
+    for beat in block_plan.beats:
+        _push(beat)
+
+    # Si el blueprint no definió `exclusive_facts`, particionamos deterministamente
+    # los hechos confirmados y fechas de `fact_sheet` para asignar un tramo exclusivo al bloque actual.
+    if not block_plan.exclusive_facts and all_plan_blocks:
+        reserved_norms = [_normalize_sentence(item) for item in block_plan.do_not_reveal_yet]
+
+        def _is_reserved(candidate: str) -> bool:
+            cand_norm = _normalize_sentence(candidate)
+            if not cand_norm:
+                return False
+            return any(
+                cand_norm == r or difflib.SequenceMatcher(None, cand_norm, r).ratio() >= 0.65
+                for r in reserved_norms
+                if r
+            )
+
+        pool: list[str] = [
+            f"{kd.date}: {kd.event}" for kd in fact_sheet.key_dates
+        ] + list(fact_sheet.confirmed_facts)
+        total = max(1, len(all_plan_blocks))
+        pos = next(
+            (idx for idx, blk in enumerate(all_plan_blocks) if blk.block_index == block_plan.block_index),
+            0,
+        )
+        for idx, item in enumerate(pool):
+            if idx % total == pos and not _is_reserved(item):
+                _push(item)
+
+    if not assigned:
+        return "\n".join(f"- {beat}" for beat in block_plan.beats)
+    return "\n".join(f"- {item}" for item in assigned)
+
+
 def last_sentences(text: str, count: int = CONTINUITY_TAIL_SENTENCES) -> str:
     """Devuelve las últimas `count` oraciones de `text` (punto de enlace entre bloques)."""
     sentences = _split_sentences(text)
     if not sentences:
         return _tail_words(text, LAST_BLOCK_TAIL_WORDS)
     return _tail_words(" ".join(sentences[-count:]), LAST_BLOCK_TAIL_WORDS)
+
+
+def last_paragraph(text: str) -> str:
+    """Devuelve el último párrafo completo no vacío de `text` para continuidad física entre bloques."""
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", text.strip()) if p.strip()]
+    if paragraphs:
+        return paragraphs[-1]
+    return text.strip()
+
+
+def build_default_sleep_scene_bible(
+    blueprint: ScriptBlueprint,
+    historical_card: HistoricalCard | None,
+    language: str,
+) -> SleepSceneBible:
+    """Construye un `SleepSceneBible` determinista cuando el blueprint no incluyó uno explícito."""
+    historical_setting = (
+        f"{historical_card.specific_location}, {historical_card.exact_period}"
+        if historical_card is not None
+        else blueprint.era_and_setting
+    )
+    time_of_day = (
+        blueprint.environment_lock.time_of_day
+        if blueprint.environment_lock is not None
+        else "night"
+    )
+    raw_locations = [blk.title.strip() for blk in blueprint.blocks if blk.title.strip()]
+    dedup_locations: list[str] = []
+    seen_locs: set[str] = set()
+    for loc in raw_locations:
+        key = loc.lower()
+        if key not in seen_locs:
+            seen_locs.add(key)
+            dedup_locations.append(loc)
+    fallback_spaces = [
+        f"Quiet outer pathway in {historical_setting}",
+        f"Sheltered stone courtyard in {historical_setting}",
+        f"Dimly lit interior corridor in {historical_setting}",
+        f"Warm resting chamber in {historical_setting}",
+    ]
+    for fb in fallback_spaces:
+        if len(dedup_locations) >= 3:
+            break
+        if fb.lower() not in seen_locs:
+            seen_locs.add(fb.lower())
+            dedup_locations.append(fb)
+    location_progression = dedup_locations[:4]
+
+    sensory_palette: list[str] = []
+    if historical_card is not None:
+        sensory_palette.extend(historical_card.period_material_vocabulary[:6])
+    if blueprint.environment_lock is not None:
+        sensory_palette.append(
+            f"{blueprint.environment_lock.time_of_day} {blueprint.environment_lock.weather.replace('_', ' ')}"
+        )
+        sensory_palette.append(blueprint.environment_lock.ambient_sound_profile.replace("_", " "))
+    if not sensory_palette:
+        sensory_palette.extend(blueprint.visual_anchors[:4])
+
+    return SleepSceneBible(
+        historical_setting=historical_setting,
+        time_of_day=time_of_day,
+        location_progression=location_progression,
+        sensory_palette=[item.strip() for item in sensory_palette if item.strip()][:8] or [blueprint.era_and_setting],
+        language=language,
+    )
+
+
+def build_story_bible_from_blueprint(
+    blueprint: ScriptBlueprint,
+    historical_card: HistoricalCard | None = None,
+) -> StoryBible:
+    """Construye o normaliza la `StoryBible` bloqueada (Single Source of Truth) para `archive_documentary`."""
+    fs = blueprint.fact_sheet
+
+    if blueprint.story_bible is not None:
+        sb = blueprint.story_bible
+        entities = list(sb.canonical_entities)
+        seen_ent = {e.strip().casefold() for e in entities if e.strip()}
+        if sb.canonical_subject.strip().casefold() not in seen_ent:
+            entities.insert(0, sb.canonical_subject.strip())
+            seen_ent.add(sb.canonical_subject.strip().casefold())
+        outline_items = list(sb.scene_outline)
+        covered_indices = {item.scene_index for item in outline_items}
+        for blk in blueprint.blocks:
+            if blk.block_index not in covered_indices:
+                outline_items.append(
+                    StoryBibleSceneOutlineItem(
+                        scene_index=blk.block_index,
+                        scene_title=blk.title,
+                        narrative_focus="; ".join(b.strip() for b in blk.beats if b.strip()) or blk.title,
+                        primary_milestone_date=None,
+                        primary_milestone=None,
+                    )
+                )
+        outline_items.sort(key=lambda item: item.scene_index)
+        return sb.model_copy(update={"canonical_entities": entities, "scene_outline": outline_items})
+
+    canonical_subject = (
+        (fs.canonical_subject or "").strip()
+        or (historical_card.canonical_subject.strip() if historical_card and historical_card.canonical_subject else "")
+        or blueprint.working_topic.strip()
+    )
+    canonical_location = (
+        (fs.real_location or "").strip()
+        or (fs.exact_location or "").strip()
+        or (historical_card.real_location.strip() if historical_card and historical_card.real_location else "")
+        or (historical_card.specific_location.strip() if historical_card else "")
+        or blueprint.era_and_setting.strip()
+    )
+
+    # Recopilar hitos cronológicos (4 a 6 recomendados)
+    raw_timeline = list(fs.verified_timeline or fs.key_dates)
+    if not raw_timeline and historical_card is not None:
+        raw_timeline = list(historical_card.verified_timeline or historical_card.key_dates)
+
+    verified_timeline: list[StoryBibleTimelineEntry] = []
+    seen_tl: set[tuple[str, str]] = set()
+    for item in raw_timeline:
+        pair = (item.date.strip().casefold(), item.event.strip().casefold())
+        if pair not in seen_tl:
+            seen_tl.add(pair)
+            verified_timeline.append(StoryBibleTimelineEntry(date=item.date.strip(), event=item.event.strip()))
+    if len(verified_timeline) > 6:
+        verified_timeline = verified_timeline[:6]
+
+    # Determinar canonical_timeframe desde real_year + años de verified_timeline
+    year_candidates: list[int] = []
+    for source_str in (
+        fs.real_year or "",
+        historical_card.real_year if historical_card and historical_card.real_year else "",
+        historical_card.exact_period if historical_card else "",
+        blueprint.era_and_setting,
+        *(entry.date for entry in verified_timeline),
+    ):
+        for y_str in re.findall(r"\b(1[0-9]{3}|20[0-2][0-9])\b", source_str):
+            year_candidates.append(int(y_str))
+
+    if year_candidates:
+        min_y, max_y = min(year_candidates), max(year_candidates)
+        canonical_timeframe = str(min_y) if min_y == max_y else f"{min_y}-{max_y}"
+    else:
+        canonical_timeframe = (
+            (fs.real_year or "").strip()
+            or (historical_card.exact_period.strip() if historical_card else "")
+            or blueprint.era_and_setting.strip()
+        )
+
+    if not verified_timeline:
+        verified_timeline = [
+            StoryBibleTimelineEntry(date=canonical_timeframe, event=canonical_subject)
+        ]
+
+    # Entidades canónicas permitidas
+    raw_entities: list[str] = [canonical_subject]
+    raw_entities.extend(fs.key_people)
+    raw_entities.extend(e.name for e in fs.entities)
+    if historical_card is not None:
+        raw_entities.extend(historical_card.key_people)
+        raw_entities.extend(e.name for e in historical_card.real_entities)
+    raw_entities.append(canonical_location)
+
+    canonical_entities: list[str] = []
+    seen_entities: set[str] = set()
+    for ent in raw_entities:
+        cleaned = ent.strip()
+        if cleaned and cleaned.casefold() not in seen_entities:
+            seen_entities.add(cleaned.casefold())
+            canonical_entities.append(cleaned)
+
+    # Plan escena por escena desde los bloques del blueprint
+    scene_outline: list[StoryBibleSceneOutlineItem] = []
+    for idx, blk in enumerate(blueprint.blocks):
+        focus = "; ".join(b.strip() for b in blk.beats if b.strip()) or blk.title
+        tl_item = verified_timeline[min(idx, len(verified_timeline) - 1)] if verified_timeline else None
+        scene_outline.append(
+            StoryBibleSceneOutlineItem(
+                scene_index=blk.block_index,
+                scene_title=blk.title,
+                narrative_focus=focus,
+                primary_milestone_date=tl_item.date if tl_item else None,
+                primary_milestone=tl_item.event if tl_item else None,
+            )
+        )
+
+    return StoryBible(
+        canonical_subject=canonical_subject,
+        canonical_location=canonical_location,
+        canonical_timeframe=canonical_timeframe,
+        verified_timeline=verified_timeline,
+        canonical_entities=canonical_entities,
+        scene_outline=scene_outline,
+    )
+
+
+def _resolve_scene_outline_item_json(story_bible: StoryBible | None, scene_index: int) -> str:
+    """Devuelve el JSON del ítem de `story_bible.scene_outline` correspondiente al índice dado."""
+    if story_bible is None or not story_bible.scene_outline:
+        return "(no scene_outline item)"
+    for item in story_bible.scene_outline:
+        if item.scene_index == scene_index:
+            return json.dumps(item.model_dump(), ensure_ascii=False, indent=2)
+    fallback = story_bible.scene_outline[min(max(0, scene_index - 1), len(story_bible.scene_outline) - 1)]
+    return json.dumps(fallback.model_dump(), ensure_ascii=False, indent=2)
+
+
+def _sync_story_bible_into_fact_sheet(fact_sheet: FactSheet, story_bible: StoryBible) -> FactSheet:
+    """Sincroniza `story_bible.verified_timeline` y campos canónicos hacia `fact_sheet` para tarjetas visuales."""
+    tl_dates = [FactSheetDate(date=item.date, event=item.event) for item in story_bible.verified_timeline]
+    return fact_sheet.model_copy(
+        update={
+            "canonical_subject": story_bible.canonical_subject,
+            "real_location": fact_sheet.real_location or story_bible.canonical_location,
+            "verified_timeline": tl_dates or fact_sheet.verified_timeline,
+            "key_dates": tl_dates or fact_sheet.key_dates,
+        }
+    )
+
+
+def _collect_allowed_proper_nouns(
+    blueprint: ScriptBlueprint | None,
+    historical_card: HistoricalCard | None,
+) -> list[str]:
+    """Recopila nombres propios verificados que pueden contener diacríticos legítimos (ej. Niterói)."""
+    nouns: list[str] = []
+    if blueprint is not None:
+        nouns.append(blueprint.working_topic)
+        nouns.append(blueprint.era_and_setting)
+        if blueprint.sleep_scene_bible is not None:
+            nouns.append(blueprint.sleep_scene_bible.historical_setting)
+        fs = blueprint.fact_sheet
+        for val in (fs.canonical_subject, fs.real_location, fs.exact_location):
+            if val:
+                nouns.append(val)
+        nouns.extend(fs.key_people)
+        nouns.extend(e.name for e in fs.entities)
+    if historical_card is not None:
+        for val in (
+            historical_card.canonical_subject,
+            historical_card.real_location,
+            historical_card.specific_location,
+        ):
+            if val:
+                nouns.append(val)
+        nouns.extend(historical_card.key_people)
+        nouns.extend(e.name for e in historical_card.real_entities)
+    return nouns
 
 
 @dataclass(frozen=True, slots=True)
@@ -790,6 +1344,67 @@ class DuplicateParagraph:
     origin_block_index: int
     origin_text: str
     score: float
+
+
+@dataclass(frozen=True, slots=True)
+class ConsecutiveParagraphOverlap:
+    """Solapamiento alto de n-gramas o frases repetidas entre párrafos consecutivos."""
+
+    block_index: int
+    prev_block_index: int
+    repeated_phrases: tuple[str, ...]
+    similarity: float
+    quote: str
+
+
+def _content_ngram_set(text: str, size: int) -> set[tuple[str, ...]]:
+    tokens = _WORD_TOKEN_RE.findall(text.lower())
+    if len(tokens) < size:
+        return set()
+    grams: set[tuple[str, ...]] = set()
+    for i in range(len(tokens) - size + 1):
+        gram = tuple(tokens[i : i + size])
+        content_hits = sum(1 for tok in gram if (len(tok) >= 3 or tok.isdigit()) and tok not in _DEDUP_STOPWORDS)
+        if content_hits >= 2:
+            grams.add(gram)
+    return grams
+
+
+def detect_consecutive_paragraph_overlaps(
+    blocks: Sequence[GeneratedBlockRecord],
+    *,
+    ngram_size: int = CONSECUTIVE_PARAGRAPH_NGRAM_SIZE,
+    similarity_threshold: float = CONSECUTIVE_PARAGRAPH_SIMILARITY_THRESHOLD,
+    min_shared_ngrams: int = CONSECUTIVE_PARAGRAPH_MIN_SHARED_NGRAMS,
+    min_words: int = CONSECUTIVE_PARAGRAPH_MIN_WORDS,
+) -> list[ConsecutiveParagraphOverlap]:
+    """Detecta solapamiento alto de n-gramas o frases repetidas entre párrafos consecutivos (intra o inter bloque)."""
+    timeline: list[tuple[int, str]] = []
+    for block in blocks:
+        for para in split_paragraphs_for_dedup(block.narration_text):
+            if _word_count(para) >= min_words:
+                timeline.append((block.block_index, para))
+
+    overlaps: list[ConsecutiveParagraphOverlap] = []
+    for (prev_blk, prev_para), (curr_blk, curr_para) in zip(timeline, timeline[1:]):
+        prev_4 = _content_ngram_set(prev_para, ngram_size)
+        curr_4 = _content_ngram_set(curr_para, ngram_size)
+        shared_4 = sorted(" ".join(g) for g in (prev_4 & curr_4))
+
+        sim = paragraph_ngram_similarity(prev_para, curr_para, ngram_size=PARAGRAPH_NGRAM_SIZE)
+        if len(shared_4) >= min_shared_ngrams or sim >= similarity_threshold:
+            repeated = tuple(shared_4[:4])
+            quote = "; ".join(repeated) if repeated else curr_para[:180]
+            overlaps.append(
+                ConsecutiveParagraphOverlap(
+                    block_index=curr_blk,
+                    prev_block_index=prev_blk,
+                    repeated_phrases=repeated,
+                    similarity=sim,
+                    quote=quote[:220],
+                )
+            )
+    return overlaps
 
 
 def split_paragraphs_for_dedup(text: str) -> list[str]:
@@ -1061,17 +1676,164 @@ def rewrite_duplicate_paragraphs(
     return current, rewritten
 
 
+def repair_mixed_language_paragraphs(
+    blocks: list[GeneratedBlockRecord],
+    *,
+    expected_language: str,
+    channel_mode: str,
+    historical_setting: str,
+    allowed_proper_nouns: Sequence[str],
+    prompts_root: Path,
+    provider: LLMProvider,
+    track: Callable[[LLMResponse], LLMResponse],
+    temperature: float,
+    configured_max_tokens: int | None,
+) -> tuple[list[GeneratedBlockRecord], int]:
+    """Chequeo post-guion de idioma: detecta palabras extranjeras/no-ASCII y corrige el párrafo afectado."""
+    logger = get_logger(__name__)
+    current = list(blocks)
+    repaired_count = 0
+
+    for pos, block in enumerate(current):
+        paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", block.narration_text.strip()) if p.strip()]
+        if not paragraphs:
+            continue
+        block_changed = False
+        updated_paragraphs: list[str] = []
+
+        for para in paragraphs:
+            offenders = detect_foreign_language_and_charset(
+                para,
+                expected_language=expected_language,
+                allowed_proper_nouns=allowed_proper_nouns,
+            )
+            if not offenders:
+                updated_paragraphs.append(para)
+                continue
+
+            logger.warning(
+                "Bloque %d: detectadas palabras/caracteres fuera de '%s' (%s); corrigiendo párrafo afectado...",
+                block.block_index,
+                expected_language,
+                ", ".join(offenders[:8]),
+            )
+            approx_words = _word_count(para)
+            system_prompt = _render_prompt(
+                prompts_root,
+                PROMPT_FIX_LANGUAGE_PARAGRAPH,
+                language=expected_language,
+                channel_mode=channel_mode,
+                historical_setting=historical_setting,
+                offending_tokens=", ".join(offenders[:10]),
+                paragraph_text=para,
+            )
+            try:
+                resp = track(
+                    provider.generate(
+                        system=system_prompt,
+                        prompt=f"Return ONLY the corrected paragraph in {expected_language}.",
+                        temperature=min(temperature, 0.2),
+                        max_tokens=_estimate_max_tokens(approx_words * 2, configured=configured_max_tokens),
+                    )
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Bloque %d: error al corregir párrafo con mezcla de idioma (%s); se conserva original.",
+                    block.block_index,
+                    exc,
+                )
+                updated_paragraphs.append(para)
+                continue
+
+            if not isinstance(resp.content, str):
+                updated_paragraphs.append(para)
+                continue
+            new_para = _clean_rewritten_paragraph(resp.content)
+            new_words = _word_count(new_para)
+            if new_words < max(3, round(approx_words * 0.4)) or new_words > approx_words * 2.5 + 20:
+                logger.warning(
+                    "Bloque %d: corrección de idioma descartada por longitud (%d vs %d palabras).",
+                    block.block_index,
+                    new_words,
+                    approx_words,
+                )
+                updated_paragraphs.append(para)
+                continue
+
+            remaining = detect_foreign_language_and_charset(
+                new_para,
+                expected_language=expected_language,
+                allowed_proper_nouns=allowed_proper_nouns,
+            )
+            if remaining:
+                logger.warning(
+                    "Bloque %d: el párrafo corregido aún contenía tokens fuera de idioma (%s).",
+                    block.block_index,
+                    ", ".join(remaining[:6]),
+                )
+                if len(remaining) >= len(offenders):
+                    updated_paragraphs.append(para)
+                    continue
+
+            updated_paragraphs.append(new_para)
+            block_changed = True
+            repaired_count += 1
+
+        if block_changed:
+            current[pos] = block.model_copy(update={"narration_text": "\n\n".join(updated_paragraphs)})
+
+    return current, repaired_count
+
+
+def _resolve_protagonist_entity(
+    blueprint: ScriptBlueprint | None,
+    historical_card: HistoricalCard | None,
+    fallback_topic: str,
+) -> str:
+    """Resuelve la entidad protagonista explícita del episodio para anclar la expansión de bloques."""
+    if blueprint is not None:
+        fs = blueprint.fact_sheet
+        if fs.canonical_subject and fs.canonical_subject.strip():
+            return fs.canonical_subject.strip()
+        if fs.key_people:
+            first_person = next((p.strip() for p in fs.key_people if p and p.strip()), "")
+            if first_person:
+                return first_person
+        if fs.entities:
+            first_ent = next((e.name.strip() for e in fs.entities if e.name and e.name.strip()), "")
+            if first_ent:
+                return first_ent
+    if historical_card is not None:
+        if historical_card.canonical_subject and historical_card.canonical_subject.strip():
+            return historical_card.canonical_subject.strip()
+        if historical_card.key_people:
+            first_person = next((p.strip() for p in historical_card.key_people if p and p.strip()), "")
+            if first_person:
+                return first_person
+        if historical_card.real_entities:
+            first_ent = next((e.name.strip() for e in historical_card.real_entities if e.name and e.name.strip()), "")
+            if first_ent:
+                return first_ent
+    return fallback_topic.strip() or "the main subject"
+
+
 def _render_topic_lock_note(
     prompts_root: Path,
     *,
     topic: str,
     problems: list[str],
     entities: list[str],
+    protagonist_entity: str | None = None,
+    missing_keywords: Sequence[str] = (),
+    missing_entities: Sequence[str] = (),
 ) -> str:
     return _render_prompt(
         prompts_root,
         PROMPT_TOPIC_LOCK_RETRY,
         topic=topic,
+        protagonist_entity=(protagonist_entity or topic).strip(),
+        missing_keywords=", ".join(missing_keywords[:10]) or "n/d",
+        missing_entities=", ".join(missing_entities[:10]) or "n/d",
         problems=" ".join(problems) or "n/d",
         entities=", ".join(entities[:8]) or "n/d",
     ).strip()
@@ -1141,11 +1903,14 @@ def _enforce_topic_lock(
         for name in (
             HISTORICAL_CARD_FILENAME,
             FACT_SHEET_FILENAME,
+            SLEEP_SCENE_BIBLE_FILENAME,
+            STORY_BIBLE_FILENAME,
             BLUEPRINT_FILENAME,
             BLOCKS_PROGRESS_FILENAME,
             SCRIPT_QA_FILENAME,
             SOURCE_FILENAME,
             SCRIPT_FILENAME,
+            SCRIPT_PREFLIGHT_QA_REPORT_FILENAME,
         ):
             (run_dir / name).unlink(missing_ok=True)
         invalidated = True
@@ -1169,12 +1934,18 @@ def run_deterministic_qa(
     channel_mode: str = "archive_documentary",
     historical_card: HistoricalCard | None = None,
     verified_quotes: Sequence[str] = (),
+    plan_blocks: Sequence[BlueprintBlock] = (),
+    environment_lock: EnvironmentLock | None = None,
+    expected_language: str | None = None,
+    sleep_scene_bible: SleepSceneBible | None = None,
+    allowed_proper_nouns: Sequence[str] = (),
 ) -> list[ScriptQAIssue]:
     """Ejecuta validaciones deterministas de clichés, repetición, anacronismos, perspectiva y tono por modo."""
     mode = normalize_channel_mode(channel_mode)
     effective_quotes = list(verified_quotes)
     if historical_card is not None and historical_card.verified_quotes:
         effective_quotes.extend(historical_card.verified_quotes)
+    plan_by_index = {plan.block_index: plan for plan in plan_blocks}
 
     issues: list[ScriptQAIssue] = []
     for block in blocks:
@@ -1185,8 +1956,8 @@ def run_deterministic_qa(
                     type="ai_cliche",
                     quote=cliche,
                     fix_instruction=(
-                        f"Remove the banned cliche '{cliche}' and rewrite the sentence with concrete, "
-                        "period-accurate prose."
+                        f"Remove the banned cliche '{cliche}' and rewrite the sentence with simple, "
+                        "concrete, period-accurate prose without inflated adjectives."
                     ),
                 )
             )
@@ -1277,6 +2048,121 @@ def run_deterministic_qa(
                         ),
                     )
                 )
+            for proc_trans in detect_sleep_procedural_transitions(block.narration_text):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="tone_mismatch",
+                        quote=proc_trans,
+                        fix_instruction=(
+                            f"Remove abrupt procedural transition '{proc_trans}' and flow smoothly "
+                            "into the next image without mechanical connectors."
+                        ),
+                    )
+                )
+            for adj, dist in detect_sleep_sensory_adjective_overuse(block.narration_text):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="tone_mismatch",
+                        quote=adj,
+                        fix_instruction=(
+                            f"Sensory adjective '{adj}' was repeated within {dist} words (< 150 words). "
+                            "Vary vocabulary with fresh, concrete sensory phrasing."
+                        ),
+                    )
+                )
+            for past_shift in detect_sleep_past_tense_shift(block.narration_text):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="tone_mismatch",
+                        quote=past_shift,
+                        fix_instruction=(
+                            f"Sleep scripts must stay strictly in 2nd-person PRESENT tense ('You step...', 'You notice...'). "
+                            f"Rewrite '{past_shift}' in present tense."
+                        ),
+                    )
+                )
+            for anaphora_hit in detect_sleep_you_anaphora(block.narration_text, max_consecutive=2):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="tone_mismatch",
+                        quote=anaphora_hit,
+                        fix_instruction=(
+                            "Do not start more than 2 consecutive sentences with 'You ...'. "
+                            "Alternate sensory subjects (light, air, sound, textures, surroundings)."
+                        ),
+                    )
+                )
+            for illogic_hit in detect_sleep_physical_illogic(block.narration_text):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="prop_contradiction",
+                        quote=illogic_hit,
+                        fix_instruction=(
+                            f"Fix physically illogical action ('{illogic_hit}') so every physical gesture "
+                            "makes practical sense for the setting."
+                        ),
+                    )
+                )
+            effective_tod = (
+                sleep_scene_bible.time_of_day
+                if sleep_scene_bible is not None
+                else (environment_lock.time_of_day if environment_lock is not None else "night")
+            )
+            if environment_lock is not None:
+                for env_err in detect_sleep_environment_contradictions(
+                    block.narration_text,
+                    sky_visible=environment_lock.sky_visible,
+                    weather=environment_lock.weather,
+                    time_of_day=effective_tod,
+                ):
+                    issues.append(
+                        ScriptQAIssue(
+                            block_index=block.block_index,
+                            type="prop_contradiction",
+                            quote=env_err,
+                            fix_instruction=(
+                                f"Contradicts environment_lock/sleep_scene_bible (time_of_day={effective_tod}, "
+                                f"weather={environment_lock.weather}, sky_visible={environment_lock.sky_visible}): "
+                                f"remove '{env_err}' and keep weather, fauna, sky, and nocturnal lighting 100% consistent."
+                            ),
+                        )
+                    )
+            else:
+                for daytime_err in detect_sleep_daytime_contradictions(block.narration_text):
+                    issues.append(
+                        ScriptQAIssue(
+                            block_index=block.block_index,
+                            type="prop_contradiction",
+                            quote=daytime_err,
+                            fix_instruction=(
+                                f"Contradicts nocturnal time_of_day='{effective_tod}': remove sunrise/daytime phrasing "
+                                f"('{daytime_err}') and keep the entire episode at dusk, night, or quiet pre-dawn."
+                            ),
+                        )
+                    )
+        if expected_language:
+            foreign_hits = detect_foreign_language_and_charset(
+                block.narration_text,
+                expected_language=expected_language,
+                allowed_proper_nouns=allowed_proper_nouns,
+            )
+            if foreign_hits:
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="tone_mismatch",
+                        quote=", ".join(foreign_hits[:6]),
+                        fix_instruction=(
+                            f"Remove non-{expected_language} words/characters ({', '.join(foreign_hits[:6])}) "
+                            f"and rewrite strictly in natural {expected_language}."
+                        ),
+                    )
+                )
         if historical_card is not None and historical_card.anachronisms_to_avoid:
             for anachronism in detect_anachronisms(block.narration_text, historical_card.anachronisms_to_avoid):
                 issues.append(
@@ -1290,6 +2176,72 @@ def run_deterministic_qa(
                         ),
                     )
                 )
+
+    if mode == "archive_documentary" and blocks:
+        first_block = blocks[0]
+        for generic_open in detect_generic_documentary_opening(first_block.narration_text):
+            issues.append(
+                ScriptQAIssue(
+                    block_index=first_block.block_index,
+                    type="tone_mismatch",
+                    quote=generic_open,
+                    fix_instruction=(
+                        f"Remove generic opening cliché '{generic_open}' in the first 10 seconds. "
+                        "Open directly with a disturbing verified fact, paradox, or concrete scene."
+                    ),
+                )
+            )
+        first_plan = plan_by_index.get(first_block.block_index)
+        reserved_for_later = first_plan.do_not_reveal_yet if first_plan is not None else ()
+        for spoiler in detect_early_resolution_spoiler(
+            first_block.narration_text,
+            do_not_reveal_yet=reserved_for_later,
+        ):
+            issues.append(
+                ScriptQAIssue(
+                    block_index=first_block.block_index,
+                    type="tone_mismatch",
+                    quote=spoiler,
+                    fix_instruction=(
+                        f"Do not spoil the resolution in the first 30 seconds ('{spoiler}'). "
+                        "Open with concrete anomalies and verifiable tension without summarizing the outcome."
+                    ),
+                )
+            )
+        for contra_pos, debate_quote, def_quote in detect_rhetorical_contradictions(
+            [b.narration_text for b in blocks]
+        ):
+            target_block = blocks[contra_pos - 1].block_index if 1 <= contra_pos <= len(blocks) else blocks[-1].block_index
+            issues.append(
+                ScriptQAIssue(
+                    block_index=target_block,
+                    type="prop_contradiction",
+                    quote=debate_quote,
+                    fix_instruction=(
+                        f"Resolve rhetorical contradiction between definitive claim ('{def_quote}') "
+                        f"and open-debate claim ('{debate_quote}'). Keep a single consistent factual stance."
+                    ),
+                )
+            )
+        prev_block_in_year = False
+        for blk in blocks:
+            rep_openings = detect_repetitive_in_year_openings(
+                blk.narration_text,
+                prev_opened_with_in_year=prev_block_in_year,
+            )
+            if rep_openings:
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=blk.block_index,
+                        type="tone_mismatch",
+                        quote=" / ".join(rep_openings[:3]),
+                        fix_instruction=(
+                            f"Remove repetitive 'In [YEAR],' paragraph openings ({', '.join(rep_openings[:3])}). "
+                            "Vary paragraph starts with concrete evidence, action, or direct causal transitions."
+                        ),
+                    )
+                )
+            prev_block_in_year = paragraph_starts_with_in_year(blk.narration_text)
 
     if mode == "sleep_history":
         for shift_pos, snippet in detect_sleep_perspective_shift([b.narration_text for b in blocks]):
@@ -1322,6 +2274,54 @@ def run_deterministic_qa(
                     ),
                 )
             )
+        paragraphs_by_block = [
+            (b.block_index, [p.strip() for p in re.split(r"\n\s*\n", b.narration_text) if p.strip()])
+            for b in blocks
+        ]
+        used_imagery_by_block = [(b.block_index, b.used_imagery) for b in blocks]
+        for rep_blk, rep_obj, origin_blk in detect_sleep_repeated_objects(
+            paragraphs_by_block,
+            used_imagery_by_block=used_imagery_by_block,
+        ):
+            issues.append(
+                ScriptQAIssue(
+                    block_index=rep_blk,
+                    type="continuity_reset",
+                    quote=rep_obj,
+                    fix_instruction=(
+                        f"Do not re-describe '{rep_obj}' (already described in block {origin_blk} or an earlier paragraph). "
+                        "Advance smoothly to a new physical stage and new concrete details."
+                    ),
+                )
+            )
+        for blk in blocks:
+            for intra_jump in detect_sleep_intra_block_scene_jump(blk.narration_text):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=blk.block_index,
+                        type="continuity_reset",
+                        quote=intra_jump,
+                        fix_instruction=(
+                            f"Abrupt scene teleportation inside block {blk.block_index} ('{intra_jump}'). "
+                            "Stay within the single continuous setting defined in sleep_scene_bible or narrate "
+                            "a gradual physical movement of 2-3 sentences."
+                        ),
+                    )
+                )
+        for prev_blk, curr_blk in zip(blocks, blocks[1:]):
+            for jump in detect_sleep_abrupt_scene_jump(prev_blk.narration_text, curr_blk.narration_text):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=curr_blk.block_index,
+                        type="continuity_reset",
+                        quote=jump,
+                        fix_instruction=(
+                            f"Abrupt scene jump between block {prev_blk.block_index} and block {curr_blk.block_index} "
+                            f"('{jump}'). Add 2-3 gradual physical transition sentences (walking, opening a door, "
+                            "crossing a threshold) following location_progression."
+                        ),
+                    )
+                )
 
     for prev_block, curr_block in zip(blocks, blocks[1:]):
         overlaps = detect_ngram_overlaps(prev_block.narration_text, curr_block.narration_text)
@@ -1338,6 +2338,40 @@ def run_deterministic_qa(
                     ),
                 )
             )
+
+    for para_overlap in detect_consecutive_paragraph_overlaps(blocks):
+        phrases_hint = (
+            f" Repeated n-grams: {', '.join(para_overlap.repeated_phrases)}."
+            if para_overlap.repeated_phrases
+            else ""
+        )
+        issues.append(
+            ScriptQAIssue(
+                block_index=para_overlap.block_index,
+                type="continuity_reset",
+                quote=para_overlap.quote,
+                fix_instruction=(
+                    f"High overlap (similarity {para_overlap.similarity:.2f}) between consecutive paragraphs "
+                    f"with block {para_overlap.prev_block_index}.{phrases_hint} "
+                    "Rewrite this block with strictly new assigned facts/stages and zero repeated phrases."
+                ),
+            )
+        )
+
+    for date_blk, date_snippet, origin_blk in detect_date_premise_reintroduction(
+        [(b.block_index, b.narration_text) for b in blocks]
+    ):
+        issues.append(
+            ScriptQAIssue(
+                block_index=date_blk,
+                type="continuity_reset",
+                quote=date_snippet,
+                fix_instruction=(
+                    f"Do not re-open block {date_blk} by re-introducing the same date/premise ('{date_snippet}') "
+                    f"already established in block {origin_blk}. Advance directly into new developments."
+                ),
+            )
+        )
 
     for dup_block_idx, dup_sentence, origin_block_idx, ratio in detect_duplicate_sentences(blocks):
         issues.append(
@@ -1415,7 +2449,11 @@ def _assemble_script_document(
     scene_id = 1
     anchor_idx = 0
 
-    for block in blocks:
+    plan_by_index = {plan.block_index: plan for plan in blueprint.blocks}
+    sleep_bible = blueprint.sleep_scene_bible
+    total_blocks_count = max(1, len(blocks))
+
+    for blk_pos, block in enumerate(blocks):
         if test_mode:
             segments = [block.narration_text.strip()]
         else:
@@ -1423,18 +2461,41 @@ def _assemble_script_document(
             if not segments:
                 segments = [block.narration_text.strip()]
 
-        mood = _PURPOSE_MOOD_MAP.get((blueprint.tone_profile, block.purpose), "calm" if blueprint.tone_profile == "calm_sleep" else "mysterious")
+        plan_block = plan_by_index.get(block.block_index)
+        mood = (
+            plan_block.visual_mood
+            if plan_block is not None and plan_block.visual_mood
+            else _PURPOSE_MOOD_MAP.get(
+                (blueprint.tone_profile, block.purpose),
+                "calm" if blueprint.tone_profile == "calm_sleep" else "mysterious",
+            )
+        )
 
         for seg_idx, segment_text in enumerate(segments):
             cleaned = sanitize_text_for_tts(segment_text).strip() or segment_text.strip()
             if not cleaned:
                 continue
+            base_anchor = anchors[anchor_idx % len(anchors)]
+            if sleep_bible is not None:
+                loc_list = sleep_bible.location_progression
+                loc_idx = min(
+                    len(loc_list) - 1,
+                    int((blk_pos / total_blocks_count) * len(loc_list)),
+                )
+                current_loc = loc_list[loc_idx]
+                palette_hint = ", ".join(sleep_bible.sensory_palette[:3])
+                visual_prompt = (
+                    f"{sleep_bible.historical_setting} — {current_loc} ({sleep_bible.time_of_day}); "
+                    f"{palette_hint}; {base_anchor}"
+                )
+            else:
+                visual_prompt = base_anchor
             scenes.append(
                 Scene(
                     scene_id=scene_id,
                     chapter_title=block.title if seg_idx == 0 else None,
                     narration_text=cleaned,
-                    visual_prompt=anchors[anchor_idx % len(anchors)],
+                    visual_prompt=visual_prompt,
                     mood=mood,
                     environment=blueprint.environment,
                     pause_after_ms=pause_ms,
@@ -1451,6 +2512,306 @@ def _assemble_script_document(
         target_duration_sec=target_duration_sec,
         scenes=scenes,
     )
+
+
+def _write_json_atomic(payload: dict[str, Any], path: Path) -> Path:
+    """Escribe un diccionario JSON en UTF-8 de forma atómica."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def _normalize_qa_report_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    return [value]
+
+
+def _enforce_per_scene_story_bible_qa(
+    *,
+    resolved_job_id: str,
+    script: ScriptDocument,
+    story_bible: StoryBible,
+    story_bible_json: str,
+    channel_cfg: ChannelConfig,
+    prompts_root: Path,
+    provider: LLMProvider,
+    track: Callable[[LLMResponse], LLMResponse],
+    temperature: float,
+    configured_max_tokens: int | None,
+    on_abort_cleanup: Callable[[], None] | None = None,
+) -> ScriptDocument:
+    """Audita CADA escena individual de `02_script.json` contra `story_bible`.
+
+    Si una escena falla, regenera SOLO esa escena (hasta `MAX_SCENE_QA_RETRIES = 2`
+    reintentos pasando el motivo exacto del rechazo en el prompt) antes de abortar el job.
+    """
+    logger = get_logger(__name__)
+    failures = validate_script_scenes_against_story_bible(script, story_bible)
+    if not failures:
+        logger.info(
+            "Job %s: QA por escena contra Story Bible OK (%d/%d escenas válidas).",
+            resolved_job_id,
+            len(script.scenes),
+            len(script.scenes),
+        )
+        return script
+
+    scenes = list(script.scenes)
+    total_scenes = len(scenes)
+    unresolved: dict[int, list[SceneStoryBibleIssue]] = {}
+
+    for pos, scene in enumerate(scenes):
+        scene_issues = failures.get(scene.scene_id)
+        if not scene_issues:
+            continue
+
+        current_scene = scene
+        for attempt in range(1, MAX_SCENE_QA_RETRIES + 1):
+            reasons_text = "\n".join(
+                f"- [{issue.kind}] {issue.reason} (offending text: {issue.quote!r})"
+                for issue in scene_issues
+            )
+            logger.warning(
+                "Job %s: Escena %d/%d falló QA contra Story Bible (reintento %d/%d): %s",
+                resolved_job_id,
+                current_scene.scene_id,
+                total_scenes,
+                attempt,
+                MAX_SCENE_QA_RETRIES,
+                " | ".join(f"{i.kind}: {i.quote}" for i in scene_issues),
+            )
+            prev_tail = (
+                last_sentences(scenes[pos - 1].narration_text)
+                if pos > 0
+                else "(none — this is the opening scene)"
+            )
+            next_opening = (
+                " ".join(_split_sentences(scenes[pos + 1].narration_text)[:1])
+                if pos + 1 < total_scenes
+                else "(none — this is the closing scene)"
+            )
+            approx_words = max(45, _word_count(current_scene.narration_text))
+            regen_prompt = _render_prompt(
+                prompts_root,
+                PROMPT_REGENERATE_SCENE_ARCHIVE,
+                scene_id=current_scene.scene_id,
+                total_scenes=total_scenes,
+                channel_name=channel_cfg.name,
+                language=channel_cfg.language,
+                story_bible_json=story_bible_json,
+                current_scene_outline_json=_resolve_scene_outline_item_json(
+                    story_bible, current_scene.scene_id
+                ),
+                last_two_sentences=prev_tail,
+                next_scene_opening=next_opening,
+                failed_scene_text=current_scene.narration_text,
+                rejection_reasons=reasons_text,
+                target_words=approx_words,
+            )
+            resp = track(
+                provider.generate(
+                    system=regen_prompt,
+                    prompt=(
+                        f"Rewrite ONLY scene {current_scene.scene_id} fixing all QA rejection reasons. "
+                        "Return ONLY valid JSON."
+                    ),
+                    json_schema=SceneRegenerationOutput,
+                    temperature=min(temperature, 0.3),
+                    max_tokens=_estimate_max_tokens(
+                        approx_words + 80,
+                        is_json=True,
+                        configured=configured_max_tokens,
+                    ),
+                )
+            )
+            output = resp.content
+            assert isinstance(output, SceneRegenerationOutput)
+            cleaned_text = (
+                sanitize_text_for_tts(output.narration_text).strip() or output.narration_text.strip()
+            )
+            current_scene = current_scene.model_copy(update={"narration_text": cleaned_text})
+            scenes[pos] = current_scene
+
+            scene_issues = validate_scene_against_story_bible(
+                current_scene.narration_text,
+                story_bible,
+                scene_id=current_scene.scene_id,
+            )
+            if not scene_issues:
+                logger.info(
+                    "Job %s: Escena %d/%d reparada y aprobada por Story Bible QA en intento %d/%d.",
+                    resolved_job_id,
+                    current_scene.scene_id,
+                    total_scenes,
+                    attempt,
+                    MAX_SCENE_QA_RETRIES,
+                )
+                break
+
+        if scene_issues:
+            unresolved[current_scene.scene_id] = scene_issues
+
+    if unresolved:
+        details = "; ".join(
+            f"Scene {sid}: " + " | ".join(f"[{iss.kind}] {iss.reason}" for iss in iss_list)
+            for sid, iss_list in sorted(unresolved.items())
+        )
+        logger.error(
+            "Job %s: QA por escena contra Story Bible falló tras %d reintentos por escena; abortando job. %s",
+            resolved_job_id,
+            MAX_SCENE_QA_RETRIES,
+            details,
+        )
+        if on_abort_cleanup is not None:
+            on_abort_cleanup()
+        raise SceneStoryBibleError(
+            f"STORY_BIBLE_SCENE_QA_FAILED (job {resolved_job_id}): "
+            f"{len(unresolved)} escena(s) fallaron la validación determinista tras {MAX_SCENE_QA_RETRIES} reintentos. "
+            f"Detalle: {details}"
+        )
+
+    return script.model_copy(update={"scenes": scenes})
+
+
+def _run_preflight_script_qa(
+    *,
+    resolved_job_id: str,
+    script: ScriptDocument,
+    script_path: Path,
+    report_path: Path,
+    prompts_root: Path,
+    provider: LLMProvider,
+    track: Callable[[LLMResponse], LLMResponse],
+    temperature: float,
+    configured_max_tokens: int | None,
+    topic_validator: Callable[[ScriptDocument], TopicValidationResult] | None = None,
+) -> ScriptDocument:
+    """Ejecuta el paso automático de QA pre-TTS sobre `02_script.json`.
+
+    Lee el JSON ya generado, lo inyecta en `prompts/01f_script_preflight_qa.md`,
+    valida estrictamente que la salida mantenga el contrato `ScriptDocument` y
+    persiste `qa_fixes_applied` y `tts_pronunciation_flags` en
+    `02_script_qa_report.json` sin contaminar `02_script.json`.
+    Ante cualquier error de LLM, JSON malformado o fallo de esquema, hace
+    fallback al script original y loguea un warning.
+    """
+    logger = get_logger(__name__)
+    raw_script_json = script_path.read_text(encoding="utf-8")
+    total_words = sum(_word_count(scene.narration_text) for scene in script.scenes)
+
+    try:
+        qa_prompt = _render_prompt(
+            prompts_root,
+            PROMPT_SCRIPT_PREFLIGHT_QA,
+            script_json=raw_script_json,
+        )
+        resp = track(
+            provider.generate(
+                system=qa_prompt,
+                prompt="Audit and rewrite the input script JSON. Return ONLY valid JSON.",
+                json_schema=None,
+                temperature=min(temperature, 0.2),
+                max_tokens=_estimate_max_tokens(
+                    total_words + 250,
+                    is_json=True,
+                    configured=configured_max_tokens,
+                ),
+            )
+        )
+
+        content = resp.content
+        if isinstance(content, BaseModel):
+            parsed: Any = content.model_dump(mode="python")
+        elif isinstance(content, dict):
+            parsed = dict(content)
+        else:
+            parsed = extract_json_payload(str(content))
+
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Se esperaba un objeto JSON en QA pre-flight, se recibió {type(parsed).__name__}.")
+
+        script_payload = dict(parsed)
+        qa_fixes = _normalize_qa_report_list(script_payload.pop("qa_fixes_applied", None))
+        tts_flags = _normalize_qa_report_list(script_payload.pop("tts_pronunciation_flags", None))
+
+        cleaned_script = ScriptDocument.model_validate(script_payload)
+        if cleaned_script.job_id != script.job_id:
+            raise ValueError(
+                f"QA pre-flight alteró `job_id` ({cleaned_script.job_id!r} != {script.job_id!r})."
+            )
+        if cleaned_script.channel_id != script.channel_id:
+            raise ValueError(
+                f"QA pre-flight alteró `channel_id` ({cleaned_script.channel_id!r} != {script.channel_id!r})."
+            )
+        if cleaned_script.language != script.language:
+            raise ValueError(
+                f"QA pre-flight alteró `language` ({cleaned_script.language!r} != {script.language!r})."
+            )
+        if topic_validator is not None:
+            preflight_topic = topic_validator(cleaned_script)
+            if not preflight_topic.ok:
+                raise ValueError(
+                    "QA pre-flight provocó TOPIC_MISMATCH "
+                    f"({' | '.join(preflight_topic.problems)}); se descarta para preservar el guion validado."
+                )
+
+        save_json_model(cleaned_script, script_path)
+        _write_json_atomic(
+            {
+                "status": "applied",
+                "qa_fixes_applied": qa_fixes,
+                "tts_pronunciation_flags": tts_flags,
+            },
+            report_path,
+        )
+        logger.info(
+            "Job %s: QA pre-TTS aplicado (%d fixes, %d flags de pronunciación). Reporte: %s",
+            resolved_job_id,
+            len(qa_fixes),
+            len(tts_flags),
+            report_path,
+        )
+        return cleaned_script
+    except Exception as exc:
+        logger.warning(
+            "Job %s: QA pre-TTS falló o devolvió un esquema inválido (%s); "
+            "se mantiene el `02_script.json` original (fallback).",
+            resolved_job_id,
+            exc,
+        )
+        _write_json_atomic(
+            {
+                "status": "fallback",
+                "error": str(exc),
+                "qa_fixes_applied": [],
+                "tts_pronunciation_flags": [],
+            },
+            report_path,
+        )
+        return script
 
 
 def run_script_stage(
@@ -1477,6 +2838,7 @@ def run_script_stage(
     blocks_progress_path = run_dir / BLOCKS_PROGRESS_FILENAME
     qa_report_path = run_dir / SCRIPT_QA_FILENAME
     script_path = run_dir / SCRIPT_FILENAME
+    preflight_qa_report_path = run_dir / SCRIPT_PREFLIGHT_QA_REPORT_FILENAME
     prompts_root = Path(prompts_dir)
 
     effective_channel, job_run_cfg = load_effective_channel_config(run_dir, channel_cfg)
@@ -1536,11 +2898,15 @@ def run_script_stage(
                     )
                     for name in (
                         HISTORICAL_CARD_FILENAME,
+                        FACT_SHEET_FILENAME,
+                        SLEEP_SCENE_BIBLE_FILENAME,
+                        STORY_BIBLE_FILENAME,
                         BLUEPRINT_FILENAME,
                         BLOCKS_PROGRESS_FILENAME,
                         SCRIPT_QA_FILENAME,
                         SOURCE_FILENAME,
                         SCRIPT_FILENAME,
+                        SCRIPT_PREFLIGHT_QA_REPORT_FILENAME,
                     ):
                         (run_dir / name).unlink(missing_ok=True)
             if not stale_script_topic:
@@ -1560,6 +2926,9 @@ def run_script_stage(
                     blueprint_path=blueprint_path if blueprint_path.is_file() else None,
                     qa_report_path=qa_report_path if qa_report_path.is_file() else None,
                     historical_card_path=historical_card_path if historical_card_path.is_file() else None,
+                    preflight_qa_report_path=(
+                        preflight_qa_report_path if preflight_qa_report_path.is_file() else None
+                    ),
                 )
         except ValidationError as exc:
             logger.warning("`%s` existente es inválido; se regenerará: %s", script_path, exc)
@@ -1650,6 +3019,69 @@ def run_script_stage(
             final_historical_card_path = historical_card_path if historical_card_path.is_file() else None
 
         save_json_model(script, script_path)
+
+        preflight_topic_validator: Callable[[ScriptDocument], TopicValidationResult] | None = None
+        if effective_source_type != "reddit":
+            loaded_bp = _try_load_valid_blueprint(blueprint_path)
+            loaded_card = _try_load_valid_historical_card(historical_card_path)
+            loaded_story_bible = (
+                _try_load_valid_story_bible(run_dir / STORY_BIBLE_FILENAME)
+                or (loaded_bp.story_bible if loaded_bp is not None else None)
+            )
+            preflight_entities = (
+                [e.name for e in loaded_bp.fact_sheet.entities]
+                if loaded_bp is not None
+                else []
+            )
+            preflight_req_topic = (
+                job_run_cfg.custom_topic
+                if job_run_cfg is not None and job_run_cfg.custom_topic
+                else None
+            )
+            preflight_check_zocalos = (
+                channel_cfg.channel_mode == "archive_documentary"
+                and channel_cfg.visual.enable_doc_overlays
+            )
+
+            def _validate_preflight_topic(candidate: ScriptDocument) -> TopicValidationResult:
+                narrs = [sc.narration_text for sc in candidate.scenes]
+                zocs = (
+                    collect_zocalo_texts(narrs, historical_card=loaded_card, blueprint=loaded_bp)
+                    if preflight_check_zocalos
+                    else None
+                )
+                res = validate_topic_alignment(
+                    topic=preflight_req_topic,
+                    title=candidate.title,
+                    narrations=narrs,
+                    entities=preflight_entities,
+                    zocalo_texts=zocs,
+                )
+                if (
+                    normalize_channel_mode(channel_cfg.channel_mode) == "archive_documentary"
+                    and loaded_story_bible is not None
+                ):
+                    scene_failures = validate_script_scenes_against_story_bible(candidate, loaded_story_bible)
+                    for sid, s_issues in sorted(scene_failures.items()):
+                        for s_issue in s_issues:
+                            res.problems.append(f"Scene {sid} [{s_issue.kind}]: {s_issue.reason}")
+                    res.ok = not res.problems
+                return res
+
+            preflight_topic_validator = _validate_preflight_topic
+
+        script = _run_preflight_script_qa(
+            resolved_job_id=resolved_job_id,
+            script=script,
+            script_path=script_path,
+            report_path=preflight_qa_report_path,
+            prompts_root=prompts_root,
+            provider=provider,
+            track=_track,
+            temperature=temperature,
+            configured_max_tokens=configured_max_tokens,
+            topic_validator=preflight_topic_validator,
+        )
         if effective_source_type != "reddit":
             write_topic_lock(run_dir / TOPIC_LOCK_FILENAME, topic=lock_topic, fingerprint=lock_fingerprint)
 
@@ -1705,6 +3137,9 @@ def run_script_stage(
             blueprint_path=final_blueprint_path,
             qa_report_path=final_qa_path,
             historical_card_path=final_historical_card_path,
+            preflight_qa_report_path=(
+                preflight_qa_report_path if preflight_qa_report_path.is_file() else None
+            ),
         )
     except Exception as exc:
         update_job_stage(
@@ -1756,11 +3191,15 @@ def _run_original_three_step_pipeline(
     requested_topic = job_run_cfg.custom_topic if job_run_cfg is not None and job_run_cfg.custom_topic else None
 
     fact_sheet_path = blueprint_path.parent / FACT_SHEET_FILENAME
+    sleep_bible_path = blueprint_path.parent / SLEEP_SCENE_BIBLE_FILENAME
+    story_bible_path = blueprint_path.parent / STORY_BIBLE_FILENAME
 
     def _discard_topic_caches() -> None:
         for cache_path in (
             historical_card_path,
             fact_sheet_path,
+            sleep_bible_path,
+            story_bible_path,
             blueprint_path,
             blocks_progress_path,
             qa_report_path,
@@ -1963,13 +3402,80 @@ def _run_original_three_step_pipeline(
         if historical_card is not None:
             merged_fs = _merge_card_into_fact_sheet(blueprint.fact_sheet, historical_card)
             blueprint = blueprint.model_copy(update={"fact_sheet": merged_fs})
-            if normalize_channel_mode(channel_cfg.channel_mode) == "archive_documentary":
-                save_json_model(merged_fs, fact_sheet_path)
+        if normalize_channel_mode(channel_cfg.channel_mode) == "archive_documentary":
+            save_json_model(blueprint.fact_sheet, fact_sheet_path)
+        if normalize_channel_mode(channel_cfg.channel_mode) == "sleep_history":
+            resolved_bible = blueprint.sleep_scene_bible or build_default_sleep_scene_bible(
+                blueprint,
+                historical_card,
+                channel_cfg.language,
+            )
+            if resolved_bible.language.lower() != channel_cfg.language.lower():
+                resolved_bible = resolved_bible.model_copy(update={"language": channel_cfg.language})
+            env_lock_update = (
+                blueprint.environment_lock.model_copy(update={"time_of_day": resolved_bible.time_of_day})
+                if blueprint.environment_lock is not None
+                else None
+            )
+            blueprint = blueprint.model_copy(
+                update={"sleep_scene_bible": resolved_bible, "environment_lock": env_lock_update}
+            )
+            save_json_model(resolved_bible, sleep_bible_path)
         save_json_model(blueprint, blueprint_path)
+
+    if normalize_channel_mode(channel_cfg.channel_mode) == "sleep_history":
+        if blueprint.sleep_scene_bible is None:
+            resolved_bible = build_default_sleep_scene_bible(
+                blueprint,
+                historical_card,
+                channel_cfg.language,
+            )
+            blueprint = blueprint.model_copy(update={"sleep_scene_bible": resolved_bible})
+            save_json_model(blueprint, blueprint_path)
+        if not sleep_bible_path.is_file() or force:
+            save_json_model(blueprint.sleep_scene_bible, sleep_bible_path)
+
+    story_bible: StoryBible | None = None
+    if normalize_channel_mode(channel_cfg.channel_mode) == "archive_documentary":
+        cached_story_bible = None if (force or cache_reset or not blueprint_reused) else _try_load_valid_story_bible(story_bible_path)
+        if cached_story_bible is not None:
+            story_bible = cached_story_bible
+        else:
+            story_bible = build_story_bible_from_blueprint(blueprint, historical_card)
+            synced_fs = _sync_story_bible_into_fact_sheet(blueprint.fact_sheet, story_bible)
+            blueprint = blueprint.model_copy(update={"story_bible": story_bible, "fact_sheet": synced_fs})
+            save_json_model(story_bible, story_bible_path)
+            save_json_model(synced_fs, fact_sheet_path)
+            save_json_model(blueprint, blueprint_path)
+        logger.info(
+            "Job %s: Story Bible bloqueada lista (%s | %s | %s | %d hitos, %d entidades).",
+            resolved_job_id,
+            story_bible.canonical_subject,
+            story_bible.canonical_location,
+            story_bible.canonical_timeframe,
+            len(story_bible.verified_timeline),
+            len(story_bible.canonical_entities),
+        )
 
     blocks = blueprint.blocks[:1] if test_mode else blueprint.blocks
     total_blocks = len(blocks)
     fact_sheet_json = json.dumps(blueprint.fact_sheet.model_dump(), ensure_ascii=False, indent=2)
+    story_bible_json = (
+        json.dumps(story_bible.model_dump(), ensure_ascii=False, indent=2)
+        if story_bible is not None
+        else "(no explicit story_bible)"
+    )
+    environment_lock_json = (
+        json.dumps(blueprint.environment_lock.model_dump(), ensure_ascii=False, indent=2)
+        if blueprint.environment_lock is not None
+        else "(no explicit environment_lock; keep weather, lighting, sky, and time of day 100% consistent with era_and_setting)"
+    )
+    sleep_scene_bible_json = (
+        json.dumps(blueprint.sleep_scene_bible.model_dump(), ensure_ascii=False, indent=2)
+        if blueprint.sleep_scene_bible is not None
+        else "(no explicit sleep_scene_bible)"
+    )
+    allowed_proper_nouns = _collect_allowed_proper_nouns(blueprint, historical_card)
 
     # ------------------------------------------------------------------
     # Paso 2: Escritura bloque por bloque con progreso incremental
@@ -1978,6 +3484,7 @@ def _run_original_three_step_pipeline(
         None if (force or cache_reset or not blueprint_reused) else _try_load_blocks_progress(blocks_progress_path)
     )
     writer_topic = requested_topic or blueprint.working_topic
+    protagonist_entity = _resolve_protagonist_entity(blueprint, historical_card, writer_topic)
     completed_by_index: dict[int, GeneratedBlockRecord] = {}
     if existing_progress is not None:
         if requested_topic and existing_progress.blocks:
@@ -2018,12 +3525,30 @@ def _run_original_three_step_pipeline(
             else "(ninguno — este es el primer bloque)"
         )
         used_facts_and_quotes = build_used_facts_and_quotes_memory(prev_records)
+        covered_facts = build_covered_facts_memory(prev_records, blocks)
+        used_imagery = build_used_imagery_memory(prev_records)
+        assigned_exclusive_facts = build_assigned_exclusive_facts(
+            block_plan,
+            blocks,
+            blueprint.fact_sheet,
+            prev_records,
+        )
         numbered_outline = build_numbered_outline(blocks, block_plan.block_index)
         already_covered = build_already_covered(prev_records, blocks)
         last_two_sentences = (
             last_sentences(prev_record.narration_text)
             if prev_record is not None
             else "(ninguna — este es el primer bloque)"
+        )
+        last_three_sentences = (
+            last_sentences(prev_record.narration_text, count=3)
+            if prev_record is not None
+            else "(ninguna — este es el primer bloque)"
+        )
+        prev_last_paragraph = (
+            last_paragraph(prev_record.narration_text)
+            if prev_record is not None
+            else "(ninguno — este es el primer bloque)"
         )
         block_target_words = TEST_MODE_TARGET_WORDS if test_mode else block_plan.target_words
         covered_beats_norm = {
@@ -2048,11 +3573,17 @@ def _run_original_three_step_pipeline(
             "purpose": block_plan.purpose,
             "beats": block_plan.beats,
         }
+        if block_plan.exclusive_facts:
+            block_payload["exclusive_facts"] = block_plan.exclusive_facts
         if filtered_reserved:
             block_payload["reserved_for_future_blocks_FORBIDDEN_HERE"] = filtered_reserved
         current_block_json = json.dumps(block_payload, ensure_ascii=False, indent=2)
 
         writer_file = _resolve_mode_prompt(prompts_root, PROMPT_BLOCK_WRITER, channel_cfg.channel_mode)
+        previous_section_summary = build_previous_section_summary(prev_record)
+        section_arc_objective = resolve_section_arc_objective(block_plan, total_blocks)
+        scene_beats_text = "\n".join(f"- {beat.strip()}" for beat in block_plan.beats if beat.strip()) or f"- {block_plan.title}"
+        scene_key_facts_text = assigned_exclusive_facts
         writer_prompt = _render_prompt(
             prompts_root,
             writer_file,
@@ -2061,18 +3592,33 @@ def _run_original_three_step_pipeline(
             channel_name=channel_cfg.name,
             channel_mode=channel_cfg.channel_mode,
             language=channel_cfg.language,
+            protagonist_entity=protagonist_entity,
+            era_and_setting=blueprint.era_and_setting,
+            scene_beats=scene_beats_text,
+            scene_key_facts=scene_key_facts_text,
             rolling_summary=rolling_summary,
+            previous_section_summary=previous_section_summary,
+            section_arc_objective=section_arc_objective,
             active_props_and_setting=active_props_and_setting,
             last_120_words=last_120_words,
             used_facts_and_quotes=used_facts_and_quotes,
+            covered_facts=covered_facts,
+            used_imagery=used_imagery,
+            assigned_exclusive_facts=assigned_exclusive_facts,
             current_block_json=current_block_json,
             historical_card_json=historical_card_json,
             fact_sheet_json=fact_sheet_json,
+            story_bible_json=story_bible_json,
+            current_scene_outline_json=_resolve_scene_outline_item_json(story_bible, block_plan.block_index),
+            environment_lock_json=environment_lock_json,
+            sleep_scene_bible_json=sleep_scene_bible_json,
             target_words=block_target_words,
             topic=writer_topic,
             numbered_outline=numbered_outline,
             already_covered=already_covered,
             last_two_sentences=last_two_sentences,
+            last_three_sentences=last_three_sentences,
+            last_paragraph=prev_last_paragraph,
         )
         user_parts = [f"Write block {block_plan.block_index} of {total_blocks} and return valid JSON."]
         if custom_tone:
@@ -2100,9 +3646,11 @@ def _run_original_three_step_pipeline(
             updated_rolling_summary=output.updated_rolling_summary.strip(),
             updated_active_props_and_setting=output.updated_active_props_and_setting.strip(),
             new_facts_or_names_introduced=[item.strip() for item in output.new_facts_or_names_introduced if item.strip()],
+            used_imagery=[item.strip() for item in output.used_imagery if item.strip()],
         )
 
     generated_blocks: list[GeneratedBlockRecord] = []
+    drift_regenerated_blocks: set[int] = set()
     for block_plan in blocks:
         if block_plan.block_index in completed_by_index:
             logger.info(
@@ -2123,6 +3671,44 @@ def _run_original_three_step_pipeline(
             TEST_MODE_TARGET_WORDS if test_mode else block_plan.target_words,
         )
         record = _generate_single_block(block_plan, prev_records=list(generated_blocks))
+        if normalize_channel_mode(channel_cfg.channel_mode) == "archive_documentary":
+            prev_text = generated_blocks[-1].narration_text if generated_blocks else None
+            drift_issues = validate_section_against_fact_sheet(
+                record.narration_text,
+                fact_sheet=blueprint.fact_sheet,
+                historical_card=historical_card,
+                block_index=block_plan.block_index,
+                prev_block_text=prev_text,
+                is_hook=(block_plan.block_index == 1 and block_plan.purpose == "hook_paradox"),
+            )
+            if drift_issues:
+                logger.warning(
+                    "Job %s: Paso 2 — validación post-generación detectó deriva en bloque %d/%d (%s); "
+                    "regenerando SOLO esta sección antes de continuar...",
+                    resolved_job_id,
+                    block_plan.block_index,
+                    total_blocks,
+                    ", ".join(issue.kind for issue in drift_issues),
+                )
+                drift_instructions = [issue.fix_instruction for issue in drift_issues]
+                if any(
+                    issue.kind in {"missing_fact_sheet_entity", "incoherent_location", "incoherent_era_or_century"}
+                    for issue in drift_issues
+                ):
+                    drift_instructions.append(
+                        _render_topic_lock_note(
+                            prompts_root,
+                            topic=writer_topic,
+                            problems=[issue.fix_instruction for issue in drift_issues],
+                            entities=[e.name for e in blueprint.fact_sheet.entities],
+                        )
+                    )
+                record = _generate_single_block(
+                    block_plan,
+                    prev_records=list(generated_blocks),
+                    qa_fix_instructions=drift_instructions,
+                )
+                drift_regenerated_blocks.add(block_plan.block_index)
         generated_blocks.append(record)
         save_json_model(BlocksProgressDocument(blocks=generated_blocks), blocks_progress_path)
 
@@ -2148,6 +3734,7 @@ def _run_original_three_step_pipeline(
                 "narration_text": rec.narration_text,
                 "active_props_and_setting": rec.updated_active_props_and_setting,
                 "new_facts_or_names_introduced": rec.new_facts_or_names_introduced,
+                "used_imagery": rec.used_imagery,
             }
             for rec in current_blocks
         ]
@@ -2160,6 +3747,9 @@ def _run_original_three_step_pipeline(
             language=channel_cfg.language,
             historical_card_json=historical_card_json,
             fact_sheet_json=fact_sheet_json,
+            story_bible_json=story_bible_json,
+            environment_lock_json=environment_lock_json,
+            sleep_scene_bible_json=sleep_scene_bible_json,
             assembled_blocks_json=assembled_blocks_json,
             topic=writer_topic,
         )
@@ -2179,6 +3769,11 @@ def _run_original_three_step_pipeline(
             channel_mode=channel_cfg.channel_mode,
             historical_card=historical_card,
             verified_quotes=blueprint.fact_sheet.verified_quotes,
+            plan_blocks=blocks,
+            environment_lock=blueprint.environment_lock,
+            expected_language=channel_cfg.language,
+            sleep_scene_bible=blueprint.sleep_scene_bible,
+            allowed_proper_nouns=allowed_proper_nouns,
         )
         return merge_qa_reports(llm_qa, det_issues, valid_indices)
 
@@ -2250,35 +3845,6 @@ def _run_original_three_step_pipeline(
         )
         return doc, topic_result
 
-    _, topic_result = _assemble_and_validate(generated_blocks)
-    if not topic_result.ok:
-        logger.warning(
-            "Job %s: validación de tema falló (%s); regenerando bloques fuera de tema (1 reintento).",
-            resolved_job_id,
-            " ".join(topic_result.problems),
-        )
-        offenders = [
-            rec.block_index
-            for rec in generated_blocks
-            if anchor_hits(validation_topic, entity_names, rec.narration_text) == 0
-        ] or [generated_blocks[0].block_index]
-        lock_note = _render_topic_lock_note(
-            prompts_root,
-            topic=topic_label,
-            problems=topic_result.problems,
-            entities=topic_result.candidate_entities,
-        )
-        pos_by_index = {rec.block_index: pos for pos, rec in enumerate(generated_blocks)}
-        for target_idx in offenders:
-            pos = pos_by_index[target_idx]
-            logger.info("Job %s: regenerando bloque %d/%d por desvío de tema...", resolved_job_id, target_idx, total_blocks)
-            generated_blocks[pos] = _generate_single_block(
-                plan_by_index[target_idx],
-                prev_records=generated_blocks[:pos],
-                qa_fix_instructions=[lock_note],
-            )
-        save_json_model(BlocksProgressDocument(blocks=generated_blocks), blocks_progress_path)
-
     # Anti-repetición entre secciones: reescribir SOLO los párrafos casi duplicados (trigramas)
     generated_blocks, rewritten_paragraphs = rewrite_duplicate_paragraphs(
         generated_blocks,
@@ -2299,6 +3865,32 @@ def _run_original_three_step_pipeline(
         )
         save_json_model(BlocksProgressDocument(blocks=generated_blocks), blocks_progress_path)
 
+    # Validación estricta de idioma post-guion: corregir/regenerar párrafos con palabras extranjeras o no-ASCII
+    generated_blocks, repaired_lang_paragraphs = repair_mixed_language_paragraphs(
+        generated_blocks,
+        expected_language=channel_cfg.language,
+        channel_mode=channel_cfg.channel_mode,
+        historical_setting=(
+            blueprint.sleep_scene_bible.historical_setting
+            if blueprint.sleep_scene_bible is not None
+            else blueprint.era_and_setting
+        ),
+        allowed_proper_nouns=allowed_proper_nouns,
+        prompts_root=prompts_root,
+        provider=provider,
+        track=track,
+        temperature=temperature,
+        configured_max_tokens=configured_max_tokens,
+    )
+    if repaired_lang_paragraphs > 0:
+        logger.warning(
+            "Job %s: chequeo post-guion de idioma corrigió %d párrafo(s) con palabras/caracteres fuera de '%s'.",
+            resolved_job_id,
+            repaired_lang_paragraphs,
+            channel_cfg.language,
+        )
+        save_json_model(BlocksProgressDocument(blocks=generated_blocks), blocks_progress_path)
+
     # Deduplicación automática post-generación (red de seguridad para oraciones con similitud > 0.78)
     generated_blocks, removed_dups = deduplicate_blocks(
         generated_blocks,
@@ -2313,9 +3905,57 @@ def _run_original_three_step_pipeline(
         )
         save_json_model(BlocksProgressDocument(blocks=generated_blocks), blocks_progress_path)
 
+    # Gate final TOPIC_MISMATCH (al final de la etapa script, antes de guardar 02_script.json como válido)
+    # con hasta 2 reintentos automáticos indicando exactamente qué entidades/keywords faltaron.
     script, topic_result = _assemble_and_validate(generated_blocks)
+    for topic_attempt in range(1, MAX_TOPIC_MISMATCH_RETRIES + 1):
+        if topic_result.ok:
+            break
+        logger.warning(
+            "Job %s: TOPIC_MISMATCH al final de `script` (reintento %d/%d) — faltan keywords=[%s], "
+            "entidades=[%s]; detalle: %s",
+            resolved_job_id,
+            topic_attempt,
+            MAX_TOPIC_MISMATCH_RETRIES,
+            ", ".join(topic_result.missing_topic_keywords) or "n/d",
+            ", ".join(topic_result.missing_entities) or "n/d",
+            " ".join(topic_result.problems),
+        )
+        offenders = [
+            rec.block_index
+            for rec in generated_blocks
+            if anchor_hits(validation_topic, entity_names, rec.narration_text) == 0
+        ] or [rec.block_index for rec in generated_blocks]
+        lock_note = _render_topic_lock_note(
+            prompts_root,
+            topic=topic_label,
+            protagonist_entity=protagonist_entity,
+            missing_keywords=topic_result.missing_topic_keywords,
+            missing_entities=topic_result.missing_entities,
+            problems=topic_result.problems,
+            entities=topic_result.candidate_entities,
+        )
+        pos_by_index = {rec.block_index: pos for pos, rec in enumerate(generated_blocks)}
+        for target_idx in offenders:
+            pos = pos_by_index[target_idx]
+            logger.info(
+                "Job %s: regenerando bloque %d/%d por TOPIC_MISMATCH (intento %d/%d)...",
+                resolved_job_id,
+                target_idx,
+                total_blocks,
+                topic_attempt,
+                MAX_TOPIC_MISMATCH_RETRIES,
+            )
+            generated_blocks[pos] = _generate_single_block(
+                plan_by_index[target_idx],
+                prev_records=generated_blocks[:pos],
+                qa_fix_instructions=[lock_note],
+            )
+        save_json_model(BlocksProgressDocument(blocks=generated_blocks), blocks_progress_path)
+        script, topic_result = _assemble_and_validate(generated_blocks)
+
     if not topic_result.ok:
-        logger.error("Job %s: validación de tema final falló: %s", resolved_job_id, topic_result.problems)
+        logger.error("Job %s: validación de tema final falló tras %d reintentos: %s", resolved_job_id, MAX_TOPIC_MISMATCH_RETRIES, topic_result.problems)
         _discard_topic_caches()
         raise TopicMismatchError(
             format_topic_mismatch_message(resolved_job_id, topic_result, topic_label)
@@ -2325,6 +3965,22 @@ def _run_original_three_step_pipeline(
         resolved_job_id,
         ", ".join(topic_result.matched_entities) or "n/d",
     )
+
+    # QA determinista POR ESCENA en `02_script.json` contra `story_bible` (regenera SOLO la escena fallida, máx 2 reintentos)
+    if normalize_channel_mode(channel_cfg.channel_mode) == "archive_documentary" and story_bible is not None:
+        script = _enforce_per_scene_story_bible_qa(
+            resolved_job_id=resolved_job_id,
+            script=script,
+            story_bible=story_bible,
+            story_bible_json=story_bible_json,
+            channel_cfg=channel_cfg,
+            prompts_root=prompts_root,
+            provider=provider,
+            track=track,
+            temperature=temperature,
+            configured_max_tokens=configured_max_tokens,
+            on_abort_cleanup=_discard_topic_caches,
+        )
 
     save_json_model(qa_report, qa_report_path)
 

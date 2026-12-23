@@ -80,6 +80,7 @@ class TopicValidationResult:
     ok: bool
     problems: list[str] = field(default_factory=list)
     matched_entities: list[str] = field(default_factory=list)
+    missing_entities: list[str] = field(default_factory=list)
     missing_topic_keywords: list[str] = field(default_factory=list)
     candidate_entities: list[str] = field(default_factory=list)
 
@@ -211,7 +212,14 @@ def _check_corpus(
     needed = min(min_entities, len(candidates))
     if needed:
         found = find_present_entities(candidates, corpus)
+        found_keys = {_stem(_entity_key(name) or "") for name in found}
         if len(found) < needed:
+            missing_ents = [
+                cand for cand in candidates if _stem(_entity_key(cand) or "") not in found_keys
+            ]
+            for name in missing_ents:
+                if name not in result.missing_entities:
+                    result.missing_entities.append(name)
             result.problems.append(
                 f"{label} contiene {len(found)}/{needed} entidades clave del tema "
                 f"(esperadas entre: {', '.join(candidates[:8])})."

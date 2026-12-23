@@ -24,7 +24,7 @@ from src.providers.tts import (
     TTSProvider,
     get_audio_duration_sec,
 )
-from src.tts_text_normalizer import clean_single_newlines, sanitize_text_for_tts
+from src.tts_text_normalizer import clean_single_newlines, sanitize_text_for_tts, split_sentences_safe
 from src.utils import get_logger, run_cmd
 
 VOICE_CLEAN_FILENAME = "03_voice_clean.wav"
@@ -32,22 +32,23 @@ MASTER_AUDIO_FILENAME = "03_master.wav"
 DEFAULT_AMBIENT_DIR = Path("assets/music")
 DEFAULT_DEMO_AMBIENT_FILENAME = "demo_ambient.wav"
 
-DEFAULT_FADE_MS = 8
+DEFAULT_FADE_MS = 20
 DEFAULT_TARGET_LUFS = -14.0
 DEFAULT_TARGET_LRA = 11.0
 DEFAULT_TARGET_TP = -1.5
 DEFAULT_AMBIENT_DB = -24.0
-DEFAULT_AMBIENT_BED_DB = -34.0
+DEFAULT_AMBIENT_BED_DB = -28.0
 DEFAULT_AMBIENT_FADE_SEC = 2.0
+DEFAULT_AMBIENT_BED_CROSSFADE_SEC = 2.0
 DEFAULT_DUCKING_ATTACK_MS = 30.0
 DEFAULT_DUCKING_RELEASE_MS = 500.0
-DEFAULT_DUCKING_THRESHOLD = 0.02
-DEFAULT_DUCKING_RATIO = 6.0
+DEFAULT_DUCKING_THRESHOLD = 0.015
+DEFAULT_DUCKING_RATIO = 8.0
 DEFAULT_LIMITER_CEILING = 0.89125  # -1.0 dBFS
 
-SLEEP_SENTENCE_PAUSE_MS = (1000, 1400)
-SLEEP_PARAGRAPH_PAUSE_MS = (2000, 2800)
-SLEEP_SCENE_PAUSE_MS = (2000, 2800)
+SLEEP_SENTENCE_PAUSE_MS = (850, 1200)
+SLEEP_PARAGRAPH_PAUSE_MS = (1800, 2500)
+SLEEP_SCENE_PAUSE_MS = (1800, 2500)
 
 DOC_CLAUSE_PAUSE_MS = (180, 320)
 DOC_SHORT_SENTENCE_PAUSE_MS = (320, 480)
@@ -59,10 +60,82 @@ DOC_SCENE_PAUSE_MS = (600, 900)
 DOC_CHAPTER_SCENE_PAUSE_MS = (750, 900)
 
 AMBIENT_BED_PRESETS: dict[str, str] = {
-    "wind": "anoisesrc=c=brown:r={sample_rate}:a=0.18,bandpass=f=220:width_type=q:w=0.6,lowpass=f=600:p=1",
-    "rain": "anoisesrc=c=pink:r={sample_rate}:a=0.14,highpass=f=300:p=1,lowpass=f=4500:p=1",
-    "night": "anoisesrc=c=brown:r={sample_rate}:a=0.12,lowpass=f=450:p=1",
+    "wind": "anoisesrc=c=brown:r={sample_rate}:a=0.45,bandpass=f=220:width_type=q:w=0.6,lowpass=f=600:p=1,volume=+12dB",
+    "rain": "anoisesrc=c=pink:r={sample_rate}:a=0.35,highpass=f=220:p=1,lowpass=f=1800:p=1,highshelf=f=1400:t=q:w=0.7:g=-3.0,volume=+11dB",
+    "night": "anoisesrc=c=brown:r={sample_rate}:a=0.45,lowpass=f=450:p=1,volume=+10dB",
+    "fireplace": "anoisesrc=c=brown:r={sample_rate}:a=0.45,lowpass=f=350:p=1,tremolo=f=0.35:d=0.3,volume=+10dB",
 }
+
+_ENVIRONMENT_TO_AMBIENT_BED: dict[str, str] = {
+    "cabin_woods": "fireplace",
+    "interior_apothecary": "fireplace",
+    "medieval_town": "fireplace",
+    "great_lakes_storm": "rain",
+    "open_water": "rain",
+    "ancient_harbor": "rain",
+    "renaissance_city": "rain",
+    "snow_mountains": "wind",
+    "arctic_ice": "wind",
+    "desert": "wind",
+    "forest": "wind",
+    "volcanic_climate": "wind",
+    "aviation_ocean": "wind",
+    "ancient_city": "night",
+}
+
+_AMBIENT_BED_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "fireplace",
+        (
+            "fireplace",
+            "hearth",
+            "chimney",
+            "cabin",
+            "cottage",
+            "embers",
+            "crackling fire",
+            "woodstove",
+            "tavern",
+            "inn",
+            "candlelight",
+            "study",
+            "monastery",
+            "apothecary",
+        ),
+    ),
+    (
+        "rain",
+        (
+            "rain",
+            "drizzle",
+            "downpour",
+            "storm",
+            "thunder",
+            "monsoon",
+            "harbor",
+            "cobblestone",
+            "wet street",
+            "umbrella",
+        ),
+    ),
+    (
+        "wind",
+        (
+            "wind",
+            "blizzard",
+            "snow",
+            "mountain",
+            "alpine",
+            "glacier",
+            "pine",
+            "forest",
+            "valley",
+            "desert",
+            "ridge",
+            "breeze",
+        ),
+    ),
+)
 
 _SENTENCE_BOUNDARY_RE = re.compile(r'(?:(?<=[.!?…]["”’\'\)\]])|(?<=[.!?…]))\s+')
 _PARAGRAPH_BOUNDARY_RE = re.compile(r"\n\n+")
@@ -140,7 +213,7 @@ def apply_edge_fades(
     fade_ms: int = DEFAULT_FADE_MS,
     logger: Any = None,
 ) -> Path:
-    """Aplica micro fade-in y fade-out (5–10 ms) en los bordes del clip para evitar clicks."""
+    """Aplica micro fade-in y fade-out (15–30 ms, por defecto 20 ms) en los bordes del clip para evitar clicks."""
     if fade_ms < 0:
         raise ValueError("`fade_ms` no puede ser negativo.")
 
@@ -296,10 +369,10 @@ def segment_narration_for_pauses(
     if not paragraphs:
         return [(cleaned, 0)]
 
-    # Construir lista plana de (texto, tipo_de_pausa) solo en límites de oración completa
+    # Construir lista plana de (texto, tipo_de_pausa) solo en límites de oración completa (sin partir en Dr./Mr./U.S.)
     raw_items: list[tuple[str, str]] = []
     for p_idx, paragraph in enumerate(paragraphs):
-        sentences = [s.strip() for s in _SENTENCE_BOUNDARY_RE.split(paragraph) if s.strip()]
+        sentences = split_sentences_safe(paragraph)
         if not sentences:
             continue
         is_last_para = p_idx == len(paragraphs) - 1
@@ -695,17 +768,20 @@ def _normalize_voice_wav(
 def build_voice_postprocess_filter(profile: str) -> str | None:
     """Devuelve la cadena de filtros FFmpeg para post-procesar la voz según el perfil."""
     if profile == "sleep_warm":
-        # Cadena cálida anti-fatiga para auriculares:
+        # Cadena cálida nocturna anti-fatiga para modo sleep:
         # - highpass 65 Hz: limpia retumbe sub-grave
-        # - equalizer 180 Hz +1.5 dB: calidez suave
-        # - highshelf 6.5 kHz -5.0 dB + lowpass 9.5 kHz: atenúa sibilancia y brillo
+        # - equalizer 180 Hz +2.0 dB: calidez suave
+        # - equalizer 4200 Hz -3.0 dB + equalizer 5800 Hz -2.5 dB: de-esser / suavizado de sibilancia
+        # - highshelf 6.5 kHz -4.5 dB + lowpass 6.5 kHz: atenuación suave por encima de 6.5 kHz
         # - acompressor suave: nivela dinámicas sin sonar agresivo
         return (
             "highpass=f=65:p=1,"
-            "equalizer=f=180:t=q:w=1.0:g=1.5,"
-            "highshelf=f=6500:t=q:w=0.7:g=-5.0,"
-            "lowpass=f=9500:p=1,"
-            "acompressor=threshold=-20dB:ratio=2.2:attack=25:release=220:knee=6:makeup=1"
+            "equalizer=f=180:t=q:w=1.0:g=2.0,"
+            "equalizer=f=4200:t=q:w=1.2:g=-3.0,"
+            "equalizer=f=5800:t=q:w=1.5:g=-2.5,"
+            "highshelf=f=6500:t=q:w=0.7:g=-4.5,"
+            "lowpass=f=6500:p=1,"
+            "acompressor=threshold=-20dB:ratio=2.0:attack=30:release=250:knee=6:makeup=1"
         )
     if profile in {"documentary_clear", "edge_broadcast"}:
         # Cadena liviana tipo Edge/broadcast (antes de loudnorm y mezcla con música):
@@ -813,11 +889,53 @@ def _resolve_ambient_path(ambient_track: str | Path | None, ambient_dir: Path) -
     return None
 
 
+def resolve_scene_ambient_bed(
+    ambient_bed_track: str | Path | None,
+    *,
+    environment: str | None = None,
+    text_hint: str | None = None,
+    channel_mode: str | None = None,
+    weather_hint: str | None = None,
+    ambient_sound_profile: str | None = None,
+) -> str | None:
+    """Resuelve el lecho ambiental coherente con la escena cuando se configura `"auto"`.
+
+    Prioriza `ambient_sound_profile` y `weather_hint` (provenientes de `environment_lock`),
+    luego `environment` y finalmente palabras clave en `text_hint`.
+    """
+    if ambient_bed_track is None:
+        return None
+    raw = str(ambient_bed_track).strip()
+    if not raw:
+        return None
+    if raw.lower() != "auto":
+        return raw
+
+    lock_hint = " ".join(part for part in (ambient_sound_profile, weather_hint) if part).lower()
+    if lock_hint:
+        for preset, keywords in _AMBIENT_BED_KEYWORDS:
+            if any(kw in lock_hint for kw in keywords):
+                return preset
+
+    if environment:
+        mapped = _ENVIRONMENT_TO_AMBIENT_BED.get(environment.strip().lower())
+        if mapped:
+            return mapped
+
+    if text_hint:
+        lowered_hint = text_hint.lower()
+        for preset, keywords in _AMBIENT_BED_KEYWORDS:
+            if any(kw in lowered_hint for kw in keywords):
+                return preset
+
+    return "night" if channel_mode == "sleep_history" else "wind"
+
+
 def _resolve_ambient_bed(
     ambient_bed_track: str | Path | None,
     ambient_dir: Path,
 ) -> tuple[str | None, Path | None]:
-    """Resuelve el lecho ambiental continuo: preset procedural (`wind`/`rain`/`night`) o archivo."""
+    """Resuelve el lecho ambiental continuo: archivo en `assets/ambient/` o preset procedural."""
     if ambient_bed_track is None:
         return None, None
     raw = str(ambient_bed_track).strip()
@@ -826,6 +944,13 @@ def _resolve_ambient_bed(
 
     lowered = raw.lower()
     if lowered in AMBIENT_BED_PRESETS:
+        # Si el usuario colocó un archivo real (ej. assets/ambient/fireplace.wav), preferirlo
+        for base_dir in (Path("assets/ambient"), ambient_dir):
+            if base_dir.is_dir():
+                for ext in (".wav", ".mp3", ".flac", ".ogg", ".m4a"):
+                    candidate = base_dir / f"{lowered}{ext}"
+                    if candidate.is_file():
+                        return "file", candidate
         return lowered, None
 
     direct = Path(raw)
@@ -838,6 +963,72 @@ def _resolve_ambient_bed(
             return "file", candidate
 
     return None, None
+
+
+def build_crossfaded_loop_tile(
+    input_audio: str | Path,
+    output_wav: str | Path,
+    *,
+    crossfade_sec: float = DEFAULT_AMBIENT_BED_CROSSFADE_SEC,
+    sample_rate: int = TTS_SAMPLE_RATE,
+    channels: int = TTS_CHANNELS,
+    logger: Any = None,
+) -> Path:
+    """Crea un tile WAV con crossfade en el empalme para loopeo continuo sin clicks."""
+    log = logger or get_logger(__name__)
+    src = Path(input_audio)
+    dst = Path(output_wav)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    clip_dur = get_audio_duration_sec(src, logger=log)
+    xfade = min(max(0.0, crossfade_sec), clip_dur / 3.0)
+    channel_layout = "mono" if channels == 1 else "stereo"
+
+    if xfade < 0.05 or clip_dur <= 2.0 * xfade + 0.05:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(src),
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            str(channels),
+            "-c:a",
+            TTS_CODEC,
+            str(dst),
+        ]
+        run_cmd(cmd, logger=log)
+        return dst
+
+    tail_start = clip_dur - xfade
+    filter_complex = (
+        f"[0:a]aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},asplit=3[a_head][a_mid][a_tail];"
+        f"[a_head]atrim=start=0:end={xfade:.6f},asetpts=PTS-STARTPTS[head];"
+        f"[a_mid]atrim=start={xfade:.6f}:end={tail_start:.6f},asetpts=PTS-STARTPTS[mid];"
+        f"[a_tail]atrim=start={tail_start:.6f}:end={clip_dur:.6f},asetpts=PTS-STARTPTS[tail];"
+        f"[tail][head]acrossfade=d={xfade:.6f}:c1=tri:c2=tri[seam];"
+        f"[mid][seam]concat=n=2:v=0:a=1[tile]"
+    )
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(src),
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "[tile]",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        str(channels),
+        "-c:a",
+        TTS_CODEC,
+        str(dst),
+    ]
+    run_cmd(cmd, logger=log)
+    return dst
 
 
 def measure_ebur128(
@@ -884,6 +1075,7 @@ def build_master_mix_filter(
     ambient_bed_preset: str | None = None,
     has_ambient_bed_file: bool = False,
     ambient_bed_db: float = DEFAULT_AMBIENT_BED_DB,
+    soften_ambient_bed: bool = False,
 ) -> str:
     """Construye el grafo de filtros FFmpeg para mezclar voz + música + lecho ambiental opcional."""
     channel_layout = "mono" if channels == 1 else "stereo"
@@ -933,9 +1125,15 @@ def build_master_mix_filter(
 
     if has_ambient_bed_file:
         bed_input_idx = 2 if has_music else 1
+        bed_soften_prefix = (
+            "lowpass=f=1800:p=1,highshelf=f=1400:t=q:w=0.7:g=-3.0,"
+            if soften_ambient_bed
+            else ""
+        )
         parts.append(
             f"[{bed_input_idx}:a]aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
             f"atrim=0:{voice_duration:.6f},asetpts=PTS-STARTPTS,"
+            f"{bed_soften_prefix}"
             f"volume={ambient_bed_db}dB,"
             f"afade=t=in:st=0:d={clamped_fade:.6f},"
             f"afade=t=out:st={fade_out_start:.6f}:d={clamped_fade:.6f}[bed_layer]"
@@ -944,15 +1142,33 @@ def build_master_mix_filter(
     elif ambient_bed_preset is not None:
         if ambient_bed_preset not in AMBIENT_BED_PRESETS:
             raise ValueError(f"Preset de lecho ambiental no soportado: {ambient_bed_preset!r}")
-        preset_chain = AMBIENT_BED_PRESETS[ambient_bed_preset].format(sample_rate=sample_rate)
-        parts.append(
-            f"{preset_chain},"
-            f"aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
-            f"atrim=0:{voice_duration:.6f},asetpts=PTS-STARTPTS,"
-            f"volume={ambient_bed_db}dB,"
-            f"afade=t=in:st=0:d={clamped_fade:.6f},"
-            f"afade=t=out:st={fade_out_start:.6f}:d={clamped_fade:.6f}[bed_layer]"
-        )
+        if ambient_bed_preset == "fireplace":
+            parts.append(
+                f"anoisesrc=c=brown:r={sample_rate}:a=0.45,"
+                f"lowpass=f=350:p=1,tremolo=f=0.35:d=0.3,volume=+10dB[bed_fire_low]"
+            )
+            parts.append(
+                f"anoisesrc=c=pink:r={sample_rate}:a=0.14,"
+                f"bandpass=f=2400:width_type=q:w=1.8,tremolo=f=6.5:d=0.85,volume=+4dB[bed_fire_crackle]"
+            )
+            parts.append(
+                f"[bed_fire_low][bed_fire_crackle]amix=inputs=2:duration=shortest:normalize=0,"
+                f"aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
+                f"atrim=0:{voice_duration:.6f},asetpts=PTS-STARTPTS,"
+                f"volume={ambient_bed_db}dB,"
+                f"afade=t=in:st=0:d={clamped_fade:.6f},"
+                f"afade=t=out:st={fade_out_start:.6f}:d={clamped_fade:.6f}[bed_layer]"
+            )
+        else:
+            preset_chain = AMBIENT_BED_PRESETS[ambient_bed_preset].format(sample_rate=sample_rate)
+            parts.append(
+                f"{preset_chain},"
+                f"aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
+                f"atrim=0:{voice_duration:.6f},asetpts=PTS-STARTPTS,"
+                f"volume={ambient_bed_db}dB,"
+                f"afade=t=in:st=0:d={clamped_fade:.6f},"
+                f"afade=t=out:st={fade_out_start:.6f}:d={clamped_fade:.6f}[bed_layer]"
+            )
         mix_inputs.append("[bed_layer]")
 
     mix_labels = "".join(mix_inputs)
@@ -975,12 +1191,15 @@ def master_audio(
     enable_ducking: bool = True,
     ducking_attack_ms: float = DEFAULT_DUCKING_ATTACK_MS,
     ducking_release_ms: float = DEFAULT_DUCKING_RELEASE_MS,
+    ducking_threshold: float = DEFAULT_DUCKING_THRESHOLD,
+    ducking_ratio: float = DEFAULT_DUCKING_RATIO,
     ambient_dir: str | Path = DEFAULT_AMBIENT_DIR,
     ambient_fade_sec: float = DEFAULT_AMBIENT_FADE_SEC,
     voice_postprocess_profile: str = "none",
     flatten_music_dynamics: bool = False,
     ambient_bed_track: str | Path | None = None,
     ambient_bed_db: float = DEFAULT_AMBIENT_BED_DB,
+    ambient_bed_crossfade_sec: float = DEFAULT_AMBIENT_BED_CROSSFADE_SEC,
     two_pass: bool = True,
     logger: Any = None,
 ) -> MasterResult:
@@ -1029,7 +1248,7 @@ def master_audio(
         bed_kind, bed_path = _resolve_ambient_bed(ambient_bed_track, amb_dir)
         if ambient_bed_track and bed_kind is None:
             log.warning(
-                "Lecho ambiental `%s` no encontrado ni reconocido como preset (`wind`/`rain`/`night`); se omite.",
+                "Lecho ambiental `%s` no encontrado ni reconocido como preset (`fireplace`/`wind`/`rain`/`night`); se omite.",
                 ambient_bed_track,
             )
 
@@ -1066,6 +1285,17 @@ def master_audio(
             )
 
         voice_duration = get_audio_duration_sec(normalized_wav, logger=log)
+        effective_bed_input = bed_path
+        if bed_kind == "file" and bed_path is not None:
+            bed_dur = get_audio_duration_sec(bed_path, logger=log)
+            if bed_dur < voice_duration and ambient_bed_crossfade_sec > 0:
+                effective_bed_input = build_crossfaded_loop_tile(
+                    bed_path,
+                    tmp_dir / "ambient_bed_loop_tile.wav",
+                    crossfade_sec=ambient_bed_crossfade_sec,
+                    logger=log,
+                )
+
         filter_complex = build_master_mix_filter(
             voice_duration=voice_duration,
             music_gain_db=effective_music_db,
@@ -1073,11 +1303,17 @@ def master_audio(
             enable_ducking=enable_ducking,
             ducking_attack_ms=ducking_attack_ms,
             ducking_release_ms=ducking_release_ms,
+            ducking_threshold=ducking_threshold,
+            ducking_ratio=ducking_ratio,
             has_music=has_music,
             flatten_music_dynamics=flatten_music_dynamics,
             ambient_bed_preset=bed_kind if bed_kind in AMBIENT_BED_PRESETS else None,
             has_ambient_bed_file=bed_kind == "file",
             ambient_bed_db=ambient_bed_db,
+            soften_ambient_bed=(
+                voice_postprocess_profile == "sleep_warm"
+                or (bed_path is not None and "rain" in bed_path.name.lower())
+            ),
         )
 
         cmd = ["ffmpeg", "-y", "-i", str(normalized_wav)]
@@ -1085,8 +1321,8 @@ def master_audio(
             assert ambient_path is not None
             cmd.extend(["-stream_loop", "-1", "-i", str(ambient_path)])
         if bed_kind == "file":
-            assert bed_path is not None
-            cmd.extend(["-stream_loop", "-1", "-i", str(bed_path)])
+            assert effective_bed_input is not None
+            cmd.extend(["-stream_loop", "-1", "-i", str(effective_bed_input)])
 
         cmd.extend(
             [

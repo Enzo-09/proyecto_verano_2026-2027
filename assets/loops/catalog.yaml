@@ -2,6 +2,8 @@
 # También se admiten subcarpetas con el nombre de la etiqueta (ej. `assets/loops/snow_mountains/*.mp4`).
 assets:
   11028763-hd_1920_1080_60fps.mp4:
+    channel_modes:
+      - archive_documentary
     tags:
       - arctic_ocean
       - dark_ocean
@@ -18,7 +20,11 @@ assets:
       - ancient_harbor
     exclude_eras: []
     exclude_environments:
+      - coastal_hill
+      - urban_archive
       - snow_mountains
+      - volcanic_climate
+      - cabin_woods
       - desert
       - forest
       - renaissance_city
@@ -26,6 +32,8 @@ assets:
       - ancient_city
       - medieval_town
   17474466_1920_1080_24fps.mp4:
+    channel_modes:
+      - archive_documentary
     tags:
       - arctic_ocean
       - cold_sea
@@ -42,7 +50,11 @@ assets:
       - ancient_harbor
     exclude_eras: []
     exclude_environments:
+      - coastal_hill
+      - urban_archive
       - snow_mountains
+      - volcanic_climate
+      - cabin_woods
       - desert
       - forest
       - renaissance_city
@@ -50,6 +62,8 @@ assets:
       - ancient_city
       - medieval_town
   15161525-uhd_3840_2160_24fps.mp4:
+    channel_modes:
+      - sleep_history
     tags:
       - cozy_rain
       - modern_window
@@ -67,6 +81,8 @@ assets:
       - 19th_century
     exclude_environments:
       - snow_mountains
+      - volcanic_climate
+      - cabin_woods
       - desert
       - open_water
       - great_lakes_storm
@@ -76,6 +92,8 @@ assets:
       - ancient_city
       - medieval_town
   4381690-hd_1920_1080_25fps.mp4:
+    channel_modes:
+      - sleep_history
     tags:
       - cozy_rain
       - night_rain
@@ -91,6 +109,8 @@ assets:
       - renaissance
     exclude_environments:
       - snow_mountains
+      - volcanic_climate
+      - cabin_woods
       - desert
       - open_water
       - great_lakes_storm

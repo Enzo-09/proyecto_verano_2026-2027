@@ -307,7 +307,7 @@ def test_original_test_mode_three_steps_and_idempotency(tmp_path: Path) -> None:
     )
 
     assert result.skipped is False
-    assert len(fake_llm.calls) == 4  # historical_card + blueprint + 1 block (test_mode) + QA
+    assert len(fake_llm.calls) == 5  # historical_card + blueprint + 1 block (test_mode) + QA + preflight QA
     assert result.script.target_duration_sec == 40
     assert result.input_tokens == 400
     assert result.output_tokens == 300
@@ -370,7 +370,7 @@ def test_original_test_mode_three_steps_and_idempotency(tmp_path: Path) -> None:
         llm=force_llm,
     )
     assert forced.skipped is False
-    assert len(force_llm.calls) == 4
+    assert len(force_llm.calls) == 5
     job_after = get_job("20261218_001", db_path=db_path)
     assert job_after is not None
     assert job_after["estimated_cost_usd"] == 0.009
@@ -384,7 +384,7 @@ def test_continuity_handoff_passes_rolling_state_and_exact_120_words_and_resumes
     run_dir = runs_dir / job_id
 
     blueprint = _sample_blueprint(num_blocks=2)
-    block1_words = [f"alpha{i}" for i in range(1, 141)]  # 140 words
+    block1_words = ["Franklin", *(f"alpha{i}" for i in range(2, 141))]  # 140 words
     block1_text = " ".join(block1_words)
     expected_tail_120 = " ".join(block1_words[-120:])
 
@@ -434,7 +434,7 @@ def test_continuity_handoff_passes_rolling_state_and_exact_120_words_and_resumes
         llm=fake_llm,
     )
 
-    assert len(fake_llm.calls) == 2
+    assert len(fake_llm.calls) == 3
     block2_system = str(fake_llm.calls[0]["system"])
     assert "Summary after block 1 with brass oil lamp." in block2_system
     assert "Wooden cabin, night, brass oil lamp, Sir John Franklin." in block2_system
@@ -511,8 +511,8 @@ def test_deterministic_qa_detects_cliches_and_ngram_overlap_and_regenerates_only
         llm=fake_llm,
     )
 
-    # 1 historical_card + 1 blueprint + 2 blocks + 1 QA + 1 selective regen (ONLY block 2) + 1 final QA = 7 calls
-    assert len(fake_llm.calls) == 7
+    # 1 historical_card + 1 blueprint + 2 blocks + 1 QA + 1 selective regen (ONLY block 2) + 1 final QA + 1 preflight QA = 8 calls
+    assert len(fake_llm.calls) == 8
     regen_prompt = str(fake_llm.calls[5]["prompt"])
     assert "QA_FIX_INSTRUCTIONS" in regen_prompt
     assert "scent of decay" in regen_prompt.lower()
@@ -577,7 +577,7 @@ def test_qa_blocker_retries_at_most_once_per_block(tmp_path: Path) -> None:
         llm=fake_llm,
     )
 
-    assert len(fake_llm.calls) == 6
+    assert len(fake_llm.calls) == 7
     assert result.qa_report_path is not None
     final_qa = load_json_model(ScriptQAReport, result.qa_report_path)
     assert final_qa.passed is False
@@ -618,7 +618,7 @@ def test_reddit_flow(tmp_path: Path) -> None:
         reddit_fetcher=lambda *args, **kwargs: source,
     )
 
-    assert len(fake_llm.calls) == 2  # polish + segment
+    assert len(fake_llm.calls) == 3  # polish + segment + preflight QA
     assert result.source_path.is_file()
     assert result.script_path.is_file()
     assert is_source_processed("reddit", "t3_xyz", "reddit_en", db_path=db_path)
@@ -756,3 +756,201 @@ def test_sleep_history_meta_phrases_and_anachronisms_caught_by_deterministic_qa(
     doc_types = {(issue.type, issue.quote.lower()) for issue in doc_issues}
     assert ("tone_mismatch", "remains unclear") not in doc_types
     assert ("prop_contradiction", "carved parchment") in doc_types
+
+
+def test_preflight_qa_cleans_script_and_writes_separate_report(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+
+    source = SourceDocument(
+        source_type="reddit",
+        source_id="t3_preflight_ok",
+        url="https://www.reddit.com/r/shortstories/comments/preflight_ok/story/",
+        title="The Lead Vessel",
+        raw_text=" ".join(["word"] * 120),
+        subreddit="shortstories",
+        score=200,
+        fetched_at=datetime(2026, 12, 22, tzinfo=timezone.utc),
+    )
+    original_script = ScriptDocument(
+        job_id="20261222_pf_ok",
+        channel_id="reddit_en",
+        title="The Lead Vessel",
+        language="en",
+        target_duration_sec=40,
+        scenes=[
+            Scene(
+                scene_id=1,
+                chapter_title="Opening",
+                narration_text="Dr. John inspected the heavy lead box while Prof. Evans watched.",
+                visual_prompt="Wooden desk with heavy metal box",
+                mood="mysterious",
+                pause_after_ms=600,
+            ),
+            Scene(
+                scene_id=2,
+                chapter_title="Ending",
+                narration_text="St. Jude church bells echoed over the silent harbor.",
+                visual_prompt="Quiet stone harbor at twilight",
+                mood="calm",
+                pause_after_ms=800,
+            ),
+        ],
+    )
+    cleaned_payload = original_script.model_dump(mode="python")
+    cleaned_payload["scenes"][0]["narration_text"] = (
+        "Doctor John inspected the heavy lead box while Professor Evans watched."
+    )
+    cleaned_payload["scenes"][1]["narration_text"] = (
+        "Saint Jude church bells echoed over the silent harbor."
+    )
+    cleaned_payload["qa_fixes_applied"] = [
+        "Expanded honorific abbreviations: Dr. -> Doctor, Prof. -> Professor, St. -> Saint."
+    ]
+    cleaned_payload["tts_pronunciation_flags"] = [
+        {"word": "lead", "scene_id": 1, "context": "heavy lead box (metal)"}
+    ]
+
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(content="Polished story.", input_tokens=20, output_tokens=20, model="mock", estimated_cost_usd=0.001),
+            LLMResponse(content=original_script, input_tokens=30, output_tokens=30, model="mock", estimated_cost_usd=0.001),
+            LLMResponse(
+                content=json.dumps(cleaned_payload),
+                input_tokens=40,
+                output_tokens=50,
+                model="mock",
+                estimated_cost_usd=0.002,
+            ),
+        ]
+    )
+
+    result = stage_script.run_script_stage(
+        _reddit_channel(),
+        job_id="20261222_pf_ok",
+        test_mode=True,
+        runs_dir=runs_dir,
+        prompts_dir=PROMPTS_DIR,
+        db_path=db_path,
+        llm=fake_llm,
+        reddit_fetcher=lambda *args, **kwargs: source,
+    )
+
+    assert len(fake_llm.calls) == 3
+    preflight_system = str(fake_llm.calls[2]["system"])
+    assert "TTS pre-flight QA validator" in preflight_system
+    assert "Dr. John inspected the heavy lead box" in preflight_system
+
+    # 02_script.json must contain the cleaned ScriptDocument with ZERO extra QA keys
+    raw_saved_script = json.loads(result.script_path.read_text(encoding="utf-8"))
+    assert "qa_fixes_applied" not in raw_saved_script
+    assert "tts_pronunciation_flags" not in raw_saved_script
+    validated_script = load_json_model(ScriptDocument, result.script_path)
+    assert "Doctor John" in validated_script.scenes[0].narration_text
+    assert "Professor Evans" in validated_script.scenes[0].narration_text
+    assert "Saint Jude" in validated_script.scenes[1].narration_text
+
+    # Auxiliary report holds qa_fixes_applied and tts_pronunciation_flags
+    assert result.preflight_qa_report_path is not None
+    assert result.preflight_qa_report_path.name == "02_script_qa_report.json"
+    report = json.loads(result.preflight_qa_report_path.read_text(encoding="utf-8"))
+    assert report["status"] == "applied"
+    assert len(report["qa_fixes_applied"]) == 1
+    assert len(report["tts_pronunciation_flags"]) == 1
+    assert result.estimated_cost_usd == 0.004
+
+
+def test_preflight_qa_falls_back_on_malformed_json_and_logs_warning(tmp_path: Path, caplog) -> None:
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    source = SourceDocument(
+        source_type="reddit",
+        source_id="t3_preflight_bad_json",
+        url="https://www.reddit.com/r/shortstories/comments/preflight_bad_json/story/",
+        title="Malformed QA",
+        raw_text=" ".join(["word"] * 120),
+        subreddit="shortstories",
+        score=100,
+        fetched_at=datetime(2026, 12, 22, tzinfo=timezone.utc),
+    )
+    original_script = _sample_script("20261222_pf_bad_json", "reddit_en", title="Malformed QA")
+
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(content="Polished story.", input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=original_script, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content="NOT VALID JSON {{{", input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+        ]
+    )
+
+    with caplog.at_level("WARNING"):
+        result = stage_script.run_script_stage(
+            _reddit_channel(),
+            job_id="20261222_pf_bad_json",
+            test_mode=True,
+            runs_dir=runs_dir,
+            prompts_dir=PROMPTS_DIR,
+            db_path=db_path,
+            llm=fake_llm,
+            reddit_fetcher=lambda *args, **kwargs: source,
+        )
+
+    assert load_json_model(ScriptDocument, result.script_path) == original_script
+    assert result.preflight_qa_report_path is not None
+    report = json.loads(result.preflight_qa_report_path.read_text(encoding="utf-8"))
+    assert report["status"] == "fallback"
+    assert report["qa_fixes_applied"] == []
+    assert report["tts_pronunciation_flags"] == []
+    assert any("fallback" in rec.message.lower() for rec in caplog.records)
+
+
+def test_preflight_qa_falls_back_on_schema_violation_and_keeps_original(tmp_path: Path, caplog) -> None:
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    source = SourceDocument(
+        source_type="reddit",
+        source_id="t3_preflight_bad_schema",
+        url="https://www.reddit.com/r/shortstories/comments/preflight_bad_schema/story/",
+        title="Broken Schema QA",
+        raw_text=" ".join(["word"] * 120),
+        subreddit="shortstories",
+        score=100,
+        fetched_at=datetime(2026, 12, 22, tzinfo=timezone.utc),
+    )
+    original_script = _sample_script("20261222_pf_bad_schema", "reddit_en", title="Broken Schema QA")
+    broken_payload = {
+        "job_id": "20261222_pf_bad_schema",
+        "channel_id": "reddit_en",
+        "title": "Broken Schema QA",
+        "language": "en",
+        "target_duration_sec": 40,
+        "scenes": [],  # violates min_length=1
+        "qa_fixes_applied": ["broke scenes"],
+        "tts_pronunciation_flags": [],
+    }
+
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(content="Polished story.", input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=original_script, input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=json.dumps(broken_payload), input_tokens=10, output_tokens=10, model="mock", estimated_cost_usd=0.0),
+        ]
+    )
+
+    with caplog.at_level("WARNING"):
+        result = stage_script.run_script_stage(
+            _reddit_channel(),
+            job_id="20261222_pf_bad_schema",
+            test_mode=True,
+            runs_dir=runs_dir,
+            prompts_dir=PROMPTS_DIR,
+            db_path=db_path,
+            llm=fake_llm,
+            reddit_fetcher=lambda *args, **kwargs: source,
+        )
+
+    assert load_json_model(ScriptDocument, result.script_path) == original_script
+    assert result.preflight_qa_report_path is not None
+    report = json.loads(result.preflight_qa_report_path.read_text(encoding="utf-8"))
+    assert report["status"] == "fallback"
+    assert any("fallback" in rec.message.lower() for rec in caplog.records)

@@ -309,14 +309,16 @@ def test_audio_and_tts_profile_configs_and_channel_yamls() -> None:
     sleep_raw = yaml.safe_load((REPO_ROOT / "channels" / "scifi_hfy_en.yaml").read_text(encoding="utf-8"))
     sleep_cfg = ChannelConfig.model_validate(sleep_raw)
     assert sleep_cfg.channel_mode == "sleep_history"
-    assert 0.86 <= sleep_cfg.tts.speed <= 0.90
+    assert 0.85 <= sleep_cfg.tts.speed <= 0.92
     assert sleep_cfg.tts.pacing_profile == "sleep_history"
-    assert sleep_cfg.tts.sentence_pause_ms_range == (1000, 1400)
-    assert sleep_cfg.tts.paragraph_pause_ms_range == (2000, 2800)
+    assert sleep_cfg.tts.sentence_pause_ms_range == (850, 1200)
+    assert sleep_cfg.tts.paragraph_pause_ms_range == (1800, 2500)
+    assert sleep_cfg.tts.scene_pause_ms_range == (1800, 2500)
     assert sleep_cfg.audio.voice_postprocess_profile == "sleep_warm"
     assert -30.0 <= sleep_cfg.audio.effective_music_gain_db <= -26.0
     assert sleep_cfg.audio.flatten_music_dynamics is True
-    assert sleep_cfg.audio.ambient_bed_track is not None
+    assert sleep_cfg.audio.ambient_bed_track == "auto"
+    assert -30.0 <= sleep_cfg.audio.ambient_bed_db <= -26.0
 
     # Documentary channel YAML
     doc_raw = yaml.safe_load((REPO_ROOT / "channels" / "horror_nosleep_en.yaml").read_text(encoding="utf-8"))
@@ -325,7 +327,7 @@ def test_audio_and_tts_profile_configs_and_channel_yamls() -> None:
     assert 1.05 <= doc_cfg.tts.speed <= 1.10
     assert doc_cfg.tts.pacing_profile == "archive_documentary"
     assert doc_cfg.audio.voice_postprocess_profile == "documentary_clear"
-    assert -22.0 <= doc_cfg.audio.effective_music_gain_db <= -18.0
+    assert -26.0 <= doc_cfg.audio.effective_music_gain_db <= -23.0
     assert doc_cfg.audio.enable_ducking is True
 
     # Diferenciación estricta de voz, velocidad y pausas entre Sleep History y Uncharted Archive

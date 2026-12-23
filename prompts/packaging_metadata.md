@@ -23,7 +23,8 @@ Return ONLY valid JSON matching the provided `JSON_SCHEMA`. No markdown fences, 
      4. **Option 4**: Atmospheric / narrative angle.
      5. **Option 5**: Short, high-impact variant (**max 45 characters**).
    - Explicitly FORBIDDEN:
-     * Titles starting with years/numbers separated by middots (e.g., `<YEAR> · <NUMBER> · ...`, `<YEAR> · <COUNT> <NOUN>`).
+     * Using the middle dot character `·` (or `•`) ANYWHERE in any title (e.g., `Mystery Masks: 1966 · Rio de Janeiro`, `<YEAR> · <PLACE>`, `<YEAR> · <NUMBER> · ...`). The `YEAR · PLACE` format is reserved EXCLUSIVELY for `thumbnail_eyebrow`.
+     * All titles must be natural, human YouTube titles optimized for CTR and search (e.g., `"The 1966 Lead Masks Case: Rio de Janeiro's Creepiest Unsolved Mystery"`).
      * Exact duplicates of the thumbnail badge/eyebrow text.
      * Generic titles missing the concrete main subject (e.g., `The Echo of <YEAR>`, `Mystery on the High Seas`).
      * Trailing long dashes with unnecessary year ranges (e.g., `— <START_YEAR>–<END_YEAR>`).
@@ -41,8 +42,10 @@ Return ONLY valid JSON matching the provided `JSON_SCHEMA`. No markdown fences, 
    - No leading `#` symbols.
 
 4. `thumbnail_hooks` (array of **exact length 3** strings):
-   - Exactly **3 psychologically distinct** hooks in `{{language}}`, each **STRICTLY 2 to 4 words** — ultra-short, punchy, ALL-CAPS or short headline style designed to be legible at a glance on a mobile YouTube thumbnail.
-   - **NEVER write a full sentence**, NEVER exceed 4 words per hook, and omit trailing periods.
+   - Exactly **3 psychologically distinct** hooks in `{{language}}`, each **STRICTLY 2 to 4 words in UPPERCASE** — ultra-short, punchy headline style designed to be legible at a glance on a mobile YouTube thumbnail.
+   - Valid examples (2 to 4 words, UPPERCASE): `TWO DEAD MEN`, `THE LEAD MASKS`, `1966 RIO MYSTERY`.
+   - Invalid examples (FORBIDDEN): `Unearthed` (1 word — too short), `THE STRANGE CASE OF BRAZIL` (5 words — too long).
+   - **NEVER write a full sentence**, NEVER use 1 word or 5+ words per hook, and omit trailing periods.
    - The 3 hooks MUST cover these 3 distinct angles in order:
      1. **Curiosity / mystery**: evokes an unanswered question or hidden secret (e.g., `"THE HIDDEN ROOM"`, `"WHAT WAS INSIDE"`).
      2. **Tension / warning**: urgent alert, danger, or psychological dread (e.g., `"DO NOT LOOK"`, `"NO MIRES ATRÁS"`).

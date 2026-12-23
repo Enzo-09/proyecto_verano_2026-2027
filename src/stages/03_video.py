@@ -24,9 +24,11 @@ from src.db import create_job, get_job, init_db, update_job_stage
 from src.models import (
     AudioManifest,
     ChannelConfig,
+    FactSheet,
     HistoricalCard,
     ScriptBlueprint,
     ScriptDocument,
+    StoryBible,
     TimestampsDocument,
     VideoManifest,
     load_json_model,
@@ -38,6 +40,7 @@ from src.providers.image import (
     generate_scenes_images,
     parse_resolution,
 )
+from src.script_guards import log_script_console_qa_report, run_script_console_qa_gate
 from src.subtitles import (
     CAPTIONS_SRT_FILENAME,
     SUBTITLES_FILENAME,
@@ -50,7 +53,7 @@ from src.subtitles import (
     export_srt_from_ass,
     resolve_subtitle_style,
 )
-from src.utils import get_logger, load_effective_channel_config, run_cmd
+from src.utils import get_logger, load_effective_channel_config, load_job_run_config, run_cmd
 from src.video_render import (
     DEFAULT_LOOPS_DIR,
     SUPPORTED_LOOP_IMAGE_EXTENSIONS,
@@ -65,6 +68,8 @@ from src.video_render import (
 
 SCRIPT_FILENAME = "02_script.json"
 HISTORICAL_CARD_FILENAME = "02a_historical_card.json"
+FACT_SHEET_FILENAME = "02a_fact_sheet.json"
+STORY_BIBLE_FILENAME = "02a_story_bible.json"
 BLUEPRINT_FILENAME = "02a_blueprint.json"
 AUDIO_MANIFEST_FILENAME = "03_audio_manifest.json"
 FINAL_VIDEO_FILENAME = "05_final.mp4"
@@ -329,6 +334,8 @@ def run_video_stage(
     timestamps_path = run_dir / TIMESTAMPS_FILENAME
     blueprint_path = run_dir / BLUEPRINT_FILENAME
     historical_card_path = run_dir / HISTORICAL_CARD_FILENAME
+    fact_sheet_path = run_dir / FACT_SHEET_FILENAME
+    story_bible_path = run_dir / STORY_BIBLE_FILENAME
     tmp_clips_dir = run_dir / TMP_CLIPS_DIRNAME
     base_video_path = tmp_clips_dir / BASE_VIDEO_FILENAME
 
@@ -349,6 +356,30 @@ def run_video_stage(
                 job_id,
                 exc,
             )
+
+    fact_sheet: FactSheet | None = None
+    if fact_sheet_path.is_file():
+        try:
+            fact_sheet = load_json_model(FactSheet, fact_sheet_path)
+        except ValidationError as exc:
+            logger.warning(
+                "Job %s: `02a_fact_sheet.json` inválido (%s); se continuará sin fact sheet.",
+                job_id,
+                exc,
+            )
+
+    story_bible: StoryBible | None = None
+    if story_bible_path.is_file():
+        try:
+            story_bible = load_json_model(StoryBible, story_bible_path)
+        except ValidationError as exc:
+            logger.warning(
+                "Job %s: `02a_story_bible.json` inválido (%s); se continuará sin story bible.",
+                job_id,
+                exc,
+            )
+    if story_bible is None and blueprint is not None and blueprint.story_bible is not None:
+        story_bible = blueprint.story_bible
 
     # Exportar siempre `05_captions.srt` limpio alineado contra `02_script.json` si hay timestamps
     # (y regenerar `04_subtitles.ass` si falta o si se fuerza regeneración).
@@ -426,6 +457,22 @@ def run_video_stage(
     image_cost_usd = 0.0
 
     try:
+        job_cfg = load_job_run_config(run_dir)
+        requested_topic = (
+            job_cfg.custom_topic
+            if job_cfg is not None and job_cfg.source_mode != "reddit" and job_cfg.custom_topic
+            else None
+        )
+        qa_report = run_script_console_qa_gate(
+            script,
+            channel_cfg=resolved_channel,
+            blueprint=blueprint,
+            historical_card=historical_card,
+            requested_topic=requested_topic,
+            test_mode=test_mode,
+        )
+        log_script_console_qa_report(job_id, qa_report, stage_label="PRE-RENDER", logger=logger)
+
         burn_subs = visual.should_burn_subtitles
         if burn_subs:
             _, validated_dialogue_count = validate_subtitles_for_burn_in(
@@ -506,6 +553,8 @@ def run_video_stage(
                 fallback_loop_asset=visual.fallback_loop_asset,
                 blueprint=blueprint,
                 historical_card=historical_card,
+                fact_sheet=fact_sheet,
+                story_bible=story_bible,
                 script=script,
                 audio_manifest=audio_manifest,
                 channel_mode=resolved_channel.channel_mode,

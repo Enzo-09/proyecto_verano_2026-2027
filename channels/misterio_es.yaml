@@ -33,10 +33,10 @@ tts:
 
 audio:
   ambient_track: assets/music/demo_ambient.wav
-  ambient_db: -20.0
+  ambient_db: -24.0
   target_lufs: -15.0
   target_voice_lufs: -15.0
-  music_gain_db_under_voice: -20.0
+  music_gain_db_under_voice: -24.0
   enable_ducking: true
   voice_postprocess_profile: documentary_clear
   flatten_music_dynamics: false

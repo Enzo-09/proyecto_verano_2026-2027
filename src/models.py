@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeVar
@@ -29,6 +30,7 @@ TTSPacingProfile = Literal["auto", "sleep_history", "archive_documentary", "unif
 VoicePostProcessProfile = Literal["auto", "sleep_warm", "documentary_clear", "edge_broadcast", "none"]
 FactSheetEntityType = Literal["person", "ship", "place", "institution", "event"]
 ToneProfile = Literal["calm_sleep", "investigative_documentary"]
+TimeOfDayLock = Literal["dusk", "night", "pre-dawn"]
 BlockPurpose = Literal[
     "hook_paradox",
     "setting_scene",
@@ -105,11 +107,47 @@ class FactSheetEntity(StrictModel):
     verified_role_or_detail: NonBlankStr
 
 
+_ISO_PLACEHOLDER_JAN1_RE = re.compile(r"^(\d{4})-01-01$")
+_ISO_YEAR_MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])(?:-00)?$")
+_MONTH_NAMES_EN: dict[str, str] = {
+    "01": "JANUARY",
+    "02": "FEBRUARY",
+    "03": "MARCH",
+    "04": "APRIL",
+    "05": "MAY",
+    "06": "JUNE",
+    "07": "JULY",
+    "08": "AUGUST",
+    "09": "SEPTEMBER",
+    "10": "OCTOBER",
+    "11": "NOVEMBER",
+    "12": "DECEMBER",
+}
+
+
+def sanitize_placeholder_date(value: str) -> str:
+    """Elimina fechas placeholder `YYYY-01-01` y normaliza `YYYY-MM` a `MONTH YYYY`."""
+    cleaned = value.strip()
+    m_jan1 = _ISO_PLACEHOLDER_JAN1_RE.match(cleaned)
+    if m_jan1:
+        return m_jan1.group(1)
+    m_ym = _ISO_YEAR_MONTH_RE.match(cleaned)
+    if m_ym:
+        month_name = _MONTH_NAMES_EN.get(m_ym.group(2), m_ym.group(2))
+        return f"{month_name} {m_ym.group(1)}"
+    return cleaned
+
+
 class FactSheetDate(StrictModel):
     """Fecha clave verificada en el fact sheet del blueprint."""
 
     date: NonBlankStr
     event: NonBlankStr
+
+    @field_validator("date")
+    @classmethod
+    def _normalize_date(cls, value: str) -> str:
+        return sanitize_placeholder_date(value)
 
 
 class HistoricalCard(StrictModel):
@@ -125,17 +163,111 @@ class HistoricalCard(StrictModel):
     key_dates: list[FactSheetDate] = Field(default_factory=list)
     verified_quotes: list[NonBlankStr] = Field(default_factory=list)
     legend_or_unconfirmed: list[NonBlankStr] = Field(default_factory=list)
+    canonical_subject: NonBlankStr | None = None
+    real_year: NonBlankStr | None = None
+    real_location: NonBlankStr | None = None
+    setting_type: NonBlankStr | None = None
+    key_people: list[NonBlankStr] = Field(default_factory=list)
+    verified_timeline: list[FactSheetDate] = Field(default_factory=list)
+    core_mysteries: list[NonBlankStr] = Field(default_factory=list)
+    forbidden_tangents: list[NonBlankStr] = Field(default_factory=list)
+
+    @field_validator("exact_period", "thumbnail_date_label")
+    @classmethod
+    def _sanitize_period_fields(cls, value: str) -> str:
+        return sanitize_placeholder_date(value)
+
+    @field_validator("real_year")
+    @classmethod
+    def _sanitize_real_year(cls, value: str | None) -> str | None:
+        return sanitize_placeholder_date(value) if value is not None else None
 
 
 class FactSheet(StrictModel):
     """Ficha de hechos verificados que actúa como fuente de verdad (`02a_fact_sheet.json` y `blueprint.fact_sheet`)."""
 
+    canonical_subject: NonBlankStr | None = None
+    real_year: NonBlankStr | None = None
+    real_location: NonBlankStr | None = None
+    setting_type: NonBlankStr | None = None
     exact_location: NonBlankStr | None = None
+    key_people: list[NonBlankStr] = Field(default_factory=list)
     entities: list[FactSheetEntity] = Field(default_factory=list)
+    verified_timeline: list[FactSheetDate] = Field(default_factory=list)
     key_dates: list[FactSheetDate] = Field(default_factory=list)
     confirmed_facts: list[NonBlankStr] = Field(default_factory=list)
+    core_mysteries: list[NonBlankStr] = Field(default_factory=list)
+    forbidden_tangents: list[NonBlankStr] = Field(default_factory=list)
     verified_quotes: list[NonBlankStr] = Field(default_factory=list)
     disputed_or_unknown: list[NonBlankStr] = Field(default_factory=list)
+
+    @field_validator("real_year")
+    @classmethod
+    def _sanitize_fs_real_year(cls, value: str | None) -> str | None:
+        return sanitize_placeholder_date(value) if value is not None else None
+
+
+class EnvironmentLock(StrictModel):
+    """Bloqueo ambiental explícito para mantener coherencia de clima, luz, cielo y sonido."""
+
+    time_of_day: TimeOfDayLock
+    weather: NonBlankStr
+    sky_visible: bool
+    ambient_sound_profile: NonBlankStr
+
+
+class SleepSceneBible(StrictModel):
+    """Contrato de estado fijo por episodio para `sleep_history` (`runs/{job_id}/02a_sleep_scene_bible.json`)."""
+
+    historical_setting: NonBlankStr
+    time_of_day: TimeOfDayLock
+    location_progression: list[NonBlankStr] = Field(min_length=3, max_length=4)
+    sensory_palette: list[NonBlankStr] = Field(min_length=1)
+    language: LanguageCode = "en"
+
+
+class StoryBibleTimelineEntry(StrictModel):
+    """Hito cronológico canónico dentro de `StoryBible` con fecha ISO exacta y 1 frase corta."""
+
+    date: NonBlankStr
+    event: NonBlankStr
+
+    @field_validator("date")
+    @classmethod
+    def _normalize_iso_date(cls, value: str) -> str:
+        return sanitize_placeholder_date(value)
+
+
+class StoryBibleSceneOutlineItem(StrictModel):
+    """Plan explícito escena por escena dentro de `StoryBible`."""
+
+    scene_index: int = Field(ge=1)
+    scene_title: NonBlankStr
+    narrative_focus: NonBlankStr
+    primary_milestone_date: NonBlankStr | None = None
+    primary_milestone: NonBlankStr | None = None
+
+    @field_validator("primary_milestone_date")
+    @classmethod
+    def _normalize_milestone_date(cls, value: str | None) -> str | None:
+        return sanitize_placeholder_date(value) if value is not None else None
+
+
+class StoryBible(StrictModel):
+    """Single Source of Truth bloqueada previa a la redacción de escenas (`runs/{job_id}/02a_story_bible.json`)."""
+
+    canonical_subject: NonBlankStr
+    canonical_location: NonBlankStr
+    canonical_timeframe: NonBlankStr
+    verified_timeline: list[StoryBibleTimelineEntry] = Field(min_length=1)
+    canonical_entities: list[NonBlankStr] = Field(min_length=1)
+    scene_outline: list[StoryBibleSceneOutlineItem] = Field(min_length=1)
+
+
+class SceneRegenerationOutput(StrictModel):
+    """Salida JSON estructurada al regenerar una sola escena que falló el QA contra `StoryBible`."""
+
+    narration_text: NonBlankStr
 
 
 class BlueprintBlock(StrictModel):
@@ -146,7 +278,9 @@ class BlueprintBlock(StrictModel):
     target_words: int = Field(ge=50)
     purpose: BlockPurpose
     beats: list[NonBlankStr] = Field(min_length=1)
+    exclusive_facts: list[NonBlankStr] = Field(default_factory=list)
     do_not_reveal_yet: list[NonBlankStr] = Field(default_factory=list)
+    visual_mood: NonBlankStr | None = None
 
 
 class ScriptBlueprint(StrictModel):
@@ -155,6 +289,9 @@ class ScriptBlueprint(StrictModel):
     working_topic: NonBlankStr
     era_and_setting: NonBlankStr
     environment: NonBlankStr | None = None
+    environment_lock: EnvironmentLock | None = None
+    sleep_scene_bible: SleepSceneBible | None = None
+    story_bible: StoryBible | None = None
     core_angle: NonBlankStr
     tone_profile: ToneProfile
     fact_sheet: FactSheet
@@ -169,6 +306,7 @@ class BlockWriterOutput(StrictModel):
     updated_rolling_summary: NonBlankStr
     updated_active_props_and_setting: NonBlankStr
     new_facts_or_names_introduced: list[str] = Field(default_factory=list)
+    used_imagery: list[str] = Field(default_factory=list)
 
 
 class GeneratedBlockRecord(StrictModel):
@@ -181,6 +319,7 @@ class GeneratedBlockRecord(StrictModel):
     updated_rolling_summary: NonBlankStr
     updated_active_props_and_setting: NonBlankStr
     new_facts_or_names_introduced: list[str] = Field(default_factory=list)
+    used_imagery: list[str] = Field(default_factory=list)
 
 
 class BlocksProgressDocument(StrictModel):
@@ -521,7 +660,7 @@ class VisualConfig(StrictModel):
     loop_asset: NonBlankStr | None = None
     fallback_loop_asset: NonBlankStr | None = None
     rotation_clip_count: int | None = Field(default=None, ge=1, le=20)
-    crossfade_sec: float = Field(default=1.5, ge=0.0, le=5.0)
+    crossfade_sec: float = Field(default=1.5, ge=0.0, le=6.0)
     doc_segment_min_sec: float = Field(default=10.0, ge=3.0, le=18.0)
     doc_segment_max_sec: float = Field(default=18.0, ge=5.0, le=20.0)
     enable_doc_overlays: bool = True

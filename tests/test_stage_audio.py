@@ -193,3 +193,84 @@ def test_cli_audio_command(tmp_path: Path) -> None:
     assert mocked.call_args.args[0] == "20261218_100"
     assert mocked.call_args.kwargs["test_mode"] is True
     assert mocked.call_args.kwargs["force"] is True
+
+
+def test_run_audio_stage_sleep_auto_ambient_bed_resolution(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test_sleep.db"
+    job_id = "20261222_200"
+
+    script = ScriptDocument(
+        job_id=job_id,
+        channel_id="sleep_ch",
+        title="Winter Night in a Timber Cabin",
+        language="en",
+        target_duration_sec=35,
+        scenes=[
+            Scene(
+                scene_id=1,
+                narration_text="Warm embers glowed softly in the stone hearth. Snow fell outside.",
+                visual_prompt="Cozy dark timber cabin hearth at night",
+                mood="calm",
+                environment="cabin_woods",
+                pause_after_ms=600,
+            ),
+        ],
+    )
+    save_json_model(script, runs_dir / job_id / "02_script.json")
+
+    sleep_cfg = ChannelConfig(
+        channel_id="sleep_ch",
+        name="Bedtime History",
+        channel_mode="sleep_history",
+        language="en",
+        niche="sleep",
+        source=SourceConfig(type="original"),
+        llm=LLMConfig(provider="openai"),
+        tts=TTSConfig(
+            provider="kokoro",
+            voice="edge_like_calm",
+            speed=0.85,
+            pacing_profile="sleep_history",
+            sentence_pause_ms_range=(850, 1200),
+            paragraph_pause_ms_range=(1800, 2500),
+            scene_pause_ms_range=(1800, 2500),
+        ),
+        audio=AudioConfig(
+            ambient_track=None,
+            target_lufs=-16.0,
+            target_voice_lufs=-16.0,
+            enable_ducking=False,
+            voice_postprocess_profile="sleep_warm",
+            ambient_bed_track="auto",
+            ambient_bed_db=-28.0,
+        ),
+        visual=VisualConfig(mode="atmosphere", resolution="1280x720", burn_subtitles=False),
+        packaging=PackagingConfig(thumbnail_template="tpl.png", brand_colors=["#111111"]),
+    )
+
+    tts = FakeTTS()
+    captured: dict[str, object] = {}
+    real_master_audio = stage_audio.master_audio
+
+    def _spy_master_audio(*args, **kwargs):
+        captured["ambient_bed_track"] = kwargs.get("ambient_bed_track")
+        captured["ambient_bed_db"] = kwargs.get("ambient_bed_db")
+        captured["voice_postprocess_profile"] = kwargs.get("voice_postprocess_profile")
+        return real_master_audio(*args, **kwargs)
+
+    with patch.object(stage_audio, "master_audio", side_effect=_spy_master_audio):
+        res = stage_audio.run_audio_stage(
+            job_id,
+            channel_cfg=sleep_cfg,
+            test_mode=True,
+            runs_dir=runs_dir,
+            db_path=db_path,
+            tts=tts,
+            aligner=_fake_aligner,
+        )
+
+    assert res.skipped is False
+    assert captured["ambient_bed_track"] == "fireplace"
+    assert captured["ambient_bed_db"] == -28.0
+    assert captured["voice_postprocess_profile"] == "sleep_warm"

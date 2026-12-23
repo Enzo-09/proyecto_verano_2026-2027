@@ -90,6 +90,277 @@ _BRACKET_STAGE_DIR_RE = re.compile(r"\[[^\]\n]{1,80}\]")
 _MD_BOLD_RE = re.compile(r"\*\*([^*\n]+)\*\*|__([^_\n]+)__")
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,.;:!?])")
 _SENTENCE_END_PUNCT_RE = re.compile(r"[.!?…]")
+# Divide únicamente por fin de oración completa (`.`, `?`, `!`).
+# Evita partir en puntos suspensivos seguidos de minúscula (ej. `"rise... and fall"`).
+_SENTENCE_SPLIT_RAW_RE = re.compile(
+    r'(?:(?<=[!?]["”’\'\)\]])|(?<=[!?])|(?<=(?<!\.)\.["”’\'\)\]])|(?<=(?<!\.)\.))\s+'
+)
+_ELLIPSIS_SENTENCE_BREAK_RE = re.compile(r'(?:(?<=…)|(?<=\.\.\.))\s+(?=[A-ZÁÉÍÓÚÑ¡¿"“])')
+
+# Normalización de comillas tipográficas y apóstrofes antes de sanitizar/sintetizar.
+_TYPOGRAPHIC_APOSTROPHE_TABLE = str.maketrans(
+    {
+        "\u2019": "'",  # ’
+        "\u2018": "'",  # ‘
+        "\u02bc": "'",  # ʼ
+        "\u2032": "'",  # ′
+        "\u0060": "'",  # `
+        "\u00b4": "'",  # ´
+    }
+)
+_TYPOGRAPHIC_DOUBLE_QUOTE_TABLE = str.maketrans(
+    {
+        "\u201c": '"',  # “
+        "\u201d": '"',  # ”
+    }
+)
+
+# Posesivos y contracciones rotos por espacios o `S` suelta en mayúscula (ej. `farol S light`, `farol 's light`, `farol' s`).
+_SPACED_POSSESSIVE_OR_CONTRACTION_RE = re.compile(
+    r"\b([A-Za-zÀ-ÿ]+)(?:\s+'\s*|\s*'\s+)(s|t|re|ve|ll|d|m)\b",
+    re.IGNORECASE,
+)
+_BROKEN_UPPER_S_POSSESSIVE_RE = re.compile(
+    r"\b([A-Za-zÀ-ÿ][a-zà-ÿ]+)\s+S\b(?!\.)"
+)
+_NON_POSSESSIVE_BEFORE_S: frozenset[str] = frozenset(
+    {
+        "model",
+        "class",
+        "type",
+        "section",
+        "block",
+        "exhibit",
+        "grade",
+        "tier",
+        "level",
+        "point",
+        "plan",
+        "series",
+        "vitamin",
+        "phase",
+        "sector",
+        "station",
+        "ward",
+        "zone",
+        "wing",
+        "gate",
+        "pier",
+        "deck",
+        "bunker",
+        "route",
+        "highway",
+        "line",
+        "track",
+        "category",
+        "group",
+        "rank",
+        "harry",
+        "ulysses",
+        "john",
+        "william",
+        "george",
+        "charles",
+        "robert",
+        "james",
+        "thomas",
+        "edward",
+        "henry",
+        "richard",
+        "arthur",
+        "franklin",
+        "letter",
+        "mark",
+        "variant",
+        "version",
+        "code",
+        "unit",
+        "form",
+        "room",
+        "hall",
+        "building",
+        "tower",
+        "hangar",
+        "berth",
+    }
+)
+
+# Tokens camelCase / pegados sospechosos dentro de prosa narrativa (ej. `EstMasks`, `farolLight`).
+_CAMEL_CASE_TOKEN_RE = re.compile(r"\b[A-Za-zÀ-ÿ]*[a-zà-ÿ][A-ZÀ-Ý][A-Za-zÀ-ÿ]*\b")
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-zà-ÿ])([A-ZÀ-Ý])")
+_LEGIT_CAMEL_PREFIX_RE = re.compile(
+    r"^(?:Mc|Mac|De|Di|Du|La|Le|Van|Von|Fitz)[A-ZÀ-Ý][a-zà-ÿ]+$"
+)
+_LEGIT_CAMEL_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "youtube",
+        "iphone",
+        "ipad",
+        "ios",
+        "macos",
+        "ebay",
+        "paypal",
+        "phd",
+        "powerpoint",
+        "javascript",
+        "typescript",
+        "openai",
+        "chatgpt",
+        "deepmind",
+        "linkedin",
+        "github",
+        "playstation",
+        "spacex",
+        "tiktok",
+        "whatsapp",
+        "wordpress",
+        "wifi",
+        "scifi",
+        "mckinsey",
+    }
+)
+
+# Comillas simples literales alrededor de términos/frases comunes (sin tocar contracciones ni posesivos plurales).
+_LITERAL_SINGLE_QUOTED_RE = re.compile(
+    r"(?<![A-Za-z0-9À-ÿ])"
+    r"'(?!(?:tis|twas|em|cause|til|round|\d{2}s)\b)"
+    r"([^\s'\n][^'\n]{0,120}?(?:'[A-Za-zÀ-ÿ]+[^'\n]{0,80}?)*)"
+    r"'(?![A-Za-z0-9À-ÿ])",
+    re.IGNORECASE,
+)
+_STRAY_SINGLE_QUOTE_RE = re.compile(r"(?:^|\s)'(?=\s|$)")
+
+# Repeticiones tartamudeadas o cortes de palabra antes de TTS (ej. "The catacomb... The catacombs", "catacomb... catacombs", "the the").
+_STUTTER_PHRASE_RE = re.compile(
+    r"\b([A-Za-zÀ-ÿ]+)\s+([A-Za-zÀ-ÿ]{3,})(?:\.{2,}|…|\s*[—–-]+\s*)\s*\1\s+(\2[A-Za-zÀ-ÿ]*)\b",
+    re.IGNORECASE,
+)
+_STUTTER_SINGLE_WORD_RE = re.compile(
+    r"\b([A-Za-zÀ-ÿ]{3,})(?:\.{2,}|…|\s*[—–-]+\s*)\s*(\1[A-Za-zÀ-ÿ]*)\b",
+    re.IGNORECASE,
+)
+_DUPLICATE_CONSECUTIVE_WORD_RE = re.compile(
+    r"\b([A-Za-zÀ-ÿ]+)\s+\1\b",
+    re.IGNORECASE,
+)
+
+# Abreviaturas comunes que NUNCA deben disparar un corte de oración en el splitter TTS.
+_ABBREV_DOT_TOKENS: tuple[str, ...] = (
+    "Dr",
+    "Mr",
+    "Mrs",
+    "Ms",
+    "Mx",
+    "St",
+    "Prof",
+    "Rev",
+    "Gen",
+    "Col",
+    "Maj",
+    "Capt",
+    "Lt",
+    "Sgt",
+    "Cpl",
+    "Pvt",
+    "Cmdr",
+    "Adm",
+    "Gov",
+    "Sen",
+    "Rep",
+    "Pres",
+    "Hon",
+    "Fr",
+    "Sr",
+    "Jr",
+    "Esq",
+    "No",
+    "Nos",
+    "Vol",
+    "Ch",
+    "Fig",
+    "Eq",
+    "vs",
+    "etc",
+    "approx",
+    "ca",
+    "Mt",
+    "Ft",
+    "Ave",
+    "Blvd",
+    "Rd",
+    "Dept",
+    "Est",
+    "Inc",
+    "Ltd",
+    "Corp",
+    "Co",
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "Aug",
+    "Sept",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
+_ABBREV_PROTECT_RE = re.compile(
+    r"\b(" + "|".join(_ABBREV_DOT_TOKENS) + r")\.(?=\s)",
+    re.IGNORECASE,
+)
+_MULTI_DOT_ACRONYM_RE = re.compile(r"\b(?:[A-Za-z]\.){2,}(?=\s|$|[,;:])")
+_SINGLE_INITIAL_RE = re.compile(r"\b([A-Z])\.(?=\s+[A-Z])")
+_DOT_SENTINEL = "\uE000"
+
+# Expansiones seguras en inglés para abreviaturas con punto antes de sintetizar.
+_EN_ABBREVIATION_EXPANSIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bDr\.(?=\s)", re.IGNORECASE), "Doctor"),
+    (re.compile(r"\bMr\.(?=\s)", re.IGNORECASE), "Mister"),
+    (re.compile(r"\bMrs\.(?=\s)", re.IGNORECASE), "Missus"),
+    (re.compile(r"\bMs\.(?=\s)", re.IGNORECASE), "Miss"),
+    (re.compile(r"\bProf\.(?=\s)", re.IGNORECASE), "Professor"),
+    (re.compile(r"\bRev\.(?=\s)", re.IGNORECASE), "Reverend"),
+    (re.compile(r"\bCapt\.(?=\s)", re.IGNORECASE), "Captain"),
+    (re.compile(r"\bSgt\.(?=\s)", re.IGNORECASE), "Sergeant"),
+    (re.compile(r"\bLt\.(?=\s)", re.IGNORECASE), "Lieutenant"),
+    (re.compile(r"\bCol\.(?=\s)", re.IGNORECASE), "Colonel"),
+    (re.compile(r"\bGen\.(?=\s)", re.IGNORECASE), "General"),
+    (re.compile(r"\bCmdr\.(?=\s)", re.IGNORECASE), "Commander"),
+    (re.compile(r"\bSt\.(?=\s+[A-Z])"), "Saint"),
+    (re.compile(r"\bMt\.(?=\s+[A-Z])"), "Mount"),
+    (re.compile(r"\bFt\.(?=\s+[A-Z])"), "Fort"),
+    (re.compile(r"\bU\.S\.A\."), "USA"),
+    (re.compile(r"\bU\.S\."), "US"),
+    (re.compile(r"\bU\.K\."), "UK"),
+)
+
+# Reglas contextuales para homógrafos problemáticos en TTS (en particular `lead` metal /lɛd/ vs verbo /liːd/).
+_LEAD_METAL_BEFORE_RE = re.compile(
+    r"\b("
+    r"made\s+of|cast\s+in|cast\s+of|lined\s+with|filled\s+with|coated\s+in|coated\s+with|"
+    r"wrapped\s+in|sealed\s+with|forged\s+from|forged\s+of|built\s+of|composed\s+of|"
+    r"poisoned\s+by|contaminated\s+with|high\s+levels\s+of|traces\s+of|amounts\s+of|"
+    r"sheets?\s+of|bars?\s+of|blocks?\s+of|pipes?\s+of|ingots?\s+of|chunks?\s+of|pieces?\s+of|"
+    r"heavy|solid|molten|melted|pure|raw|toxic|soft|gray|grey|dull|oxidized|metallic|"
+    r"tin\s+and|zinc\s+and|copper\s+and|iron\s+and|silver\s+and|gold\s+and|mercury\s+and|arsenic\s+and"
+    r")\s+(lead)\b",
+    re.IGNORECASE,
+)
+_LEAD_METAL_AFTER_RE = re.compile(
+    r"\b(lead)(?=(?:[\s-]+(?:"
+    r"pipe|pipes|piping|solder|soldered|poisoning|poisoned|paint|weight|weights|weighted|"
+    r"bullet|bullets|shot|ball|balls|sheet|sheets|plate|plates|box|boxes|coffin|coffins|"
+    r"seal|seals|sealed|lining|lined|shield|shielding|ore|mine|mines|mining|ingot|ingots|"
+    r"bar|bars|block|blocks|wire|casing|core|sinker|sinkers|plumbing|glaze|glazed|dust|"
+    r"fumes|oxide|content|levels?|contamination|toxicity|alloy|metal|mask|masks|apron|"
+    r"foil|type|ballast|keel|acid|acidic|isotope|isotopes|crystal|glass|pipework"
+    r"))\b)",
+    re.IGNORECASE,
+)
+
+# Diccionario fonético / de reemplazo por defecto extensible por usuario o etapa.
+DEFAULT_TTS_PHONETIC_LEXICON: dict[str, str] = {}
 
 _MONTH_DATE_RE = re.compile(
     r"\b("
@@ -276,24 +547,142 @@ def _strip_structural_markers_from_paragraph(raw_para: str, *, has_other_paragra
     joined = _BRACKET_STAGE_DIR_RE.sub(" ", joined)
     # 5. Negritas Markdown residuales
     joined = _MD_BOLD_RE.sub(lambda m: m.group(1) or m.group(2) or "", joined)
-    # 6. Comillas mal cerradas
+    # 6. Comillas tipográficas, mal cerradas, posesivos rotos, comillas simples literales y tokens pegados
     joined = _balance_paired_quotes(joined, "“", "”")
     joined = _balance_paired_quotes(joined, "«", "»")
+    joined = normalize_typographic_quotes(joined)
     joined = _balance_straight_double_quotes(joined)
+    joined = repair_broken_possessives(joined)
+    joined = strip_literal_single_quotes(joined)
+    joined = split_suspicious_glued_tokens(joined)
     # 7. Compactar espacios y puntuación
     joined = _HORIZONTAL_WS_RE.sub(" ", joined).strip()
     joined = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", joined)
     return joined.strip()
 
 
+def normalize_typographic_quotes(text: str) -> str:
+    """Normaliza apóstrofes y comillas tipográficas (`’`, `‘`, `“`, `”`) a ASCII estándar."""
+    if not text:
+        return ""
+    return text.translate(_TYPOGRAPHIC_APOSTROPHE_TABLE).translate(_TYPOGRAPHIC_DOUBLE_QUOTE_TABLE)
+
+
+def detect_broken_possessives(text: str) -> list[str]:
+    """Detecta posesivos rotos como `farol S light` o espacios antes/después del apóstrofe (`farol 's`)."""
+    if not text:
+        return []
+    normalized = normalize_typographic_quotes(text)
+    findings: list[str] = []
+    seen: set[str] = set()
+
+    for match in _SPACED_POSSESSIVE_OR_CONTRACTION_RE.finditer(normalized):
+        snippet = match.group(0).strip()
+        key = snippet.lower()
+        if key not in seen:
+            seen.add(key)
+            findings.append(snippet)
+
+    for match in _BROKEN_UPPER_S_POSSESSIVE_RE.finditer(normalized):
+        stem = match.group(1)
+        if stem.lower() in _NON_POSSESSIVE_BEFORE_S:
+            continue
+        snippet = match.group(0).strip()
+        key = snippet.lower()
+        if key not in seen:
+            seen.add(key)
+            findings.append(snippet)
+
+    return findings
+
+
+def repair_broken_possessives(text: str) -> str:
+    """Repara posesivos/contracciones rotos (`farol S light` -> `farol's light`, `farol 's` -> `farol's`)."""
+    if not text:
+        return ""
+    result = _SPACED_POSSESSIVE_OR_CONTRACTION_RE.sub(
+        lambda m: f"{m.group(1)}'{m.group(2).lower()}",
+        text,
+    )
+
+    def _replace_upper_s(match: re.Match[str]) -> str:
+        stem = match.group(1)
+        if stem.lower() in _NON_POSSESSIVE_BEFORE_S:
+            return match.group(0)
+        return f"{stem}'s"
+
+    return _BROKEN_UPPER_S_POSSESSIVE_RE.sub(_replace_upper_s, result)
+
+
+def detect_suspicious_glued_tokens(text: str) -> list[str]:
+    """Detecta tokens camelCase/pegados sospechosos en prosa narrativa (ej. `EstMasks`, `farolLight`)."""
+    if not text:
+        return []
+    findings: list[str] = []
+    seen: set[str] = set()
+    for match in _CAMEL_CASE_TOKEN_RE.finditer(text):
+        token = match.group(0)
+        if token.lower() in _LEGIT_CAMEL_ALLOWLIST:
+            continue
+        if _LEGIT_CAMEL_PREFIX_RE.match(token):
+            continue
+        if token not in seen:
+            seen.add(token)
+            findings.append(token)
+    return findings
+
+
+def split_suspicious_glued_tokens(text: str) -> str:
+    """Separa tokens camelCase/pegados sospechosos (`EstMasks` -> `Est Masks`) sin tocar apellidos/marcas legítimas."""
+    if not text:
+        return ""
+
+    def _replace_token(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.lower() in _LEGIT_CAMEL_ALLOWLIST or _LEGIT_CAMEL_PREFIX_RE.match(token):
+            return token
+        return _CAMEL_BOUNDARY_RE.sub(r"\1 \2", token)
+
+    return _CAMEL_CASE_TOKEN_RE.sub(_replace_token, text)
+
+
+def strip_literal_single_quotes(text: str) -> str:
+    """Elimina comillas simples literales alrededor de términos comunes (`'EstMasks'`, `'rise'`) sin romper contracciones."""
+    if not text or "'" not in text:
+        return text
+
+    def _unwrap(match: re.Match[str]) -> str:
+        inner = match.group(1).strip()
+        return inner
+
+    result = _LITERAL_SINGLE_QUOTED_RE.sub(_unwrap, text)
+    result = _STRAY_SINGLE_QUOTE_RE.sub(" ", result)
+    return result
+
+
+def clean_stuttered_word_repetitions(text: str) -> str:
+    """Elimina cortes o repeticiones tartamudeadas de palabras antes de TTS (ej. 'The catacomb... The catacombs')."""
+    if not text:
+        return ""
+    result = text
+    # 1) Frase corta cortada + repetición completa: "The catacomb... The catacombs" -> "The catacombs"
+    result = _STUTTER_PHRASE_RE.sub(lambda m: f"{m.group(1)} {m.group(3)}", result)
+    # 2) Palabra suelta cortada + repetición completa: "catacomb... catacombs" -> "catacombs"
+    result = _STUTTER_SINGLE_WORD_RE.sub(lambda m: m.group(2), result)
+    # 3) Palabra duplicada consecutiva accidental: "the the" -> "the"
+    result = _DUPLICATE_CONSECUTIVE_WORD_RE.sub(lambda m: m.group(1), result)
+    return result
+
+
 def sanitize_text_for_tts(text: str) -> str:
     """Post-procesador obligatorio previo al TTS.
 
-    Elimina marcadores estructurales que nunca deben locutarse:
+    Elimina marcadores estructurales y repeticiones/cortes que nunca deben locutarse:
     - Encabezados Markdown (`#`, `##`, etc.)
     - Numeración de capítulos/escenas al inicio de línea (`1.`, `2.`, `Chapter 2:`, `Scene 1:`)
     - Corchetes de acotación (`[pause]`, `[music]`, etc.)
     - Comillas mal cerradas (`"`, `“`/`”`, `«`/`»`)
+    - Cortes o repeticiones tartamudeadas de palabras (`"The catacomb... The catacombs"`)
     """
     if not text:
         return ""
@@ -303,6 +692,7 @@ def sanitize_text_for_tts(text: str) -> str:
     paragraphs: list[str] = []
     for raw_para in raw_paragraphs:
         cleaned = _strip_structural_markers_from_paragraph(raw_para, has_other_paragraphs=has_other)
+        cleaned = clean_stuttered_word_repetitions(cleaned)
         if cleaned:
             paragraphs.append(cleaned)
     return "\n\n".join(paragraphs)
@@ -347,12 +737,91 @@ def _is_english_language(language: str | None) -> bool:
     return norm == "en" or norm.startswith("en-")
 
 
-def normalize_text_for_tts(text: str, *, language: str = "en") -> str:
+def split_sentences_safe(text: str) -> list[str]:
+    """Divide texto en oraciones completas (`.`, `?`, `!`) sin cortar en abreviaturas ni en elipsis internas."""
+    if not text or not text.strip():
+        return []
+    protected = _MULTI_DOT_ACRONYM_RE.sub(lambda m: m.group(0).replace(".", _DOT_SENTINEL), text)
+    protected = _ABBREV_PROTECT_RE.sub(lambda m: f"{m.group(1)}{_DOT_SENTINEL}", protected)
+    protected = _SINGLE_INITIAL_RE.sub(lambda m: f"{m.group(1)}{_DOT_SENTINEL}", protected)
+    # Dividir primero por fin de oración estricta (`.`, `?`, `!`), luego por elipsis solo si inicia oración con mayúscula.
+    primary_parts = _SENTENCE_SPLIT_RAW_RE.split(protected)
+    parts: list[str] = []
+    for part in primary_parts:
+        for sub in _ELLIPSIS_SENTENCE_BREAK_RE.split(part):
+            cleaned = sub.replace(_DOT_SENTINEL, ".").strip()
+            if cleaned:
+                parts.append(cleaned)
+    return parts
+
+
+def normalize_tts_abbreviations(text: str, *, language: str = "en") -> str:
+    """Expande abreviaturas comunes con punto (Dr., Mr., St., U.S.) a forma hablada natural."""
+    if not text or not _is_english_language(language):
+        return text
+    result = text
+    for pattern, replacement in _EN_ABBREVIATION_EXPANSIONS:
+        result = pattern.sub(replacement, result)
+    return result
+
+
+def _match_case(source: str, replacement: str) -> str:
+    if source.isupper():
+        return replacement.upper()
+    if source[:1].isupper():
+        return replacement[:1].upper() + replacement[1:]
+    return replacement
+
+
+def apply_tts_phonetic_lexicon(
+    text: str,
+    *,
+    language: str = "en",
+    custom_lexicon: dict[str, str] | None = None,
+) -> str:
+    """Aplica reglas de homógrafos (ej. `lead` metal -> `led`) y un diccionario fonético opcional para TTS."""
+    if not text:
+        return ""
+    result = text
+
+    if _is_english_language(language):
+        result = _LEAD_METAL_BEFORE_RE.sub(
+            lambda m: f"{m.group(1)} {_match_case(m.group(2), 'led')}",
+            result,
+        )
+        result = _LEAD_METAL_AFTER_RE.sub(
+            lambda m: _match_case(m.group(1), "led"),
+            result,
+        )
+
+    merged_lexicon: dict[str, str] = {}
+    merged_lexicon.update(DEFAULT_TTS_PHONETIC_LEXICON)
+    if custom_lexicon:
+        merged_lexicon.update(custom_lexicon)
+
+    for term, replacement in merged_lexicon.items():
+        clean_term = term.strip()
+        clean_repl = replacement.strip()
+        if not clean_term or not clean_repl:
+            continue
+        pattern = re.compile(rf"\b{re.escape(clean_term)}\b", re.IGNORECASE)
+        result = pattern.sub(lambda m, r=clean_repl: _match_case(m.group(0), r), result)
+
+    return result
+
+
+def normalize_text_for_tts(
+    text: str,
+    *,
+    language: str = "en",
+    phonetic_lexicon: dict[str, str] | None = None,
+) -> str:
     """Normaliza y sanitiza texto justo antes de enviarlo al motor TTS.
 
     1. Elimina encabezados Markdown, numeración de capítulos/escenas, acotaciones `[...]` y comillas rotas.
     2. Une saltos de línea simples dentro de cada párrafo (preservando `\\n\\n`).
-    3. En inglés, convierte fechas con coma y años de 4 dígitos a lectura natural hablada.
+    3. En inglés, convierte fechas con coma y años de 4 dígitos, expande abreviaturas (Dr., Mr., etc.)
+       y aplica el diccionario fonético/homógrafos (`lead` metal -> `led`) solo en memoria para TTS.
     """
     sanitized = sanitize_text_for_tts(text)
     cleaned = clean_single_newlines(sanitized)
@@ -360,4 +829,6 @@ def normalize_text_for_tts(text: str, *, language: str = "en") -> str:
         return ""
     if _is_english_language(language):
         cleaned = normalize_english_dates_and_years(cleaned)
+        cleaned = normalize_tts_abbreviations(cleaned, language=language)
+    cleaned = apply_tts_phonetic_lexicon(cleaned, language=language, custom_lexicon=phonetic_lexicon)
     return cleaned

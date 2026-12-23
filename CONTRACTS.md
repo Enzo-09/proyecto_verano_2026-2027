@@ -106,9 +106,17 @@ Ficha histórica de fact-check, coherencia de época y `fact_sheet` estructurado
 | `period_material_vocabulary` | `list[string]` | Sí | `min_length = 1`; objetos, materiales, iluminación y vestimenta fieles a la época (ej. papiro, lámparas de aceite). |
 | `anachronisms_to_avoid` | `list[string]` | No (`[]`) | Lista de objetos/términos anacrónicos prohibidos para esa época y lugar. |
 | `real_entities` | `list[FactSheetEntity]` | No (`[]`) | Nombres reales de personas, barcos, lugares, instituciones o eventos verificados (`name`, `type`, `verified_role_or_detail`). |
-| `key_dates` | `list[FactSheetDate]` | No (`[]`) | Fechas reales verificadas con su evento (`date`, `event`). |
+| `key_dates` | `list[FactSheetDate]` | No (`[]`) | Fechas reales verificadas con su evento (`date`, `event`); sanitiza fechas placeholder `YYYY-01-01` -> `YYYY` y `YYYY-MM` -> `MONTH YYYY`. |
 | `verified_quotes` | `list[string]` | No (`[]`) | Citas textuales verificadas y atribuibles; cada elemento no vacío. |
 | `legend_or_unconfirmed` | `list[string]` | No (`[]`) | Partes que son leyenda, relato no confirmado o hipótesis disputada frente a hecho documentado; cada elemento no vacío. |
+| `canonical_subject` | `string \| null` | No (`null`) | Nombre canónico y exacto del caso/episodio (ej. `"The Lead Masks Case"`). |
+| `real_year` | `string \| null` | No (`null`) | Año o mes/año real del caso (sanitizado sin `YYYY-01-01`, ej. `"AUGUST 1966"` o `"1966"`). |
+| `real_location` | `string \| null` | No (`null`) | Ubicación geográfica real y específica del caso (ej. `"Morro do Vintém, Niterói, Rio de Janeiro, Brazil"`). |
+| `setting_type` | `string \| null` | No (`null`) | Tipo de escenario físico del caso (`coastal_hill`, `urban_archive`, `maritime`, `forest`, `mountain_snow`, `desert`, `interior_archive`, `aerial`, `volcanic_climate`) usado para seleccionar clips/animaciones de fondo coherentes. |
+| `key_people` | `list[string]` | No (`[]`) | Lista de nombres reales de personas involucradas en el caso. |
+| `verified_timeline` | `list[FactSheetDate]` | No (`[]`) | 5 a 8 hitos cronológicos reales del caso (`date`, `event`), sin fechas placeholder `YYYY-01-01`. |
+| `core_mysteries` | `list[string]` | No (`[]`) | Preguntas o anomalías centrales verificadas del caso. |
+| `forbidden_tangents` | `list[string]` | No (`[]`) | Lista explícita de otros casos, países, siglos o barcos/artefactos ajenos prohibidos para evitar deriva del LLM. |
 
 ---
 
@@ -120,12 +128,44 @@ Plano narrativo estructurado y ficha de hechos verificados generado en el Paso 1
 | --- | --- | --- | --- |
 | `working_topic` | `string` | Sí | No vacía. |
 | `era_and_setting` | `string` | Sí | No vacía. |
-| `environment` | `string \| null` | No (`null`) | Si está presente, no vacía; etiqueta temática de escenario (`snow_mountains`, `open_water`, `great_lakes_storm`, `renaissance_city`, `interior_apothecary`, `desert`, `forest`, `ancient_harbor`, `ancient_city`, `medieval_town`, `aviation_ocean`, `arctic_ice`) usada para filtrar fondos y siluetas. |
+| `environment` | `string \| null` | No (`null`) | Si está presente, no vacía; etiqueta temática de escenario (`coastal_hill`, `urban_archive`, `snow_mountains`, `volcanic_climate`, `cabin_woods`, `open_water`, `great_lakes_storm`, `renaissance_city`, `interior_apothecary`, `desert`, `forest`, `ancient_harbor`, `ancient_city`, `medieval_town`, `aviation_ocean`, `arctic_ice`) usada para filtrar fondos y siluetas. |
+| `environment_lock` | `EnvironmentLock \| null` | No (`null`) | Bloqueo ambiental opcional (`time_of_day`: `"dusk" \| "night" \| "pre-dawn"`, `weather`, `sky_visible`: `bool`, `ambient_sound_profile`) usado en `sleep_history` para garantizar coherencia total de clima, iluminación, visibilidad del cielo y perfil sonoro. |
+| `sleep_scene_bible` | `SleepSceneBible \| null` | No (`null`) | Contrato de estado fijo por episodio para `sleep_history` (persistido también en `02a_sleep_scene_bible.json` antes de redactar secciones). |
+| `story_bible` | `StoryBible \| null` | No (`null`) | Single Source of Truth bloqueada por episodio para `archive_documentary` (persistida también en `02a_story_bible.json` antes de redactar escenas). |
 | `core_angle` | `string` | Sí | No vacía. |
 | `tone_profile` | `"calm_sleep" \| "investigative_documentary"` | Sí | Literal exacto. |
-| `fact_sheet` | `FactSheet` | Sí | `exact_location` (`string \| null`, opcional), `entities` (`name`, `type`, `verified_role_or_detail`), `key_dates` (`date`, `event`), `confirmed_facts`, `verified_quotes` (`list[string]`, opcional), `disputed_or_unknown`. |
+| `fact_sheet` | `FactSheet` | Sí | `canonical_subject` (`string \| null`), `real_year` (`string \| null`), `real_location` (`string \| null`), `setting_type` (`string \| null`), `exact_location` (`string \| null`), `key_people` (`list[string]`), `entities` (`name`, `type`, `verified_role_or_detail`), `verified_timeline` (`list[FactSheetDate]`), `key_dates` (`date`, `event`), `confirmed_facts`, `core_mysteries` (`list[string]`), `forbidden_tangents` (`list[string]`), `verified_quotes` (`list[string]`), `disputed_or_unknown`. |
 | `visual_anchors` | `list[string]` | Sí | `min_length = 1`; cada elemento no vacío. |
-| `blocks` | `list[BlueprintBlock]` | Sí | `min_length = 1`; cada bloque tiene `block_index >= 1`, `title`, `target_words >= 50`, `purpose`, `beats` (`min_length = 1`) y `do_not_reveal_yet`. |
+| `blocks` | `list[BlueprintBlock]` | Sí | `min_length = 1`; cada bloque tiene `block_index >= 1`, `title`, `target_words >= 50`, `purpose`, `beats` (`min_length = 1`), `exclusive_facts` (`list[string]`, opcional, hechos concretos exclusivos asignados solo a ese bloque), `do_not_reveal_yet` y `visual_mood` (`string \| null`, opcional, atmósfera visual sugerida para el bloque). |
+
+### `02a_story_bible.json` — `StoryBible`
+
+Single Source of Truth bloqueada generada antes de redactar las escenas en `archive_documentary` (también embebida en `ScriptBlueprint.story_bible`), inyectada en cada escena junto al ítem actual de `scene_outline` y las últimas 2 oraciones de la escena anterior, y validada escena por escena en el QA final de la Etapa 01.
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `canonical_subject` | `string` | Sí | No vacía; sujeto o caso canónico exacto (ej. `"Kaspar Hauser"`). |
+| `canonical_location` | `string` | Sí | No vacía; ubicación geográfica canónica permitida (ej. `"Nuremberg / Ansbach, Bavaria, Germany"`). |
+| `canonical_timeframe` | `string` | Sí | No vacía; rango o año temporal canónico (ej. `"1828-1833"`). |
+| `verified_timeline` | `list[StoryBibleTimelineEntry]` | Sí | `min_length = 1` (4 a 6 hitos cronológicos recomendados); cada ítem tiene `date` (fecha ISO exacta, sanitizada sin `YYYY-01-01`) y `event` (1 frase corta). Todas las escenas y tarjetas visuales deben usar exclusivamente estas fechas para esos hitos. |
+| `canonical_entities` | `list[string]` | Sí | `min_length = 1`; lista de personas, lugares e instituciones reales permitidos en el episodio. |
+| `scene_outline` | `list[StoryBibleSceneOutlineItem]` | Sí | `min_length = 1`; plan explícito escena por escena con `scene_index >= 1`, `scene_title`, `narrative_focus`, `primary_milestone_date` (`string \| null`) y `primary_milestone` (`string \| null`). |
+
+### `SceneRegenerationOutput` (modelo interno de reintento por escena)
+
+Salida JSON estructurada usada por `prompts/01h_regenerate_scene_archive.md` al regenerar selectivamente una escena individual de `02_script.json` que falló el QA determinista contra `StoryBible` (hasta 2 reintentos). Contiene únicamente `narration_text` (`string` no vacía).
+
+### `02a_sleep_scene_bible.json` — `SleepSceneBible`
+
+Contrato de estado fijo por episodio generado antes de redactar las secciones en `sleep_history` (también embebido en `ScriptBlueprint.sleep_scene_bible`) y pasado junto al último párrafo de la sección anterior en cada bloque nuevo.
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `historical_setting` | `string` | Sí | No vacía; lugar y época concretos (ej. `"Renaissance Florence, 1482"`, `"Ancient Alexandria, 3rd Century BC"`). |
+| `time_of_day` | `"dusk" \| "night" \| "pre-dawn"` | Sí | Literal exacto; siempre atardecer, noche o madrugada tranquila (prohibidos amaneceres, cielo azul brillante o `"long peaceful day ahead"`). |
+| `location_progression` | `list[string]` | Sí | Entre **3 y 4** espacios físicos conectados con transiciones graduales y lógicas; cada elemento no vacío. |
+| `sensory_palette` | `list[string]` | Sí | `min_length = 1`; detalles sensoriales, materiales, luz y sonido coherentes con la época y el horario nocturno. |
+| `language` | `string` | No (`"en"`) | Código de idioma del canal (`min_length=2`, `max_length=10`, ej. `"en"`). |
 
 ### `02a_topic_lock.json` — candado de tema (artefacto auxiliar, no es un modelo Pydantic)
 
@@ -139,7 +179,7 @@ Progreso incremental de bloques redactados en el Paso 2 (`prompts/01b_block_writ
 
 | Campo | Tipo | Requerido | Restricciones |
 | --- | --- | --- | --- |
-| `blocks` | `list[GeneratedBlockRecord]` | No (`[]`) | Cada registro contiene `block_index`, `title`, `purpose`, `narration_text`, `updated_rolling_summary`, `updated_active_props_and_setting` y `new_facts_or_names_introduced`. |
+| `blocks` | `list[GeneratedBlockRecord]` | No (`[]`) | Cada registro contiene `block_index`, `title`, `purpose`, `narration_text`, `updated_rolling_summary`, `updated_active_props_and_setting`, `new_facts_or_names_introduced` y `used_imagery` (imágenes/objetos sensoriales ya utilizados en ese bloque, también presente en `BlockWriterOutput`). |
 
 ---
 
@@ -184,6 +224,10 @@ Guion estructurado y narrable.
 **Invariantes:**
 - `scenes` no puede estar vacía.
 - Los `scene_id` deben ser únicos, estrictamente crecientes y secuenciales comenzando en `1` (`1, 2, ..., N`).
+
+### `02_script_qa_report.json` — reporte auxiliar de QA pre-TTS (artefacto auxiliar, no es un modelo Pydantic)
+
+JSON plano escrito de forma atómica al finalizar la Etapa 01 (`prompts/01f_script_preflight_qa.md`) en `runs/{job_id}/02_script_qa_report.json`: `{"status": "applied" | "fallback", "qa_fixes_applied": [...], "tts_pronunciation_flags": [...], "error"?: string}`. Almacena los arreglos y banderas de pronunciación devueltos por el editor pre-flight sin contaminar el esquema estricto de `02_script.json`. Si el QA devuelve JSON malformado o falla la validación de `ScriptDocument`, el stage mantiene el `02_script.json` original (`status: "fallback"`) y registra un `WARNING`.
 
 ```json
 {
@@ -450,12 +494,12 @@ Empaquetado final para publicación en YouTube.
 | `ambient_db` | `float` | No (`-24.0`) | `<= 0.0`. Fallback retrocompatible si `music_gain_db_under_voice` es `null`. |
 | `target_lufs` | `float` | No (`-16.0`) | `-36.0 <= target_lufs <= 0.0`. Fallback retrocompatible si `target_voice_lufs` es `null`. |
 | `target_voice_lufs` | `float \| null` | No (`null`) | Si está presente, `-36.0 <= target_voice_lufs <= 0.0`. Objetivo de sonoridad para la pista de voz (ej. `-15.0`). |
-| `music_gain_db_under_voice` | `float \| null` | No (`null`) | Si está presente, `<= 0.0`. Ganancia en dB de la cama musical bajo la voz (ej. `-26` a `-30` dB en `sleep_history`, `-18` a `-22` dB en `archive_documentary`). |
+| `music_gain_db_under_voice` | `float \| null` | No (`null`) | Si está presente, `<= 0.0`. Ganancia en dB de la cama musical bajo la voz (ej. `-26` a `-30` dB en `sleep_history`, `-23` a `-26` dB en `archive_documentary`). |
 | `enable_ducking` | `bool` | No (`true`) | Habilita compresión dinámica `sidechaincompress` de la música usando la pista de voz como sidechain. |
-| `voice_postprocess_profile` | `"auto" \| "sleep_warm" \| "documentary_clear" \| "edge_broadcast" \| "none"` | No (`"auto"`) | Perfil de post-procesamiento FFmpeg sobre la voz antes de `loudnorm` (`"auto"` usa `"sleep_warm"` en `sleep_history` y `"documentary_clear"` en `archive_documentary`; `"documentary_clear"` y `"edge_broadcast"` aplican la cadena cálida/presencia tipo broadcast antes de mezclar con música). |
+| `voice_postprocess_profile` | `"auto" \| "sleep_warm" \| "documentary_clear" \| "edge_broadcast" \| "none"` | No (`"auto"`) | Perfil de post-procesamiento FFmpeg sobre la voz antes de `loudnorm` (`"auto"` usa `"sleep_warm"` en `sleep_history` y `"documentary_clear"` en `archive_documentary`; `"sleep_warm"` recorta agudos/sibilancia con `equalizer` en 4.2 kHz y `lowpass=f=6500` más compresión suave; `"documentary_clear"` y `"edge_broadcast"` aplican la cadena cálida/presencia tipo broadcast antes de mezclar con música). |
 | `flatten_music_dynamics` | `bool \| null` | No (`null`) | Si es `true` (o `null` en `sleep_history`), aplica compresión y limitador sobre la pista musical para aplanar crescendos antes de atenuar su volumen. |
-| `ambient_bed_track` | `string \| null` | No (`null`) | Lecho ambiental continuo opcional ultra suave: ruta a archivo de audio o preset procedural `"wind"`, `"rain"` o `"night"`. |
-| `ambient_bed_db` | `float` | No (`-34.0`) | `<= 0.0`. Ganancia en dB del lecho ambiental continuo. |
+| `ambient_bed_track` | `string \| null` | No (`null`) | Lecho ambiental continuo opcional ultra suave: ruta a archivo de audio (loopeado con crossfade `acrossfade`), `"auto"` (coherente con la escena/entorno) o preset procedural `"fireplace"`, `"wind"`, `"rain"` o `"night"`. |
+| `ambient_bed_db` | `float` | No (`-34.0`) | `<= 0.0`. Ganancia en dB del lecho ambiental continuo respecto a la voz (ej. `-26` a `-30` dB en `sleep_history`). |
 | `music_style_hint` | `string \| null` | No (`null`) | Etiqueta descriptiva opcional del estilo musical esperado para el canal (si está presente, no vacía). |
 
 ### `VisualConfig`
@@ -472,7 +516,7 @@ Empaquetado final para publicación en YouTube.
 | `loop_asset` | `string \| null` | No (`null`) | Si está presente, no vacía. Archivo opcional dentro de `assets/loops/` (ej. `"assets/loops/rain.mp4"` o `"rain.mp4"`) usado en modo `atmosphere`; `null` selecciona automáticamente según época/atmósfera del blueprint. |
 | `fallback_loop_asset` | `string \| null` | No (`null`) | Si está presente, no vacía. Loop seguro dentro de `assets/loops/` usado cuando no hay match de época o el `loop_asset` es incompatible con `era_and_setting`. |
 | `rotation_clip_count` | `integer \| null` | No (`null`) | Si está presente, `1 <= rotation_clip_count <= 20`. Cantidad base de segmentos visuales (en `archive_documentary` largos se subdivide automáticamente en segmentos de `doc_segment_min_sec`–`doc_segment_max_sec`). |
-| `crossfade_sec` | `float` | No (`1.5`) | `0.0 <= crossfade_sec <= 5.0`. Duración del crossfade suave entre clips/escenas (`0.6`–`1.0`s en `archive_documentary`, `3.0`–`4.0`s en `sleep_history`). |
+| `crossfade_sec` | `float` | No (`1.5`) | `0.0 <= crossfade_sec <= 6.0`. Duración del crossfade suave entre clips/escenas (`0.6`–`1.0`s en `archive_documentary`, `4.0`–`6.0`s en `sleep_history`). |
 | `doc_segment_min_sec` | `float` | No (`10.0`) | `3.0 <= doc_segment_min_sec <= 18.0`. Duración mínima objetivo por segmento visual en `archive_documentary`. |
 | `doc_segment_max_sec` | `float` | No (`18.0`) | `5.0 <= doc_segment_max_sec <= 20.0` y `>= doc_segment_min_sec`. Duración máxima estricta por segmento visual en `archive_documentary` (nunca > 20s seguidos). |
 | `enable_doc_overlays` | `bool` | No (`true`) | Habilita placas minimalistas opcionales de fecha/lugar o citas de transmisión en `archive_documentary`. |

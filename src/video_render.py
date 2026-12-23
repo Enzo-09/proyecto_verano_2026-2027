@@ -24,21 +24,41 @@ from typing import Any, Literal
 
 import yaml
 
-from src.models import AudioManifest, HistoricalCard, Scene, ScriptBlueprint, ScriptDocument
+from src.models import AudioManifest, FactSheet, HistoricalCard, Scene, ScriptBlueprint, ScriptDocument, StoryBible
 from src.providers.image import parse_resolution, scene_image_path
 from src.utils import get_logger, run_cmd
 from src.visual_scenes import (
+    SLEEP_VARIANT_COUNT,
     DocumentaryOverlay,
     DocumentaryShotType,
     _is_modern_era,
     classify_documentary_shot,
+    extract_distinct_timeline_entries,
     extract_documentary_overlay,
+    extract_map_place_labels,
+    extract_primary_quote,
+    get_compatible_shot_types,
+    has_real_numeric_data,
     infer_environment,
+    infer_theme_category,
     infer_visual_theme,
     normalize_environment,
     render_documentary_overlay_png,
     render_documentary_plate,
     render_sleep_atmosphere_plate,
+    resolve_active_timeline_index,
+    resolve_sleep_segment_theme,
+)
+
+_HEADERED_DOC_PLATES: frozenset[str] = frozenset(
+    {
+        "evidence_dossier",
+        "timeline_card",
+        "transmission_excerpt",
+        "archival_ledger",
+        "atmospheric_chart",
+        "radar_sonar_grid",
+    }
 )
 
 TMP_CLIPS_DIRNAME = "tmp_clips"
@@ -56,7 +76,10 @@ DEFAULT_CROSSFADE_SEC = 1.5
 DEFAULT_DOC_CROSSFADE_SEC = 0.8
 DEFAULT_DOC_SEGMENT_MIN_SEC = 10.0
 DEFAULT_DOC_SEGMENT_MAX_SEC = 18.0
-DEFAULT_SLEEP_CROSSFADE_SEC = 3.5
+DEFAULT_SLEEP_CROSSFADE_SEC = 5.0
+SLEEP_MIN_LOOP_RECYCLE_SEC = 270.0
+SLEEP_KEN_BURNS_ZOOM_MAX = 1.04
+SLEEP_STATIC_LOOP_KEN_BURNS_SEC = 40.0
 DEFAULT_SLEEP_DIM_START_SEC = 300.0
 DEFAULT_SLEEP_DIM_END_SEC = 600.0
 DEFAULT_SLEEP_DIM_MAX_OPACITY = 0.55
@@ -169,12 +192,26 @@ _WATER_ASSET_TAGS: frozenset[str] = frozenset(
     {"ocean", "sea", "dark_ocean", "cold_sea", "arctic_ocean", "maritime", "open_water", "great_lakes_storm", "water"}
 )
 _LAND_NON_WATER_ENVIRONMENTS: frozenset[str] = frozenset(
-    {"snow_mountains", "desert", "forest", "renaissance_city", "interior_apothecary", "ancient_city", "medieval_town"}
+    {
+        "coastal_hill",
+        "urban_archive",
+        "snow_mountains",
+        "volcanic_climate",
+        "cabin_woods",
+        "desert",
+        "forest",
+        "renaissance_city",
+        "interior_apothecary",
+        "ancient_city",
+        "medieval_town",
+    }
 )
 _MODERN_WINDOW_ASSET_TAGS: frozenset[str] = frozenset({"modern_window", "night_city", "cozy_rain", "neon"})
 _NON_MODERN_WINDOW_ENVIRONMENTS: frozenset[str] = frozenset(
     {
         "snow_mountains",
+        "volcanic_climate",
+        "cabin_woods",
         "desert",
         "open_water",
         "great_lakes_storm",
@@ -187,6 +224,9 @@ _NON_MODERN_WINDOW_ENVIRONMENTS: frozenset[str] = frozenset(
 )
 
 
+_SLEEP_EXCLUSIVE_LOOP_TAGS: frozenset[str] = frozenset({"cozy_rain", "night_rain", "sleep_only", "bedtime"})
+
+
 @dataclass(slots=True)
 class LoopAssetMetadata:
     """Metadatos de época/escenario para un clip o imagen dentro de `assets/loops/`."""
@@ -197,6 +237,7 @@ class LoopAssetMetadata:
     environments: set[str] = field(default_factory=set)
     exclude_eras: set[str] = field(default_factory=set)
     exclude_environments: set[str] = field(default_factory=set)
+    channel_modes: set[str] = field(default_factory=set)
 
 
 @dataclass(slots=True)
@@ -721,17 +762,34 @@ def _normalize_loop_clip(
     fps: int,
     encoder: str,
     logger: Any,
+    sleep_ken_burns: bool = False,
+    segment_index: int = 0,
 ) -> tuple[Path, float]:
-    vf = (
-        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{height},fps={fps},format=yuv420p,setpts=PTS-STARTPTS"
-    )
     tmp_dst = _atomic_tmp_mp4(dst)
-    input_args = (
-        ["-loop", "1", "-t", "5.0", "-i", str(src)]
-        if src.suffix.lower() in SUPPORTED_LOOP_IMAGE_EXTENSIONS
-        else ["-i", str(src)]
-    )
+    is_static_image = src.suffix.lower() in SUPPORTED_LOOP_IMAGE_EXTENSIONS
+    if is_static_image and sleep_ken_burns:
+        kb_frames = max(1, round(SLEEP_STATIC_LOOP_KEN_BURNS_SEC * fps))
+        vf = _build_ken_burns_filter(
+            scene_id=segment_index + 1,
+            width=width,
+            height=height,
+            fps=fps,
+            total_frames=kb_frames,
+            fade_sec=0.0,
+            zoom_max=SLEEP_KEN_BURNS_ZOOM_MAX,
+            upscale_factor=DEFAULT_UPSCALE_FACTOR,
+        )
+        input_args = ["-i", str(src)]
+    else:
+        vf = (
+            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},fps={fps},format=yuv420p,setpts=PTS-STARTPTS"
+        )
+        input_args = (
+            ["-loop", "1", "-t", "5.0", "-i", str(src)]
+            if is_static_image
+            else ["-i", str(src)]
+        )
     cmd = [
         "ffmpeg",
         "-y",
@@ -763,16 +821,34 @@ def _select_varied_loop_sequence(
     target_duration_sec: float,
     *,
     seed: int | None = None,
+    min_recycle_sec: float = 0.0,
 ) -> list[Path]:
     rng = random.Random(seed)
     sequence: list[Path] = []
     accumulated = 0.0
     last_path: Path | None = None
+    last_used_at: dict[Path, float] = {}
 
     while accumulated < target_duration_sec:
-        candidates = [item for item in loops if item[0] != last_path] if len(loops) > 1 else loops
-        chosen_path, chosen_dur = rng.choice(candidates)
+        if len(loops) == 1:
+            chosen_path, chosen_dur = loops[0]
+        else:
+            candidates = [item for item in loops if item[0] != last_path]
+            if min_recycle_sec > 0.0:
+                fresh = [
+                    item
+                    for item in candidates
+                    if item[0] not in last_used_at or (accumulated - last_used_at[item[0]]) >= min_recycle_sec
+                ]
+                if fresh:
+                    chosen_path, chosen_dur = rng.choice(fresh)
+                else:
+                    # Elegir el loop usado hace más tiempo para maximizar el intervalo de reciclado
+                    chosen_path, chosen_dur = min(candidates, key=lambda item: last_used_at.get(item[0], -1.0))
+            else:
+                chosen_path, chosen_dur = rng.choice(candidates)
         sequence.append(chosen_path)
+        last_used_at[chosen_path] = accumulated
         accumulated += chosen_dur
         last_path = chosen_path
 
@@ -817,6 +893,7 @@ def load_loop_catalog(loops_dir: str | Path = DEFAULT_LOOPS_DIR) -> list[LoopAss
         environments: set[str] = set()
         exclude_eras: set[str] = set()
         exclude_environments: set[str] = set()
+        channel_modes: set[str] = set()
 
         # Subcarpetas funcionan como etiquetas directas (ej. `assets/loops/snow_mountains/clip.mp4`).
         for parent_part in rel.parts[:-1]:
@@ -850,6 +927,10 @@ def load_loop_catalog(loops_dir: str | Path = DEFAULT_LOOPS_DIR) -> list[LoopAss
                 norm_env = normalize_environment(str(e_env)) or _normalize_tag(str(e_env))
                 if norm_env:
                     exclude_environments.add(norm_env)
+            for cm in meta.get("channel_modes") or []:
+                norm_cm = _normalize_tag(str(cm))
+                if norm_cm:
+                    channel_modes.add(norm_cm)
 
         items.append(
             LoopAssetMetadata(
@@ -859,6 +940,7 @@ def load_loop_catalog(loops_dir: str | Path = DEFAULT_LOOPS_DIR) -> list[LoopAss
                 environments=environments,
                 exclude_eras=exclude_eras,
                 exclude_environments=exclude_environments,
+                channel_modes=channel_modes,
             )
         )
     return items
@@ -867,19 +949,36 @@ def load_loop_catalog(loops_dir: str | Path = DEFAULT_LOOPS_DIR) -> list[LoopAss
 def is_loop_compatible_with_environment(
     meta: LoopAssetMetadata | None,
     environment: str | None,
+    *,
+    channel_mode: str | None = None,
 ) -> bool:
-    """Devuelve False si un loop es temáticamente incompatible con el `environment` del video."""
-    if meta is None or not environment or environment == "generic_archive":
+    """Devuelve False si un loop es incompatible con `channel_mode`, `environment` o categoría del video."""
+    if meta is None:
         return True
-    norm_env = normalize_environment(environment) or _normalize_tag(environment)
+
+    if channel_mode:
+        norm_mode = _normalize_tag(channel_mode)
+        if meta.channel_modes and norm_mode not in meta.channel_modes:
+            return False
+        if norm_mode == "archive_documentary" and (meta.tags & _SLEEP_EXCLUSIVE_LOOP_TAGS) and norm_mode not in meta.channel_modes:
+            return False
+
+    norm_env = (normalize_environment(environment) or _normalize_tag(environment)) if environment else "generic_archive"
+    asset_all_tags = meta.tags | meta.environments
+    theme_category = infer_theme_category(norm_env)
+
+    # Regla dura por categoría temática: B-roll de océano/marítimo solo para temas marítimos o aéreos
+    # (nunca en temas terrestres, climáticos/volcánicos, urbanos/históricos ni genéricos).
+    if (asset_all_tags & _WATER_ASSET_TAGS) and theme_category not in {"maritime", "aerial"}:
+        return False
+
     if not norm_env or norm_env == "generic_archive":
         return True
 
     if norm_env in meta.exclude_environments:
         return False
 
-    # Regla dura: nunca mezclar agua/océano en escenarios terrestres (nieve/montaña, desierto, ciudad, interior)
-    asset_all_tags = meta.tags | meta.environments
+    # Regla dura: nunca mezclar agua/océano en escenarios terrestres (nieve/montaña, volcán/clima, cabaña, desierto, ciudad, interior)
     if norm_env in _LAND_NON_WATER_ENVIRONMENTS and (asset_all_tags & _WATER_ASSET_TAGS):
         return False
 
@@ -920,14 +1019,17 @@ def select_era_coherent_loops(
     loops_dir: str | Path = DEFAULT_LOOPS_DIR,
     blueprint: ScriptBlueprint | None = None,
     historical_card: HistoricalCard | None = None,
+    fact_sheet: FactSheet | None = None,
+    story_bible: StoryBible | None = None,
     script: ScriptDocument | None = None,
     environment: str | None = None,
+    channel_mode: str | None = None,
     loop_asset: str | None = None,
     fallback_loop_asset: str | None = None,
     test_mode: bool = False,
     logger: Any = None,
 ) -> list[Path]:
-    """Selecciona clips/imágenes coherentes con `environment`, `era_and_setting` y `visual_anchors`."""
+    """Selecciona clips/imágenes coherentes con `channel_mode`, `setting_type`, `environment`, `era_and_setting` y `visual_anchors`."""
     log = logger or get_logger(__name__)
     loops_path = Path(loops_dir)
     catalog = load_loop_catalog(loops_path)
@@ -936,6 +1038,7 @@ def select_era_coherent_loops(
     resolved_env = infer_environment(
         blueprint=blueprint,
         historical_card=historical_card,
+        fact_sheet=fact_sheet,
         script=script,
         explicit_environment=environment,
     )
@@ -946,7 +1049,7 @@ def select_era_coherent_loops(
             return False
         if detected_eras and (meta.exclude_eras & detected_eras):
             return True
-        if not is_loop_compatible_with_environment(meta, resolved_env):
+        if not is_loop_compatible_with_environment(meta, resolved_env, channel_mode=channel_mode):
             return True
         return False
 
@@ -1073,12 +1176,12 @@ def plan_sleep_segments(
     *,
     crossfade_sec: float = DEFAULT_SLEEP_CROSSFADE_SEC,
 ) -> tuple[int, float, float]:
-    """Calcula segmentos atmosféricos nocturnos y transiciones largas (3–4s) para `sleep_history`."""
+    """Calcula segmentos atmosféricos nocturnos, crossfades largos (4–6s) y ciclo >= 2 min sin reciclar loops."""
     if audio_duration < 12.0:
         return 1, audio_duration, 0.0
     if audio_duration < 60.0:
         # En --test-mode (30–45s), mostrar al menos 2–3 escenas con transición larga visible.
-        fade_d = max(3.0, min(crossfade_sec, 4.0))
+        fade_d = max(4.0, min(crossfade_sec, 6.0))
         segment_count = max(2, min(3, int(audio_duration // 14.0)))
         seg_dur = (audio_duration + (segment_count - 1) * fade_d) / float(segment_count)
         if seg_dur <= fade_d * 2.1:
@@ -1086,9 +1189,20 @@ def plan_sleep_segments(
             seg_dur = (audio_duration + (segment_count - 1) * fade_d) / float(segment_count)
         return segment_count, seg_dur, fade_d
 
-    fade_d = max(3.0, min(crossfade_sec, 4.0))
-    target_seg = 32.0
-    segment_count = max(4, min(48, math.ceil((audio_duration - fade_d) / (target_seg - fade_d))))
+    fade_d = max(4.0, min(crossfade_sec, 6.0))
+    # Garantizar que el ciclo de `SLEEP_VARIANT_COUNT` variantes nunca recicle una escena en < 120s.
+    min_step_sec = SLEEP_MIN_LOOP_RECYCLE_SEC / float(SLEEP_VARIANT_COUNT)
+    target_step_sec = max(min_step_sec + 6.0, 26.0)
+    if audio_duration < SLEEP_MIN_LOOP_RECYCLE_SEC:
+        segment_count = max(2, min(SLEEP_VARIANT_COUNT, math.ceil((audio_duration - fade_d) / target_step_sec)))
+    else:
+        max_segments_for_no_early_recycle = max(
+            SLEEP_VARIANT_COUNT,
+            int((audio_duration - fade_d) // min_step_sec),
+        )
+        desired = math.ceil((audio_duration - fade_d) / target_step_sec)
+        max_cap = max(48, math.ceil((audio_duration - fade_d) / 52.0))
+        segment_count = max(SLEEP_VARIANT_COUNT, min(max_cap, desired, max_segments_for_no_early_recycle))
     seg_dur = (audio_duration + (segment_count - 1) * fade_d) / float(segment_count)
     return segment_count, seg_dur, fade_d
 
@@ -1161,6 +1275,7 @@ def _render_segment_for_rotation(
     encoder: str,
     zoom_max: float = 1.06,
     overlay_png: Path | None = None,
+    crossfade_sec: float = 0.0,
     allow_hflip: bool = False,
     logger: Any,
 ) -> Path:
@@ -1217,9 +1332,12 @@ def _render_segment_for_rotation(
     ]
 
     if overlay_png is not None and overlay_png.is_file():
-        ov_in = 0.6 if duration_sec >= 4.0 else 0.2
-        ov_fade = 0.4
-        ov_out = max(ov_in + ov_fade + 0.5, duration_sec - 1.0)
+        ov_fade = 0.35
+        safe_margin = max(0.0, crossfade_sec) + 0.15
+        ov_in = max(0.6 if duration_sec >= 4.0 else 0.2, safe_margin)
+        ov_out = max(ov_in + ov_fade + 0.25, duration_sec - safe_margin - ov_fade)
+        if ov_out + ov_fade >= duration_sec - max(0.0, crossfade_sec):
+            ov_out = max(ov_in + 0.2, duration_sec - max(0.0, crossfade_sec) - ov_fade - 0.05)
         cmd.extend(["-loop", "1", "-t", f"{duration_sec:.6f}", "-i", str(overlay_png)])
         fc = (
             f"[0:v]{base_vf}[base];"
@@ -1463,6 +1581,8 @@ def render_atmosphere_video(
     fallback_loop_asset: str | None = None,
     blueprint: ScriptBlueprint | None = None,
     historical_card: HistoricalCard | None = None,
+    fact_sheet: FactSheet | None = None,
+    story_bible: StoryBible | None = None,
     script: ScriptDocument | None = None,
     audio_manifest: AudioManifest | None = None,
     channel_mode: str = "sleep_history",
@@ -1507,6 +1627,7 @@ def render_atmosphere_video(
         script.title if script is not None else None,
         blueprint=blueprint,
         historical_card=historical_card,
+        fact_sheet=fact_sheet,
         script=script,
     )
     modern_era = _is_modern_era(
@@ -1520,8 +1641,10 @@ def render_atmosphere_video(
         loops_dir=loops_path,
         blueprint=blueprint,
         historical_card=historical_card,
+        fact_sheet=fact_sheet,
         script=script,
         environment=episode_env,
+        channel_mode=channel_mode,
         loop_asset=loop_asset,
         fallback_loop_asset=fallback_loop_asset,
         test_mode=test_mode,
@@ -1603,12 +1726,26 @@ def render_atmosphere_video(
             enable_doc_overlays,
         )
 
+        effective_bible = story_bible or (blueprint.story_bible if blueprint is not None else None)
+
         with tempfile.TemporaryDirectory(prefix="doc_rotation_") as tmp_dir_str:
             tmp_dir = Path(tmp_dir_str)
             segment_paths: list[Path] = []
             prev_shot: DocumentaryShotType | None = None
             recent_shots: list[DocumentaryShotType] = []
             used_overlays: set[str] = set()
+            used_excerpts: set[str] = set()
+            used_map_signatures: set[str] = set()
+            last_timeline_node = -1
+            evidence_card_counter = 0
+            episode_theme_category = infer_theme_category(episode_theme)
+            timeline_entries = extract_distinct_timeline_entries(
+                blueprint,
+                historical_card,
+                story_bible=effective_bible,
+            )
+            distinct_timeline_count = len(timeline_entries)
+            max_timeline_nodes = min(5, distinct_timeline_count)
             last_used_src: Path | None = None
             last_chapter_key: str | None = None
             step_sec = max(0.1, seg_dur - fade_d)
@@ -1637,19 +1774,67 @@ def render_atmosphere_video(
                     )
                     if part
                 )
+                primary_quote = extract_primary_quote(
+                    scene.narration_text if scene else None,
+                    blueprint=blueprint,
+                    historical_card=historical_card,
+                    used_quotes=used_excerpts,
+                    segment_index=idx,
+                )
+                can_advance_timeline = (
+                    distinct_timeline_count >= 3 and last_timeline_node < max_timeline_nodes - 1
+                )
+                has_numeric = has_real_numeric_data(
+                    paragraph_text,
+                    blueprint=blueprint,
+                    historical_card=historical_card,
+                )
                 shot_type = classify_documentary_shot(
                     paragraph_text,
                     segment_index=idx,
                     prev_shot=prev_shot,
                     recent_shots=recent_shots[-5:],
+                    theme=episode_theme,
+                    theme_category=episode_theme_category,
+                    has_primary_quote=bool(primary_quote),
+                    distinct_date_count=distinct_timeline_count if can_advance_timeline else 0,
+                    has_numeric_data=has_numeric,
                 )
+
+                # Evitar repetir `map_route` idéntico sin cambio de datos/lugares
+                if shot_type == "map_route":
+                    map_places = extract_map_place_labels(
+                        scene.narration_text if scene else None,
+                        story_bible=effective_bible,
+                        blueprint=blueprint,
+                        historical_card=historical_card,
+                        fact_sheet=fact_sheet,
+                        max_labels=3,
+                    )
+                    map_sig = "|".join(map_places) or f"generic:{episode_theme}"
+                    if map_sig in used_map_signatures:
+                        compat = get_compatible_shot_types(
+                            episode_theme_category,
+                            has_primary_quote=bool(primary_quote),
+                            distinct_date_count=distinct_timeline_count if can_advance_timeline else 0,
+                            has_numeric_data=has_numeric,
+                        )
+                        alt = next(
+                            (s for s in compat if s != "map_route" and s != prev_shot and s not in recent_shots[-3:]),
+                            next((s for s in compat if s != "map_route"), "evidence_dossier"),
+                        )
+                        shot_type = alt
+                    else:
+                        used_map_signatures.add(map_sig)
+
                 prev_shot = shot_type
                 recent_shots.append(shot_type)
 
                 # Intercalar loops de video/imágenes reales como máximo 1 de cada 4 segmentos
-                # (nunca repetidos seguidos) y usar las 8 placas temáticas/evidencia en el resto
+                # (nunca repetidos seguidos) y usar las placas temáticas/evidencia en el resto
                 # para garantizar >= 6-8 visuales distintos cada 2 minutos.
                 chosen_src: Path | None = None
+                used_plate_shot: DocumentaryShotType | None = None
                 if real_image_assets and idx % 4 == 1:
                     candidate_img = real_image_assets[(idx // 4) % len(real_image_assets)]
                     if candidate_img != last_used_src:
@@ -1660,6 +1845,24 @@ def render_atmosphere_video(
                         chosen_src = candidate_vid
 
                 if chosen_src is None:
+                    used_plate_shot = shot_type
+                    card_num: int | None = None
+                    active_tl_idx: int | None = None
+                    if shot_type == "evidence_dossier":
+                        evidence_card_counter += 1
+                        card_num = evidence_card_counter
+                    elif shot_type == "timeline_card":
+                        active_tl_idx = resolve_active_timeline_index(
+                            timeline_entries[:max_timeline_nodes],
+                            scene_text=scene.narration_text if scene else None,
+                            chapter_title=chapter_title or None,
+                            story_bible=effective_bible,
+                            segment_index=idx,
+                            total_segments=segment_count,
+                            min_index=last_timeline_node + 1,
+                        )
+                        last_timeline_node = active_tl_idx
+
                     plate_path = tmp_dir / f"plate_{idx:03d}.png"
                     chosen_src = render_documentary_plate(
                         plate_path,
@@ -1671,20 +1874,37 @@ def render_atmosphere_video(
                         modern_era=modern_era,
                         historical_card=historical_card,
                         blueprint=blueprint,
+                        fact_sheet=fact_sheet,
+                        story_bible=effective_bible,
                         scene_text=scene.narration_text if scene else None,
                         chapter_title=chapter_title or None,
+                        evidence_card_number=card_num,
+                        primary_quote=primary_quote if shot_type == "transmission_excerpt" else None,
+                        used_excerpts=used_excerpts,
+                        active_timeline_index=active_tl_idx,
+                        total_segments=segment_count,
                     )
                 last_used_src = chosen_src
 
+                # Nunca superponer `ARCHIVE LOG` sobre placas que ya tienen su propio encabezado (`EVIDENCE FILE #XX`, etc.)
                 overlay_png: Path | None = None
-                if enable_doc_overlays and scene is not None:
+                allow_overlay_on_segment = (
+                    enable_doc_overlays
+                    and scene is not None
+                    and (used_plate_shot is None or used_plate_shot not in _HEADERED_DOC_PLATES)
+                )
+                if allow_overlay_on_segment:
                     ov: DocumentaryOverlay | None = extract_documentary_overlay(
                         scene.narration_text,
                         historical_card=historical_card,
                         blueprint=blueprint,
+                        story_bible=effective_bible,
                         used_overlays=used_overlays,
+                        used_excerpts=used_excerpts,
                         chapter_title=chapter_title or None,
                         chapter_changed=chapter_changed,
+                        theme=episode_theme,
+                        segment_index=idx,
                     )
                     if ov is not None:
                         overlay_png = render_documentary_overlay_png(
@@ -1707,6 +1927,7 @@ def render_atmosphere_video(
                         encoder=selected_encoder,
                         zoom_max=1.06,
                         overlay_png=overlay_png,
+                        crossfade_sec=fade_d,
                         logger=log,
                     )
                 )
@@ -1753,7 +1974,7 @@ def render_atmosphere_video(
     if use_sleep_living_scenes:
         segment_count, seg_dur, fade_d = plan_sleep_segments(
             audio_duration,
-            crossfade_sec=crossfade_sec if crossfade_sec >= 2.5 else DEFAULT_SLEEP_CROSSFADE_SEC,
+            crossfade_sec=crossfade_sec if crossfade_sec >= 4.0 else DEFAULT_SLEEP_CROSSFADE_SEC,
         )
         log.info(
             "Modo sleep_history: %d escenas nocturnas (%.2fs c/u, crossfade=%.2fs, tema=%s, sleep_dim=%.0f-%.0fs).",
@@ -1773,18 +1994,26 @@ def render_atmosphere_video(
             # cada segmento usa una composición nocturna distinta a la inmediatamente anterior.
             prev_variant_idx: int | None = None
             for idx in range(segment_count):
-                variant_idx = idx % 6
+                variant_idx = idx % SLEEP_VARIANT_COUNT
                 if prev_variant_idx is not None and variant_idx == prev_variant_idx:
-                    variant_idx = (variant_idx + 1) % 6
+                    variant_idx = (variant_idx + 1) % SLEEP_VARIANT_COUNT
                 prev_variant_idx = variant_idx
 
+                seg_theme = resolve_sleep_segment_theme(
+                    blueprint,
+                    segment_index=idx,
+                    total_segments=segment_count,
+                    fallback_theme=episode_theme,
+                )
                 plate_path = render_sleep_atmosphere_plate(
                     tmp_dir / f"sleep_plate_{idx:03d}.png",
-                    theme=episode_theme,
+                    theme=seg_theme,
                     scene_index=variant_idx,
                     width=width,
                     height=height,
                     modern_era=modern_era,
+                    environment_lock=blueprint.environment_lock if blueprint is not None else None,
+                    sleep_scene_bible=blueprint.sleep_scene_bible if blueprint is not None else None,
                 )
                 seg_out = tmp_dir / f"sleep_seg_{idx:03d}.mp4"
                 segment_paths.append(
@@ -1797,7 +2026,7 @@ def render_atmosphere_video(
                         height=height,
                         fps=fps,
                         encoder=selected_encoder,
-                        zoom_max=1.03,
+                        zoom_max=SLEEP_KEN_BURNS_ZOOM_MAX,
                         overlay_png=None,
                         allow_hflip=False,
                         logger=log,
@@ -1852,10 +2081,17 @@ def render_atmosphere_video(
                     fps=fps,
                     encoder=selected_encoder,
                     logger=log,
+                    sleep_ken_burns=(channel_mode == "sleep_history"),
+                    segment_index=idx,
                 )
             )
 
-        sequence = _select_varied_loop_sequence(normalized_loops, audio_duration + 0.5, seed=seed)
+        sequence = _select_varied_loop_sequence(
+            normalized_loops,
+            audio_duration + 0.5,
+            seed=seed,
+            min_recycle_sec=SLEEP_MIN_LOOP_RECYCLE_SEC if channel_mode == "sleep_history" else 0.0,
+        )
         concat_file = _write_concat_list(sequence, tmp_dir / CLIPS_LIST_FILENAME)
 
         cmd = [
