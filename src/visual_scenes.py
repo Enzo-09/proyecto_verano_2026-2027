@@ -19,6 +19,7 @@ import math
 import random
 import re
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -34,6 +35,7 @@ from src.models import (
     SleepSceneBible,
     StoryBible,
 )
+from src.tts_text_normalizer import detect_broken_possessives, detect_suspicious_glued_tokens
 
 DocumentaryShotType = Literal[
     "archival_landscape",
@@ -1010,13 +1012,79 @@ def infer_theme_category(theme_or_env: str | None) -> ThemeCategory:
     return "urban_historical"
 
 
+_TIMELINE_MONTH_NUM: dict[str, int] = {
+    "january": 1, "jan": 1, "enero": 1,
+    "february": 2, "feb": 2, "febrero": 2,
+    "march": 3, "mar": 3, "marzo": 3,
+    "april": 4, "apr": 4, "abril": 4,
+    "may": 5, "mayo": 5,
+    "june": 6, "jun": 6, "junio": 6,
+    "july": 7, "jul": 7, "julio": 7,
+    "august": 8, "aug": 8, "agosto": 8,
+    "september": 9, "sep": 9, "sept": 9, "septiembre": 9,
+    "october": 10, "oct": 10, "octubre": 10,
+    "november": 11, "nov": 11, "noviembre": 11,
+    "december": 12, "dec": 12, "diciembre": 12,
+}
+_YEAR_RANGE_RE = re.compile(r"\b(\d{3,4})\s*[-–—]\s*(\d{2,4})\b")
+_BC_ERA_RE = re.compile(r"\b(\d{1,4})\s*(?:B\.?C\.?E?\.?|A\.?C\.?)\b", re.IGNORECASE)
+
+
+def _parse_timeline_date_span(raw_date: str) -> tuple[int, int, int, int | None]:
+    """Parsea `(start_year, start_month, start_day, end_year)` para ordenar y deduplicar hitos."""
+    text = (raw_date or "").strip()
+    if not text:
+        return (999999, 0, 0, None)
+
+    m_bc = _BC_ERA_RE.search(text)
+    if m_bc:
+        return (-int(m_bc.group(1)), 0, 0, None)
+
+    m_range = _YEAR_RANGE_RE.search(text)
+    if m_range:
+        start_y = int(m_range.group(1))
+        end_raw = m_range.group(2)
+        if len(end_raw) == 2 and len(m_range.group(1)) == 4:
+            end_y = int(m_range.group(1)[:2] + end_raw)
+        else:
+            end_y = int(end_raw)
+        if end_y < start_y:
+            start_y, end_y = end_y, start_y
+        return (start_y, 0, 0, end_y)
+
+    # ISO YYYY-MM-DD
+    m_iso = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", text)
+    if m_iso:
+        return (int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)), None)
+
+    years = [int(y) for y in _YEAR_FOUR_DIGIT_RE.findall(text)]
+    if not years:
+        return (999999, 0, 0, None)
+    start_y = years[0]
+
+    month = 0
+    day = 0
+    low = text.casefold()
+    for m_name, m_num in _TIMELINE_MONTH_NUM.items():
+        if re.search(rf"\b{re.escape(m_name)}\b", low):
+            month = m_num
+            break
+    if month > 0:
+        m_day = re.search(r"\b([1-9]|[12]\d|3[01])(?:st|nd|rd|th)?\b", low)
+        if m_day:
+            cand_day = int(m_day.group(1))
+            if 1 <= cand_day <= 31:
+                day = cand_day
+    return (start_y, month, day, None)
+
+
 def extract_distinct_timeline_entries(
     blueprint: ScriptBlueprint | None = None,
     historical_card: HistoricalCard | None = None,
     story_bible: StoryBible | None = None,
 ) -> list[tuple[str, str]]:
-    """Extrae entradas de línea temporal con fechas distintas priorizando `story_bible.verified_timeline`."""
-    entries: list[tuple[str, str]] = []
+    """Extrae entradas de línea temporal ordenadas cronológicamente y sin rangos redundantes/solapados."""
+    raw_entries: list[tuple[str, str]] = []
     seen_dates: set[str] = set()
 
     def _add(date_raw: str, event_raw: str) -> None:
@@ -1028,28 +1096,60 @@ def extract_distinct_timeline_entries(
         if not norm_key or norm_key in seen_dates:
             return
         seen_dates.add(norm_key)
-        entries.append((dt, ev))
+        raw_entries.append((dt, ev))
 
     effective_bible = story_bible or (blueprint.story_bible if blueprint is not None else None)
     if effective_bible is not None and effective_bible.verified_timeline:
         for item in effective_bible.verified_timeline:
             _add(item.date, item.event)
-        if entries:
-            return entries
+    if not raw_entries:
+        if blueprint is not None and blueprint.fact_sheet.verified_timeline:
+            for kd in blueprint.fact_sheet.verified_timeline:
+                _add(kd.date, kd.event)
+        if blueprint is not None and blueprint.fact_sheet.key_dates:
+            for kd in blueprint.fact_sheet.key_dates:
+                _add(kd.date, kd.event)
+        if historical_card is not None and historical_card.verified_timeline:
+            for kd in historical_card.verified_timeline:
+                _add(kd.date, kd.event)
+        if historical_card is not None and historical_card.key_dates:
+            for kd in historical_card.key_dates:
+                _add(kd.date, kd.event)
 
-    if blueprint is not None and blueprint.fact_sheet.verified_timeline:
-        for kd in blueprint.fact_sheet.verified_timeline:
-            _add(kd.date, kd.event)
-    if blueprint is not None and blueprint.fact_sheet.key_dates:
-        for kd in blueprint.fact_sheet.key_dates:
-            _add(kd.date, kd.event)
-    if historical_card is not None and historical_card.verified_timeline:
-        for kd in historical_card.verified_timeline:
-            _add(kd.date, kd.event)
-    if historical_card is not None and historical_card.key_dates:
-        for kd in historical_card.key_dates:
-            _add(kd.date, kd.event)
-    return entries
+    if not raw_entries:
+        return []
+
+    parsed: list[tuple[int, int, int, int | None, str, str]] = []
+    for dt, ev in raw_entries:
+        sy, sm, sd, ey = _parse_timeline_date_span(dt)
+        parsed.append((sy, sm, sd, ey, dt, ev))
+
+    # Deduplicar rangos amplios redundantes (ej. 1584-1587 / 1587-1590) cuando existen hitos específicos dentro de ese rango
+    specific_years = {sy for sy, _sm, _sd, ey, _dt, _ev in parsed if ey is None and sy != 999999}
+    filtered: list[tuple[int, int, int, int | None, str, str]] = []
+    for item in parsed:
+        sy, sm, sd, ey, dt, ev = item
+        if ey is not None and any(sy <= y <= ey for y in specific_years):
+            continue
+        filtered.append(item)
+
+    if not filtered:
+        filtered = parsed
+
+    # Ordenar estrictamente en orden cronológico ascendente por año/mes/día de inicio
+    filtered.sort(key=lambda t: (t[0], t[1], t[2], 1 if t[3] is not None else 0))
+
+    # Eliminar rangos solapados residuales que comiencen en el mismo año o estén contenidos en otro ya incluido
+    final_entries: list[tuple[str, str]] = []
+    seen_ranges: list[tuple[int, int]] = []
+    for sy, _sm, _sd, ey, dt, ev in filtered:
+        if ey is not None:
+            if any(prev_s <= sy <= prev_e or prev_s <= ey <= prev_e for prev_s, prev_e in seen_ranges):
+                continue
+            seen_ranges.append((sy, ey))
+        final_entries.append((dt, ev))
+
+    return final_entries
 
 
 def resolve_active_timeline_index(
@@ -1113,6 +1213,49 @@ def resolve_active_timeline_index(
     return max(clamped_min, segment_index % n)
 
 
+def _normalize_place_key(label: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (label or "").casefold()).strip()
+
+
+def _primary_place_segment(label: str) -> str:
+    head = re.split(r"[,;/·\-–—]+", label or "", maxsplit=1)[0]
+    return _normalize_place_key(head)
+
+
+def _places_collide(place_a: str, place_b: str) -> bool:
+    """Devuelve True si dos waypoints refieren al mismo lugar (exacto, contenido o mismo topónimo principal)."""
+    ka = _normalize_place_key(place_a)
+    kb = _normalize_place_key(place_b)
+    if not ka or not kb:
+        return True
+    if ka == kb or ka in kb or kb in ka:
+        return True
+    pa = _primary_place_segment(place_a)
+    pb = _primary_place_segment(place_b)
+    if pa and pb and (pa == pb or pa in kb or pb in ka):
+        return True
+    return False
+
+
+def validate_map_route_waypoints(waypoints: Sequence[str], *, max_labels: int = 3) -> list[str]:
+    """Valida waypoints de mapa: elimina duplicados/superconjuntos y garantiza origen != destino."""
+    valid: list[str] = []
+    for raw in waypoints:
+        cleaned = " ".join((raw or "").strip().split()).upper()
+        if len(cleaned) < 3 or len(cleaned) > 28:
+            continue
+        if any(_places_collide(cleaned, existing) for existing in valid):
+            continue
+        valid.append(cleaned)
+        if len(valid) >= max(2, max_labels):
+            break
+
+    while len(valid) >= 2 and _places_collide(valid[0], valid[-1]):
+        valid.pop()
+
+    return valid if len(valid) >= 2 else []
+
+
 def extract_map_place_labels(
     scene_text: str | None = None,
     *,
@@ -1122,7 +1265,7 @@ def extract_map_place_labels(
     fact_sheet: FactSheet | None = None,
     max_labels: int = 3,
 ) -> list[str]:
-    """Extrae 2–3 nombres de lugares reales desde la escena actual y `story_bible` para etiquetar mapas."""
+    """Extrae 2–3 nombres de lugares reales distintos (origen != destino) para etiquetar mapas."""
     effective_bible = story_bible or (blueprint.story_bible if blueprint is not None else None)
     effective_fs = fact_sheet or (blueprint.fact_sheet if blueprint is not None else None)
     scene_low = (scene_text or "").casefold()
@@ -1143,26 +1286,26 @@ def extract_map_place_labels(
         if effective_fs is not None:
             for ent in effective_fs.entities:
                 if ent.type == "place":
-                    raw_places.append(ent.name.strip())
+                    _split_and_push(ent.name.strip())
         # En `canonical_entities`, priorizar topónimos que ya aparezcan en `canonical_location` o sin rol de persona
         for ent_name in effective_bible.canonical_entities:
             cleaned = ent_name.strip()
             if not cleaned:
                 continue
             if cleaned.casefold() in effective_bible.canonical_location.casefold():
-                raw_places.append(cleaned)
+                _split_and_push(cleaned)
 
     if effective_fs is not None:
         for ent in effective_fs.entities:
             if ent.type == "place":
-                raw_places.append(ent.name.strip())
+                _split_and_push(ent.name.strip())
         _split_and_push(effective_fs.real_location)
         _split_and_push(effective_fs.exact_location)
 
     if historical_card is not None:
         for ent in historical_card.real_entities:
             if ent.type == "place":
-                raw_places.append(ent.name.strip())
+                _split_and_push(ent.name.strip())
         _split_and_push(historical_card.real_location)
         _split_and_push(historical_card.specific_location)
 
@@ -1187,7 +1330,7 @@ def extract_map_place_labels(
     in_scene = [p for p in deduped if p.casefold() in scene_low]
     others = [p for p in deduped if p not in in_scene]
     ordered = [*in_scene, *others]
-    return ordered[: max(2, max_labels)]
+    return validate_map_route_waypoints(ordered, max_labels=max_labels)
 
 
 def extract_numeric_data_points(
@@ -1380,6 +1523,37 @@ def clean_diegetic_chapter_title(chapter_title: str | None) -> str | None:
     return cleaned
 
 
+_CONSECUTIVE_DUP_WORD_RE = re.compile(r"\b([A-Za-zÀ-ÿ]{2,})\s+\1\b", re.IGNORECASE)
+_DANGLING_END_WORDS: frozenset[str] = frozenset(
+    {
+        "the", "a", "an", "in", "of", "and", "but", "or", "to", "for", "with", "from",
+        "by", "at", "on", "into", "onto", "new", "old", "that", "which", "who", "as",
+        "its", "their", "his", "her", "this", "these", "those",
+        "el", "la", "los", "las", "un", "una", "de", "del", "en", "y", "o", "por", "para", "con",
+    }
+)
+
+
+def is_valid_archival_quote(quote: str | None) -> bool:
+    """Chequeo determinista de sanidad/ortografía para citas primarias antes de renderizar Quote Card."""
+    if not quote or not quote.strip():
+        return False
+    cleaned = " ".join(quote.strip().split()).strip('"“”')
+    words = cleaned.split()
+    if len(cleaned) < 12 or len(words) < 3:
+        return False
+    if _CONSECUTIVE_DUP_WORD_RE.search(cleaned):
+        return False
+    if detect_suspicious_glued_tokens(cleaned) or detect_broken_possessives(cleaned):
+        return False
+    if any(ord(ch) < 32 or ch == "\ufffd" for ch in cleaned):
+        return False
+    last_tok = re.sub(r"[^A-Za-zÀ-ÿ0-9]+$", "", words[-1]).casefold()
+    if not last_tok or last_tok in _DANGLING_END_WORDS:
+        return False
+    return True
+
+
 def extract_primary_quote(
     scene_text: str | None,
     *,
@@ -1389,16 +1563,8 @@ def extract_primary_quote(
     used_quotes: set[str] | None = None,
     segment_index: int = 0,
 ) -> str | None:
-    """Extrae únicamente una cita primaria o extracto histórico real (nunca narración propia del guion)."""
+    """Extrae únicamente una cita primaria verificada y sana desde `verified_quotes` (nunca citas fabricadas)."""
     seen = used_quotes if used_quotes is not None else set()
-
-    if scene_text and scene_text.strip():
-        for match in _QUOTED_TEXT_RE.finditer(scene_text):
-            quote_raw = " ".join(match.group(1).strip().split())
-            if len(quote_raw) >= 18:
-                key = quote_raw.casefold()
-                if key not in seen:
-                    return quote_raw
 
     verified_pool: list[str] = []
     if fact_sheet is not None and fact_sheet.verified_quotes:
@@ -1408,12 +1574,36 @@ def extract_primary_quote(
     if historical_card is not None and historical_card.verified_quotes:
         verified_pool.extend(historical_card.verified_quotes)
 
-    if verified_pool:
-        n = len(verified_pool)
-        for offset in range(n):
-            cand = " ".join(verified_pool[(segment_index + offset) % n].strip().split()).strip('"“”')
-            if len(cand) >= 12 and cand.casefold() not in seen:
-                return cand
+    if not verified_pool:
+        return None
+
+    verified_norm_map: dict[str, str] = {}
+    for item in verified_pool:
+        cand = " ".join(item.strip().split()).strip('"“”')
+        if is_valid_archival_quote(cand):
+            verified_norm_map.setdefault(cand.casefold(), cand)
+
+    if not verified_norm_map:
+        return None
+
+    # Si la escena cita explícitamente una de las citas verificadas, priorizar esa
+    if scene_text and scene_text.strip():
+        scene_low = scene_text.casefold()
+        for match in _QUOTED_TEXT_RE.finditer(scene_text):
+            quote_raw = " ".join(match.group(1).strip().split()).strip('"“”')
+            qkey = quote_raw.casefold()
+            if qkey in verified_norm_map and qkey not in seen:
+                return verified_norm_map[qkey]
+        for qkey, qval in verified_norm_map.items():
+            if qkey in scene_low and qkey not in seen:
+                return qval
+
+    valid_list = list(verified_norm_map.values())
+    n = len(valid_list)
+    for offset in range(n):
+        cand = valid_list[(segment_index + offset) % n]
+        if cand.casefold() not in seen:
+            return cand
 
     return None
 
@@ -2757,6 +2947,7 @@ def _build_dynamic_card_header(
     chapter_title: str | None = None,
     theme: str = "generic_archive",
     fallback_suffix: str = "",
+    scene_date_override: str | None = None,
 ) -> str:
     """Construye un encabezado/subtítulo dinámico exclusivamente desde el JSON del guion/blueprint."""
     parts: list[str] = []
@@ -2772,7 +2963,9 @@ def _build_dynamic_card_header(
             parts.append(theme.replace("_", " ").upper())
 
     period_or_loc = ""
-    if historical_card is not None and historical_card.thumbnail_date_label.strip():
+    if scene_date_override and scene_date_override.strip():
+        period_or_loc = sanitize_archival_date(scene_date_override).upper()
+    elif historical_card is not None and historical_card.thumbnail_date_label.strip():
         period_or_loc = historical_card.thumbnail_date_label.strip().upper()
     elif historical_card is not None and historical_card.exact_period.strip():
         period_or_loc = historical_card.exact_period.strip().upper()
@@ -2857,30 +3050,87 @@ _LEADING_CONNECTOR_RE = re.compile(
 )
 
 
+def _ends_with_dangling_word(text: str) -> bool:
+    words = text.strip().rstrip(".!?,;:").split()
+    if not words:
+        return True
+    last = re.sub(r"[^A-Za-zÀ-ÿ0-9]+$", "", words[-1]).casefold()
+    return not last or last in _DANGLING_END_WORDS
+
+
+def sanitize_evidence_bullet(
+    raw: str,
+    *,
+    min_words: int = 5,
+    max_words: int = 12,
+) -> str | None:
+    """Valida y limpia un bullet de `KEY EVIDENCE` (6–12 palabras, completo, nunca cortado ni con palabra colgante)."""
+    cleaned = " ".join((raw or "").strip().lstrip("-•* ").split())
+    if not cleaned:
+        return None
+    stripped = _LEADING_CONNECTOR_RE.sub("", cleaned).strip()
+    if stripped and len(stripped.split()) >= min_words:
+        cleaned = stripped[0].upper() + stripped[1:]
+
+    # Separar solo en fronteras naturales de cláusula (nunca cortar a mitad de frase por conteo de caracteres/palabras)
+    clauses = [
+        c.strip().rstrip(",;:-")
+        for c in re.split(r"[;—–]|,\s+(?:while|although|though|before|after|where|which|leaving|that|and|but)\b", cleaned)
+        if c.strip()
+    ]
+    chosen: str | None = None
+    for cand in [cleaned, *clauses]:
+        cand_clean = cand.strip().rstrip(",;:-")
+        wc = len(cand_clean.split())
+        if min_words <= wc <= max_words and not _ends_with_dangling_word(cand_clean):
+            chosen = cand_clean
+            break
+
+    if chosen is None:
+        return None
+
+    chosen = chosen[0].upper() + chosen[1:]
+    chosen = chosen.rstrip(".") + "."
+    return chosen
+
+
+def validate_evidence_bullets(
+    bullets: Sequence[str],
+    *,
+    min_words: int = 5,
+    max_words: int = 12,
+) -> list[str]:
+    """Filtra y deduplica bullets de `KEY EVIDENCE`, rechazando fragmentos incompletos o con final colgante."""
+    valid: list[str] = []
+    for item in bullets:
+        cleaned = sanitize_evidence_bullet(item, min_words=min_words, max_words=max_words)
+        if not cleaned:
+            continue
+        if any(_bullet_token_overlap(cleaned, existing) >= 0.55 for existing in valid):
+            continue
+        valid.append(cleaned)
+    return valid
+
+
 def _compact_scene_clause(sentence: str, *, is_opening_sentence: bool = False) -> str:
-    """Resume/compacta una oración de escena a un bullet breve sin pegar literalmente la primera oración del audio."""
+    """Devuelve una cláusula breve y completa (nunca corta a mitad de frase ni termina en palabra colgante)."""
     cleaned = " ".join(sentence.strip().split())
     if not cleaned:
         return ""
-    stripped = _LEADING_CONNECTOR_RE.sub("", cleaned).strip()
-    if stripped and len(stripped.split()) >= 4:
-        cleaned = stripped[0].upper() + stripped[1:]
-
-    # Si hay cláusula separada por coma/punto y coma/guion, tomar la cláusula principal más informativa
-    clauses = [c.strip() for c in re.split(r"[;—–]|,\s+(?:while|although|though|before|after|where|which|leaving)\b", cleaned) if len(c.strip().split()) >= 4]
-    if clauses and (is_opening_sentence or len(cleaned.split()) > 16):
-        # Para la primera oración del audio, evitar copiarla verbatim eligiendo un recorte limpio
-        candidate = clauses[0]
-        if is_opening_sentence and candidate.casefold() == sentence.strip().casefold() and len(candidate.split()) > 9:
-            words = candidate.split()
-            candidate = " ".join(words[: min(12, max(6, len(words) - 3))]).rstrip(",;:-")
-        cleaned = candidate
-
-    words = cleaned.split()
-    if len(words) > 15:
-        cleaned = " ".join(words[:15]).rstrip(",;:-")
-    cleaned = cleaned.rstrip(".") + "."
-    return cleaned
+    # Si es la primera oración del audio, solo aceptarla si una subcláusula natural distinta es válida
+    if is_opening_sentence:
+        clauses = [
+            c.strip().rstrip(",;:-")
+            for c in re.split(r"[;—–]|,\s+(?:while|although|though|before|after|where|which|leaving)\b", cleaned)
+            if c.strip()
+        ]
+        for clause in clauses:
+            if clause.casefold() != cleaned.rstrip(".").casefold():
+                sanitized = sanitize_evidence_bullet(clause, min_words=5, max_words=12)
+                if sanitized:
+                    return sanitized
+        return ""
+    return sanitize_evidence_bullet(cleaned, min_words=5, max_words=12) or ""
 
 
 def _bullet_token_overlap(a: str, b: str) -> float:
@@ -2970,6 +3220,7 @@ def build_evidence_card_data(
     file_number: int,
     scene_text: str | None = None,
     chapter_title: str | None = None,
+    evidence_bullets: Sequence[str] | None = None,
     fact_sheet: FactSheet | None = None,
     historical_card: HistoricalCard | None = None,
     blueprint: ScriptBlueprint | None = None,
@@ -3096,24 +3347,41 @@ def build_evidence_card_data(
     )
     title = _ARCHIVAL_ISO_JAN1_RE.sub(r"\1", title)
 
-    # 7) Key Evidence bullets (2–3 puntos breves y distintos de ESTA escena, sin contradecir `matched_date`)
-    facts_pool: list[str] = []
-    if fs is not None:
-        facts_pool.extend(fs.confirmed_facts)
-    if historical_card is not None:
-        facts_pool.extend(historical_card.verifiable_facts)
-    if timeline_entries:
-        facts_pool.extend(
-            ev for dt, ev in timeline_entries if dt.casefold() == matched_date.casefold()
+    # 7) Key Evidence bullets (priorizar bullets estructurados 6–12 palabras del JSON; validar sin cortes ni finales colgantes)
+    key_evidence: list[str] = []
+    if evidence_bullets:
+        for bullet in validate_evidence_bullets(evidence_bullets, min_words=5, max_words=12):
+            if matched_date and _contains_conflicting_date(bullet, matched_date):
+                continue
+            key_evidence.append(bullet)
+            if len(key_evidence) >= 3:
+                break
+
+    if len(key_evidence) < 3:
+        facts_pool: list[str] = []
+        if fs is not None:
+            facts_pool.extend(fs.confirmed_facts)
+        if historical_card is not None:
+            facts_pool.extend(historical_card.verifiable_facts)
+        if timeline_entries:
+            facts_pool.extend(
+                ev for dt, ev in timeline_entries if dt.casefold() == matched_date.casefold()
+            )
+        fallback_bullets = _best_matching_sentence_or_fact(
+            scene_text,
+            facts_pool,
+            segment_index,
+            canonical_date=matched_date,
         )
-    key_evidence = _best_matching_sentence_or_fact(
-        scene_text,
-        facts_pool,
-        segment_index,
-        canonical_date=matched_date,
-    )
+        for fb in validate_evidence_bullets(fallback_bullets, min_words=5, max_words=12):
+            if any(_bullet_token_overlap(fb, existing) >= 0.55 for existing in key_evidence):
+                continue
+            key_evidence.append(fb)
+            if len(key_evidence) >= 3:
+                break
+
     if not key_evidence:
-        key_evidence = [f"Verified archival entry recorded at {location} ({matched_date})."]
+        key_evidence = [f"Verified archival record logged at {location} ({matched_date})."]
 
     # 8) Excerpt anti-repetición: usar SOLO una cita nueva no vista en `used_excerpts`; si no hay, ocultar el bloque.
     excerpt_label = ""
@@ -3197,6 +3465,7 @@ def render_documentary_plate(
     story_bible: StoryBible | None = None,
     scene_text: str | None = None,
     chapter_title: str | None = None,
+    evidence_bullets: Sequence[str] | None = None,
     evidence_card_number: int | None = None,
     primary_quote: str | None = None,
     used_excerpts: set[str] | None = None,
@@ -3223,7 +3492,7 @@ def render_documentary_plate(
     if shot_type == "transmission_excerpt":
         if primary_quote and primary_quote.strip():
             cand_q = " ".join(primary_quote.strip().split()).strip('"“”')
-            if used_excerpts is None or cand_q.casefold() not in used_excerpts:
+            if is_valid_archival_quote(cand_q) and (used_excerpts is None or cand_q.casefold() not in used_excerpts):
                 resolved_quote = cand_q
         else:
             resolved_quote = extract_primary_quote(
@@ -3238,6 +3507,20 @@ def render_documentary_plate(
             shot_type = "evidence_dossier"
         elif used_excerpts is not None:
             used_excerpts.add(resolved_quote.casefold())
+
+    # Validar waypoints de `map_route` antes de renderizar (origen != destino y >= 2 lugares distintos)
+    validated_map_labels: list[str] = []
+    if shot_type == "map_route":
+        validated_map_labels = extract_map_place_labels(
+            scene_text,
+            story_bible=effective_bible,
+            blueprint=blueprint,
+            historical_card=historical_card,
+            fact_sheet=fact_sheet,
+            max_labels=3,
+        )
+        if len(validated_map_labels) < 2:
+            shot_type = "evidence_dossier"
 
     if shot_type == "map_route":
         canvas = _vertical_gradient(width, height, (13, 21, 30), (22, 31, 40))
@@ -3277,15 +3560,8 @@ def render_documentary_plate(
             draw.ellipse([wp[0] - r * 2, wp[1] - r * 2, wp[0] + r * 2, wp[1] + r * 2], outline=(232, 162, 62, 160), width=2)
             draw.ellipse([wp[0] - r, wp[1] - r, wp[0] + r, wp[1] + r], fill=(248, 212, 130, 240))
 
-        # Etiquetas discretas de 2–3 lugares reales tomados de la escena o `story_bible`
-        place_labels = extract_map_place_labels(
-            scene_text,
-            story_bible=effective_bible,
-            blueprint=blueprint,
-            historical_card=historical_card,
-            fact_sheet=fact_sheet,
-            max_labels=3,
-        )
+        # Etiquetas discretas de 2–3 lugares reales validados (origen != destino)
+        place_labels = validated_map_labels
         if place_labels:
             lbl_font = _load_ttf(_FONT_CANDIDATES_MONO, max(11, int(round(16 * scale))))
             waypoints = (p0, p1, p2)
@@ -3423,6 +3699,7 @@ def render_documentary_plate(
             file_number=card_num,
             scene_text=scene_text,
             chapter_title=chapter_title,
+            evidence_bullets=evidence_bullets,
             fact_sheet=fact_sheet,
             historical_card=historical_card,
             blueprint=blueprint,
@@ -3681,11 +3958,26 @@ def render_documentary_plate(
         tx = bx0 + int(48 * scale)
         ty = by0 + int(34 * scale)
         max_q_w = (bx1 - bx0) - int(96 * scale)
+        scene_quote_date = ""
+        if scene_text:
+            scene_quote_date = _resolve_verified_date_from_text(
+                scene_text,
+                historical_card=historical_card,
+                blueprint=blueprint,
+                story_bible=effective_bible,
+            )
+        if not scene_quote_date and effective_bible is not None and effective_bible.scene_outline and chapter_title:
+            ch_low = chapter_title.strip().casefold()
+            for item in effective_bible.scene_outline:
+                if item.scene_title.strip().casefold() == ch_low and item.primary_milestone_date:
+                    scene_quote_date = sanitize_archival_date(item.primary_milestone_date)
+                    break
         excerpt_header = _build_dynamic_card_header(
             historical_card=historical_card,
             blueprint=blueprint,
             chapter_title=chapter_title,
             theme=theme,
+            scene_date_override=scene_quote_date or None,
         )
         eh_lines, eh_font, eh_step = _fit_wrapped_text(
             draw,

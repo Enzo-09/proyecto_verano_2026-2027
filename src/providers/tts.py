@@ -27,6 +27,7 @@ from dotenv import load_dotenv
 from src.tts_text_normalizer import (
     clean_single_newlines,
     normalize_text_for_tts,
+    normalize_tts_punctuation,
     sanitize_text_for_tts,
     split_sentences_safe,
 )
@@ -581,7 +582,7 @@ class EdgeTTSProvider(TTSProvider):
                 "Falta la dependencia `edge-tts`. Instalala con `uv add edge-tts`."
             ) from exc
 
-        sanitized_text = sanitize_text_for_tts(cleaned_text) or cleaned_text
+        sanitized_text = normalize_tts_punctuation(clean_single_newlines(sanitize_text_for_tts(cleaned_text))) or cleaned_text
         chunks = split_text_for_tts(sanitized_text, max_chars=self.max_chars)
         rate = self._format_rate(speed)
         target_wav = Path(output_wav)

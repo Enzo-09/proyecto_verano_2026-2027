@@ -15,6 +15,9 @@ TEMA BLINDADO Y ANCLAJE OBLIGATORIO DEL BLOQUE (NO NEGOCIABLE):
 CONTRATO FIJO DE ESCENA DEL EPISODIO (`sleep_scene_bible` — INMUTABLE, NO CONTRADECIR JAMÁS):
 {{sleep_scene_bible_json}}
 
+ESTADO PERSISTENTE DEL MUNDO DESDE LA ESCENA ANTERIOR (`world_state` — CONTINUIDAD ESTRICTA OBLIGATORIA):
+{{world_state_json}}
+
 BLOQUEO AMBIENTAL OBLIGATORIO (`environment_lock` — NO CONTRADECIR JAMÁS):
 {{environment_lock_json}}
 
@@ -57,10 +60,12 @@ ESTADO DE CONTINUIDAD ESTRICTO:
 - Ficha de contexto: {{fact_sheet_json}}
 
 REGLAS ABSOLUTAS DEL MODO SLEEP HISTORY (`sleep_history`):
-1. ESCENARIO ÚNICO CONTINUO, ARCO DE 4 FASES SUAVES Y PRESUPUESTO DE OBJETOS:
+1. ESCENARIO ÚNICO CONTINUO, `world_state` PERSISTENTE, TRANSICIONES FÍSICAS Y PRESUPUESTO DE OBJETOS:
    - NINGUNA sección puede re-introducir la premisa principal ni repetir frases, fechas, ubicaciones o descripciones sensoriales ya mencionadas en bloques anteriores (`covered_facts` / `used_imagery`).
+   - CONTINUIDAD ESTRICTA DE `world_state`: respetá al 100% `current_location`, `clothing_worn`, `time_of_night`, `weather`, `lighting` y `last_physical_position` recibidos de la escena anterior.
+   - TRANSICIÓN FÍSICA EXPLÍCITA OBLIGATORIA: si `block_index > 1`, la escena DEBE comenzar con 2 o 3 oraciones de transición física y sensorial suaves y explícitas partiendo exactamente desde `last_physical_position` (ej. levantarse de la silla, cruzar el umbral de madera, caminar por el sendero). PROHIBIDO teletransportarse entre espacios incompatibles (ej. jamás saltar de una cabaña de madera en el bosque con capa tejida a pasillos de piedra con antorchas y abrigo pesado de lana).
+   - CONTINUIDAD DE VESTIMENTA (`clothing_worn`): mantené exactamente la misma prenda exterior establecida en `world_state.clothing_worn` en TODAS las escenas (nunca cambies silenciosamente una capa por un abrigo pesado de lana ni viceversa sin narrar explícitamente que te la quitás o la colgás).
    - POR DEFECTO, MANTENÉ TODO EL EPISODIO EN EL MISMO ESCENARIO FÍSICO definido en `sleep_scene_bible` (`setting_bible`), avanzando suavemente por las 4 fases: **llegada tranquila -> detalles sensoriales -> inmersión serena -> quietud y sueño**.
-   - PROHIBIDO TELETRANSPORTARSE O CAMBIAR DE HABITACIÓN, PAISAJE O BIOMA DE FORMA ABRUPTA (jamás pasar de un muelle junto al mar a una biblioteca oscura, ni de un bosque a un interior desconectado). Si el guion se desplaza a un punto contiguo del mismo entorno, incluí obligatoriamente 2 o 3 oraciones de transición física y sensorial (caminar, abrir el pestillo, cruzar el umbral, cambio de sonido y temperatura).
    - PRESUPUESTO DE OBJETOS: cada objeto físico concreto (cojín, abrigo, guantes, vidrio de ventana, farol, rueda, taza, tetera, manta, etc.) puede ser el foco de descripción COMO MÁXIMO UNA VEZ en todo el guion. ESTRICTAMENTE PROHIBIDO volver a describir los mismos objetos en dos párrafos distintos o dos bloques distintos.
    - Si el número de bloque es mayor que 1, continuá suavemente desde `PUNTO DE ENLACE` (últimas 2–3 oraciones de la escena anterior) sin reiniciar la escena. NO vuelvas a presentar al protagonista ni al lugar.
 2. CONSISTENCIA FÍSICA, HISTÓRICA Y AMBIENTAL ESTRICTA (`setting_bible` / `sleep_scene_bible` + `environment_lock`):
@@ -68,8 +73,10 @@ REGLAS ABSOLUTAS DEL MODO SLEEP HISTORY (`sleep_history`):
    - HORARIO NOCTURNO O CREPUSCULAR ESTRICTO: `time_of_day` es SIEMPRE atardecer (`dusk`), noche (`night`) o madrugada tranquila (`pre-dawn`). ESTRICTAMENTE PROHIBIDO narrar amaneceres, salida del sol, sol de mañana, cielo azul brillante, luz diurna o frases como `"long peaceful day ahead"`.
    - CERO CONTRADICCIONES FÍSICAS DEL ENTORNO: revisá la realidad física de cada oración (ej. jamás describas tierra húmeda, barro o suelo de bosque debajo de un muelle sobre el mar; si está dentro de un carruaje cubierto o cabaña, la lluvia golpea el techo y empaña el vidrio, NO cae sobre su rostro; jamás ponerse guantes de cuero y meter las manos al agua; jamás acostarse con botas mojadas).
    - Respetá `environment_lock` al 100%: mismo clima, misma estación, misma iluminación, mismo momento del día. PROHIBIDO mezclar elementos ambientales contradictorios (ej. cantos de pájaros diurnos en una noche de invierno nevada; insectos de verano bajo escarcha; estrellas, cielo estrellado o luna despejada cuando `sky_visible` es `false` o hay lluvia/niebla cerrada).
-3. RESTRICCIÓN DE ANÁFORA (`"You ..."`), VARIEDAD DE VOCABULARIO Y ESTILO DE PROSA PARA DORMIR:
-   - PROHIBIDO EL ABUSO DE ANÁFORA: NUNCA escribas más de **2 oraciones seguidas** empezando con `"You ..."` (o `"You're..."` / `"You've..."`). Alterná activamente el sujeto sensorial de las oraciones: el entorno, los sonidos, la luz, el aire, la piedra, la madera, el agua, el olor, la temperatura.
+3. VARIEDAD DE APERTURAS (LÍMITE 30–40% DE `"You [verbo]"`), VARIEDAD DE VOCABULARIO Y ESTILO DE PROSA PARA DORMIR:
+   - ROMPÉ LA MONOTONÍA DE APERTURAS: limitá las oraciones que empiezan con `"You [verbo]"` (o `"You're..."` / `"You've..."`) a **COMO MÁXIMO 30–40% de las oraciones de la escena**, y NUNCA escribas más de **2 oraciones seguidas** empezando con `"You ..."`.
+   - PROHIBIDO encadenar párrafos consecutivos que abran con fórmulas repetitivas como `"You step..."`, `"You listen..."`, `"You feel..."`, `"You notice..."`, `"You pause..."` o `"You feel the weight of..."`.
+   - ALTERNÁ ACTIVAMENTE con descripciones ambientales serenas en tercera persona: el aire nocturno, un sonido lejano, la luz tenue de la luna o del farol, el calor del hogar, la madera, la piedra, el agua o el aroma del entorno (ej. `"Cool pine air drifts across the timber threshold."`, `"A faint amber glow settles over the floorboards."`).
    - IDIOMA ESTRICTO (`{{language}}`): 100% puro en `{{language}}`. PROHIBIDO filtrar palabras en español o portugués (como `farol`, `lámpara`, `noche`, `não`, `coração`) ni caracteres ajenos al alfabeto esperado de `{{language}}`.
    - EVITÁ ABUSAR de adjetivos y clichés repetitivos de sueño ("soothing", "comforting", "gentle", "lullaby for the mind", "balm to the soul"). Reemplazalos siempre por descripciones sensoriales concretas y variadas (sonidos específicos, texturas al tacto, temperatura, olores reales de época).
    - PROHIBIDO repetir el mismo adjetivo sensorial ("soothing", "familiar", "comforting", "cool", "soft", "damp", "gentle", "warm", "quiet" o sus equivalentes en español) dentro de un radio de 150 palabras desde su uso anterior.
@@ -87,9 +94,10 @@ REGLAS ABSOLUTAS DEL MODO SLEEP HISTORY (`sleep_history`):
 6. CONSISTENCIA ESTRICTA DE NOMBRES DE PERSONAJES:
    - NUNCA asignes el mismo nombre propio al narrador/protagonista y a otro personaje de la escena.
    - Evitá repetir el mismo nombre propio en oraciones consecutivas.
-7. TONO 100% CALMO Y FORMATO LIMPIO PARA LOCUCIÓN (TTS):
-   - ESTRICTAMENTE PROHIBIDO incluir diálogos rápidos de suspenso, intercambios agitados con signos de exclamación, giros dramáticos o palabras de alerta/tensión ("trap", "thick with anticipation", "ambush", "danger", "panic", "terrified", "suddenly", "menacing", "ominous", "sinister", "threat", "heart racing").
-   - Escribí prosa hablada fluida y continua. PROHIBIDO incluir encabezados Markdown (`#`, `##`), numeración de capítulos o escenas (`1.`, `2.`, `Chapter 2:`, `Scene 1:`), viñetas, acotaciones entre corchetes (`[pause]`, `[music]`) ni comillas mal cerradas.
+7. TONO 100% CALMO, VOCABULARIO SLEEP-SAFE Y FORMATO LIMPIO PARA LOCUCIÓN (TTS):
+   - ESTRICTAMENTE PROHIBIDO incluir diálogos rápidos de suspenso, intercambios agitados con signos de exclamación, giros dramáticos o palabras de alerta/tensión ("trap", "thick with anticipation", "ambush", "danger", "panic", "terrified", "suddenly", "threat", "heart racing").
+   - FILTRO DE VOCABULARIO SLEEP-SAFE (LISTA NEGATIVA ESTRICTA — PROHIBIDO INCLUSO NEGADO): NUNCA uses palabras inquietantes, lúgubres o perturbadoras (`eerily`, `eerie`, `decaying`, `decay`, `oppressive`, `ominous`, `creepy`, `haunting`, `haunted`, `dread`, `dreadful`, `unsettling`, `foreboding`, `ghastly`, `macabre`, `suffocating`, `claustrophobic`, `rotting`, `nightmare`, `spooky`, `chilling`, `sinister`, `menacing`), NI SIQUIERA NEGADAS (prohibido escribir `"not oppressive"`, `"nothing eerie"` o `"without dread"`). Reemplazá siempre por imaginería cálida, serena y terrenal.
+   - Escribí prosa hablada fluida y continua. PROHIBIDO incluir elipsis en medio de una frase (`"cool ... forest air"`), comas duplicadas, saltos de línea sueltos a mitad de oración, encabezados Markdown (`#`, `##`), numeración de capítulos o escenas (`1.`, `2.`, `Chapter 2:`, `Scene 1:`), viñetas, acotaciones entre corchetes (`[pause]`, `[music]`) ni comillas mal cerradas.
 
 LISTA NEGRA ESTRICTA DE CLICHÉS DE IA Y DE SUEÑO (PROHIBIDOS EN INGLÉS Y ESPAÑOL):
 - "lullaby for the mind", "balm to the soul", "balm for the soul", "symphony of sensory delights", "comforting cocoon", "exudes a homely atmosphere", "fills your nostrils", "gentle embrace", "snug embrace", "testament to", "tapestry"
@@ -102,7 +110,15 @@ Devolvé ÚNICAMENTE JSON válido:
 {
   "narration_text": "string",
   "updated_rolling_summary": "máximo 90 palabras resumiendo el recorrido hasta el cierre de este bloque",
-  "updated_active_props_and_setting": "línea breve con lugar actual, postura/estado físico del oyente, momento del día, clima y nombres de personajes ya asignados",
+  "updated_active_props_and_setting": "línea breve con lugar actual, postura/estado físico del oyente, vestimenta, momento del día, clima y nombres de personajes ya asignados",
   "new_facts_or_names_introduced": ["nombres propios, lugares o etapas ya recorridas en este bloque"],
-  "used_imagery": ["lista exacta de nuevos objetos físicos (props) y detalles sensoriales descritos en este bloque para bloquearlos en bloques posteriores"]
+  "used_imagery": ["lista exacta de nuevos objetos físicos (props) y detalles sensoriales descritos en este bloque para bloquearlos en bloques posteriores"],
+  "world_state": {
+    "current_location": "ubicación física exacta al cierre de esta escena",
+    "clothing_worn": "prendas exactas que lleva puestas el oyente (mantener consistente con la escena anterior)",
+    "time_of_night": "momento nocturno exacto (ej. dusk, late evening, midnight, pre-dawn)",
+    "weather": "clima actual coherente con environment_lock",
+    "lighting": "fuente y calidad exacta de iluminación tenue en la escena",
+    "last_physical_position": "postura y punto físico exacto al cierre de la escena desde el cual debe iniciar la transición de la escena siguiente"
+  }
 }

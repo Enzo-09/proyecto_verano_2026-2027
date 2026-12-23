@@ -49,6 +49,7 @@ from src.models import (
     ScriptQAIssue,
     ScriptQAReport,
     SleepSceneBible,
+    SleepWorldState,
     SourceDocument,
     StoryBible,
     StoryBibleSceneOutlineItem,
@@ -61,11 +62,13 @@ from src.script_guards import (
     SceneStoryBibleError,
     SceneStoryBibleIssue,
     detect_character_name_collision,
+    detect_chronological_regression,
     detect_date_premise_reintroduction,
     detect_early_resolution_spoiler,
     detect_foreign_language_and_charset,
     detect_generic_documentary_opening,
     detect_invented_dialogue,
+    detect_premature_wrapup_cliches,
     detect_repetitive_in_year_openings,
     detect_rhetorical_contradictions,
     detect_second_person_perspective,
@@ -82,7 +85,10 @@ from src.script_guards import (
     detect_sleep_procedural_transitions,
     detect_sleep_repeated_objects,
     detect_sleep_sensory_adjective_overuse,
+    detect_sleep_unsafe_vocabulary,
+    detect_sleep_world_state_contradictions,
     detect_sleep_you_anaphora,
+    detect_sleep_you_opener_monotony,
     detect_structural_markers,
     extract_concrete_object_phrases,
     normalize_channel_mode,
@@ -145,6 +151,7 @@ PROMPT_TOPIC_LOCK_RETRY = "01e_topic_lock_retry.md"
 PROMPT_SCRIPT_PREFLIGHT_QA = "01f_script_preflight_qa.md"
 PROMPT_FIX_LANGUAGE_PARAGRAPH = "01g_fix_language_paragraph.md"
 PROMPT_REGENERATE_SCENE_ARCHIVE = "01h_regenerate_scene_archive.md"
+PROMPT_EXPAND_SHORT_SCENE = "01i_expand_short_scene.md"
 
 _MODE_PROMPT_MAP: dict[tuple[str, str], str] = {
     (PROMPT_FACT_CHECK, "archive_documentary"): PROMPT_FACT_SHEET_ARCHIVE,
@@ -162,6 +169,11 @@ TEST_MODE_TARGET_WORDS = 105
 TEST_MODE_TARGET_DURATION_SEC = 40
 NORMAL_ORIGINAL_MIN_WORDS = 3000
 TARGET_WORDS_PER_BLOCK = 300
+TARGET_WORDS_PER_CHAPTER = 225
+CHAPTER_LEVEL_MAX_SCENES_CAP = 12
+WORD_COUNT_GATE_MIN_RATIO = 0.85
+PER_SCENE_MIN_WORDS_RATIO = 0.80
+MAX_WORD_COUNT_EXPANSION_ROUNDS = 2
 MAX_WORD_LOSS_RATIO = 0.20
 LAST_BLOCK_TAIL_WORDS = 120
 OVERLAP_PREV_TAIL_WORDS = 150
@@ -597,8 +609,22 @@ def _compute_original_targets(
     else:
         target_duration_sec = max(60, round(target_words / WORDS_PER_SECOND))
 
-    min_blocks = 1 if target_words < TARGET_WORDS_PER_BLOCK * 3 else 3
-    num_blocks = max(min_blocks, min(10, round(target_words / TARGET_WORDS_PER_BLOCK)))
+    has_chapter_scene_bounds = (
+        (script_cfg.min_scenes is not None and script_cfg.min_scenes <= CHAPTER_LEVEL_MAX_SCENES_CAP)
+        or (script_cfg.max_scenes is not None and script_cfg.max_scenes <= CHAPTER_LEVEL_MAX_SCENES_CAP)
+    )
+    if has_chapter_scene_bounds:
+        low_blocks = script_cfg.min_scenes if script_cfg.min_scenes is not None else 1
+        high_blocks = (
+            min(CHAPTER_LEVEL_MAX_SCENES_CAP, script_cfg.max_scenes)
+            if script_cfg.max_scenes is not None
+            else CHAPTER_LEVEL_MAX_SCENES_CAP
+        )
+        ideal_blocks = max(1, round(target_words / TARGET_WORDS_PER_CHAPTER))
+        num_blocks = max(low_blocks, min(high_blocks, ideal_blocks))
+    else:
+        min_blocks = 1 if target_words < TARGET_WORDS_PER_BLOCK * 3 else 3
+        num_blocks = max(min_blocks, min(10, round(target_words / TARGET_WORDS_PER_BLOCK)))
     return target_words, num_blocks, target_duration_sec
 
 
@@ -941,6 +967,25 @@ def build_already_covered(
     return "\n".join(lines)
 
 
+def build_already_covered_beats(
+    previous_blocks: Sequence[GeneratedBlockRecord],
+    plan_blocks: Sequence[BlueprintBlock],
+) -> str:
+    """Lista explícita de beats y años ya cubiertos en escenas anteriores para evitar repetición/re-introducción."""
+    if not previous_blocks:
+        return "(none yet — this is the first scene)"
+    plan_by_index = {plan.block_index: plan for plan in plan_blocks}
+    lines: list[str] = []
+    for rec in previous_blocks:
+        plan = plan_by_index.get(rec.block_index)
+        beats = [b.strip() for b in (plan.beats if plan is not None else []) if b.strip()]
+        years = sorted(set(re.findall(r"\b(?:1[0-9]{3}|20[0-2][0-9])\b", rec.narration_text)))
+        year_tag = f" [years: {', '.join(years)}]" if years else ""
+        beats_str = "; ".join(beats) if beats else rec.title
+        lines.append(f"- Scene {rec.block_index} ({rec.title}){year_tag}: {beats_str}")
+    return "\n".join(lines)
+
+
 def build_covered_facts_memory(
     previous_blocks: Sequence[GeneratedBlockRecord],
     plan_blocks: Sequence[BlueprintBlock],
@@ -1151,6 +1196,83 @@ def build_default_sleep_scene_bible(
         location_progression=location_progression,
         sensory_palette=[item.strip() for item in sensory_palette if item.strip()][:8] or [blueprint.era_and_setting],
         language=language,
+    )
+
+
+_UNKNOWN_WORLD_STATE_RE = re.compile(
+    r"\b(?:unknown|not\s+(?:explicitly\s+)?(?:specified|mentioned|stated)|unspecified|n/?a|none)\b",
+    re.IGNORECASE,
+)
+
+
+def _merge_sleep_world_state(
+    prev_state: SleepWorldState | None,
+    new_state: SleepWorldState | None,
+) -> SleepWorldState | None:
+    """Preserva valores concretos de `prev_state` si el LLM devuelve placeholders como 'unknown' o 'not specified'."""
+    if new_state is None:
+        return prev_state
+    if prev_state is None:
+        return new_state
+    updates: dict[str, str] = {}
+    for field_name in (
+        "current_location",
+        "clothing_worn",
+        "time_of_night",
+        "weather",
+        "lighting",
+        "last_physical_position",
+    ):
+        new_val = getattr(new_state, field_name)
+        prev_val = getattr(prev_state, field_name)
+        if _UNKNOWN_WORLD_STATE_RE.search(new_val) and not _UNKNOWN_WORLD_STATE_RE.search(prev_val):
+            updates[field_name] = prev_val
+    return new_state.model_copy(update=updates) if updates else new_state
+
+
+def build_initial_sleep_world_state(
+    blueprint: ScriptBlueprint,
+    historical_card: HistoricalCard | None,
+) -> SleepWorldState:
+    """Construye el estado inicial `SleepWorldState` para el Bloque 1 de `sleep_history`."""
+    bible = blueprint.sleep_scene_bible
+    env_lock = blueprint.environment_lock
+
+    current_location = (
+        bible.location_progression[0]
+        if bible is not None and bible.location_progression
+        else (historical_card.specific_location if historical_card is not None else blueprint.era_and_setting)
+    )
+    time_of_night = (
+        bible.time_of_day
+        if bible is not None
+        else (env_lock.time_of_day if env_lock is not None else "night")
+    )
+    weather = (
+        env_lock.weather.replace("_", " ")
+        if env_lock is not None
+        else "calm night air"
+    )
+
+    clothing_hint = "warm period-accurate cloak and layered night attire"
+    lighting_hint = "soft warm lantern and hearth glow"
+    if historical_card is not None:
+        garment_re = re.compile(r"\b(?:cloak|coat|tunic|robe|shawl|cape|mantle|wool|linen|boots|shoes)\b", re.IGNORECASE)
+        light_re = re.compile(r"\b(?:lamp|lantern|candle|hearth|ember|fire|oil|moon|glow|tallow)\b", re.IGNORECASE)
+        garment_terms = [item.strip() for item in historical_card.period_material_vocabulary if garment_re.search(item)]
+        light_terms = [item.strip() for item in historical_card.period_material_vocabulary if light_re.search(item)]
+        if garment_terms:
+            clothing_hint = ", ".join(garment_terms[:2])
+        if light_terms:
+            lighting_hint = ", ".join(light_terms[:2])
+
+    return SleepWorldState(
+        current_location=current_location,
+        clothing_worn=clothing_hint,
+        time_of_night=time_of_night,
+        weather=weather,
+        lighting=lighting_hint,
+        last_physical_position=f"Arriving quietly at {current_location}",
     )
 
 
@@ -2011,6 +2133,22 @@ def run_deterministic_qa(
                         ),
                     )
                 )
+            is_final_block = block.block_index == max((b.block_index for b in blocks), default=block.block_index)
+            for wrapup_cliche in detect_premature_wrapup_cliches(
+                block.narration_text,
+                is_final_scene=is_final_block,
+            ):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="ai_cliche",
+                        quote=wrapup_cliche,
+                        fix_instruction=(
+                            f"Remove premature wrap-up conclusion cliché '{wrapup_cliche}' from non-final "
+                            f"block {block.block_index}. Save closing reflections strictly for the final scene."
+                        ),
+                    )
+                )
         elif mode == "sleep_history":
             for meta_phrase in detect_sleep_meta_phrases(block.narration_text):
                 issues.append(
@@ -2033,6 +2171,31 @@ def run_deterministic_qa(
                         fix_instruction=(
                             f"Remove suspense/alert word '{alert_word}' and replace it with 100% calm, "
                             "soothing, descriptive sensory language."
+                        ),
+                    )
+                )
+            for unsafe_word in detect_sleep_unsafe_vocabulary(block.narration_text):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="tone_mismatch",
+                        quote=unsafe_word,
+                        fix_instruction=(
+                            f"Remove unsettling/eerie sleep-unsafe word '{unsafe_word}' (banned even when negated, "
+                            "such as 'not oppressive') and replace it with warm, grounded, calming sensory imagery."
+                        ),
+                    )
+                )
+            for opener_issue in detect_sleep_you_opener_monotony(block.narration_text, max_you_ratio=0.40):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="tone_mismatch",
+                        quote=opener_issue,
+                        fix_instruction=(
+                            f"{opener_issue}. Keep 'You [verb]' sentence openings to at most 30-40% of sentences "
+                            "per scene and avoid consecutive paragraphs starting with 'You step/listen/feel/notice/pause...'; "
+                            "alternate with gentle third-person environmental descriptions (the air, distant sounds, moonlight, hearth warmth)."
                         ),
                     )
                 )
@@ -2322,6 +2485,19 @@ def run_deterministic_qa(
                         ),
                     )
                 )
+            for ws_type, ws_quote, ws_fix in detect_sleep_world_state_contradictions(
+                prev_blk.world_state,
+                curr_blk.world_state,
+                curr_blk.narration_text,
+            ):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=curr_blk.block_index,
+                        type=ws_type,  # type: ignore[arg-type]
+                        quote=ws_quote,
+                        fix_instruction=ws_fix,
+                    )
+                )
 
     for prev_block, curr_block in zip(blocks, blocks[1:]):
         overlaps = detect_ngram_overlaps(prev_block.narration_text, curr_block.narration_text)
@@ -2398,6 +2574,24 @@ def run_deterministic_qa(
                 ),
             )
         )
+    if mode == "archive_documentary" and len(blocks) >= 3:
+        for reg_pos, earlier_year, prev_max_year in detect_chronological_regression(
+            [b.narration_text for b in blocks]
+        ):
+            reg_block_idx = blocks[reg_pos - 1].block_index
+            issues.append(
+                ScriptQAIssue(
+                    block_index=reg_block_idx,
+                    type="continuity_reset",
+                    quote=f"{earlier_year} after {prev_max_year}",
+                    fix_instruction=(
+                        f"Block {reg_block_idx} jumps back chronologically to {earlier_year} after "
+                        f"earlier scenes already concluded {prev_max_year}. Keep timeline strictly "
+                        "chronological or explicitly frame it as a flashback."
+                    ),
+                )
+            )
+
     return issues
 
 
@@ -2453,8 +2647,16 @@ def _assemble_script_document(
     sleep_bible = blueprint.sleep_scene_bible
     total_blocks_count = max(1, len(blocks))
 
+    keep_one_scene_per_block = (
+        test_mode
+        or (
+            channel_cfg.script.max_scenes is not None
+            and channel_cfg.script.max_scenes <= CHAPTER_LEVEL_MAX_SCENES_CAP
+        )
+    )
+
     for blk_pos, block in enumerate(blocks):
-        if test_mode:
+        if keep_one_scene_per_block:
             segments = [block.narration_text.strip()]
         else:
             segments = _split_text_into_chunks(block.narration_text, max_words=130)
@@ -2499,6 +2701,7 @@ def _assemble_script_document(
                     mood=mood,
                     environment=blueprint.environment,
                     pause_after_ms=pause_ms,
+                    evidence_bullets=list(block.evidence_bullets) if seg_idx == 0 else [],
                 )
             )
             scene_id += 1
@@ -2777,6 +2980,18 @@ def _run_preflight_script_qa(
                     "QA pre-flight provocó TOPIC_MISMATCH "
                     f"({' | '.join(preflight_topic.problems)}); se descarta para preservar el guion validado."
                 )
+        if len(cleaned_script.scenes) != len(script.scenes):
+            raise ValueError(
+                f"QA pre-flight alteró la cantidad de escenas ({len(cleaned_script.scenes)} != {len(script.scenes)}); "
+                "se descarta para evitar recorte/eliminación de capítulos."
+            )
+        cleaned_words = sum(_word_count(sc.narration_text) for sc in cleaned_script.scenes)
+        min_allowed_preflight_words = round(total_words * (1.0 - MAX_WORD_LOSS_RATIO))
+        if total_words > 0 and cleaned_words < min_allowed_preflight_words:
+            raise ValueError(
+                f"QA pre-flight comprimió el guion de {total_words} a {cleaned_words} palabras "
+                f"(mínimo permitido: {min_allowed_preflight_words}); se descarta."
+            )
 
         save_json_model(cleaned_script, script_path)
         _write_json_atomic(
@@ -2812,6 +3027,296 @@ def _run_preflight_script_qa(
             report_path,
         )
         return script
+
+
+@dataclass(slots=True)
+class WordCountGateResult:
+    """Resultado determinista de la compuerta de conteo de palabras post-guion."""
+
+    passed: bool
+    total_words: int
+    target_words: int
+    min_total_words: int
+    per_scene_target: int
+    per_scene_min: int
+    short_scene_ids: list[int]
+    estimated_duration_min: float
+
+
+def evaluate_script_word_count_gate(
+    script: ScriptDocument,
+    *,
+    target_words: int,
+    min_words_ratio: float = WORD_COUNT_GATE_MIN_RATIO,
+    min_scene_words: int | None = None,
+) -> WordCountGateResult:
+    """Evalúa de forma determinista si el guion cumple el piso total (>= 85%) y mínimo por escena."""
+    scene_count = max(1, len(script.scenes))
+    scene_word_counts = [(scene.scene_id, _word_count(scene.narration_text)) for scene in script.scenes]
+    total_words = sum(wc for _, wc in scene_word_counts)
+    min_total_words = max(1, round(target_words * min_words_ratio))
+    per_scene_target = max(100, round(target_words / scene_count))
+    per_scene_min = (
+        min_scene_words
+        if min_scene_words is not None
+        else max(80, round(per_scene_target * PER_SCENE_MIN_WORDS_RATIO))
+    )
+
+    short_scene_ids = [sid for sid, wc in scene_word_counts if wc < per_scene_min]
+    if total_words < min_total_words and not short_scene_ids:
+        short_scene_ids = [
+            sid
+            for sid, wc in sorted(scene_word_counts, key=lambda item: item[1])
+            if wc < per_scene_target
+        ] or [min(scene_word_counts, key=lambda item: item[1])[0]]
+
+    passed = total_words >= min_total_words and not short_scene_ids
+    estimated_duration_min = round((total_words / WORDS_PER_SECOND) / 60.0, 2)
+    return WordCountGateResult(
+        passed=passed,
+        total_words=total_words,
+        target_words=target_words,
+        min_total_words=min_total_words,
+        per_scene_target=per_scene_target,
+        per_scene_min=per_scene_min,
+        short_scene_ids=short_scene_ids,
+        estimated_duration_min=estimated_duration_min,
+    )
+
+
+def _rebalance_blueprint_target_words(
+    blueprint: ScriptBlueprint,
+    *,
+    target_words: int,
+) -> ScriptBlueprint:
+    """Rebalancea `block.target_words` cuando el LLM asigna presupuestos desfasados respecto al total."""
+    if not blueprint.blocks or target_words <= 0:
+        return blueprint
+    current_sum = sum(b.target_words for b in blueprint.blocks)
+    if round(target_words * 0.85) <= current_sum <= round(target_words * 1.25):
+        return blueprint
+
+    per_block = max(100, round(target_words / len(blueprint.blocks)))
+    updated_blocks = [
+        block.model_copy(update={"target_words": per_block})
+        for block in blueprint.blocks
+    ]
+    return blueprint.model_copy(update={"blocks": updated_blocks})
+
+
+def _enforce_script_word_count_gate(
+    *,
+    resolved_job_id: str,
+    script: ScriptDocument,
+    script_path: Path,
+    channel_cfg: ChannelConfig,
+    target_words: int,
+    blueprint: ScriptBlueprint | None,
+    historical_card: HistoricalCard | None,
+    story_bible: StoryBible | None,
+    prompts_root: Path,
+    provider: LLMProvider,
+    track: Callable[[LLMResponse], LLMResponse],
+    temperature: float,
+    configured_max_tokens: int | None,
+) -> ScriptDocument:
+    """Compuerta determinista de duración/palabras con expansión dirigida solo a escenas cortas.
+
+    Si `total_words < 85%` de `target_words` o alguna escena queda por debajo del
+    mínimo por escena, dispara hasta `MAX_WORD_COUNT_EXPANSION_ROUNDS` pasadas de
+    expansión individual usando `prompts/01i_expand_short_scene.md` únicamente sobre
+    las escenas cortas, preservando Story Bible y evitando repetición o relleno.
+    """
+    logger = get_logger(__name__)
+    current_script = script
+    story_bible_json = (
+        json.dumps(story_bible.model_dump(), ensure_ascii=False, indent=2)
+        if story_bible is not None
+        else "(no explicit story_bible)"
+    )
+    fact_sheet_json = (
+        json.dumps(blueprint.fact_sheet.model_dump(), ensure_ascii=False, indent=2)
+        if blueprint is not None
+        else "(no explicit fact_sheet)"
+    )
+    historical_card_json = (
+        json.dumps(historical_card.model_dump(), ensure_ascii=False, indent=2)
+        if historical_card is not None
+        else "(no explicit historical_card)"
+    )
+    is_archive = normalize_channel_mode(channel_cfg.channel_mode) == "archive_documentary"
+    any_expanded = False
+
+    for round_idx in range(1, MAX_WORD_COUNT_EXPANSION_ROUNDS + 1):
+        gate = evaluate_script_word_count_gate(
+            current_script,
+            target_words=target_words,
+        )
+        if gate.passed:
+            logger.info(
+                "Job %s: compuerta de palabras OK (%d/%d palabras, piso=%d, escenas=%d, duracion_est=%.2f min).",
+                resolved_job_id,
+                gate.total_words,
+                gate.target_words,
+                gate.min_total_words,
+                len(current_script.scenes),
+                gate.estimated_duration_min,
+            )
+            break
+
+        logger.warning(
+            "Job %s: compuerta de palabras disparada (ronda %d/%d) — total=%d/%d (piso=%d, duracion_est=%.2f min), "
+            "escenas cortas (<%d palabras)=%s; expandiendo solo escenas cortas...",
+            resolved_job_id,
+            round_idx,
+            MAX_WORD_COUNT_EXPANSION_ROUNDS,
+            gate.total_words,
+            gate.target_words,
+            gate.min_total_words,
+            gate.estimated_duration_min,
+            gate.per_scene_min,
+            gate.short_scene_ids,
+        )
+
+        scenes = list(current_script.scenes)
+        total_scenes = len(scenes)
+        round_improved = False
+
+        for pos, scene in enumerate(scenes):
+            if scene.scene_id not in gate.short_scene_ids:
+                continue
+
+            current_words = _word_count(scene.narration_text)
+            prev_tail = (
+                last_sentences(scenes[pos - 1].narration_text)
+                if pos > 0
+                else "(none — this is the opening scene)"
+            )
+            next_opening = (
+                " ".join(_split_sentences(scenes[pos + 1].narration_text)[:1])
+                if pos + 1 < total_scenes
+                else "(none — this is the closing scene)"
+            )
+            other_scenes_summary = "\n".join(
+                f"- Scene {other.scene_id} ({other.chapter_title or f'Scene {other.scene_id}'}): "
+                f"{' '.join(_split_sentences(other.narration_text)[:1])}"
+                for other in scenes
+                if other.scene_id != scene.scene_id
+            ) or "(none)"
+
+            expand_prompt = _render_prompt(
+                prompts_root,
+                PROMPT_EXPAND_SHORT_SCENE,
+                scene_id=scene.scene_id,
+                total_scenes=total_scenes,
+                chapter_title=scene.chapter_title or f"Chapter {scene.scene_id}",
+                channel_name=channel_cfg.name,
+                channel_mode=channel_cfg.channel_mode,
+                language=channel_cfg.language,
+                topic=current_script.title,
+                current_words=current_words,
+                target_scene_words=gate.per_scene_target,
+                min_scene_words=gate.per_scene_min,
+                story_bible_json=story_bible_json,
+                fact_sheet_json=fact_sheet_json,
+                historical_card_json=historical_card_json,
+                already_covered_summary=other_scenes_summary,
+                prev_scene_tail=prev_tail,
+                next_scene_opening=next_opening,
+                current_scene_text=scene.narration_text,
+            )
+
+            try:
+                resp = track(
+                    provider.generate(
+                        system=expand_prompt,
+                        prompt=(
+                            f"Expand ONLY scene {scene.scene_id} to at least {gate.per_scene_min} words "
+                            f"(target ~{gate.per_scene_target} words) with concrete historical detail. "
+                            "Return ONLY valid JSON."
+                        ),
+                        json_schema=SceneRegenerationOutput,
+                        temperature=min(temperature, 0.5),
+                        max_tokens=_estimate_max_tokens(
+                            gate.per_scene_target + 150,
+                            is_json=True,
+                            configured=configured_max_tokens,
+                        ),
+                    )
+                )
+                output = resp.content
+                assert isinstance(output, SceneRegenerationOutput)
+                cleaned_text = (
+                    sanitize_text_for_tts(output.narration_text).strip() or output.narration_text.strip()
+                )
+                expanded_words = _word_count(cleaned_text)
+                if expanded_words <= current_words:
+                    logger.warning(
+                        "Job %s: expansión de escena %d/%d no aumentó palabras (%d -> %d); se mantiene original.",
+                        resolved_job_id,
+                        scene.scene_id,
+                        total_scenes,
+                        current_words,
+                        expanded_words,
+                    )
+                    continue
+
+                if is_archive and story_bible is not None:
+                    sb_issues = validate_scene_against_story_bible(
+                        cleaned_text,
+                        story_bible,
+                        scene_id=scene.scene_id,
+                    )
+                    if sb_issues:
+                        logger.warning(
+                            "Job %s: expansión de escena %d/%d violó Story Bible (%s); se descarta expansión.",
+                            resolved_job_id,
+                            scene.scene_id,
+                            total_scenes,
+                            ", ".join(iss.kind for iss in sb_issues),
+                        )
+                        continue
+
+                scenes[pos] = scene.model_copy(update={"narration_text": cleaned_text})
+                round_improved = True
+                any_expanded = True
+                logger.info(
+                    "Job %s: escena %d/%d expandida (%d -> %d palabras).",
+                    resolved_job_id,
+                    scene.scene_id,
+                    total_scenes,
+                    current_words,
+                    expanded_words,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Job %s: falló la expansión dirigida de escena %d/%d (%s); se conserva texto actual.",
+                    resolved_job_id,
+                    scene.scene_id,
+                    total_scenes,
+                    exc,
+                )
+
+        if round_improved:
+            current_script = current_script.model_copy(update={"scenes": scenes})
+            save_json_model(current_script, script_path)
+        else:
+            break
+
+    if any_expanded:
+        final_gate = evaluate_script_word_count_gate(current_script, target_words=target_words)
+        logger.info(
+            "Job %s: tras expansión dirigida — total=%d/%d palabras (piso=%d, escenas=%d, duracion_est=%.2f min, pass=%s).",
+            resolved_job_id,
+            final_gate.total_words,
+            final_gate.target_words,
+            final_gate.min_total_words,
+            len(current_script.scenes),
+            final_gate.estimated_duration_min,
+            final_gate.passed,
+        )
+
+    return current_script
 
 
 def run_script_stage(
@@ -3082,6 +3587,38 @@ def run_script_stage(
             configured_max_tokens=configured_max_tokens,
             topic_validator=preflight_topic_validator,
         )
+
+        has_explicit_word_target = (
+            channel_cfg.script.min_words is not None
+            or channel_cfg.script.max_words is not None
+            or channel_cfg.script.target_duration_sec is not None
+            or (
+                job_run_cfg is not None
+                and (job_run_cfg.target_words is not None or job_run_cfg.target_duration_minutes is not None)
+            )
+        )
+        if effective_source_type != "reddit" and not test_mode and has_explicit_word_target:
+            gate_target_words, _, _ = _compute_original_targets(
+                channel_cfg,
+                test_mode=False,
+                job_run_cfg=job_run_cfg,
+            )
+            script = _enforce_script_word_count_gate(
+                resolved_job_id=resolved_job_id,
+                script=script,
+                script_path=script_path,
+                channel_cfg=channel_cfg,
+                target_words=gate_target_words,
+                blueprint=loaded_bp,
+                historical_card=loaded_card,
+                story_bible=loaded_story_bible,
+                prompts_root=prompts_root,
+                provider=provider,
+                track=_track,
+                temperature=temperature,
+                configured_max_tokens=configured_max_tokens,
+            )
+
         if effective_source_type != "reddit":
             write_topic_lock(run_dir / TOPIC_LOCK_FILENAME, topic=lock_topic, fingerprint=lock_fingerprint)
 
@@ -3399,6 +3936,7 @@ def _run_original_three_step_pipeline(
                     len(sanitized_bp.blocks),
                 )
                 blueprint = sanitized_bp
+            blueprint = _rebalance_blueprint_target_words(blueprint, target_words=target_words)
         if historical_card is not None:
             merged_fs = _merge_card_into_fact_sheet(blueprint.fact_sheet, historical_card)
             blueprint = blueprint.model_copy(update={"fact_sheet": merged_fs})
@@ -3535,6 +4073,7 @@ def _run_original_three_step_pipeline(
         )
         numbered_outline = build_numbered_outline(blocks, block_plan.block_index)
         already_covered = build_already_covered(prev_records, blocks)
+        already_covered_beats = build_already_covered_beats(prev_records, blocks)
         last_two_sentences = (
             last_sentences(prev_record.narration_text)
             if prev_record is not None
@@ -3584,6 +4123,20 @@ def _run_original_three_step_pipeline(
         section_arc_objective = resolve_section_arc_objective(block_plan, total_blocks)
         scene_beats_text = "\n".join(f"- {beat.strip()}" for beat in block_plan.beats if beat.strip()) or f"- {block_plan.title}"
         scene_key_facts_text = assigned_exclusive_facts
+        prev_world_state = (
+            prev_record.world_state
+            if (prev_record is not None and prev_record.world_state is not None)
+            else (
+                build_initial_sleep_world_state(blueprint, historical_card)
+                if normalize_channel_mode(channel_cfg.channel_mode) == "sleep_history"
+                else None
+            )
+        )
+        world_state_json = (
+            json.dumps(prev_world_state.model_dump(), ensure_ascii=False, indent=2)
+            if prev_world_state is not None
+            else "(no explicit world_state)"
+        )
         writer_prompt = _render_prompt(
             prompts_root,
             writer_file,
@@ -3612,10 +4165,12 @@ def _run_original_three_step_pipeline(
             current_scene_outline_json=_resolve_scene_outline_item_json(story_bible, block_plan.block_index),
             environment_lock_json=environment_lock_json,
             sleep_scene_bible_json=sleep_scene_bible_json,
+            world_state_json=world_state_json,
             target_words=block_target_words,
             topic=writer_topic,
             numbered_outline=numbered_outline,
             already_covered=already_covered,
+            already_covered_beats=already_covered_beats,
             last_two_sentences=last_two_sentences,
             last_three_sentences=last_three_sentences,
             last_paragraph=prev_last_paragraph,
@@ -3638,6 +4193,7 @@ def _run_original_three_step_pipeline(
         )
         output = resp.content
         assert isinstance(output, BlockWriterOutput)
+        resolved_world_state = _merge_sleep_world_state(prev_world_state, output.world_state)
         return GeneratedBlockRecord(
             block_index=block_plan.block_index,
             title=block_plan.title,
@@ -3647,6 +4203,8 @@ def _run_original_three_step_pipeline(
             updated_active_props_and_setting=output.updated_active_props_and_setting.strip(),
             new_facts_or_names_introduced=[item.strip() for item in output.new_facts_or_names_introduced if item.strip()],
             used_imagery=[item.strip() for item in output.used_imagery if item.strip()],
+            evidence_bullets=[item.strip() for item in output.evidence_bullets if item.strip()],
+            world_state=resolved_world_state,
         )
 
     generated_blocks: list[GeneratedBlockRecord] = []
@@ -3709,6 +4267,28 @@ def _run_original_three_step_pipeline(
                     qa_fix_instructions=drift_instructions,
                 )
                 drift_regenerated_blocks.add(block_plan.block_index)
+        elif normalize_channel_mode(channel_cfg.channel_mode) == "sleep_history" and generated_blocks:
+            prev_rec = generated_blocks[-1]
+            ws_issues = detect_sleep_world_state_contradictions(
+                prev_rec.world_state,
+                record.world_state,
+                record.narration_text,
+            )
+            if ws_issues:
+                logger.warning(
+                    "Job %s: Paso 2 — validación de world_state detectó ruptura en bloque %d/%d (%s); "
+                    "regenerando SOLO esta sección antes de continuar...",
+                    resolved_job_id,
+                    block_plan.block_index,
+                    total_blocks,
+                    "; ".join(q for _, q, _ in ws_issues),
+                )
+                record = _generate_single_block(
+                    block_plan,
+                    prev_records=list(generated_blocks),
+                    qa_fix_instructions=[fix for _, _, fix in ws_issues],
+                )
+                drift_regenerated_blocks.add(block_plan.block_index)
         generated_blocks.append(record)
         save_json_model(BlocksProgressDocument(blocks=generated_blocks), blocks_progress_path)
 
@@ -3733,6 +4313,7 @@ def _run_original_three_step_pipeline(
                 "title": rec.title,
                 "narration_text": rec.narration_text,
                 "active_props_and_setting": rec.updated_active_props_and_setting,
+                "world_state": rec.world_state.model_dump() if rec.world_state is not None else None,
                 "new_facts_or_names_introduced": rec.new_facts_or_names_introduced,
                 "used_imagery": rec.used_imagery,
             }

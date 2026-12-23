@@ -27,7 +27,9 @@ from src.models import (
     LLMConfig,
     PackagingConfig,
     Scene,
+    SceneRegenerationOutput,
     ScriptBlueprint,
+    ScriptConfig,
     ScriptDocument,
     ScriptQAIssue,
     ScriptQAReport,
@@ -378,6 +380,8 @@ def test_original_test_mode_three_steps_and_idempotency(tmp_path: Path) -> None:
 
 def test_continuity_handoff_passes_rolling_state_and_exact_120_words_and_resumes(tmp_path: Path) -> None:
     channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "horror_nosleep_en.yaml")
+    # This unit test exercises 2-block continuity resume without triggering the long-form word-count gate.
+    channel_cfg = channel_cfg.model_copy(update={"script": ScriptConfig()})
     runs_dir = tmp_path / "runs"
     db_path = tmp_path / "test.db"
     job_id = "20261218_010"
@@ -954,3 +958,164 @@ def test_preflight_qa_falls_back_on_schema_violation_and_keeps_original(tmp_path
     report = json.loads(result.preflight_qa_report_path.read_text(encoding="utf-8"))
     assert report["status"] == "fallback"
     assert any("fallback" in rec.message.lower() for rec in caplog.records)
+
+
+def test_horror_nosleep_en_targets_12_to_15_minutes_and_8_to_10_chapters() -> None:
+    cfg, _ = load_channel_config(REPO_ROOT / "channels" / "horror_nosleep_en.yaml")
+    assert cfg.script.target_duration_sec == 810
+    assert cfg.script.min_words == 1800
+    assert cfg.script.max_words == 2250
+    assert cfg.script.min_scenes == 8
+    assert cfg.script.max_scenes == 10
+
+    target_words, num_blocks, target_duration_sec = stage_script._compute_original_targets(cfg, test_mode=False)
+    assert 1800 <= target_words <= 2250
+    assert 8 <= num_blocks <= 10
+    assert 720 <= target_duration_sec <= 900
+    assert 200 <= round(target_words / num_blocks) <= 250
+
+    # --test-mode must still produce 30-45s reduced output
+    tm_words, tm_blocks, tm_dur = stage_script._compute_original_targets(cfg, test_mode=True)
+    assert tm_blocks == 1
+    assert 30 <= tm_dur <= 45
+    assert tm_words == stage_script.TEST_MODE_TARGET_WORDS
+
+
+def test_preflight_qa_rejects_scene_dropping_and_compression(tmp_path: Path) -> None:
+    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "horror_nosleep_en.yaml")
+    script_path = tmp_path / "02_script.json"
+    report_path = tmp_path / "02_script_qa_report.json"
+
+    scenes = [
+        Scene(
+            scene_id=i,
+            chapter_title=f"Chapter {i}",
+            narration_text=" ".join(f"word{i}_{j}" for j in range(210)),
+            visual_prompt="Archival photograph of expedition records",
+            mood="mysterious",
+            pause_after_ms=600,
+        )
+        for i in range(1, 10)
+    ]
+    original_script = ScriptDocument(
+        job_id="20261223_drop_test",
+        channel_id=channel_cfg.channel_id,
+        title="The Lost Expedition",
+        language="en",
+        target_duration_sec=810,
+        scenes=scenes,
+    )
+    save_json_model(original_script, script_path)
+
+    # Preflight tries to drop 4 scenes (9 -> 5) just like the historical bug
+    dropped_payload = original_script.model_dump()
+    dropped_payload["scenes"] = dropped_payload["scenes"][:5]
+    dropped_payload["qa_fixes_applied"] = ["Removed redundant scenes"]
+    dropped_payload["tts_pronunciation_flags"] = []
+
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(
+                content=json.dumps(dropped_payload),
+                input_tokens=100,
+                output_tokens=100,
+                model="mock",
+                estimated_cost_usd=0.0,
+            )
+        ]
+    )
+
+    result_script = stage_script._run_preflight_script_qa(
+        resolved_job_id="20261223_drop_test",
+        script=original_script,
+        script_path=script_path,
+        report_path=report_path,
+        prompts_root=PROMPTS_DIR,
+        provider=fake_llm,
+        track=lambda r: r,
+        temperature=0.65,
+        configured_max_tokens=4096,
+    )
+    assert len(result_script.scenes) == 9
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["status"] == "fallback"
+    assert "escenas" in report["error"]
+
+
+def test_word_count_gate_expands_only_short_scenes(tmp_path: Path) -> None:
+    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "horror_nosleep_en.yaml")
+    script_path = tmp_path / "02_script.json"
+
+    # 9 chapters: scenes 1..7 already have 230 words each; scenes 8 and 9 are short (70 words each).
+    # Total = 7*230 + 2*70 = 1750 words, and scenes 8 & 9 are below per_scene_min (~180 words).
+    scenes = []
+    for i in range(1, 10):
+        wc = 230 if i <= 7 else 70
+        text = (
+            f"In 1845 Sir John Franklin documented stage {i} of the expedition. "
+            + " ".join(f"detail{i}_{j}" for j in range(wc - 11))
+        )
+        scenes.append(
+            Scene(
+                scene_id=i,
+                chapter_title=f"Chapter {i}",
+                narration_text=text,
+                visual_prompt="Historic archival map",
+                mood="mysterious",
+                pause_after_ms=600,
+            )
+        )
+
+    script = ScriptDocument(
+        job_id="20261223_gate_test",
+        channel_id=channel_cfg.channel_id,
+        title="The Lost Arctic Expedition of 1845",
+        language="en",
+        target_duration_sec=810,
+        scenes=scenes,
+    )
+    save_json_model(script, script_path)
+
+    gate_before = stage_script.evaluate_script_word_count_gate(script, target_words=2025)
+    assert not gate_before.passed
+    assert gate_before.short_scene_ids == [8, 9]
+
+    expanded_8 = SceneRegenerationOutput(
+        narration_text="In 1845 Sir John Franklin recorded Admiralty logs in scene eight. "
+        + " ".join(f"expanded8_{j}" for j in range(215))
+    )
+    expanded_9 = SceneRegenerationOutput(
+        narration_text="In 1845 Sir John Franklin left final records in scene nine. "
+        + " ".join(f"expanded9_{j}" for j in range(215))
+    )
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(content=expanded_8, input_tokens=50, output_tokens=80, model="mock", estimated_cost_usd=0.0),
+            LLMResponse(content=expanded_9, input_tokens=50, output_tokens=80, model="mock", estimated_cost_usd=0.0),
+        ]
+    )
+
+    updated = stage_script._enforce_script_word_count_gate(
+        resolved_job_id="20261223_gate_test",
+        script=script,
+        script_path=script_path,
+        channel_cfg=channel_cfg,
+        target_words=2025,
+        blueprint=None,
+        historical_card=None,
+        story_bible=None,
+        prompts_root=PROMPTS_DIR,
+        provider=fake_llm,
+        track=lambda r: r,
+        temperature=0.65,
+        configured_max_tokens=4096,
+    )
+
+    # Only the 2 short scenes (8 and 9) should have triggered LLM calls
+    assert len(fake_llm.calls) == 2
+    assert updated.scenes[0].narration_text == scenes[0].narration_text
+    assert updated.scenes[6].narration_text == scenes[6].narration_text
+    gate_after = stage_script.evaluate_script_word_count_gate(updated, target_words=2025)
+    assert gate_after.passed
+    assert gate_after.total_words >= gate_after.min_total_words
+    assert gate_after.estimated_duration_min >= 12.0

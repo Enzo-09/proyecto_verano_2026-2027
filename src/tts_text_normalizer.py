@@ -698,18 +698,73 @@ def sanitize_text_for_tts(text: str) -> str:
     return "\n\n".join(paragraphs)
 
 
+_TERMINAL_PARA_END_RE = re.compile(r'[.!?…:]["”’\'\)\]]*$')
+_MID_SENTENCE_CONT_END_RE = re.compile(r"[,;—–-]$")
+_LOWERCASE_START_RE = re.compile(r"^[a-zà-ÿ]")
+
+_MID_SENTENCE_ELLIPSIS_RE = re.compile(
+    r"\s*(?:\.\s*\.\s*\.|…)\s+(?=[a-zà-ÿ])"
+)
+_COMMA_ELLIPSIS_RE = re.compile(r",\s*(?:\.\s*\.\s*\.|…)\s*|\s*(?:\.\s*\.\s*\.|…)\s*,")
+_TRAILING_ELLIPSIS_RE = re.compile(r"\s*(?:\.\s*\.\s*\.|…)(?=\s*$|\s+[A-ZÁÉÍÓÚÑ\"“'¡¿])")
+_DUPLICATE_COMMA_RE = re.compile(r",\s*,+")
+_COMMA_PUNCT_COLLISION_RE = re.compile(r",\s*([.!?;:])|([.!?;:])\s*,")
+_SPACED_DASH_PAUSE_RE = re.compile(r"\s+(?:--+|—|–)\s+")
+_TIGHT_MID_PUNCT_RE = re.compile(r"([,;:])([A-Za-zÀ-ÿ])")
+
+
+def normalize_tts_punctuation(text: str) -> str:
+    """Normaliza puntuación intra-oración y elipsis sueltas para evitar pausas artificiales (~1.5s) en TTS.
+
+    - Elimina elipsis en medio de una frase (`"breathe in the cool ... forest air"` -> `"breathe in the cool forest air"`).
+    - Convierte elipsis de fin de oración a punto simple `.`.
+    - Colapsa comas duplicadas (`,,`, `, ,`), colisiones de puntuación (`.,`, `,.`, `;,`) y guiones espaciados (` -- `, ` — `).
+    - Preserva saltos de párrafo (`\\n\\n`) y comas gramaticales normales.
+    """
+    if not text:
+        return ""
+    paragraphs: list[str] = []
+    for raw_para in _PARAGRAPH_BREAK_RE.split(text):
+        para = raw_para.strip()
+        if not para:
+            continue
+        para = _COMMA_ELLIPSIS_RE.sub(", ", para)
+        para = _MID_SENTENCE_ELLIPSIS_RE.sub(" ", para)
+        para = _TRAILING_ELLIPSIS_RE.sub(".", para)
+        para = _SPACED_DASH_PAUSE_RE.sub(", ", para)
+        para = _DUPLICATE_COMMA_RE.sub(",", para)
+        para = _COMMA_PUNCT_COLLISION_RE.sub(lambda m: m.group(1) or m.group(2) or "", para)
+        para = re.sub(r"^\s*,\s*", "", para)
+        para = _TIGHT_MID_PUNCT_RE.sub(r"\1 \2", para)
+        para = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", para)
+        para = _HORIZONTAL_WS_RE.sub(" ", para).strip()
+        if para:
+            paragraphs.append(para)
+    return "\n\n".join(paragraphs)
+
+
 def clean_single_newlines(text: str) -> str:
-    """Une saltos de línea simples dentro de un mismo párrafo y preserva párrafos (`\\n\\n`)."""
+    """Une saltos de línea simples y saltos dobles accidentales a mitad de frase, preservando párrafos reales (`\\n\\n`)."""
     if not text:
         return ""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    paragraphs: list[str] = []
+    raw_paragraphs: list[str] = []
     for raw_para in _PARAGRAPH_BREAK_RE.split(normalized):
         joined = raw_para.replace("\n", " ")
         compact = _HORIZONTAL_WS_RE.sub(" ", joined).strip()
         if compact:
-            paragraphs.append(compact)
-    return "\n\n".join(paragraphs)
+            raw_paragraphs.append(compact)
+
+    merged: list[str] = []
+    for para in raw_paragraphs:
+        if merged:
+            prev = merged[-1]
+            prev_unterminated = not _TERMINAL_PARA_END_RE.search(prev)
+            if (prev_unterminated and _LOWERCASE_START_RE.match(para)) or _MID_SENTENCE_CONT_END_RE.search(prev):
+                merged[-1] = f"{prev} {para}"
+                continue
+        merged.append(para)
+    return "\n\n".join(merged)
 
 
 def normalize_english_dates_and_years(text: str) -> str:
@@ -825,6 +880,7 @@ def normalize_text_for_tts(
     """
     sanitized = sanitize_text_for_tts(text)
     cleaned = clean_single_newlines(sanitized)
+    cleaned = normalize_tts_punctuation(cleaned)
     if not cleaned:
         return ""
     if _is_english_language(language):

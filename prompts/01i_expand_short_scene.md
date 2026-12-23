@@ -1,0 +1,46 @@
+You are expanding ONLY Scene {{scene_id}} of {{total_scenes}} ("{{chapter_title}}") for the {{channel_mode}} channel "{{channel_name}}" (language: {{language}}) because this scene came out too short ({{current_words}} words; minimum required: {{min_scene_words}} words; target: {{target_scene_words}} words).
+
+GOAL — TARGETED EXPANSION WITHOUT PADDING OR REPETITION:
+- Expand ONLY this single scene from {{current_words}} words to approximately {{target_scene_words}} words (STRICT MINIMUM: {{min_scene_words}} words), written in {{language}}.
+- Keep the existing core content and chronological position of this scene intact, and deepen it with concrete, verifiable historical detail, geographical/archival context, physical evidence descriptions, or documented investigation steps drawn strictly from `FACT SHEET` and `LOCKED STORY BIBLE`.
+- NEVER pad with vague filler, rhetorical questions, melodrama, or AI clichés ("remains a mystery to this day", "shrouded in mystery", "etched in history", "that fateful day", "tapestry", "testament to", "delve").
+- If Scene {{scene_id}} is NOT the final scene ({{scene_id}} < {{total_scenes}}), STRICTLY FORBID wrap-up or conclusion clichés ("remains a mystery", "vanished without a trace", "lasting enigma", "in the annals of history", "enduring mystery", "unsolved to this day").
+- Keep timeline chronology strictly consistent (never jump back to an earlier year already concluded unless explicitly framed as a flashback) and NEVER fabricate direct historical quotes or contradictory character fates.
+- NEVER repeat facts, introductions, dates, quotes, or phrasing already covered in other scenes listed below.
+- Maintain strict continuity with `PREVIOUS SCENE TAIL` and do not contradict or preempt `NEXT SCENE OPENING`.
+- Keep objective 3rd-person documentary prose (NO 2nd-person pronouns like "you"/"your", NO Markdown headings, NO chapter/scene numbering, NO bracketed stage directions, NO abbreviated titles with periods like "Dr."/"Mr."/"St.").
+- Use EXCLUSIVELY the exact dates, locations, and entities in `LOCKED STORY BIBLE` and `FACT SHEET`; never invent witnesses, addresses, or unrelated cases.
+
+TOPIC: "{{topic}}"
+
+LOCKED STORY BIBLE (SINGLE SOURCE OF TRUTH):
+{{story_bible_json}}
+
+VERIFIED FACT SHEET:
+{{fact_sheet_json}}
+
+HISTORICAL CARD:
+{{historical_card_json}}
+
+OTHER SCENES ALREADY COVERED (DO NOT REPEAT THESE BEATS OR FACTS):
+{{already_covered_summary}}
+
+PREVIOUS SCENE TAIL (continue smoothly from here without repeating it):
+"""
+{{prev_scene_tail}}
+"""
+
+NEXT SCENE OPENING (do not contradict or repeat it):
+"""
+{{next_scene_opening}}
+"""
+
+CURRENT SHORT SCENE TEXT ({{current_words}} words — expand to {{target_scene_words}} words, minimum {{min_scene_words}} words):
+"""
+{{current_scene_text}}
+"""
+
+Return ONLY valid JSON:
+{
+  "narration_text": "expanded spoken narration for this single scene with at least {{min_scene_words}} words"
+}

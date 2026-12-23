@@ -47,6 +47,7 @@ REGLAS ESTRICTAS DE SLEEP HISTORY (`sleep_history`):
 3. PROSA SIMPLE, CONCRETA, TÁCTIL Y TONO 100% CALMO:
    - Prohibido tono académico/enciclopédico ("historians debate", "some sources suggest", "remains unclear").
    - Prohibido suspenso, giros dramáticos, diálogos rápidos, peligro, trampas o palabras de alerta ("trap", "thick with anticipation", "ambush", "danger", "panic").
+   - VOCABULARIO SLEEP-SAFE (LISTA NEGATIVA ESTRICTA): ESTRICTAMENTE PROHIBIDO planificar o usar vocabulario inquietante, lúgubre o perturbador (`eerily`, `eerie`, `decaying`, `decay`, `oppressive`, `ominous`, `creepy`, `haunting`, `haunted`, `dread`, `unsettling`, `foreboding`, `ghastly`, `macabre`, `suffocating`, `claustrophobic`, `rotting`, `nightmare`, `spooky`, `chilling`, `sinister`, `menacing`), INCLUSO NEGADO (nunca `"not oppressive"` ni `"nothing eerie"`). Usá siempre imaginería cálida, serena y reconfortante.
    - Prohibido planificar clichés de IA o adjetivos repetitivos de sueño ("soothing", "comforting", "gentle", "lullaby for the mind", "balm to the soul", "symphony of sensory delights", "comforting cocoon", "exudes a homely atmosphere", "fills your nostrils", "gentle embrace", "snug embrace", "testament to", "tapestry"). Priorizá descripciones sensoriales concretas y variadas (sonidos, texturas, temperatura, olor).
    - Usá exclusivamente `period_material_vocabulary` y evitá todo lo listado en `anachronisms_to_avoid`.
 

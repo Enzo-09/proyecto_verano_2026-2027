@@ -35,6 +35,9 @@ OUTLINE NUMERADO DEL EPISODIO (escribí SOLO el objetivo del bloque marcado como
 YA CUBIERTO — NO REPETIR (no lo vuelvas a contar, ni lo resumas, ni lo parafrasees):
 {{already_covered}}
 
+BEATS Y AÑOS YA CUBIERTOS EN ESCENAS ANTERIORES (`already_covered_beats` — PROHIBIDO re-narrarlos o re-introducirlos):
+{{already_covered_beats}}
+
 MEMORIA ANTI-REPETICIÓN — `covered_facts` (hechos, fechas, ubicaciones y citas ya cubiertos en bloques anteriores — ESTRICTAMENTE PROHIBIDO repetirlos ni re-introducirlos):
 {{covered_facts}}
 
@@ -72,8 +75,11 @@ REGLAS ABSOLUTAS DEL MODO DOCUMENTAL (`archive_documentary`):
    - ESTRICTAMENTE PROHIBIDO empezar párrafos de forma repetitiva con `"In [YEAR],"` / `"In [MONTH] [YEAR],"` / `"En [AÑO],"` (variá las aperturas con acción concreta, evidencia física, un testigo real o transición causal directa).
    - ESTRICTAMENTE PROHIBIDO empezar con frases genéricas tipo "In the heart of X, beneath the bustling streets...", "Nestled in...", "Deep in the heart of..." o un resumen enciclopédico tipo Wikipedia de fechas secas.
    - PROHIBIDO spoilear la resolución, el desenlace final o la causa definitiva en los primeros 30 segundos (~75–90 palabras).
-3. PROGRESIÓN CRONOLÓGICA Y POR CAPAS NUEVAS (Bloques 2+):
-   - Cada sección posterior al Hook debe avanzar cronológicamente o abrir una capa completamente nueva (evidencia física confirmada, testigos reales con contexto verificado, investigación y callejones sin salida, hipótesis principales, datos precisos y registros oficiales de `assigned_exclusive_facts`).
+3. PROGRESIÓN CRONOLÓGICA ESTRICTA Y PROHIBICIÓN DE CIERRES PREMATUROS (Bloques 1..N-1):
+   - Cada sección posterior al Hook debe avanzar estrictamente en orden cronológico (o abrir una capa nueva) introduciendo evidencia física confirmada, testigos reales, investigación y registros oficiales de `assigned_exclusive_facts`.
+   - CRONOLOGÍA CONSISTENTE: NO saltes hacia atrás a un año anterior después de haber concluido un año posterior (ej. volver a 1587 tras haber cerrado 1590), salvo que lo enmarques explícitamente como un flashback ("years earlier", "looking back to...").
+   - PROHIBICIÓN ESTRICTA DE FRASES DE CIERRE EN ESCENAS NO FINALES: si `block_index < total_blocks` (cualquier escena excepto la última), está ESTRICTAMENTE PROHIBIDO usar frases de conclusión o clichés de cierre como `"remains a mystery"`, `"vanished without a trace"`, `"lasting enigma"`, `"in the annals of history"`, `"enduring mystery"`, `"unsolved to this day"`, `"forever lost to history"`. Reservá cualquier reflexión de cierre exclusivamente para el último bloque.
+   - CERO CITAS FABRICADAS NI DESTINOS CONTRADICTORIOS: NUNCA fabriques citas textuales históricas entre comillas ni inventes destinos contradictorios para personas reales. Si `verified_quotes` está vacío, narrá en prosa documental objetiva sin comillas de cita directa.
 4. PROHIBIDO CONTRADICCIONES RETÓRICAS:
    - NUNCA afirmes una causa o explicación como definitiva/probada y luego digas "todavía se debate", "remains debated" o "nadie sabe qué pasó" sobre esa misma causa.
    - Si un hecho está confirmado y otro punto concreto sigue abierto, distinguilos explícitamente y mantené la misma postura lógica de principio a fin.
@@ -95,7 +101,7 @@ REGLAS ABSOLUTAS DEL MODO DOCUMENTAL (`archive_documentary`):
 LISTA NEGRA DE CLICHÉS DE IA (prohibidos en inglés y español):
 - "drawing us closer to the truth", "that fateful day", "leaving historians and scholars to wonder", "remains a mystery to this day", "only time will tell", "shrouded in mystery", "etched in history", "scent of decay", "shadows danced", "the silence was deafening", "echoed through the halls", "unbeknownst to", "tapestry", "tapestry of", "testament to", "delve", "whispering shadows".
 
-Extensión objetivo: {{target_words}} palabras (+/- 10%).
+Extensión objetivo OBLIGATORIA: {{target_words}} palabras (+/- 10%, mínimo estricto 85% de {{target_words}} palabras). Escribí 2 a 3 párrafos sustanciosos con detalle histórico concreto, contexto de archivo y pasos verificables de la investigación; NUNCA entregues un resumen breve de 1 solo párrafo ni te detengas antes de alcanzar el objetivo de palabras.
 
 Devolvé ÚNICAMENTE JSON válido:
 {
@@ -103,5 +109,6 @@ Devolvé ÚNICAMENTE JSON válido:
   "updated_rolling_summary": "máximo 90 palabras resumiendo todo hasta el cierre de este bloque",
   "updated_active_props_and_setting": "línea breve con lugar, fecha/etapa cronológica y entidades activas",
   "new_facts_or_names_introduced": ["nombres propios, fechas, testigos, citas breves o cifras usados en este bloque"],
-  "used_imagery": ["escenas concretas, objetos físicos o detalles sensoriales ya descritos en este bloque"]
+  "used_imagery": ["escenas concretas, objetos físicos o detalles sensoriales ya descritos en este bloque"],
+  "evidence_bullets": ["2 a 3 bullets concisos y completos (6 a 12 palabras cada uno, frase cerrada con sustantivo/verbo concreto; NUNCA terminar en artículo/preposición/conjunción como 'the', 'a', 'in', 'of', 'and', 'to', 'New')"]
 }

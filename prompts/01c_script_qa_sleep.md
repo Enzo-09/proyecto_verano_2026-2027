@@ -4,15 +4,17 @@ Auditá los bloques ensamblados contra la ficha histórica, el bloqueo ambiental
 BUSCÁ ESTOS 5 PROBLEMAS:
 1. `continuity_reset`:
    - Un bloque re-introduce la premisa principal, reinicia una escena, retrocede a una etapa anterior o repite frases/n-gramas entre párrafos consecutivos.
-   - Salto brusco de habitación, paisaje o bioma — tanto entre bloques como dentro del mismo bloque (ej. pasa de un muelle de madera junto al mar a una biblioteca oscura con libros viejos, o del exterior al interior sin incluir 2 o 3 oraciones de transición física y sensorial).
+   - Salto brusco o teletransportación de habitación, paisaje o bioma — tanto entre bloques como dentro del mismo bloque (ej. pasa de una cabaña de madera en el bosque a pasillos de piedra con antorchas, o de un muelle junto al mar a una biblioteca oscura) o no comienza la nueva escena con 2 o 3 oraciones de transición física y sensorial desde `world_state.last_physical_position`.
    - Violación de PRESUPUESTO DE OBJETOS (`USED_PROPS` / `used_imagery`): vuelve a describir el mismo objeto físico (cojín, abrigo, guantes, vidrio de ventana, farol, rueda, taza, etc.) en dos párrafos o bloques distintos.
 2. `prop_contradiction`:
+   - Deriva de `world_state`: cambia silenciosamente `clothing_worn` entre escenas (ej. de capa tejida a abrigo pesado de lana sin narrar el cambio), o cambia `lighting` / `weather` / `time_of_night` sin continuidad lógica.
    - Contradicción física o ambiental: rompe `sleep_scene_bible` o `environment_lock` (ej. tierra húmeda o suelo fangoso debajo de un muelle sobre el mar; amanecer soleado, sol naciente, cielo azul brillante o `"long peaceful day ahead"` en un episodio nocturno; cantos de pájaros diurnos en una noche de invierno nevada; estrellas o luna despejada cuando `sky_visible` es `false` o hay lluvia/niebla cerrada; cambia clima, estación, luz o momento del día).
    - Inconsistencia física del oyente o acción físicamente ilógica (ej. ponerse guantes de cuero y meter las manos al agua; lluvia cayendo sobre la cara estando dentro de un techo/carruaje cubierto; guantes que abrigan mientras están guardados en un bolsillo).
    - Usa anacronismos de `anachronisms_to_avoid` o asigna el MISMO nombre propio al narrador y a otro personaje de la escena.
 3. `fact_hallucination`: contradice `sleep_scene_bible.historical_setting`, la época/lugar de la ficha histórica o mezcla otro tema real ajeno a "{{topic}}".
 4. `tone_mismatch`:
-   - Abuso de anáfora: más de **2 oraciones seguidas** empezando con `"You ..."` sin alternar sujeto sensorial (el entorno, los sonidos, la luz, el aire).
+   - Monotonía de aperturas `"You [verbo]"`: más del **40% de las oraciones** de una escena empiezan con `"You [verbo]"` (debe mantenerse en 30–40% máximo alternando con descripciones ambientales en tercera persona), más de **2 oraciones seguidas** empiezan con `"You ..."`, o párrafos consecutivos abren repetitivamente con `"You step..."`, `"You listen..."`, `"You feel..."`, `"You notice..."`, `"You pause..."`, `"You feel the weight of..."`.
+   - Vocabulario no apto para dormir (incluso negado, ej. `"not oppressive"`): usa palabras inquietantes o lúgubres (`eerily`, `eerie`, `decaying`, `decay`, `oppressive`, `ominous`, `creepy`, `haunting`, `haunted`, `dread`, `unsettling`, `foreboding`, `ghastly`, `macabre`, `suffocating`, `claustrophobic`, `rotting`, `nightmare`, `spooky`, `chilling`, `sinister`, `menacing`).
    - Mezcla de idioma: palabras en español/portugués (ej. `farol`, `noche`, `não`) o caracteres fuera del idioma esperado `{{language}}`.
    - Cambio de tiempo verbal a pasado ("You stepped...", "You noticed...", "You walked...", "You felt...") rompiendo la regla estricta de **SEGUNDA PERSONA PRESENTE** ("You step...", "You notice...").
    - Cambio de perspectiva (por ejemplo, arranca con intro enciclopédica en tercera persona y luego salta a segunda persona inmersiva).

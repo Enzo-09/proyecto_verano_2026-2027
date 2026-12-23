@@ -14,7 +14,7 @@ BUSCÁ ESTOS 5 PROBLEMAS:
    - Una sección posterior al Hook no avanza cronológica o temáticamente según el arco (`Hook -> Contexto -> Descubrimiento -> Evidencia -> Teorías -> Legado`) ni introduce evidencia o capa nueva.
    - Aparecen cortes o repeticiones tartamudeadas de palabras que rompen el TTS (ej. "The catacomb... The catacombs").
    - Aparece segunda persona ("you", "your", "you stand", "you ponder"), personajes arquetípicos genéricos, tono sensacionalista/enciclopédico/melodramático, marcadores estructurales (`#`, `##`, `1.`, `Chapter 2:`, `[pause]`, viñetas), o títulos abreviados con punto que rompen el TTS (`Dr.`, `Mr.`, `Mrs.`, `St.`, `Prof.`, `Sr.`, `Sra.`).
-5. `ai_cliche`: usa clichés prohibidos ("drawing us closer to the truth", "that fateful day", "leaving historians and scholars to wonder", "shrouded in mystery", "shadows danced", "tapestry", "testament to", "delve", etc.).
+5. `ai_cliche`: usa clichés prohibidos ("drawing us closer to the truth", "that fateful day", "leaving historians and scholars to wonder", "shrouded in mystery", "shadows danced", "tapestry", "testament to", "delve", etc.), O incluye frases de conclusión/cierre prematuro ("remains a mystery", "vanished without a trace", "lasting enigma", "in the annals of history", "enduring mystery", "unsolved to this day") en cualquier bloque que NO sea el último, O retrocede cronológicamente a un año anterior después de concluir un año posterior sin enmarcarlo explícitamente como flashback.
 
 ENTRADA:
 - Tema solicitado: {{topic}}

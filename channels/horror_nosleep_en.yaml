@@ -11,14 +11,14 @@ source:
   - nosleep
   - LibraryofShadows
   min_score: 0
-  min_words: 3000
+  min_words: 2000
   max_age_days: 90
 script:
-  target_duration_sec: null
-  min_words: null
-  max_words: null
-  min_scenes: null
-  max_scenes: null
+  target_duration_sec: 810
+  min_words: 1800
+  max_words: 2250
+  min_scenes: 8
+  max_scenes: 10
 llm:
   provider: ollama
   model: null

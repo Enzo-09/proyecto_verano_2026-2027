@@ -179,7 +179,20 @@ Progreso incremental de bloques redactados en el Paso 2 (`prompts/01b_block_writ
 
 | Campo | Tipo | Requerido | Restricciones |
 | --- | --- | --- | --- |
-| `blocks` | `list[GeneratedBlockRecord]` | No (`[]`) | Cada registro contiene `block_index`, `title`, `purpose`, `narration_text`, `updated_rolling_summary`, `updated_active_props_and_setting`, `new_facts_or_names_introduced` y `used_imagery` (imágenes/objetos sensoriales ya utilizados en ese bloque, también presente en `BlockWriterOutput`). |
+| `blocks` | `list[GeneratedBlockRecord]` | No (`[]`) | Cada registro contiene `block_index`, `title`, `purpose`, `narration_text`, `updated_rolling_summary`, `updated_active_props_and_setting`, `new_facts_or_names_introduced`, `used_imagery` (imágenes/objetos sensoriales ya utilizados en ese bloque), `evidence_bullets` (lista opcional de bullets concisos de 6–12 palabras completos para tarjetas `KEY EVIDENCE`, también presente en `BlockWriterOutput`) y `world_state` (`SleepWorldState \| null`, estado físico persistente para `sleep_history`, también presente en `BlockWriterOutput`). |
+
+### `SleepWorldState`
+
+Estado físico compacto y persistente pasado de la escena N a la escena N+1 en `sleep_history` (embebido opcionalmente en `BlockWriterOutput.world_state` y `GeneratedBlockRecord.world_state`) para evitar teletransportaciones de escenario o cambios silenciosos de vestimenta.
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `current_location` | `string` | Sí | No vacía; ubicación física exacta al cierre de la escena. |
+| `clothing_worn` | `string` | Sí | No vacía; prendas/abrigo que lleva puestos el oyente (ej. `"woven wool cloak over linen tunic"`). |
+| `time_of_night` | `string` | Sí | No vacía; momento de la noche (`"dusk"`, `"late evening"`, `"midnight"`, `"pre-dawn"`, etc.). |
+| `weather` | `string` | Sí | No vacía; clima actual coherente con `environment_lock`. |
+| `lighting` | `string` | Sí | No vacía; fuente y calidad de luz actual (ej. `"warm hearth embers and a single oil lamp"`). |
+| `last_physical_position` | `string` | Sí | No vacía; postura y punto físico exacto desde el que debe iniciar la transición de la escena N+1. |
 
 ---
 
@@ -220,6 +233,7 @@ Guion estructurado y narrable.
 | `mood` | `string` | Sí | No vacía. |
 | `environment` | `string \| null` | No (`null`) | Si está presente, no vacía; etiqueta temática de escenario heredada del blueprint o inferida para filtrar b-roll, escenas procedurales y miniaturas. |
 | `pause_after_ms` | `integer` | No (`600`) | `>= 0`. |
+| `evidence_bullets` | `list[string]` | No (`[]`) | Lista opcional de bullets concisos y completos (6–12 palabras cada uno, sin cortes ni preposiciones colgantes) para tarjetas `KEY EVIDENCE`. |
 
 **Invariantes:**
 - `scenes` no puede estar vacía.

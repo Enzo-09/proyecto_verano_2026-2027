@@ -226,6 +226,17 @@ class SleepSceneBible(StrictModel):
     language: LanguageCode = "en"
 
 
+class SleepWorldState(StrictModel):
+    """Estado físico persistente pasado de la escena N a la escena N+1 en `sleep_history`."""
+
+    current_location: NonBlankStr
+    clothing_worn: NonBlankStr
+    time_of_night: NonBlankStr
+    weather: NonBlankStr
+    lighting: NonBlankStr
+    last_physical_position: NonBlankStr
+
+
 class StoryBibleTimelineEntry(StrictModel):
     """Hito cronológico canónico dentro de `StoryBible` con fecha ISO exacta y 1 frase corta."""
 
@@ -307,6 +318,8 @@ class BlockWriterOutput(StrictModel):
     updated_active_props_and_setting: NonBlankStr
     new_facts_or_names_introduced: list[str] = Field(default_factory=list)
     used_imagery: list[str] = Field(default_factory=list)
+    evidence_bullets: list[NonBlankStr] = Field(default_factory=list)
+    world_state: SleepWorldState | None = None
 
 
 class GeneratedBlockRecord(StrictModel):
@@ -320,6 +333,8 @@ class GeneratedBlockRecord(StrictModel):
     updated_active_props_and_setting: NonBlankStr
     new_facts_or_names_introduced: list[str] = Field(default_factory=list)
     used_imagery: list[str] = Field(default_factory=list)
+    evidence_bullets: list[NonBlankStr] = Field(default_factory=list)
+    world_state: SleepWorldState | None = None
 
 
 class BlocksProgressDocument(StrictModel):
@@ -363,6 +378,7 @@ class Scene(StrictModel):
     mood: NonBlankStr
     environment: NonBlankStr | None = None
     pause_after_ms: int = Field(default=600, ge=0)
+    evidence_bullets: list[NonBlankStr] = Field(default_factory=list)
 
 
 class ScriptDocument(StrictModel):

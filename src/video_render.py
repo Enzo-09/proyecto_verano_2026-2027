@@ -1736,6 +1736,7 @@ def render_atmosphere_video(
             used_overlays: set[str] = set()
             used_excerpts: set[str] = set()
             used_map_signatures: set[str] = set()
+            used_timeline_signatures: set[str] = set()
             last_timeline_node = -1
             evidence_card_counter = 0
             episode_theme_category = infer_theme_category(episode_theme)
@@ -1801,7 +1802,7 @@ def render_atmosphere_video(
                     has_numeric_data=has_numeric,
                 )
 
-                # Evitar repetir `map_route` idéntico sin cambio de datos/lugares
+                # Evitar repetir `map_route` idéntico o sin al menos 2 waypoints distintos (origen != destino)
                 if shot_type == "map_route":
                     map_places = extract_map_place_labels(
                         scene.narration_text if scene else None,
@@ -1811,8 +1812,8 @@ def render_atmosphere_video(
                         fact_sheet=fact_sheet,
                         max_labels=3,
                     )
-                    map_sig = "|".join(map_places) or f"generic:{episode_theme}"
-                    if map_sig in used_map_signatures:
+                    map_sig = "|".join(map_places)
+                    if len(map_places) < 2 or map_sig in used_map_signatures:
                         compat = get_compatible_shot_types(
                             episode_theme_category,
                             has_primary_quote=bool(primary_quote),
@@ -1826,6 +1827,35 @@ def render_atmosphere_video(
                         shot_type = alt
                     else:
                         used_map_signatures.add(map_sig)
+
+                # Evitar repetir exactamente el mismo gráfico de `timeline_card` en escenas posteriores
+                planned_active_tl_idx: int | None = None
+                if shot_type == "timeline_card":
+                    tl_slice = timeline_entries[:max_timeline_nodes]
+                    planned_active_tl_idx = resolve_active_timeline_index(
+                        tl_slice,
+                        scene_text=scene.narration_text if scene else None,
+                        chapter_title=chapter_title or None,
+                        story_bible=effective_bible,
+                        segment_index=idx,
+                        total_segments=segment_count,
+                        min_index=last_timeline_node + 1,
+                    )
+                    tl_sig = "|".join(dt for dt, _ in tl_slice) + f"#active={planned_active_tl_idx}"
+                    if tl_sig in used_timeline_signatures:
+                        compat = get_compatible_shot_types(
+                            episode_theme_category,
+                            has_primary_quote=bool(primary_quote),
+                            distinct_date_count=0,
+                            has_numeric_data=has_numeric,
+                        )
+                        shot_type = next(
+                            (s for s in compat if s != "timeline_card" and s != prev_shot and s not in recent_shots[-3:]),
+                            next((s for s in compat if s != "timeline_card"), "evidence_dossier"),
+                        )
+                        planned_active_tl_idx = None
+                    else:
+                        used_timeline_signatures.add(tl_sig)
 
                 prev_shot = shot_type
                 recent_shots.append(shot_type)
@@ -1852,14 +1882,18 @@ def render_atmosphere_video(
                         evidence_card_counter += 1
                         card_num = evidence_card_counter
                     elif shot_type == "timeline_card":
-                        active_tl_idx = resolve_active_timeline_index(
-                            timeline_entries[:max_timeline_nodes],
-                            scene_text=scene.narration_text if scene else None,
-                            chapter_title=chapter_title or None,
-                            story_bible=effective_bible,
-                            segment_index=idx,
-                            total_segments=segment_count,
-                            min_index=last_timeline_node + 1,
+                        active_tl_idx = (
+                            planned_active_tl_idx
+                            if planned_active_tl_idx is not None
+                            else resolve_active_timeline_index(
+                                timeline_entries[:max_timeline_nodes],
+                                scene_text=scene.narration_text if scene else None,
+                                chapter_title=chapter_title or None,
+                                story_bible=effective_bible,
+                                segment_index=idx,
+                                total_segments=segment_count,
+                                min_index=last_timeline_node + 1,
+                            )
                         )
                         last_timeline_node = active_tl_idx
 
@@ -1878,6 +1912,7 @@ def render_atmosphere_video(
                         story_bible=effective_bible,
                         scene_text=scene.narration_text if scene else None,
                         chapter_title=chapter_title or None,
+                        evidence_bullets=scene.evidence_bullets if scene else None,
                         evidence_card_number=card_num,
                         primary_quote=primary_quote if shot_type == "transmission_excerpt" else None,
                         used_excerpts=used_excerpts,

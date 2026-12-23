@@ -94,6 +94,76 @@ _SLEEP_ALERT_WORD_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     )
 )
 
+_SLEEP_UNSAFE_VOCABULARY_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"\beerily\b",
+        r"\beerie\b",
+        r"\bdecaying\b",
+        r"\bdecayed\b",
+        r"\bdecay\b",
+        r"\boppressively\b",
+        r"\boppressive\b",
+        r"\bominously\b",
+        r"\bominous\b",
+        r"\bcreepily\b",
+        r"\bcreepy\b",
+        r"\bhauntingly\b",
+        r"\bhaunting\b",
+        r"\bhaunted\b",
+        r"\bdreadful(?:ly)?\b",
+        r"\bdread\b",
+        r"\bunsettling(?:ly)?\b",
+        r"\bforeboding\b",
+        r"\bghastly\b",
+        r"\bmacabre\b",
+        r"\bsuffocating(?:ly)?\b",
+        r"\bclaustrophobic\b",
+        r"\brotting\b",
+        r"\brotten\b",
+        r"\bcorpse\b",
+        r"\bnightmarish\b",
+        r"\bnightmare\b",
+        r"\bspooky\b",
+        r"\bterrifying(?:ly)?\b",
+        r"\bhorrifying(?:ly)?\b",
+        r"\bbone-chilling\b",
+        r"\bchilling(?:ly)?\b",
+        r"\bsinister(?:ly)?\b",
+        r"\bmenacing(?:ly)?\b",
+        r"\bunearthly\b",
+        r"\bmorbid(?:ly)?\b",
+    )
+)
+
+_YOU_VERB_SENTENCE_START_RE = re.compile(
+    r"^\s*(?:[\"“«'\(]\s*)?you(?:\s+[a-zà-ÿ]+|['’](?:re|ve|ll|d))\b",
+    re.IGNORECASE,
+)
+
+_OVERUSED_YOU_PARAGRAPH_OPENER_RE = re.compile(
+    r"^\s*(?:[\"“«'\(]\s*)?(you\s+(?:step|listen|feel|notice|pause|watch|hear|breathe|stand|walk|sit|look|turn|reach|settle|take|let|rest))\b",
+    re.IGNORECASE,
+)
+
+_YOU_FEEL_WEIGHT_OF_RE = re.compile(r"\byou\s+feel\s+the\s+weight\s+of\b", re.IGNORECASE)
+
+_OUTER_GARMENT_FAMILIES: dict[str, tuple[str, ...]] = {
+    "cloak": ("cloak", "cape", "mantle"),
+    "coat": ("wool coat", "heavy coat", "fur coat", "overcoat", "greatcoat", "coat"),
+    "robe": ("robe", "dressing gown", "cassock"),
+    "shawl": ("shawl", "wool wrap"),
+    "jacket": ("jacket", "doublet", "jerkin"),
+}
+
+_GARMENT_CHANGE_TRANSITION_RE = re.compile(
+    r"\b(?:remove|removes|removing|take\s+off|takes\s+off|hang\s+up|hangs\s+up|"
+    r"slip\s+off|slips\s+off|set\s+aside|sets\s+aside|swap|swaps|exchange|exchanges|"
+    r"change\s+into|changes\s+into|don|dons|pull\s+on|pulls\s+on|slip\s+into|slips\s+into|"
+    r"drape\s+(?:a|the|your)\s+\w+\s+over|unfasten|unfastens)\b",
+    re.IGNORECASE,
+)
+
 _EXCLAMATION_QUOTE_RE = re.compile(r'["“«][^"”»\n]{2,180}![^"”»\n]*["”»]')
 
 _NARRATOR_SELF_NAME_RE = re.compile(
@@ -303,6 +373,8 @@ _PIER_OVER_EARTH_RE = re.compile(
 
 _SCENE_DOMAIN_KEYWORDS: dict[str, tuple[str, ...]] = {
     "outdoor_forest": ("forest", "woods", "woodland", "pine trees", "oak trees", "forest trail", "mossy path", "canopy", "undergrowth"),
+    "indoor_wooden_cabin": ("wooden cabin", "forest cabin", "log cabin", "timber cabin", "wooden cottage", "timber walls", "cabin hearth", "cabin"),
+    "indoor_stone_corridor": ("stone corridor", "stone corridors", "torchlit corridor", "torchlit corridors", "stone hallway", "stone passage", "vaulted corridor", "stone hall", "castle corridor", "torchlit hall"),
     "indoor_library": ("library", "dark library", "bookshelves", "bookcases", "reading room", "scrolls", "manuscripts", "volumes", "parchment shelves", "old books", "dusty books", "leather-bound books", "shelves of books"),
     "outdoor_harbor": ("harbor", "harbour", "dock", "pier", "wooden pier", "wharf", "jetty", "boardwalk", "quayside", "lighthouse", "moored boats", "seawall", "seaside", "ocean waves", "sea breeze", "salt air"),
     "indoor_study_hearth": ("study", "fireplace", "hearth", "armchair", "bookshelf", "writing desk", "candlelit room"),
@@ -454,6 +526,195 @@ def detect_sleep_alert_words(text: str) -> list[str]:
     return matches
 
 
+def detect_sleep_unsafe_vocabulary(text: str) -> list[str]:
+    """Detecta vocabulario inquietante/siniestro prohibido en historias para dormir, incluso negado (ej. 'not oppressive')."""
+    if not text:
+        return []
+    matches: list[str] = []
+    seen: set[str] = set()
+    for pattern in _SLEEP_UNSAFE_VOCABULARY_PATTERNS:
+        for match in pattern.finditer(text):
+            phrase = match.group(0).strip()
+            key = phrase.lower()
+            if key and key not in seen:
+                seen.add(key)
+                matches.append(phrase)
+    return matches
+
+
+def detect_sleep_you_opener_monotony(
+    text: str,
+    *,
+    max_you_ratio: float = 0.40,
+    min_sentences: int = 4,
+) -> list[str]:
+    """Detecta monotonía de aperturas 'You [verb]...' (>40% de oraciones o párrafos consecutivos repetitivos)."""
+    if not text or not text.strip():
+        return []
+    violations: list[str] = []
+    paragraphs = [p.strip() for p in _PARAGRAPH_SPLIT_RE.split(text.strip()) if p.strip()]
+    all_sentences: list[str] = []
+    for para in paragraphs:
+        all_sentences.extend(s.strip() for s in _SENTENCE_SPLIT_RE.split(para) if s.strip())
+
+    if len(all_sentences) >= min_sentences:
+        you_count = sum(1 for sent in all_sentences if _YOU_VERB_SENTENCE_START_RE.match(sent))
+        ratio = you_count / len(all_sentences)
+        if ratio > max_you_ratio:
+            pct = round(ratio * 100)
+            limit_pct = round(max_you_ratio * 100)
+            violations.append(
+                f"'You [verb]' sentence openings at {pct}% ({you_count}/{len(all_sentences)} sentences) exceed {limit_pct}% limit"
+            )
+
+    # Párrafos consecutivos que abren con fórmulas repetitivas ('You step...', 'You listen...', 'You feel...', etc.)
+    prev_opener: str | None = None
+    for para in paragraphs:
+        m = _OVERUSED_YOU_PARAGRAPH_OPENER_RE.match(para)
+        curr_opener = m.group(1).strip() if m else None
+        if prev_opener and curr_opener:
+            violations.append(
+                f"Consecutive paragraphs open with overused 'You [verb]' ({prev_opener}... / {curr_opener}...)"
+            )
+        prev_opener = curr_opener
+
+    # Penalizar 'You feel the weight of...' repetido o usado como fórmula muletilla
+    weight_matches = _YOU_FEEL_WEIGHT_OF_RE.findall(text)
+    if len(weight_matches) >= 2:
+        violations.append(
+            f"Overused opener/phrase 'You feel the weight of...' repeated {len(weight_matches)} times"
+        )
+
+    return violations
+
+
+def _extract_outer_garment_families(text: str) -> set[str]:
+    lowered = text.lower()
+    found: set[str] = set()
+    for family, terms in _OUTER_GARMENT_FAMILIES.items():
+        if any(re.search(rf"(?<!\w){re.escape(term)}(?!\w)", lowered) for term in terms):
+            found.add(family)
+    return found
+
+
+def _get_world_state_field(state: Any, field_name: str) -> str:
+    if state is None:
+        return ""
+    if isinstance(state, dict):
+        val = state.get(field_name, "")
+    else:
+        val = getattr(state, field_name, "")
+    return str(val).strip() if val is not None else ""
+
+
+def detect_sleep_world_state_contradictions(
+    prev_state: Any | None,
+    curr_state: Any | None,
+    curr_text: str,
+) -> list[tuple[str, str, str]]:
+    """Valida continuidad de `world_state` entre escena N y escena N+1 (ubicación, vestimenta, transición, luz).
+
+    Devuelve lista de `(issue_type, quote, fix_instruction)`.
+    """
+    if prev_state is None:
+        return []
+
+    violations: list[tuple[str, str, str]] = []
+    prev_loc = _get_world_state_field(prev_state, "current_location")
+    curr_loc = _get_world_state_field(curr_state, "current_location")
+    prev_clothing = _get_world_state_field(prev_state, "clothing_worn")
+    curr_clothing = _get_world_state_field(curr_state, "clothing_worn")
+    prev_pos = _get_world_state_field(prev_state, "last_physical_position")
+    prev_light = _get_world_state_field(prev_state, "lighting")
+    curr_light = _get_world_state_field(curr_state, "lighting")
+
+    # 1. Consistencia de vestimenta (no cambiar silenciosamente de 'woven cloak' a 'heavy wool coat')
+    prev_garments = _extract_outer_garment_families(prev_clothing)
+    if prev_garments:
+        curr_garments = _extract_outer_garment_families(curr_clothing) | _extract_outer_garment_families(curr_text)
+        unexpected_garments = curr_garments - prev_garments
+        if unexpected_garments and not _GARMENT_CHANGE_TRANSITION_RE.search(curr_text):
+            unexpected_list = ", ".join(sorted(unexpected_garments))
+            violations.append(
+                (
+                    "prop_contradiction",
+                    f"clothing_worn drift: '{prev_clothing}' -> '{curr_clothing or unexpected_list}'",
+                    (
+                        f"Clothing continuity broken: previous scene established '{prev_clothing}', "
+                        f"but this scene introduces '{unexpected_list}' without an explicit garment change. "
+                        f"Keep wearing '{prev_clothing}' consistently."
+                    ),
+                )
+            )
+
+    # 2. Consistencia de ubicación y transición física explícita desde `last_physical_position`
+    opening_paras = [p.strip() for p in _PARAGRAPH_SPLIT_RE.split(curr_text.strip()) if p.strip()]
+    opening_head = ""
+    if opening_paras:
+        first_sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(opening_paras[0]) if s.strip()]
+        opening_head = " ".join(first_sents[:3])
+
+    prev_domain = _infer_paragraph_scene_domain(f"{prev_loc} {prev_pos}")
+    curr_domain = _infer_paragraph_scene_domain(f"{curr_loc} {opening_head}")
+    if prev_domain and curr_domain and prev_domain != curr_domain:
+        if frozenset({prev_domain, curr_domain}) in _INCOMPATIBLE_SENTENCE_DOMAINS:
+            violations.append(
+                (
+                    "continuity_reset",
+                    f"location teleport: '{prev_loc}' ({prev_domain}) -> '{curr_loc or opening_head[:80]}' ({curr_domain})",
+                    (
+                        f"Teleportation detected between incompatible environments ('{prev_loc}' -> '{curr_loc}'). "
+                        f"Stay in the same continuous setting or narrate a smooth, explicit physical transition "
+                        f"starting directly from last_physical_position: '{prev_pos}'."
+                    ),
+                )
+            )
+        elif not _PHYSICAL_TRANSITION_WORDS_RE.search(opening_head):
+            violations.append(
+                (
+                    "continuity_reset",
+                    f"missing transition: '{prev_pos}' -> '{curr_loc}'",
+                    (
+                        f"Scene changed location from '{prev_loc}' to '{curr_loc}' without an explicit physical transition. "
+                        f"Open with 2-3 smooth sentences moving physically from '{prev_pos}'."
+                    ),
+                )
+            )
+    elif prev_loc and curr_loc:
+        prev_tokens = set(_content_tokens(prev_loc))
+        curr_tokens = set(_content_tokens(curr_loc))
+        overlap = (len(prev_tokens & curr_tokens) / max(1, min(len(prev_tokens), len(curr_tokens)))) if (prev_tokens and curr_tokens) else 1.0
+        if overlap < 0.35 and opening_head and not _PHYSICAL_TRANSITION_WORDS_RE.search(opening_head):
+            violations.append(
+                (
+                    "continuity_reset",
+                    f"missing transition: '{prev_loc}' -> '{curr_loc}'",
+                    (
+                        f"Location shifted from '{prev_loc}' to '{curr_loc}' without an explicit physical transition. "
+                        f"Begin this scene by moving smoothly from '{prev_pos}'."
+                    ),
+                )
+            )
+
+    # 3. Consistencia de iluminación (no saltar de lámpara/hogar a antorchas sin transición de lugar)
+    if prev_light and curr_light:
+        prev_has_torch = bool(re.search(r"\btorch(?:es|lit)?\b", prev_light, re.IGNORECASE))
+        curr_has_torch = bool(re.search(r"\btorch(?:es|lit)?\b", curr_light, re.IGNORECASE))
+        if not prev_has_torch and curr_has_torch and prev_domain == "indoor_wooden_cabin":
+            violations.append(
+                (
+                    "prop_contradiction",
+                    f"lighting jump: '{prev_light}' -> '{curr_light}'",
+                    (
+                        f"Lighting jumped abruptly from '{prev_light}' to '{curr_light}'. "
+                        "Preserve consistent, gentle nocturnal lighting across scenes."
+                    ),
+                )
+            )
+
+    return violations
+
+
 def detect_sleep_fast_dialogue(text: str) -> list[str]:
     """Detecta diálogos rápidos o exclamativos de suspenso en `sleep_history`."""
     matches: list[str] = []
@@ -478,23 +739,17 @@ def detect_sleep_perspective_shift(texts: Sequence[str]) -> list[tuple[int, str]
     first_idx, first_text = non_empty[0]
     first_paragraphs = [p.strip() for p in _PARAGRAPH_SPLIT_RE.split(first_text) if p.strip()]
     opening_unit = first_paragraphs[0] if first_paragraphs else first_text
-    opening_sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(opening_unit) if s.strip()]
-    opening_sample = " ".join(opening_sentences[:2]) if opening_sentences else opening_unit
-    opening_is_second_person = bool(detect_second_person_perspective(opening_sample))
+    opening_is_second_person = bool(detect_second_person_perspective(opening_unit))
 
     violations: list[tuple[int, str]] = []
     if not opening_is_second_person:
-        # Si arranca en 3.ª persona (intro enciclopédica), NO puede saltar luego a 2.ª persona
+        # Si el primer párrafo completo es 3.ª persona (intro enciclopédica), NO puede saltar luego a 2.ª persona
         if len(first_paragraphs) > 1:
             for para in first_paragraphs[1:]:
                 found = detect_second_person_perspective(para)
                 if found:
                     violations.append((first_idx, para[:160]))
                     break
-        elif len(opening_sentences) > 2:
-            rest = " ".join(opening_sentences[2:])
-            if detect_second_person_perspective(rest):
-                violations.append((first_idx, rest[:160]))
 
         for idx, text in non_empty[1:]:
             if detect_second_person_perspective(text):
@@ -815,12 +1070,27 @@ def detect_sleep_physical_illogic(text: str) -> list[str]:
     return matches
 
 
+_DISTANT_OR_SCENT_CONTEXT_RE = re.compile(
+    r"\b(?:scent\s+of|smell\s+of|sound\s+of|view\s+of|from\s+the(?:\s+nearby)?|outside(?:\s+in)?\s+the|"
+    r"beyond\s+the(?:\s+window|\s+eaves|\s+glass|\s+door)?|through\s+the\s+window|in\s+the\s+distance)\s+(?:\w+\s+){0,4}$",
+    re.IGNORECASE,
+)
+
+
 def _infer_paragraph_scene_domain(text: str) -> str | None:
     lowered = text.lower()
     best_domain: str | None = None
     best_hits = 0
     for domain, keywords in _SCENE_DOMAIN_KEYWORDS.items():
-        hits = sum(1 for kw in keywords if re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", lowered))
+        hits = 0
+        for kw in keywords:
+            for match in re.finditer(rf"(?<!\w){re.escape(kw)}(?!\w)", lowered):
+                if domain.startswith("outdoor_"):
+                    prefix = lowered[max(0, match.start() - 45) : match.start()]
+                    if _DISTANT_OR_SCENT_CONTEXT_RE.search(prefix):
+                        continue
+                hits += 1
+                break
         if hits > best_hits:
             best_hits = hits
             best_domain = domain
@@ -855,6 +1125,9 @@ _INCOMPATIBLE_SENTENCE_DOMAINS: frozenset[frozenset[str]] = frozenset(
         frozenset({"outdoor_harbor", "indoor_study_hearth"}),
         frozenset({"outdoor_forest", "indoor_study_hearth"}),
         frozenset({"outdoor_harbor", "outdoor_forest"}),
+        frozenset({"indoor_wooden_cabin", "indoor_stone_corridor"}),
+        frozenset({"outdoor_forest", "indoor_stone_corridor"}),
+        frozenset({"outdoor_harbor", "indoor_stone_corridor"}),
     }
 )
 
@@ -2434,3 +2707,75 @@ def validate_script_scenes_against_story_bible(
         if scene_issues:
             failures[scene_id] = scene_issues
     return failures
+
+
+_PREMATURE_WRAPUP_CLICHE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pat, re.IGNORECASE)
+    for pat in (
+        r"\bremains?\s+a\s+mystery\b",
+        r"\bvanished\s+without\s+a\s+trace\b",
+        r"\blasting\s+enigma\b",
+        r"\bin\s+the\s+annals\s+of\s+history\b",
+        r"\benduring\s+mystery\b",
+        r"\bunsolved\s+to\s+this\s+day\b",
+        r"\bforever\s+lost\s+to\s+history\b",
+        r"\bto\s+this\s+day,?\s+no\s+one\s+knows\b",
+        r"\bsigue\s+siendo\s+un\s+misterio\b",
+        r"\bdesapareci[oó]\s+sin\s+dejar\s+rastro\b",
+    )
+)
+
+_FLASHBACK_FRAMING_RE = re.compile(
+    r"\b(?:years?\s+earlier|months?\s+earlier|looking\s+back|flashback|in\s+retrospect|"
+    r"earlier\s+in\s+\d{3,4}|before\s+that|prior\s+to|retracing|a[ñn]os\s+antes|mirando\s+atr[aá]s)\b",
+    re.IGNORECASE,
+)
+_CHRONO_YEAR_RE = re.compile(r"\b(1[0-9]{3}|20[0-2][0-9])\b")
+
+
+def detect_premature_wrapup_cliches(text: str, *, is_final_scene: bool = False) -> list[str]:
+    """Detecta frases de conclusión o clichés de cierre en escenas no finales."""
+    if is_final_scene or not text or not text.strip():
+        return []
+    hits: list[str] = []
+    seen: set[str] = set()
+    for pat in _PREMATURE_WRAPUP_CLICHE_PATTERNS:
+        for match in pat.finditer(text):
+            val = match.group(0).strip()
+            key = val.casefold()
+            if val and key not in seen:
+                seen.add(key)
+                hits.append(val)
+    return hits
+
+
+def detect_chronological_regression(block_texts: Sequence[str]) -> list[tuple[int, int, int]]:
+    """Detecta saltos cronológicos hacia atrás entre escenas consecutivas sin enmarcar flashback.
+
+    Devuelve tuplas `(block_pos_1based, regressed_year, prior_max_year)`.
+    Ignora el Bloque 1 (Hook) y bloques que incluyan encuadre explícito de flashback.
+    """
+    regressions: list[tuple[int, int, int]] = []
+    high_water_year: int | None = None
+
+    for idx, raw_text in enumerate(block_texts):
+        if idx == 0:
+            # El Hook puede mencionar un evento posterior brevemente; la cronología estricta inicia en Bloque 2+.
+            continue
+        text = (raw_text or "").strip()
+        if not text:
+            continue
+        years = [int(y) for y in _CHRONO_YEAR_RE.findall(text)]
+        if not years:
+            continue
+        primary_year = years[0]
+        if (
+            high_water_year is not None
+            and primary_year < high_water_year
+            and max(years) < high_water_year
+            and not _FLASHBACK_FRAMING_RE.search(text)
+        ):
+            regressions.append((idx + 1, primary_year, high_water_year))
+        high_water_year = max(high_water_year, max(years)) if high_water_year is not None else max(years)
+
+    return regressions
