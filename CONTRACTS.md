@@ -171,7 +171,7 @@ Single Source of Truth bloqueada generada antes de redactar las escenas en `arch
 
 ### `SceneRegenerationOutput` (modelo interno de reintento por escena)
 
-Salida JSON estructurada usada por `prompts/01h_regenerate_scene_archive.md` al regenerar selectivamente una escena individual de `02_script.json` que falló el QA determinista contra `StoryBible` (hasta 3 reintentos). Contiene únicamente `narration_text` (`string` no vacía).
+Salida JSON estructurada usada por `prompts/01h_regenerate_scene_archive.md` al regenerar selectivamente una escena individual de `02_script.json` que falló el QA determinista contra `StoryBible` (hasta 3 reintentos). Contiene `narration_text` (`string` no vacía) y opcionalmente `chapter_title` (`string | null`, no vacía si se incluye para corregir un título rechazado por QA).
 
 ### `02a_sleep_scene_bible.json` — `SleepSceneBible`
 
@@ -465,7 +465,7 @@ Empaquetado final para publicación en YouTube.
 | `name` | `string` | Sí | No vacía. |
 | `tagline` | `string \| null` | No (`null`) | Eslogan opcional del canal; si está presente, no vacía (usado para rechazar eslóganes en `thumbnail_eyebrow`). |
 | `description` | `string \| null` | No (`null`) | Descripción opcional del canal; si está presente, no vacía (usado para rechazar texto genérico del canal en `thumbnail_eyebrow`). |
-| `channel_mode` | `"sleep_history" \| "archive_documentary"` | No (`"archive_documentary"`) | Modo editorial del canal inyectado como `{{channel_mode}}` en las plantillas de guion y packaging. |
+| `channel_mode` | `"sleep_history" \| "archive_documentary" \| "relatos_nocturnos" \| "confesiones_venganza"` | No (`"archive_documentary"`) | Modo editorial del canal inyectado como `{{channel_mode}}` en las plantillas de guion y packaging. |
 | `language` | `string` | Sí | No vacía, longitud entre 2 y 10. |
 | `niche` | `string` | Sí | No vacía. |
 | `source` | `SourceConfig` | Sí | Ver abajo. |

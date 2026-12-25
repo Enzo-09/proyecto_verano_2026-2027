@@ -22,7 +22,12 @@ CHANNEL_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]*$"
 
 SourceType = Literal["reddit", "original"]
 JobSourceMode = Literal["channel_default", "original", "reddit"]
-ChannelMode = Literal["sleep_history", "archive_documentary"]
+ChannelMode = Literal[
+    "sleep_history",
+    "archive_documentary",
+    "relatos_nocturnos",
+    "confesiones_venganza",
+]
 VisualMode = Literal["scenes", "atmosphere"]
 TTSProviderType = Literal["edge", "kokoro", "elevenlabs", "openai"]
 VoiceRotationMode = Literal["fixed", "round_robin", "random"]
@@ -304,6 +309,7 @@ class SceneRegenerationOutput(StrictModel):
     """Salida JSON estructurada al regenerar una sola escena que falló el QA contra `StoryBible`."""
 
     narration_text: NonBlankStr
+    chapter_title: NonBlankStr | None = None
 
 
 class BlueprintBlock(StrictModel):

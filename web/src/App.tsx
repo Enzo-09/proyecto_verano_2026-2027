@@ -52,7 +52,7 @@ export function App() {
   const [thumbnailStudioJobId, setThumbnailStudioJobId] = useState<string | null>(null);
 
   const [channels, setChannels] = useState<CatalogChannelItem[]>([]);
-  const [selectedChannels, setSelectedChannels] = useState<[string, string, string]>(
+  const [selectedChannels, setSelectedChannels] = useState<string[]>(
     DEFAULT_BOARD_CHANNELS,
   );
   const [launcherOpen, setLauncherOpen] = useState<boolean>(false);
@@ -114,7 +114,7 @@ export function App() {
   }, [queue?.active_job, loadJobs]);
 
   const handleSelectedChannelsChange = useCallback(
-    (next: [string, string, string]) => {
+    (next: string[]) => {
       setSelectedChannels(next);
       saveStoredBoardChannels(next);
     },
@@ -163,7 +163,7 @@ export function App() {
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
       {/* Header compacto de 2 áreas: Tablero | Ajustes y Estudio */}
       <header className="sticky top-0 z-30 border-b border-zinc-800/90 bg-zinc-950/95 backdrop-blur-md">
-        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-5 py-2.5">
+        <div className="mx-auto flex max-w-[1800px] flex-wrap items-center justify-between gap-3 px-5 py-2.5">
           {/* Branding + Navegación principal de 2 áreas */}
           <div className="flex items-center gap-5">
             <button
@@ -286,7 +286,7 @@ export function App() {
 
       {/* Contenido principal */}
       {primaryArea === "board" ? (
-        <main className="mx-auto max-w-[1600px] px-5 py-4">
+        <main className="mx-auto max-w-[1800px] px-5 py-4">
           <PublishBoardView
             jobs={jobs}
             jobsLoading={jobsLoading}

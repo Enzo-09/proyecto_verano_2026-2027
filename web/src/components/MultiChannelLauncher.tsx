@@ -2,58 +2,129 @@ import { useEffect, useMemo, useState } from "react";
 import { ApiRequestError, runBatch } from "../api";
 import type { BatchRunItemPayload, CatalogChannelItem } from "../types";
 
-export const DEFAULT_BOARD_CHANNELS: [string, string, string] = [
+export const DEFAULT_BOARD_CHANNELS: string[] = [
   "scifi_hfy_en",
   "horror_nosleep_en",
-  "misterio_es",
+  "relatos_nocturnos_es",
+  "confesiones_venganza_es",
 ];
 
-export const BOARD_CHANNELS_STORAGE_KEY = "yt_story_lab_board_channels_v1";
+export const EXCLUDED_DEFAULT_BOARD_CHANNELS = new Set<string>([
+  "demo_en",
+  "misterio_es",
+]);
 
-export function loadStoredBoardChannels(
-  availableSlugs: string[],
-): [string, string, string] {
+export const DEFAULT_VISIBLE_SLOTS = 4;
+
+export const BOARD_CHANNELS_STORAGE_KEY = "yt_story_lab_board_channels_v3";
+
+export interface SlotAccentStyle {
+  border: string;
+  headerBorder: string;
+  badge: string;
+  dot: string;
+  accentText: string;
+}
+
+export const SLOT_ACCENT_PALETTE: readonly SlotAccentStyle[] = [
+  {
+    // 1. Azul / violeta (Bedtime History)
+    border: "border-indigo-500/40",
+    headerBorder: "border-t-indigo-500/80",
+    badge: "bg-indigo-500/15 text-indigo-300 border-indigo-500/35",
+    dot: "bg-indigo-400",
+    accentText: "text-indigo-300",
+  },
+  {
+    // 2. Ámbar / dorado (Uncharted Archive)
+    border: "border-amber-500/40",
+    headerBorder: "border-t-amber-500/80",
+    badge: "bg-amber-500/15 text-amber-300 border-amber-500/35",
+    dot: "bg-amber-400",
+    accentText: "text-amber-300",
+  },
+  {
+    // 3. Cian / azul nocturno (Relatos Nocturnos)
+    border: "border-cyan-500/40",
+    headerBorder: "border-t-cyan-500/80",
+    badge: "bg-cyan-500/15 text-cyan-300 border-cyan-500/35",
+    dot: "bg-cyan-400",
+    accentText: "text-cyan-300",
+  },
+  {
+    // 4. Rojo / carmesí (Confesiones de Venganza)
+    border: "border-rose-500/40",
+    headerBorder: "border-t-rose-500/80",
+    badge: "bg-rose-500/15 text-rose-300 border-rose-500/35",
+    dot: "bg-rose-500",
+    accentText: "text-rose-300",
+  },
+  {
+    // 5. Esmeralda (canales adicionales)
+    border: "border-emerald-500/40",
+    headerBorder: "border-t-emerald-500/80",
+    badge: "bg-emerald-500/15 text-emerald-300 border-emerald-500/35",
+    dot: "bg-emerald-400",
+    accentText: "text-emerald-300",
+  },
+  {
+    // 6. Violeta (canales adicionales)
+    border: "border-violet-500/40",
+    headerBorder: "border-t-violet-500/80",
+    badge: "bg-violet-500/15 text-violet-300 border-violet-500/35",
+    dot: "bg-violet-400",
+    accentText: "text-violet-300",
+  },
+] as const;
+
+const CHANNEL_ACCENT_BY_SLUG: Record<string, SlotAccentStyle> = {
+  scifi_hfy_en: SLOT_ACCENT_PALETTE[0],
+  horror_nosleep_en: SLOT_ACCENT_PALETTE[1],
+  relatos_nocturnos_es: SLOT_ACCENT_PALETTE[2],
+  confesiones_venganza_es: SLOT_ACCENT_PALETTE[3],
+};
+
+export function getSlotAccent(slotIdx: number, slug?: string): SlotAccentStyle {
+  if (slug && CHANNEL_ACCENT_BY_SLUG[slug]) {
+    return CHANNEL_ACCENT_BY_SLUG[slug];
+  }
+  return SLOT_ACCENT_PALETTE[slotIdx % SLOT_ACCENT_PALETTE.length];
+}
+
+export function isExcludedDefaultChannel(slug: string): boolean {
+  const clean = slug.trim().toLowerCase();
+  return EXCLUDED_DEFAULT_BOARD_CHANNELS.has(clean) || clean.startsWith("demo_");
+}
+
+export function loadStoredBoardChannels(availableSlugs: string[]): string[] {
   let raw: string[] = [];
   try {
     const saved = window.localStorage.getItem(BOARD_CHANNELS_STORAGE_KEY);
     if (saved) {
       const parsed = JSON.parse(saved);
       if (Array.isArray(parsed)) {
-        raw = parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+        raw = parsed.filter(
+          (x): x is string => typeof x === "string" && x.trim().length > 0,
+        );
       }
     }
   } catch {
     // ignore storage errors
   }
 
-  const fallbackPool = [
-    ...DEFAULT_BOARD_CHANNELS,
-    ...availableSlugs,
-  ];
-  const validSet = new Set(availableSlugs);
-
-  const result: string[] = [];
-  for (let i = 0; i < 3; i++) {
-    const candidate = raw[i];
-    if (candidate && (validSet.size === 0 || validSet.has(candidate))) {
-      result.push(candidate);
-      continue;
+  const validSet = new Set([...availableSlugs, ...DEFAULT_BOARD_CHANNELS]);
+  if (raw.length > 0) {
+    const validSaved =
+      availableSlugs.length > 0 ? raw.filter((slug) => validSet.has(slug)) : raw;
+    if (validSaved.length > 0) {
+      return validSaved;
     }
-    const defCandidate = DEFAULT_BOARD_CHANNELS[i];
-    if (validSet.size === 0 || validSet.has(defCandidate)) {
-      result.push(defCandidate);
-      continue;
-    }
-    const nextAvail = fallbackPool.find(
-      (slug) => (validSet.size === 0 || validSet.has(slug)) && !result.includes(slug),
-    );
-    result.push(nextAvail ?? availableSlugs[i] ?? defCandidate);
   }
 
-  return [result[0], result[1], result[2]];
+  return [...DEFAULT_BOARD_CHANNELS];
 }
 
-export function saveStoredBoardChannels(channels: [string, string, string]): void {
+export function saveStoredBoardChannels(channels: string[]): void {
   try {
     window.localStorage.setItem(BOARD_CHANNELS_STORAGE_KEY, JSON.stringify(channels));
   } catch {
@@ -64,8 +135,8 @@ export function saveStoredBoardChannels(channels: [string, string, string]): voi
 interface MultiChannelLauncherProps {
   open: boolean;
   channels: CatalogChannelItem[];
-  selectedChannels: [string, string, string];
-  onSelectedChannelsChange: (next: [string, string, string]) => void;
+  selectedChannels: string[];
+  onSelectedChannelsChange: (next: string[]) => void;
   onClose: () => void;
   onBatchCreated: (batchId: string, jobIds: string[]) => void;
   onOpenAdvancedCreator: () => void;
@@ -75,24 +146,6 @@ interface SlotDraft {
   count: number;
   topicsText: string;
 }
-
-const CHANNEL_ACCENTS = [
-  {
-    border: "border-cyan-500/35",
-    badge: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30",
-    dot: "bg-cyan-400",
-  },
-  {
-    border: "border-rose-500/35",
-    badge: "bg-rose-500/15 text-rose-300 border-rose-500/30",
-    dot: "bg-rose-400",
-  },
-  {
-    border: "border-amber-500/35",
-    badge: "bg-amber-500/15 text-amber-300 border-amber-500/30",
-    dot: "bg-amber-400",
-  },
-] as const;
 
 function formatShortVoiceName(voiceId: string): string {
   const clean = voiceId.trim();
@@ -139,15 +192,21 @@ export function MultiChannelLauncher({
   onBatchCreated,
   onOpenAdvancedCreator,
 }: MultiChannelLauncherProps) {
-  const [drafts, setDrafts] = useState<[SlotDraft, SlotDraft, SlotDraft]>([
-    { count: 1, topicsText: "" },
-    { count: 1, topicsText: "" },
-    { count: 1, topicsText: "" },
-  ]);
+  const [drafts, setDrafts] = useState<SlotDraft[]>(() =>
+    selectedChannels.map(() => ({ count: 1, topicsText: "" })),
+  );
   const [testMode, setTestMode] = useState<boolean>(false);
   const [roundRobin, setRoundRobin] = useState<boolean>(true);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Sincronizar cantidad de tarjetas con los slots visibles en el Tablero
+  useEffect(() => {
+    setDrafts((prev) => {
+      if (prev.length === selectedChannels.length) return prev;
+      return selectedChannels.map((_, idx) => prev[idx] ?? { count: 1, topicsText: "" });
+    });
+  }, [selectedChannels]);
 
   // Close on Escape
   useEffect(() => {
@@ -169,28 +228,61 @@ export function MultiChannelLauncher({
     return map;
   }, [channels]);
 
-  const totalVideos = drafts[0].count + drafts[1].count + drafts[2].count;
-  const activeChannelCount = drafts.filter((d) => d.count > 0).length;
+  const slotCount = selectedChannels.length;
+  const effectiveDrafts = useMemo<SlotDraft[]>(
+    () => selectedChannels.map((_, idx) => drafts[idx] ?? { count: 1, topicsText: "" }),
+    [selectedChannels, drafts],
+  );
 
-  const updateSlotChannel = (slotIdx: 0 | 1 | 2, slug: string) => {
-    const next: [string, string, string] = [...selectedChannels];
+  const totalVideos = effectiveDrafts.reduce((sum, d) => sum + d.count, 0);
+  const activeChannelIndices = effectiveDrafts
+    .map((d, idx) => (d.count > 0 ? idx : -1))
+    .filter((idx) => idx >= 0);
+  const activeChannelCount = activeChannelIndices.length;
+
+  const roundRobinDescription = useMemo(() => {
+    const targetIndices =
+      activeChannelIndices.length > 0
+        ? activeChannelIndices
+        : selectedChannels.map((_, idx) => idx);
+    if (targetIndices.length <= 1) {
+      return "Con 1 canal activo los videos se encolan de forma secuencial.";
+    }
+    const chain = targetIndices.map((idx) => `Canal ${idx + 1}`).join(" → ");
+    return `Alterna ${chain} para tener videos listos en los ${targetIndices.length} cuanto antes.`;
+  }, [activeChannelIndices, selectedChannels]);
+
+  const launcherGridClass = useMemo(() => {
+    if (slotCount <= 1) return "grid-cols-1";
+    if (slotCount === 2) return "grid-cols-1 sm:grid-cols-2";
+    if (slotCount === 3) return "grid-cols-1 md:grid-cols-3";
+    if (slotCount === 4) return "grid-cols-1 sm:grid-cols-2";
+    return "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3";
+  }, [slotCount]);
+
+  const updateSlotChannel = (slotIdx: number, slug: string) => {
+    const next = [...selectedChannels];
     next[slotIdx] = slug;
     onSelectedChannelsChange(next);
   };
 
-  const updateSlotCount = (slotIdx: 0 | 1 | 2, nextCount: number) => {
+  const updateSlotCount = (slotIdx: number, nextCount: number) => {
     const clamped = Math.max(0, Math.min(10, Math.floor(nextCount)));
     setDrafts((prev) => {
-      const copy: [SlotDraft, SlotDraft, SlotDraft] = [{ ...prev[0] }, { ...prev[1] }, { ...prev[2] }];
+      const copy = selectedChannels.map((_, idx) => ({
+        ...(prev[idx] ?? { count: 1, topicsText: "" }),
+      }));
       copy[slotIdx].count = clamped;
       return copy;
     });
   };
 
-  const updateSlotTopics = (slotIdx: 0 | 1 | 2, text: string) => {
+  const updateSlotTopics = (slotIdx: number, text: string) => {
     const lines = parseTopics(text);
     setDrafts((prev) => {
-      const copy: [SlotDraft, SlotDraft, SlotDraft] = [{ ...prev[0] }, { ...prev[1] }, { ...prev[2] }];
+      const copy = selectedChannels.map((_, idx) => ({
+        ...(prev[idx] ?? { count: 1, topicsText: "" }),
+      }));
       copy[slotIdx].topicsText = text;
       // Si estaba en 0 y el usuario escribe temas, sube automáticamente al número de líneas (tope 10)
       if (copy[slotIdx].count === 0 && lines.length > 0) {
@@ -207,10 +299,9 @@ export function MultiChannelLauncher({
 
     try {
       // Construir cola por slot: cada video individual respeta su tema de línea i (si existe)
-      const perSlotItems: BatchRunItemPayload[][] = ([0, 1, 2] as const).map((slotIdx) => {
-        const slug = selectedChannels[slotIdx];
-        const draft = drafts[slotIdx];
-        if (!slug || draft.count <= 0) return [];
+      const perSlotItems: BatchRunItemPayload[][] = selectedChannels.map((slug, slotIdx) => {
+        const draft = effectiveDrafts[slotIdx];
+        if (!slug || !draft || draft.count <= 0) return [];
         const topics = parseTopics(draft.topicsText);
         const list: BatchRunItemPayload[] = [];
         for (let i = 0; i < draft.count; i++) {
@@ -230,25 +321,21 @@ export function MultiChannelLauncher({
 
       const orderedItems: BatchRunItemPayload[] = [];
       if (roundRobin) {
-        const maxLen = Math.max(
-          perSlotItems[0].length,
-          perSlotItems[1].length,
-          perSlotItems[2].length,
-        );
+        const maxLen = perSlotItems.reduce((max, list) => Math.max(max, list.length), 0);
         for (let round = 0; round < maxLen; round++) {
-          for (let s = 0; s < 3; s++) {
+          for (let s = 0; s < perSlotItems.length; s++) {
             const item = perSlotItems[s][round];
             if (item) orderedItems.push(item);
           }
         }
       } else {
-        for (let s = 0; s < 3; s++) {
+        for (let s = 0; s < perSlotItems.length; s++) {
           orderedItems.push(...perSlotItems[s]);
         }
       }
 
       if (orderedItems.length === 0) {
-        setError("Seleccioná al menos 1 video en alguno de los 3 canales.");
+        setError("Seleccioná al menos 1 video en alguno de los canales.");
         setSubmitting(false);
         return;
       }
@@ -276,7 +363,11 @@ export function MultiChannelLauncher({
         if (e.target === e.currentTarget && !submitting) onClose();
       }}
     >
-      <div className="flex h-full w-full max-w-3xl flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl">
+      <div
+        className={`flex h-full w-full flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl ${
+          slotCount >= 4 ? "max-w-4xl" : "max-w-3xl"
+        }`}
+      >
         {/* Header del Drawer */}
         <div className="flex items-start justify-between gap-4 border-b border-zinc-800 px-6 py-4">
           <div>
@@ -289,7 +380,7 @@ export function MultiChannelLauncher({
               </h2>
             </div>
             <p className="mt-1 text-xs text-zinc-400">
-              Encolá videos para tus 3 canales en segundos. Dejá los temas vacíos para usar la configuración automática de cada canal.
+              Encolá videos para tus {slotCount} {slotCount === 1 ? "canal" : "canales"} en segundos. Dejá los temas vacíos para usar la configuración automática de cada canal.
             </p>
           </div>
           <button
@@ -302,7 +393,7 @@ export function MultiChannelLauncher({
           </button>
         </div>
 
-        {/* Cuerpo scrolleable con las 3 tarjetas */}
+        {/* Cuerpo scrolleable con las N tarjetas */}
         <div className="flex-1 overflow-y-auto px-6 py-5 space-y-4">
           {error && (
             <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-4 py-3 text-xs text-rose-200">
@@ -310,12 +401,11 @@ export function MultiChannelLauncher({
             </div>
           )}
 
-          <div className="grid gap-4 md:grid-cols-3">
-            {([0, 1, 2] as const).map((slotIdx) => {
-              const slug = selectedChannels[slotIdx];
+          <div className={`grid gap-4 ${launcherGridClass}`}>
+            {selectedChannels.map((slug, slotIdx) => {
               const info = channelMap.get(slug);
-              const draft = drafts[slotIdx];
-              const accent = CHANNEL_ACCENTS[slotIdx];
+              const draft = effectiveDrafts[slotIdx];
+              const accent = getSlotAccent(slotIdx, slug);
               const topics = parseTopics(draft.topicsText);
 
               return (
@@ -463,7 +553,7 @@ export function MultiChannelLauncher({
                     Intercalar canales (Round-Robin)
                   </div>
                   <div className="text-[11px] text-zinc-400">
-                    Alterna Canal 1 → Canal 2 → Canal 3 para tener videos listos en los 3 cuanto antes.
+                    {roundRobinDescription}
                   </div>
                 </div>
               </label>
@@ -480,7 +570,7 @@ export function MultiChannelLauncher({
                 {totalVideos} {totalVideos === 1 ? "video" : "videos"}
               </strong>{" "}
               <span className="text-zinc-500">
-                ({drafts[0].count} + {drafts[1].count} + {drafts[2].count} en {activeChannelCount}{" "}
+                ({effectiveDrafts.map((d) => d.count).join(" + ")} en {activeChannelCount}{" "}
                 {activeChannelCount === 1 ? "canal" : "canales"})
               </span>
             </div>

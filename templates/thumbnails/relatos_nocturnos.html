@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, height=720, initial-scale=1.0" />
+  <style>
+    :root {
+      --accent: {{accent_color}};
+      --cyan-moon: #38bdf8;
+      --mist-white: #e2e8f0;
+      --deep-night: #09111f;
+    }
+
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    html, body {
+      width: 1280px;
+      height: 720px;
+      overflow: hidden;
+      background: var(--deep-night);
+      font-family: "DejaVu Sans", "Liberation Sans", "Cantarell", sans-serif;
+    }
+
+    .canvas {
+      position: relative;
+      width: 1280px;
+      height: 720px;
+      overflow: hidden;
+      background: radial-gradient(circle at 80% 24%, rgba(56, 189, 248, 0.22), rgba(9, 17, 31, 0.98) 62%);
+    }
+
+    .bg-image {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center;
+      filter: contrast(1.18) saturate(0.72) brightness(0.72) hue-rotate(-6deg);
+      transform: scale(1.03);
+    }
+
+    .night-overlay {
+      position: absolute;
+      inset: 0;
+      background:
+        linear-gradient(96deg, rgba(6, 12, 24, 0.96) 0%, rgba(8, 16, 32, 0.88) 46%, rgba(10, 22, 42, 0.34) 76%, rgba(6, 12, 24, 0.52) 100%),
+        linear-gradient(180deg, rgba(6, 12, 24, 0.36) 0%, rgba(6, 12, 24, 0) 32%, rgba(6, 12, 24, 0.86) 100%);
+    }
+
+    .moon-glow {
+      position: absolute;
+      right: 110px;
+      top: 74px;
+      width: 240px;
+      height: 240px;
+      border-radius: 50%;
+      background: radial-gradient(circle, color-mix(in srgb, var(--accent, var(--cyan-moon)) 32%, #ffffff) 0%, rgba(56, 189, 248, 0.08) 48%, transparent 74%);
+      pointer-events: none;
+    }
+
+    .nocturnal-frame {
+      position: absolute;
+      inset: 26px;
+      border: 1.5px solid rgba(226, 232, 240, 0.18);
+      pointer-events: none;
+    }
+
+    .nocturnal-frame::before {
+      content: "";
+      position: absolute;
+      top: -2px;
+      left: -2px;
+      width: 160px;
+      height: 5px;
+      background: var(--accent, var(--cyan-moon));
+      box-shadow: 0 0 22px color-mix(in srgb, var(--accent, var(--cyan-moon)) 55%, transparent);
+    }
+
+    .content {
+      position: absolute;
+      left: 76px;
+      top: 0;
+      bottom: 0;
+      width: 790px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 24px;
+      z-index: 2;
+    }
+
+    .badge {
+      display: inline-block;
+      align-self: flex-start;
+      padding: 10px 22px;
+      border-radius: 4px;
+      background: color-mix(in srgb, var(--accent, var(--cyan-moon)) 18%, rgba(9, 17, 31, 0.92));
+      border: 2px solid var(--accent, var(--cyan-moon));
+      color: #e0f2fe;
+      font-size: 22px;
+      font-weight: 800;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5);
+    }
+
+    .badge:empty {
+      display: none;
+    }
+
+    .headline-wrap {
+      display: flex;
+      align-items: stretch;
+      gap: 26px;
+    }
+
+    .moon-stripe {
+      width: 12px;
+      flex-shrink: 0;
+      border-radius: 2px;
+      background: linear-gradient(180deg, var(--accent, var(--cyan-moon)) 0%, #94a3b8 100%);
+      box-shadow: 0 0 28px color-mix(in srgb, var(--accent, var(--cyan-moon)) 50%, transparent);
+    }
+
+    .hook {
+      font-size: 110px;
+      font-weight: 900;
+      line-height: 0.96;
+      letter-spacing: -0.025em;
+      text-transform: uppercase;
+      color: var(--mist-white);
+      text-shadow:
+        0 10px 34px rgba(0, 0, 0, 0.95),
+        0 2px 6px rgba(0, 0, 0, 0.95);
+      word-wrap: break-word;
+      overflow-wrap: break-word;
+    }
+
+    .bottom-mist {
+      position: absolute;
+      left: 76px;
+      bottom: 58px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      z-index: 2;
+    }
+
+    .bottom-mist .orb {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: var(--accent, var(--cyan-moon));
+      box-shadow: 0 0 14px var(--accent, var(--cyan-moon));
+    }
+
+    .bottom-mist .line {
+      width: 240px;
+      height: 2px;
+      background: linear-gradient(90deg, rgba(226, 232, 240, 0.45), transparent);
+    }
+  </style>
+</head>
+<body>
+  <div class="canvas">
+    <img class="bg-image" src="{{image_data_uri}}" alt="" />
+    <div class="night-overlay"></div>
+    <div class="moon-glow"></div>
+    <div class="nocturnal-frame"></div>
+    <div class="content">
+      <div class="badge">{{subtitle_badge}}</div>
+      <div class="headline-wrap">
+        <div class="moon-stripe"></div>
+        <h1 class="hook">{{hook_text}}</h1>
+      </div>
+    </div>
+    <div class="bottom-mist">
+      <span class="orb"></span>
+      <span class="line"></span>
+    </div>
+  </div>
+</body>
+</html>

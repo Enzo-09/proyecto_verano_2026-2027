@@ -581,7 +581,7 @@ class BatchRunItemRequest(StrictModel):
     """Ítem individual configurable para lanzar un lote visualmente en `StudioWorker`."""
 
     base_channel: str = Field(min_length=1)
-    count: int = Field(default=1, ge=1, le=50)
+    count: int = Field(default=1, ge=0, le=50)
     source_mode: JobSourceMode = "channel_default"
     custom_topic: str | None = None
     custom_tone: str | None = None
@@ -2736,6 +2736,8 @@ def create_app(
         queue_template_items: list[BatchQueueItem] = []
 
         for idx, item in enumerate(payload.items):
+            if item.count == 0:
+                continue
             base_slug = item.base_channel.strip()
             if not base_slug or "/" in base_slug or "\\" in base_slug or ".." in base_slug:
                 raise HTTPException(
@@ -2796,6 +2798,12 @@ def create_app(
                     count=item.count,
                     test_mode=item.test_mode,
                 )
+            )
+
+        if not prepared_entries:
+            raise HTTPException(
+                status_code=422,
+                detail="El lote debe incluir al menos 1 video (todos los canales tienen count=0).",
             )
 
         # 2. Guardar plantilla YAML si se indicó `save_as`

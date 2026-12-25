@@ -25,6 +25,11 @@ import type {
   WorkerJobSummary,
   WorkerLogEntry,
 } from "../types";
+import {
+  DEFAULT_BOARD_CHANNELS,
+  getSlotAccent,
+  isExcludedDefaultChannel,
+} from "./MultiChannelLauncher";
 import { StageBadge } from "./StageBadge";
 
 const ARCHIVED_JOBS_STORAGE_KEY = "yt_story_lab_archived_jobs_v1";
@@ -36,8 +41,8 @@ interface PublishBoardViewProps {
   jobsLoading: boolean;
   queue: QueueSnapshotResponse | null;
   channels: CatalogChannelItem[];
-  selectedChannels: [string, string, string];
-  onSelectedChannelsChange: (next: [string, string, string]) => void;
+  selectedChannels: string[];
+  onSelectedChannelsChange: (next: string[]) => void;
   onRefreshJobs: () => Promise<void>;
   onRefreshQueue: () => Promise<void>;
   onOpenLauncher: () => void;
@@ -148,24 +153,6 @@ const DEFAULT_EMPTY_LANES = [
   { lane_id: "render", label: "Render", status: "idle", active_job: null, queued_count: 0 },
   { lane_id: "package", label: "Miniaturas", status: "idle", active_job: null, queued_count: 0 },
 ];
-
-const COLUMN_STYLES = [
-  {
-    headerBorder: "border-t-cyan-500/70",
-    dot: "bg-cyan-400",
-    accentText: "text-cyan-300",
-  },
-  {
-    headerBorder: "border-t-rose-500/70",
-    dot: "bg-rose-400",
-    accentText: "text-rose-300",
-  },
-  {
-    headerBorder: "border-t-amber-500/70",
-    dot: "bg-amber-400",
-    accentText: "text-amber-300",
-  },
-] as const;
 
 export function PublishBoardView({
   jobs,
@@ -823,11 +810,45 @@ export function PublishBoardView({
     }
   };
 
-  const handleChangeColumnChannel = (slotIdx: 0 | 1 | 2, nextSlug: string) => {
-    const next: [string, string, string] = [...selectedChannels];
+  const handleChangeColumnChannel = (slotIdx: number, nextSlug: string) => {
+    const next = [...selectedChannels];
     next[slotIdx] = nextSlug;
     onSelectedChannelsChange(next);
   };
+
+  const handleAddColumn = () => {
+    const used = new Set(selectedChannels);
+    const activeUnused = channels.find(
+      (ch) => !isExcludedDefaultChannel(ch.slug) && !used.has(ch.slug),
+    );
+    const anyUnused = channels.find((ch) => !used.has(ch.slug));
+    const fallback = channels[0];
+    const nextSlug = activeUnused?.slug ?? anyUnused?.slug ?? fallback?.slug;
+    if (!nextSlug) return;
+    onSelectedChannelsChange([...selectedChannels, nextSlug]);
+  };
+
+  const handleResetDefaultColumns = () => {
+    onSelectedChannelsChange([...DEFAULT_BOARD_CHANNELS]);
+  };
+
+  const isCustomColumnLayout =
+    selectedChannels.length !== DEFAULT_BOARD_CHANNELS.length ||
+    selectedChannels.some((slug, idx) => slug !== DEFAULT_BOARD_CHANNELS[idx]);
+
+  const handleRemoveColumn = (slotIdx: number) => {
+    if (selectedChannels.length <= 1) return;
+    onSelectedChannelsChange(selectedChannels.filter((_, idx) => idx !== slotIdx));
+  };
+
+  const boardGridClass = useMemo(() => {
+    const count = selectedChannels.length;
+    if (count <= 1) return "grid-cols-1";
+    if (count === 2) return "grid-cols-1 lg:grid-cols-2";
+    if (count === 3) return "grid-cols-1 md:grid-cols-2 xl:grid-cols-3";
+    if (count === 4) return "grid-cols-1 md:grid-cols-2 2xl:grid-cols-4";
+    return "grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4";
+  }, [selectedChannels.length]);
 
   const recentUploads = (uploadsStatus?.history ?? []).slice(0, 6);
   const showFloatingBar =
@@ -1140,6 +1161,25 @@ export function PublishBoardView({
               Restaurar archivados ({archivedIds.size})
             </button>
           )}
+          {isCustomColumnLayout && (
+            <button
+              type="button"
+              onClick={handleResetDefaultColumns}
+              title="Restablecer las 4 columnas por defecto"
+              className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-[11px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+            >
+              ↺ 4 por defecto
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleAddColumn}
+            disabled={channels.length === 0}
+            title="Agregar una columna de canal al tablero"
+            className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-indigo-500/50 hover:bg-zinc-800 hover:text-indigo-200 disabled:opacity-50"
+          >
+            + Agregar columna
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -1156,11 +1196,10 @@ export function PublishBoardView({
         </div>
       </div>
 
-      {/* 3. Layout de 3 Columnas Paralelas (1 por canal) */}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
-        {([0, 1, 2] as const).map((slotIdx) => {
-          const slug = selectedChannels[slotIdx];
-          const colStyle = COLUMN_STYLES[slotIdx];
+      {/* 3. Layout dinámico de N Columnas Paralelas (1 por canal) */}
+      <div className={`grid gap-4 ${boardGridClass}`}>
+        {selectedChannels.map((slug, slotIdx) => {
+          const colStyle = getSlotAccent(slotIdx, slug);
           const catalogInfo = channelCatalogMap.get(slug);
           const authInfo = authByChannel.get(slug);
           const quotaInfo = uploadsStatus?.quota_summary?.channels?.[slug];
@@ -1234,20 +1273,34 @@ export function PublishBoardView({
                     </select>
                   </div>
 
-                  {/* Badge cuota diaria X/6 hoy */}
-                  <span
-                    title={quotaTooltip}
-                    className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold cursor-help ${quotaClasses}`}
-                  >
-                    <span>
-                      {uploadsToday}/{dailyLimit} hoy
-                    </span>
-                    {sharedWith.length > 0 && (
-                      <span className="opacity-80" aria-label="Cuota compartida">
-                        ⇄
+                  {/* Badge cuota diaria X/6 hoy + botón quitar columna */}
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <span
+                      title={quotaTooltip}
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold cursor-help ${quotaClasses}`}
+                    >
+                      <span>
+                        {uploadsToday}/{dailyLimit} hoy
                       </span>
+                      {sharedWith.length > 0 && (
+                        <span className="opacity-80" aria-label="Cuota compartida">
+                          ⇄
+                        </span>
+                      )}
+                    </span>
+
+                    {selectedChannels.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveColumn(slotIdx)}
+                        title="Quitar columna del tablero"
+                        aria-label={`Quitar columna ${slotIdx + 1}`}
+                        className="rounded border border-transparent px-1.5 py-0.5 text-[11px] text-zinc-500 hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-200"
+                      >
+                        ✕
+                      </button>
                     )}
-                  </span>
+                  </div>
                 </div>
 
                 {/* Fila secundaria: slug + semáforo OAuth + seleccionar listos */}
@@ -1727,7 +1780,7 @@ export function PublishBoardView({
 
                 {/* Barras activas por canal */}
                 {(uploadsStatus?.active.length ?? 0) > 0 && (
-                  <div className="grid gap-2 sm:grid-cols-3">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                     {uploadsStatus!.active.map((item) => (
                       <div
                         key={item.upload_id}

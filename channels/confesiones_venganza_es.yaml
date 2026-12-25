@@ -1,0 +1,87 @@
+channel_id: confesiones_venganza_es
+name: Confesiones de Venganza
+tagline: "Confesiones en primera persona sobre traición, karma y justicia"
+description: "Confesiones e historias de venganza y karma estilo Reddit en primera persona (@Confesiones-de-Venganza-Reddit)."
+channel_mode: confesiones_venganza
+language: es
+niche: confesiones_venganza_reddit
+
+source:
+  type: original
+  subreddits: []
+  min_score: 0
+  min_words: 2200
+  max_age_days: null
+
+script:
+  target_duration_sec: 900
+  min_words: 2200
+  max_words: 2700
+  min_scenes: 8
+  max_scenes: 10
+
+llm:
+  provider: openai
+  model: null
+  temperature: 0.78
+  max_tokens: 4200
+
+tts_provider: edge
+tts:
+  provider: edge
+  voice: es-CO-GonzaloNeural
+  speed: 1.02
+  voice_pool: []
+  voice_rotation: fixed
+  pacing_profile: archive_documentary
+  sentence_pause_ms_range:
+    - 300
+    - 480
+  paragraph_pause_ms_range:
+    - 680
+    - 1000
+  scene_pause_ms_range:
+    - 500
+    - 780
+
+audio:
+  ambient_track: assets/music/demo_ambient.wav
+  ambient_db: -24.0
+  target_lufs: -15.0
+  target_voice_lufs: -15.0
+  music_gain_db_under_voice: -24.0
+  enable_ducking: true
+  voice_postprocess_profile: documentary_clear
+  flatten_music_dynamics: false
+  ambient_bed_track: null
+  ambient_bed_db: -34.0
+  music_style_hint: urban_noir_dramatic_tension
+
+visual:
+  mode: atmosphere
+  resolution: 1920x1080
+  fps: 30
+  enable_subtitles: true
+  burn_subtitles: true
+  subtitle_style: clean_bottom
+  image_provider: null
+  fallback_loop_asset: assets/loops/synthetic_dark_loop.mp4
+  rotation_clip_count: 8
+  crossfade_sec: 0.8
+  doc_segment_min_sec: 10.0
+  doc_segment_max_sec: 16.0
+  enable_doc_overlays: false
+
+packaging:
+  thumbnail_template: templates/thumbnails/confesiones_venganza.html
+  brand_colors:
+    - "#12090D"
+    - "#DC2626"
+    - "#D4AF37"
+  default_tags:
+    - confesiones de venganza
+    - historias de reddit
+    - karma instantáneo
+    - venganza inteligente
+    - relatos en primera persona
+    - historias de traición y karma

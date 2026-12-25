@@ -1193,7 +1193,16 @@ _CURATED_TTS_VOICES: tuple[dict[str, str], ...] = (
         "language": "es",
         "accent": "MX",
         "gender": "male",
-        "style": "Mexicano / Grave",
+        "style": "Mexicano / Grave y pausado",
+    },
+    {
+        "id": "es-MX-DaliaNeural",
+        "label": "Dalia",
+        "provider": "edge",
+        "language": "es",
+        "accent": "MX",
+        "gender": "female",
+        "style": "Mexicana / Conversacional",
     },
     {
         "id": "es-CO-GonzaloNeural",

@@ -540,3 +540,168 @@ def test_detect_unverified_quotes_contradictions_and_pulp_fictionalization() -> 
     assert any("catacombs" in c.lower() for c in contradictions)
     pulp_hits = detect_pulp_fictionalization(bad_scene)
     assert len(pulp_hits) >= 4
+
+
+# ---------------------------------------------------------------------------
+# 6. Regresiones 20261225_002: Title Case en chapter_title, retry de chapter_title,
+#    parser determinista de fechas en FactPack y timeline_date_contradiction vs FactPack
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Key Discoveries",
+        "Early Findings",
+        "Modern Research",
+        "Historical Context",
+        "Scientific Analysis",
+        "Ancient Origins",
+        "Hidden Evidence",
+    ],
+)
+def test_unverified_person_entity_ignores_title_case_documentary_chapter_titles(title: str) -> None:
+    fact_pack = _antikythera_fact_pack()
+    narration = (
+        "In 1902, Valerios Stais inspected the Antikythera mechanism at the National Archaeological Museum in Athens."
+    )
+    findings = detect_unverified_person_entities(
+        narration,
+        fact_pack.verified_entities,
+        chapter_title=title,
+        extra_allowed=[fact_pack.topic, fact_pack.source_title or ""],
+    )
+    assert findings == []
+
+
+def test_unverified_person_entity_flags_authored_chapter_title_and_role_narration_only() -> None:
+    fact_pack = _antikythera_fact_pack()
+    findings = detect_unverified_person_entities(
+        "Curator Marie Thymara Rãe claimed the bronze fragments originated in Egypt.",
+        fact_pack.verified_entities,
+        chapter_title="Detailed Analysis by Marie Thymara Rãe",
+        extra_allowed=[fact_pack.topic, fact_pack.source_title or ""],
+    )
+    found_locations = {(f.entity, f.location) for f in findings}
+    assert ("Marie Thymara Rãe", "chapter_title") in found_locations
+    assert ("Marie Thymara Rãe", "narration_text") in found_locations
+
+    # En narration_text sin rol ni verbo de acción humana, un par capitalizado no debe disparar falso positivo
+    non_person_narration = (
+        "The Antikythera mechanism featured Solar Epicycles and Lunar Nodes. "
+        "These Solar Epicycles remained corroded inside the bronze casing."
+    )
+    assert (
+        detect_unverified_person_entities(
+            non_person_narration,
+            fact_pack.verified_entities,
+            chapter_title="Key Discoveries",
+            extra_allowed=[fact_pack.topic, fact_pack.source_title or ""],
+        )
+        == []
+    )
+
+
+def test_per_scene_qa_regenerates_and_updates_chapter_title_when_flagged() -> None:
+    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "horror_nosleep_en.yaml")
+    fact_pack = _antikythera_fact_pack()
+    story_bible = _antikythera_story_bible()
+
+    script = ScriptDocument(
+        job_id="20261225_titlefix",
+        channel_id=channel_cfg.channel_id,
+        title="The Antikythera Mechanism",
+        language="en",
+        target_duration_sec=60,
+        scenes=[
+            Scene(
+                scene_id=1,
+                chapter_title="Detailed Analysis by Marie Thymara Rãe",
+                narration_text=(
+                    "On 17 May 1902, Valerios Stais examined the Antikythera mechanism "
+                    "at the National Archaeological Museum in Athens."
+                ),
+                visual_prompt="Athens museum gear",
+                mood="investigative",
+            ),
+        ],
+    )
+
+    repaired = SceneRegenerationOutput(
+        narration_text=(
+            "On 17 May 1902, Valerios Stais examined the corroded fragments of the Antikythera mechanism "
+            "at the National Archaeological Museum in Athens."
+        ),
+        chapter_title="Key Discoveries",
+    )
+    llm = _SequencedLLM([repaired])
+
+    fixed = stage_script._enforce_per_scene_story_bible_qa(
+        resolved_job_id="20261225_titlefix",
+        script=script,
+        story_bible=story_bible,
+        story_bible_json=story_bible.model_dump_json(),
+        channel_cfg=channel_cfg,
+        prompts_root=PROMPTS_DIR,
+        provider=llm,
+        track=lambda resp: resp,
+        temperature=0.3,
+        configured_max_tokens=1024,
+        fact_pack=fact_pack,
+        fact_pack_json=fact_pack.model_dump_json(),
+        verified_quotes=fact_pack.verified_quotes,
+    )
+
+    assert len(llm.calls) == 1
+    assert "chapter_title" in llm.calls[0]["prompt"]
+    assert fixed.scenes[0].chapter_title == "Key Discoveries"
+
+
+def test_fact_pack_date_parser_extracts_exact_iso_dates_without_inheriting_prior_sentence_year() -> None:
+    from src.fact_pack import build_fact_pack_from_wikipedia_extract
+
+    extract = (
+        "The artefact was recovered from a shipwreck off Antikythera in 1901. "
+        "On 17 May 1902, archaeologist Valerios Stais noticed a gear wheel embedded in a bronze fragment. "
+        "Further cataloguing continued on 20 May without a stated year in that sentence. "
+        "On June 4, 1959, Derek de Solla Price published an influential article on the device."
+    )
+    fp = build_fact_pack_from_wikipedia_extract(
+        "The Antikythera Mechanism",
+        title="Antikythera mechanism",
+        extract=extract,
+    )
+    dates = [item.date for item in fp.verified_timeline]
+    assert "1901" in dates
+    assert "1902-05-17" in dates
+    assert "1959-06-04" in dates
+    assert "1901-05-17" not in dates
+    assert "1902-05-20" not in dates
+
+
+def test_timeline_date_contradiction_allows_date_present_in_fact_pack_source_text() -> None:
+    from src.script_guards import validate_scene_against_story_bible
+
+    fact_pack = _antikythera_fact_pack()
+    # Simula un verified_timeline corrupto en StoryBible con 1901-05-17
+    corrupted_bible = _antikythera_story_bible().model_copy(
+        update={
+            "verified_timeline": [
+                StoryBibleTimelineEntry(
+                    date="1901-05-17",
+                    event="Valerios Stais identifies a bronze gear wheel in Athens",
+                ),
+            ]
+        }
+    )
+    scene_text = (
+        "On 17 May 1902, archaeologist Valerios Stais examined the corroded fragments of the Antikythera mechanism "
+        "at the National Archaeological Museum in Athens."
+    )
+    issues = validate_scene_against_story_bible(
+        scene_text,
+        corrupted_bible,
+        scene_id=2,
+        fact_pack=fact_pack,
+    )
+    assert not any(i.kind == "timeline_date_contradiction" for i in issues)

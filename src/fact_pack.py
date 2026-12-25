@@ -22,16 +22,42 @@ WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
 WIKIPEDIA_USER_AGENT = "yt-story-lab/1.0 (https://github.com/yt-story-lab; documentary-grounding)"
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
-_DATE_IN_SENTENCE_RE = re.compile(
+_MONTH_NAME_TO_NUM: dict[str, int] = {
+    "january": 1,
+    "february": 2,
+    "march": 3,
+    "april": 4,
+    "may": 5,
+    "june": 6,
+    "july": 7,
+    "august": 8,
+    "september": 9,
+    "october": 10,
+    "november": 11,
+    "december": 12,
+}
+_MONTH_PATTERN = "|".join(_MONTH_NAME_TO_NUM.keys())
+_ISO_FULL_DATE_RE = re.compile(r"\b(1[0-9]{3}|20[0-2][0-9])-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])\b")
+_DMY_FULL_DATE_RE = re.compile(
+    rf"\b([0-3]?[0-9])\s+({_MONTH_PATTERN}),?\s+(1[0-9]{{3}}|20[0-2][0-9])\b",
+    re.IGNORECASE,
+)
+_MDY_FULL_DATE_RE = re.compile(
+    rf"\b({_MONTH_PATTERN})\s+([0-3]?[0-9]),?\s+(1[0-9]{{3}}|20[0-2][0-9])\b",
+    re.IGNORECASE,
+)
+_ERA_DATE_RE = re.compile(
     r"\b("
     r"(?:c\.?\s*)?\d{1,4}\s*(?:–|-|to)\s*\d{1,4}\s*(?:BC|BCE|AD|CE)|"
-    r"(?:c\.?\s*)?\d{1,4}\s*(?:BC|BCE|AD|CE)|"
-    r"(?:January|February|March|April|May|June|July|August|September|October|November|December)"
-    r"(?:\s+\d{1,2})?,?\s+(?:1[0-9]{3}|20[0-2][0-9])|"
-    r"(?:1[0-9]{3}|20[0-2][0-9])"
+    r"(?:c\.?\s*)?\d{1,4}\s*(?:BC|BCE|AD|CE)"
     r")\b",
     re.IGNORECASE,
 )
+_MONTH_YEAR_DATE_RE = re.compile(
+    rf"\b({_MONTH_PATTERN}),?\s+(1[0-9]{{3}}|20[0-2][0-9])\b",
+    re.IGNORECASE,
+)
+_BARE_YEAR_RE = re.compile(r"\b(1[0-9]{3}|20[0-2][0-9])\b")
 _NUMERIC_OR_FINDING_RE = re.compile(
     r"\b(?:\d+(?:[.,]\d+)?\s+(?:[a-z\-]+\s+){0,2}(?:%|percent|gears?|teeth|fragments?|pieces?|meters?|metres?|cm|mm|km|feet|ft|miles?|tons?|kg|years?|centuries|dials?|inscriptions?|pages?|men|people|crew|ships?|days?|hours?)|"
     r"(?:first|earliest|oldest|largest|smallest|known|discovered|found|dated|examined|published|revealed|reconstructed|theorized|hypothesized|constructed|built|housed))\b",
@@ -175,6 +201,48 @@ def _extract_entities_from_text(
     return entities
 
 
+def _extract_date_from_sentence(sentence: str) -> str | None:
+    """Extrae de manera determinista la fecha explícita más completa presente en UNA sola oración.
+
+    Prioriza fechas completas (`YYYY-MM-DD`, `DD Month YYYY`, `Month DD, YYYY` normalizadas a ISO
+    `YYYY-MM-DD`), luego eras (`BC`/`BCE`/`AD`/`CE`), `Month YYYY` y finalmente `YYYY`.
+    Nunca hereda el año de una oración anterior para combinarlo con un día/mes sin año.
+    """
+    m_iso = _ISO_FULL_DATE_RE.search(sentence)
+    if m_iso:
+        return f"{int(m_iso.group(1)):04d}-{int(m_iso.group(2)):02d}-{int(m_iso.group(3)):02d}"
+
+    m_dmy = _DMY_FULL_DATE_RE.search(sentence)
+    if m_dmy:
+        day = int(m_dmy.group(1))
+        month = _MONTH_NAME_TO_NUM.get(m_dmy.group(2).lower())
+        year = int(m_dmy.group(3))
+        if month and 1 <= day <= 31:
+            return f"{year:04d}-{month:02d}-{day:02d}"
+
+    m_mdy = _MDY_FULL_DATE_RE.search(sentence)
+    if m_mdy:
+        month = _MONTH_NAME_TO_NUM.get(m_mdy.group(1).lower())
+        day = int(m_mdy.group(2))
+        year = int(m_mdy.group(3))
+        if month and 1 <= day <= 31:
+            return f"{year:04d}-{month:02d}-{day:02d}"
+
+    m_era = _ERA_DATE_RE.search(sentence)
+    if m_era:
+        return re.sub(r"\s+", " ", m_era.group(1)).strip(" ,.")
+
+    m_my = _MONTH_YEAR_DATE_RE.search(sentence)
+    if m_my:
+        return f"{m_my.group(1).capitalize()} {m_my.group(2)}"
+
+    m_y = _BARE_YEAR_RE.search(sentence)
+    if m_y:
+        return m_y.group(1)
+
+    return None
+
+
 def _extract_timeline_from_text(text: str, *, max_items: int = 16) -> list[FactSheetDate]:
     timeline: list[FactSheetDate] = []
     seen_keys: set[tuple[str, str]] = set()
@@ -187,10 +255,9 @@ def _extract_timeline_from_text(text: str, *, max_items: int = 16) -> list[FactS
             sent_clean = re.sub(r"\s+", " ", sent).strip()
             if len(sent_clean) < 25 or len(sent_clean) > 280:
                 continue
-            m = _DATE_IN_SENTENCE_RE.search(sent_clean)
-            if not m:
+            date_label = _extract_date_from_sentence(sent_clean)
+            if not date_label:
                 continue
-            date_label = re.sub(r"\s+", " ", m.group(1)).strip(" ,.")
             event_snippet = sent_clean[:180].rstrip(" ,;:")
             key = (date_label.casefold(), event_snippet[:60].casefold())
             if key in seen_keys:

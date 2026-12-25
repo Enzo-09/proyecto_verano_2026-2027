@@ -1,0 +1,87 @@
+channel_id: relatos_nocturnos_es
+name: Relatos Nocturnos
+tagline: "Relatos de misterio, suspenso y sucesos extraños bajo la noche"
+description: "Relatos nocturnos de suspenso y terror psicológico suave en español (@relatos-nocturnos01)."
+channel_mode: relatos_nocturnos
+language: es
+niche: relatos_nocturnos_misterio
+
+source:
+  type: original
+  subreddits: []
+  min_score: 0
+  min_words: 3000
+  max_age_days: null
+
+script:
+  target_duration_sec: 1200
+  min_words: 3000
+  max_words: 3600
+  min_scenes: 8
+  max_scenes: 12
+
+llm:
+  provider: openai
+  model: null
+  temperature: 0.75
+  max_tokens: 4800
+
+tts_provider: edge
+tts:
+  provider: edge
+  voice: es-MX-JorgeNeural
+  speed: 0.95
+  voice_pool: []
+  voice_rotation: fixed
+  pacing_profile: archive_documentary
+  sentence_pause_ms_range:
+    - 520
+    - 820
+  paragraph_pause_ms_range:
+    - 1100
+    - 1600
+  scene_pause_ms_range:
+    - 850
+    - 1250
+
+audio:
+  ambient_track: assets/music/demo_ambient.wav
+  ambient_db: -25.0
+  target_lufs: -15.0
+  target_voice_lufs: -15.0
+  music_gain_db_under_voice: -25.0
+  enable_ducking: true
+  voice_postprocess_profile: documentary_clear
+  flatten_music_dynamics: false
+  ambient_bed_track: night
+  ambient_bed_db: -34.0
+  music_style_hint: nocturnal_suspense_fog_minimal
+
+visual:
+  mode: atmosphere
+  resolution: 1920x1080
+  fps: 30
+  enable_subtitles: true
+  burn_subtitles: true
+  subtitle_style: clean_bottom
+  image_provider: null
+  fallback_loop_asset: assets/loops/synthetic_dark_loop.mp4
+  rotation_clip_count: 8
+  crossfade_sec: 1.5
+  doc_segment_min_sec: 12.0
+  doc_segment_max_sec: 18.0
+  enable_doc_overlays: false
+
+packaging:
+  thumbnail_template: templates/thumbnails/relatos_nocturnos.html
+  brand_colors:
+    - "#09111F"
+    - "#38BDF8"
+    - "#E2E8F0"
+  default_tags:
+    - relatos nocturnos
+    - historias de misterio
+    - suspenso psicológico
+    - terror psicológico
+    - relatos narrados
+    - historias de terror suave

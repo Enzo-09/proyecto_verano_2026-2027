@@ -3107,6 +3107,15 @@ def validate_scene_against_story_bible(
             if yr is not None:
                 exact_ymds.add((yr, mo, dy))
 
+    fact_pack_corpus_norm = re.sub(r"\s+", " ", fact_pack_corpus).casefold()
+    fact_pack_ymds: set[tuple[int, int, int]] = set()
+    fact_pack_mds: set[tuple[int, int]] = set()
+    if fact_pack_corpus:
+        for _fp_raw, fp_yr, fp_mo, fp_dy, _fp_sent in _extract_explicit_month_day_mentions(fact_pack_corpus):
+            fact_pack_mds.add((fp_mo, fp_dy))
+            if fp_yr is not None:
+                fact_pack_ymds.add((fp_yr, fp_mo, fp_dy))
+
     if parsed_timeline:
         explicit_dates = _extract_explicit_month_day_mentions(scene_text)
         reported_date_quotes: set[str] = set()
@@ -3115,6 +3124,18 @@ def validate_scene_against_story_bible(
                 ((yr, mo, dy) in exact_ymds) if yr is not None else ((mo, dy) in exact_mds)
             )
             if matches_exact:
+                continue
+
+            # Si la fecha aparece literalmente o parseada en el texto fuente de fact_pack, es válida y no bloquea
+            raw_match_norm = re.sub(r"\s+", " ", raw_match).strip().casefold()
+            in_fact_pack = bool(fact_pack_corpus_norm) and (
+                (
+                    bool(raw_match_norm)
+                    and bool(re.search(rf"(?<!\w){re.escape(raw_match_norm)}(?!\w)", fact_pack_corpus_norm))
+                )
+                or (((yr, mo, dy) in fact_pack_ymds) if yr is not None else ((mo, dy) in fact_pack_mds))
+            )
+            if in_fact_pack:
                 continue
 
             # Buscar el hito canónico contradicho (por solapamiento de evento, mismo día/año o mismo año)
@@ -3749,15 +3770,50 @@ _NON_PERSON_PHRASE_TOKENS = frozenset(
     }
 )
 
-_PERSON_ROLE_OR_ACTION_CUE_RE = re.compile(
-    r"\b(?:archaeologist|historian|curator|scholar|scholars|researcher|researchers|"
-    r"scientist|scientists|professor|doctor|diver|divers|captain|author|writer|"
-    r"expert|experts|explorer|astronomer|mathematician|engineer|investigator|"
-    r"detective|witness|inspector|director|specialist|physicist|philologist|"
-    r"explains|explained|noted|notes|discovered|found|published|reported|examined|"
-    r"argued|concluded|claimed|wrote|said|stated|studied|analyzed|analysed|"
-    r"recorded|records|research|analysis|findings|contributed|proposed|suggested|"
-    r"theorized|hypothesized|identified|spent|felt|realized|like|by)\b",
+_CHAPTER_TITLE_COMMON_DOC_WORDS = frozenset(
+    {
+        "key", "discoveries", "discovery", "analysis", "historical", "context",
+        "modern", "ancient", "research", "legacy", "origins", "findings",
+        "mystery", "evidence", "secret", "hidden", "early", "initial", "final",
+        "first", "last", "rise", "fall", "lost", "great", "new", "scientific",
+        "technological", "detailed", "overview", "conclusion", "introduction",
+        "chapter", "part", "the", "of", "in", "and",
+    }
+)
+
+_PERSON_LEADING_ROLE_WORDS = frozenset(
+    {
+        "archaeologist", "historian", "curator", "researcher", "scholar",
+        "professor", "doctor", "scientist", "diver", "captain", "physicist",
+        "astronomer", "mathematician", "engineer", "investigator", "detective",
+        "inspector", "director", "author", "writer", "king", "queen", "emperor",
+        "dr", "prof", "mr", "mrs", "ms", "sir",
+    }
+)
+
+_CHAPTER_TITLE_PERSON_PREFIX_RE = re.compile(
+    r"(?:\bby|\bdr\.?|\bprof\.?|\bmr\.?|\bmrs\.?|\bms\.?|\bsir|"
+    r"\barchaeologist|\bhistorian|\bcurator|\bresearcher|\bscholar|"
+    r"\bprofessor|\bdoctor|\bscientist|\bking|\bqueen|\bemperor|"
+    r"\bcaptain|\bdiver|\bphysicist|\bastronomer)\s+$",
+    re.IGNORECASE,
+)
+
+_NARRATION_PERSON_ROLE_PREFIX_RE = re.compile(
+    r"\b(?:archaeologist|historian|curator|researcher|scholar|professor|doctor|"
+    r"dr\.?|prof\.?|scientist|diver|captain|physicist|astronomer|mathematician|"
+    r"engineer|investigator|detective|inspector|director|author|writer|"
+    r"king|queen|emperor)\s+$",
+    re.IGNORECASE,
+)
+
+_NARRATION_PERSON_ACTION_SUFFIX_RE = re.compile(
+    r"^(?:['’]s\b|\s+(?:(?:also|later|famously|allegedly|first|subsequently|then|eventually)\s+)?"
+    r"(?:argued|argues|discovered|discovers|claimed|claims|noted|notes|"
+    r"explained|explains|wrote|writes|examined|examines|published|publishes|"
+    r"concluded|concludes|found|finds|said|says|believed|believes|"
+    r"reported|reports|stated|states|studied|studies|analyzed|analysed|"
+    r"proposed|suggested|theorized|hypothesized|identified)\b)",
     re.IGNORECASE,
 )
 
@@ -3784,20 +3840,28 @@ def _is_entity_verified(candidate: str, verified_entities_norm: Sequence[tuple[s
     return False
 
 
-def _clean_person_candidate(raw: str) -> str | None:
+def _clean_person_candidate(raw: str) -> tuple[str | None, bool]:
     words = raw.strip(" ,.;:()[]\"'’").split()
-    while words and _normalize_ascii_lower(words[0]) in _PERSON_LEADING_NON_NAMES:
-        words.pop(0)
+    had_leading_role = False
+    while words:
+        first_norm = _normalize_ascii_lower(words[0]).rstrip(".")
+        if first_norm in _PERSON_LEADING_ROLE_WORDS:
+            had_leading_role = True
+            words.pop(0)
+        elif first_norm in _PERSON_LEADING_NON_NAMES:
+            words.pop(0)
+        else:
+            break
     if len(words) < 2:
-        return None
+        return None, had_leading_role
     norm_words = [_normalize_ascii_lower(w) for w in words]
     if any(w in _NON_PERSON_PHRASE_TOKENS for w in norm_words):
-        return None
+        return None, had_leading_role
     # Al menos dos palabras sustantivas (sin contar partículas) de longitud >= 2
     substantive = [w for w in norm_words if w not in _NAME_PARTICLES]
     if len(substantive) < 2 or any(len(w) < 2 for w in substantive):
-        return None
-    return " ".join(words)
+        return None, had_leading_role
+    return " ".join(words), had_leading_role
 
 
 def detect_unverified_person_entities(
@@ -3809,9 +3873,11 @@ def detect_unverified_person_entities(
 ) -> list[UnverifiedEntityFinding]:
     """Detecta nombres propios de personas ausentes de `fact_pack.verified_entities`.
 
-    Revisa `chapter_title` (cualquier nombre propio Capitalizado+Capitalizado no verificado)
-    y `narration_text` (pares Capitalizado+Capitalizado asociados a roles/verbos de
-    investigación/cita o repetidos >= 2 veces en la escena).
+    - En `chapter_title`: respeta Title Case; solo evalúa candidatos tras marcadores
+      claros de autoría/persona (`by <Name>`, `<Name>'s`, títulos como `Dr./Prof./Archaeologist/King/Emperor`)
+      o cuando el par NO contiene sustantivos/adjetivos documentales comunes.
+    - En `narration_text`: restringe la detección a contextos reales de persona
+      (precedidos por rol/título o seguidos de posesivo/verbo de atribución o acción humana).
     """
     all_verified = [e for e in (*verified_entities, *extra_allowed) if e and str(e).strip()]
     if not all_verified:
@@ -3825,14 +3891,24 @@ def detect_unverified_person_entities(
     findings: list[UnverifiedEntityFinding] = []
     seen_keys: set[tuple[str, str]] = set()
 
-    # 1) Revisión estricta de chapter_title
+    # 1) Revisión de chapter_title (tolerante a Title Case documental)
     if chapter_title and chapter_title.strip():
         for match in _PERSON_CANDIDATE_RE.finditer(chapter_title):
-            prefix = chapter_title[max(0, match.start() - 6) : match.start()].lower()
-            if re.search(r"\b(?:the|a|an)\s+$", prefix):
+            prefix_short = chapter_title[max(0, match.start() - 6) : match.start()].lower()
+            if re.search(r"\b(?:the|a|an)\s+$", prefix_short):
                 continue
-            cleaned = _clean_person_candidate(match.group(1))
+            cleaned, had_leading_role = _clean_person_candidate(match.group(1))
             if not cleaned:
+                continue
+            prefix_wide = chapter_title[max(0, match.start() - 30) : match.start()]
+            after_tail = chapter_title[match.end() : match.end() + 4]
+            has_person_marker = (
+                had_leading_role
+                or bool(_CHAPTER_TITLE_PERSON_PREFIX_RE.search(prefix_wide))
+                or after_tail.startswith(("'s", "’s"))
+            )
+            cleaned_tokens = [_normalize_ascii_lower(w) for w in cleaned.split()]
+            if not has_person_marker and any(tok in _CHAPTER_TITLE_COMMON_DOC_WORDS for tok in cleaned_tokens):
                 continue
             if _is_entity_verified(cleaned, verified_norm):
                 continue
@@ -3847,41 +3923,35 @@ def detect_unverified_person_entities(
                     )
                 )
 
-    # 2) Revisión en narration_text
+    # 2) Revisión en narration_text restringida a contextos reales de persona
     if text and text.strip():
-        candidate_hits: dict[str, list[tuple[str, int, int]]] = {}
         for match in _PERSON_CANDIDATE_RE.finditer(text):
-            cleaned = _clean_person_candidate(match.group(1))
+            cleaned, had_leading_role = _clean_person_candidate(match.group(1))
             if not cleaned:
                 continue
             if _is_entity_verified(cleaned, verified_norm):
                 continue
+            prefix_before = text[max(0, match.start() - 40) : match.start()]
+            suffix_after = text[match.end() : min(len(text), match.end() + 45)]
+            has_person_context = (
+                had_leading_role
+                or bool(_NARRATION_PERSON_ROLE_PREFIX_RE.search(prefix_before))
+                or bool(_NARRATION_PERSON_ACTION_SUFFIX_RE.match(suffix_after))
+            )
+            if not has_person_context:
+                continue
             norm_key = _normalize_ascii_lower(cleaned)
-            candidate_hits.setdefault(norm_key, []).append((cleaned, match.start(), match.end()))
-
-        for norm_key, occurrences in candidate_hits.items():
-            display_name, first_start, first_end = occurrences[0]
-            has_cue = False
-            snippet = text[max(0, first_start - 45) : min(len(text), first_end + 55)].strip()
-            for _, start, end in occurrences:
-                window = text[max(0, start - 50) : min(len(text), end + 60)]
-                # Chequeo de posesivo directo ('s / ’s) o verbo/rol de investigación/cita
-                after_char = text[end : end + 3]
-                if after_char.startswith(("'s", "’s")) or _PERSON_ROLE_OR_ACTION_CUE_RE.search(window):
-                    has_cue = True
-                    snippet = window.strip()
-                    break
-            if has_cue or len(occurrences) >= 2:
-                key = ("narration_text", norm_key)
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    findings.append(
-                        UnverifiedEntityFinding(
-                            entity=display_name,
-                            location="narration_text",
-                            context=re.sub(r"\s+", " ", snippet)[:140],
-                        )
+            key = ("narration_text", norm_key)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                snippet = text[max(0, match.start() - 45) : min(len(text), match.end() + 55)].strip()
+                findings.append(
+                    UnverifiedEntityFinding(
+                        entity=cleaned,
+                        location="narration_text",
+                        context=re.sub(r"\s+", " ", snippet)[:140],
                     )
+                )
 
     return findings
 

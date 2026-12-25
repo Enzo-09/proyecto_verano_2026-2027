@@ -349,3 +349,62 @@ def test_batch_run_enqueues_and_stops_when_max_cost_exceeded(tmp_path: Path) -> 
         job3 = get_job(body["job_ids"][2], db_path=paths["db"])
         assert job3["status"] == "cancelled"
         assert "presupuesto" in (job3["error_message"] or "").lower()
+
+
+def test_batch_run_supports_n_channels_round_robin_and_omits_zero_count(tmp_path: Path) -> None:
+    client, paths, worker = _setup_admin_env(tmp_path)
+    # Clonar 4 canales a partir de demo_en -> 5 canales disponibles
+    base_yaml = (paths["channels"] / "demo_en.yaml").read_text(encoding="utf-8")
+    for slug in ("canal_uno", "canal_dos", "canal_tres", "canal_cuatro"):
+        text = base_yaml.replace("channel_id: demo_en", f"channel_id: {slug}").replace(
+            "name: Demo English Stories", f"name: {slug}"
+        )
+        (paths["channels"] / f"{slug}.yaml").write_text(text, encoding="utf-8")
+
+    worker.pause_queue()
+
+    with client:
+        # 1. Todos con count=0 debe devolver 422
+        resp_empty = client.post(
+            "/api/batches/run",
+            json={
+                "items": [
+                    {"base_channel": "canal_uno", "count": 0, "test_mode": True},
+                    {"base_channel": "canal_dos", "count": 0, "test_mode": True},
+                ],
+                "round_robin": True,
+            },
+        )
+        assert resp_empty.status_code == 422
+
+        # 2. 4 canales con 1 canal en count=0 y Round-Robin activo
+        resp = client.post(
+            "/api/batches/run",
+            json={
+                "items": [
+                    {"base_channel": "canal_uno", "count": 2, "test_mode": True},
+                    {"base_channel": "canal_dos", "count": 0, "test_mode": True},
+                    {"base_channel": "canal_tres", "count": 2, "test_mode": True},
+                    {"base_channel": "canal_cuatro", "count": 1, "test_mode": True},
+                ],
+                "round_robin": True,
+            },
+        )
+        assert resp.status_code == 201
+        body = resp.json()
+        assert body["round_robin"] is True
+        assert len(body["job_ids"]) == 5
+
+        channels_in_order = [
+            load_json_model(JobRunConfig, paths["runs"] / jid / "00_job_config.json").base_channel
+            for jid in body["job_ids"]
+        ]
+        assert "canal_dos" not in channels_in_order
+        assert channels_in_order == [
+            "canal_uno",
+            "canal_tres",
+            "canal_cuatro",
+            "canal_uno",
+            "canal_tres",
+        ]
+

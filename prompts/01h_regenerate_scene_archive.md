@@ -55,7 +55,10 @@ EXACT QA REJECTION REASONS (FIX EVERY SINGLE ONE):
 
 Target length: approximately {{target_words}} words (+/- 15%), written in {{language}}.
 
+If ANY QA rejection reason above explicitly points to `chapter_title`, you MUST also return a corrected, clean `"chapter_title"` (diegetic, <= 45 characters, without any unverified person name). Otherwise you may omit `"chapter_title"` or set it to `null`.
+
 Return ONLY valid JSON:
 {
-  "narration_text": "clean spoken documentary narration for this single scene"
+  "narration_text": "clean spoken documentary narration for this single scene",
+  "chapter_title": null
 }

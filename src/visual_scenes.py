@@ -107,6 +107,20 @@ CHANNEL_VISUAL_REGISTRY: dict[str, dict[str, Any]] = {
         "allow_sleep_lantern_tree": True,
         "fallback_composition": "twilight_clouds",
     },
+    "relatos_nocturnos": {
+        "allowed_plate_types": frozenset(SHOT_CYCLE),
+        "allowed_sleep_compositions": frozenset(SLEEP_COMPOSITIONS),
+        "allow_sleep_lantern_tree": False,
+        "fallback_plate": "archival_landscape",
+        "fallback_composition": "mist_reflection",
+    },
+    "confesiones_venganza": {
+        "allowed_plate_types": frozenset(SHOT_CYCLE),
+        "allowed_sleep_compositions": frozenset(SLEEP_COMPOSITIONS),
+        "allow_sleep_lantern_tree": False,
+        "fallback_plate": "archival_landscape",
+        "fallback_composition": "distant_silhouette",
+    },
 }
 
 

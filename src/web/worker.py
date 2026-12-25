@@ -232,7 +232,7 @@ def detect_stage_from_log_line(line: str) -> tuple[str, str, int] | None:
 
 
 def interleave_round_robin(items: list[T], key: Callable[[T], str]) -> list[T]:
-    """Intercala ítems por clave (ej. `channel_slug`) en orden Round-Robin: Ch1 -> Ch2 -> Ch3 -> Ch1..."""
+    """Intercala ítems por clave (ej. `channel_slug`) en orden Round-Robin para N canales: Ch1 -> Ch2 -> ... -> ChN -> Ch1."""
     buckets: OrderedDict[str, deque[T]] = OrderedDict()
     for item in items:
         k = key(item)

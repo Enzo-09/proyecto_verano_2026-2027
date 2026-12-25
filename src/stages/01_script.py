@@ -153,15 +153,23 @@ SCRIPT_PREFLIGHT_QA_REPORT_FILENAME = "02_script_qa_report.json"
 PROMPT_FACT_CHECK = "01_fact_check.md"
 PROMPT_FACT_SHEET_ARCHIVE = "01_fact_sheet_archive.md"
 PROMPT_FACT_CHECK_SLEEP = "01_fact_check_sleep.md"
+PROMPT_FACT_CHECK_RELATOS_NOCTURNOS = "01_fact_check_relatos_nocturnos.md"
+PROMPT_FACT_CHECK_CONFESIONES_VENGANZA = "01_fact_check_confesiones_venganza.md"
 PROMPT_OUTLINE = "01a_outline.md"
 PROMPT_OUTLINE_ARCHIVE = "01a_outline_archive.md"
 PROMPT_OUTLINE_SLEEP = "01a_outline_sleep.md"
+PROMPT_OUTLINE_RELATOS_NOCTURNOS = "01a_outline_relatos_nocturnos.md"
+PROMPT_OUTLINE_CONFESIONES_VENGANZA = "01a_outline_confesiones_venganza.md"
 PROMPT_BLOCK_WRITER = "01b_block_writer.md"
 PROMPT_BLOCK_WRITER_ARCHIVE = "01b_block_writer_archive.md"
 PROMPT_BLOCK_WRITER_SLEEP = "01b_block_writer_sleep.md"
+PROMPT_BLOCK_WRITER_RELATOS_NOCTURNOS = "01b_block_writer_relatos_nocturnos.md"
+PROMPT_BLOCK_WRITER_CONFESIONES_VENGANZA = "01b_block_writer_confesiones_venganza.md"
 PROMPT_SCRIPT_QA = "01c_script_qa.md"
 PROMPT_SCRIPT_QA_ARCHIVE = "01c_script_qa_archive.md"
 PROMPT_SCRIPT_QA_SLEEP = "01c_script_qa_sleep.md"
+PROMPT_SCRIPT_QA_RELATOS_NOCTURNOS = "01c_script_qa_relatos_nocturnos.md"
+PROMPT_SCRIPT_QA_CONFESIONES_VENGANZA = "01c_script_qa_confesiones_venganza.md"
 PROMPT_POLISH = "oral_polish.md"
 PROMPT_SEGMENT = "scene_segmentation.md"
 PROMPT_REWRITE_SECTION = "01d_rewrite_section.md"
@@ -174,12 +182,20 @@ PROMPT_EXPAND_SHORT_SCENE = "01i_expand_short_scene.md"
 _MODE_PROMPT_MAP: dict[tuple[str, str], str] = {
     (PROMPT_FACT_CHECK, "archive_documentary"): PROMPT_FACT_SHEET_ARCHIVE,
     (PROMPT_FACT_CHECK, "sleep_history"): PROMPT_FACT_CHECK_SLEEP,
+    (PROMPT_FACT_CHECK, "relatos_nocturnos"): PROMPT_FACT_CHECK_RELATOS_NOCTURNOS,
+    (PROMPT_FACT_CHECK, "confesiones_venganza"): PROMPT_FACT_CHECK_CONFESIONES_VENGANZA,
     (PROMPT_OUTLINE, "archive_documentary"): PROMPT_OUTLINE_ARCHIVE,
     (PROMPT_OUTLINE, "sleep_history"): PROMPT_OUTLINE_SLEEP,
+    (PROMPT_OUTLINE, "relatos_nocturnos"): PROMPT_OUTLINE_RELATOS_NOCTURNOS,
+    (PROMPT_OUTLINE, "confesiones_venganza"): PROMPT_OUTLINE_CONFESIONES_VENGANZA,
     (PROMPT_BLOCK_WRITER, "archive_documentary"): PROMPT_BLOCK_WRITER_ARCHIVE,
     (PROMPT_BLOCK_WRITER, "sleep_history"): PROMPT_BLOCK_WRITER_SLEEP,
+    (PROMPT_BLOCK_WRITER, "relatos_nocturnos"): PROMPT_BLOCK_WRITER_RELATOS_NOCTURNOS,
+    (PROMPT_BLOCK_WRITER, "confesiones_venganza"): PROMPT_BLOCK_WRITER_CONFESIONES_VENGANZA,
     (PROMPT_SCRIPT_QA, "archive_documentary"): PROMPT_SCRIPT_QA_ARCHIVE,
     (PROMPT_SCRIPT_QA, "sleep_history"): PROMPT_SCRIPT_QA_SLEEP,
+    (PROMPT_SCRIPT_QA, "relatos_nocturnos"): PROMPT_SCRIPT_QA_RELATOS_NOCTURNOS,
+    (PROMPT_SCRIPT_QA, "confesiones_venganza"): PROMPT_SCRIPT_QA_CONFESIONES_VENGANZA,
 }
 
 WORDS_PER_SECOND = 2.5
@@ -3458,9 +3474,15 @@ def _enforce_per_scene_story_bible_qa(
                     f"person name '{finding.entity}' in {finding.location} ({finding.context!r}) not present in "
                     "fact_pack.verified_entities. Remove this invented person completely and cite only verified entities."
                 )
-                correction_lines.append(
-                    f"- FORBIDDEN INVENTED PERSON NAME — REMOVE COMPLETELY: {finding.entity!r}."
-                )
+                if finding.location == "chapter_title":
+                    correction_lines.append(
+                        f"- FORBIDDEN INVENTED PERSON NAME IN chapter_title ({candidate_scene.chapter_title!r}) — "
+                        f"REMOVE {finding.entity!r} AND RETURN A CORRECTED \"chapter_title\" FIELD IN JSON."
+                    )
+                else:
+                    correction_lines.append(
+                        f"- FORBIDDEN INVENTED PERSON NAME — REMOVE COMPLETELY: {finding.entity!r}."
+                    )
             fabricated_quotes = detect_unverified_quotes_against_fact_pack(
                 candidate_scene.narration_text,
                 fact_pack,
@@ -3618,7 +3640,10 @@ def _enforce_per_scene_story_bible_qa(
             cleaned_text = (
                 sanitize_text_for_tts(output.narration_text).strip() or output.narration_text.strip()
             )
-            current_scene = current_scene.model_copy(update={"narration_text": cleaned_text})
+            scene_updates: dict[str, Any] = {"narration_text": cleaned_text}
+            if output.chapter_title is not None and output.chapter_title.strip():
+                scene_updates["chapter_title"] = output.chapter_title.strip()
+            current_scene = current_scene.model_copy(update=scene_updates)
             scenes[pos] = current_scene
 
             scene_reasons, correction_lines = _collect_scene_qa_reasons(pos, current_scene)
