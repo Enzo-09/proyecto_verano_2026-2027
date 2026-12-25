@@ -78,9 +78,9 @@ def test_archive_prompts_enforce_direct_hook_fact_sheet_dates_anti_recycling_and
         assert "intricate patterns" in text
         assert "ARCHIVE LOG" in text and "EVIDENCE FILE" in text
 
-    assert "The catacomb... The catacombs" in writer
-    assert "The catacomb... The catacombs" in qa
-    assert "The catacomb... The catacombs" in preflight
+    assert "The record... The records" in writer
+    assert "The record... The records" in qa
+    assert "The record... The records" in preflight
     assert "curvas genéricas sin ejes" in outline
 
 

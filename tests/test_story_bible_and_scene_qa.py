@@ -17,6 +17,7 @@ import pytest
 from src.models import (
     BlockWriterOutput,
     BlueprintBlock,
+    FactPack,
     FactSheet,
     FactSheetDate,
     FactSheetEntity,
@@ -34,6 +35,8 @@ from src.models import (
 from src.providers.llm import LLMProvider, LLMResponse
 from src.script_guards import (
     SceneStoryBibleError,
+    collect_overlap_excluded_entities,
+    detect_consecutive_scene_overlap,
     validate_scene_against_story_bible,
     validate_script_scenes_against_story_bible,
 )
@@ -57,8 +60,19 @@ class _SeqFakeLLM(LLMProvider):
         json_schema: type | None = None,
         temperature: float = 0.7,
         max_tokens: int | None = None,
+        frequency_penalty: float | None = None,
+        repeat_penalty: float | None = None,
     ) -> LLMResponse:
-        self.calls.append({"system": system, "prompt": prompt, "json_schema": json_schema})
+        self.calls.append(
+            {
+                "system": system,
+                "prompt": prompt,
+                "json_schema": json_schema,
+                "temperature": temperature,
+                "frequency_penalty": frequency_penalty,
+                "repeat_penalty": repeat_penalty,
+            }
+        )
         assert self._responses, f"No more fake responses (call #{len(self.calls)})"
         return self._responses.pop(0)
 
@@ -322,7 +336,7 @@ def test_enforce_per_scene_qa_regenerates_only_failed_scene_and_passes_reasons()
     assert "Kaspar Hauser" in retry_system
 
 
-def test_enforce_per_scene_qa_aborts_after_two_failed_retries() -> None:
+def test_enforce_per_scene_qa_aborts_after_three_failed_retries() -> None:
     channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "horror_nosleep_en.yaml")
     story_bible = _kaspar_hauser_story_bible()
     story_bible_json = story_bible.model_dump_json(indent=2)
@@ -350,7 +364,10 @@ def test_enforce_per_scene_qa_aborts_after_two_failed_retries() -> None:
     still_bad_2 = SceneRegenerationOutput(
         narration_text="In 1840, an unknown youth entered Paris near the Sorbonne."
     )
-    llm = _SeqFakeLLM([_resp(still_bad_1), _resp(still_bad_2)])
+    still_bad_3 = SceneRegenerationOutput(
+        narration_text="In 1841, scholars in Paris debated the mysterious youth."
+    )
+    llm = _SeqFakeLLM([_resp(still_bad_1), _resp(still_bad_2), _resp(still_bad_3)])
     cleaned_up = []
 
     with pytest.raises(SceneStoryBibleError, match="STORY_BIBLE_SCENE_QA_FAILED"):
@@ -368,8 +385,14 @@ def test_enforce_per_scene_qa_aborts_after_two_failed_retries() -> None:
             on_abort_cleanup=lambda: cleaned_up.append(True),
         )
 
-    assert len(llm.calls) == 2
+    assert len(llm.calls) == 3
     assert cleaned_up == [True]
+    # Verifica incremento progresivo de temperature (+0.12 por intento hasta 0.85) y penalties
+    assert llm.calls[0]["temperature"] == pytest.approx(0.42)
+    assert llm.calls[1]["temperature"] == pytest.approx(0.54)
+    assert llm.calls[2]["temperature"] == pytest.approx(0.66)
+    assert llm.calls[0]["repeat_penalty"] is not None
+    assert llm.calls[0]["frequency_penalty"] is not None
 
 
 def test_stage_script_persists_story_bible_and_injects_memory_into_each_scene_prompt(tmp_path: Path) -> None:
@@ -501,3 +524,292 @@ def test_stage_script_persists_story_bible_and_injects_memory_into_each_scene_pr
     # 3. Preflight corrupto fue rechazado y se conservó el guion válido
     assert "Paris" not in result.script.scenes[1].narration_text
     assert "Georg Friedrich Daumer" in result.script.scenes[1].narration_text
+
+
+def test_consecutive_scene_overlap_masks_canonical_entities_without_false_positive() -> None:
+    """Compartir solo entidades canónicas (Antikythera Mechanism, National Archaeological Museum) NO debe disparar overlap."""
+    scene_3 = (
+        "In 1902, Valerios Stais inspected corroded bronze lumps from the Antikythera Mechanism inside the "
+        "National Archaeological Museum in Athens and noticed a gear wheel embedded in calcified stone."
+    )
+    scene_4 = (
+        "Decades later, gamma radiography at the National Archaeological Museum in Athens revealed thirty "
+        "meshing gears concealed within the Antikythera Mechanism, transforming how scholars read Greek astronomy."
+    )
+    excluded = collect_overlap_excluded_entities(
+        topic="The Antikythera Mechanism: The Ancient Greek Computer",
+        extra_entities=["Antikythera Mechanism", "National Archaeological Museum", "Athens"],
+    )
+    overlap = detect_consecutive_scene_overlap(
+        scene_3,
+        scene_4,
+        prev_scene_index=3,
+        scene_index=4,
+        excluded_entities=excluded,
+    )
+    assert overlap is None
+
+
+def test_consecutive_scene_overlap_blocks_recycled_narrative_phrases_above_0_22() -> None:
+    """Compartir frases narrativas recicladas con overlap >= 0.22 SÍ dispara blocker."""
+    scene_2 = (
+        "Interlocking bronze gears and dials provided astronomical predictions that reflected the "
+        "engineering precision and intellectual achievements of Hellenistic workshops across the Aegean."
+    )
+    scene_3 = (
+        "Those interlocking bronze gears and dials provided eclipse forecasts while showcasing the "
+        "engineering precision and intellectual achievements of ancient astronomers."
+    )
+    excluded = collect_overlap_excluded_entities(
+        topic="The Antikythera Mechanism",
+        extra_entities=["Antikythera Mechanism", "National Archaeological Museum"],
+    )
+    overlap = detect_consecutive_scene_overlap(
+        scene_2,
+        scene_3,
+        prev_scene_index=2,
+        scene_index=3,
+        excluded_entities=excluded,
+    )
+    assert overlap is not None
+    assert overlap.severity == "blocker"
+    assert overlap.overlap_ratio >= 0.22
+    joined_shared = " | ".join(overlap.shared_ngrams)
+    assert "dials provided" in joined_shared or "intellectual achievements" in joined_shared
+
+
+def test_retry_prompt_includes_forbidden_ngrams_correction_required_and_increases_temperature() -> None:
+    """El prompt de reintento debe inyectar CORRECTION_REQUIRED con n-grams prohibidos y subir temperature."""
+    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "horror_nosleep_en.yaml")
+    story_bible = StoryBible(
+        canonical_subject="Antikythera Mechanism",
+        canonical_location="Antikythera / Athens, Greece",
+        canonical_timeframe="150 BC-2021",
+        verified_timeline=[
+            StoryBibleTimelineEntry(date="1901", event="Sponge divers recover bronze fragments off Antikythera."),
+            StoryBibleTimelineEntry(date="1974", event="Derek de Solla Price publishes X-ray study of the gears."),
+            StoryBibleTimelineEntry(date="2006", event="CT scans uncover hidden inscriptions on the rear dial."),
+        ],
+        canonical_entities=[
+            "Antikythera Mechanism",
+            "National Archaeological Museum",
+            "Athens",
+            "Greece",
+            "Valerios Stais",
+            "Derek de Solla Price",
+        ],
+        scene_outline=[
+            StoryBibleSceneOutlineItem(
+                scene_index=1,
+                scene_title="Sunken Bronze",
+                narrative_focus="Recovery of the Antikythera Mechanism fragments.",
+                primary_milestone_date="1901",
+                primary_milestone="Sponge divers recover bronze fragments off Antikythera.",
+            ),
+            StoryBibleSceneOutlineItem(
+                scene_index=2,
+                scene_title="Hidden Dials",
+                narrative_focus="X-ray imaging reveals internal gearing.",
+                primary_milestone_date="1974",
+                primary_milestone="Derek de Solla Price publishes X-ray study of the gears.",
+            ),
+        ],
+    )
+    story_bible_json = story_bible.model_dump_json(indent=2)
+
+    script = ScriptDocument(
+        job_id="20261225_ak01",
+        channel_id=channel_cfg.channel_id,
+        title="The Antikythera Mechanism",
+        language="en",
+        target_duration_sec=120,
+        scenes=[
+            Scene(
+                scene_id=1,
+                chapter_title="Sunken Bronze",
+                narration_text=(
+                    "In 1901, divers recovered the Antikythera Mechanism whose interlocking bronze gears and dials "
+                    "provided eclipse tables reflecting the engineering precision and intellectual achievements of antiquity."
+                ),
+                visual_prompt="Antikythera bronze fragment",
+                mood="mysterious",
+            ),
+            Scene(
+                scene_id=2,
+                chapter_title="Hidden Dials",
+                narration_text=(
+                    "The Antikythera Mechanism used interlocking bronze gears and dials provided for calendars "
+                    "reflecting the engineering precision and intellectual achievements of ancient artisans."
+                ),
+                visual_prompt="X-ray gear scan",
+                mood="tense",
+            ),
+        ],
+    )
+
+    # Intento 1 sigue repitiendo; intento 2 repara completamente
+    still_overlapping = SceneRegenerationOutput(
+        narration_text=(
+            "The Antikythera Mechanism featured interlocking bronze gears and dials provided for sky cycles "
+            "reflecting the engineering precision and intellectual achievements of Hellenistic Greece."
+        )
+    )
+    clean_fix = SceneRegenerationOutput(
+        narration_text=(
+            "In 1974, physicist Derek de Solla Price published radiographic images from Athens showing how "
+            "the Antikythera Mechanism tracked lunar phases using a pin-and-slot epicyclic train."
+        )
+    )
+    llm = _SeqFakeLLM([_resp(still_overlapping), _resp(clean_fix)])
+
+    updated = stage_script._enforce_per_scene_story_bible_qa(
+        resolved_job_id="20261225_ak01",
+        script=script,
+        story_bible=story_bible,
+        story_bible_json=story_bible_json,
+        channel_cfg=channel_cfg,
+        prompts_root=PROMPTS_DIR,
+        provider=llm,
+        track=lambda r: r,
+        temperature=0.40,
+        configured_max_tokens=1024,
+    )
+
+    assert len(llm.calls) == 2
+    assert "CORRECTION_REQUIRED" in llm.calls[0]["system"]
+    assert "FORBIDDEN RECYCLED N-GRAMS" in llm.calls[0]["system"]
+    assert "dials provided" in llm.calls[0]["system"] or "intellectual achievements" in llm.calls[0]["system"]
+    assert llm.calls[0]["temperature"] == pytest.approx(0.52)
+    assert llm.calls[1]["temperature"] == pytest.approx(0.64)
+    assert llm.calls[1]["temperature"] > llm.calls[0]["temperature"]
+    assert llm.calls[0]["repeat_penalty"] == pytest.approx(stage_script.SCENE_QA_REPEAT_PENALTY)
+    assert "Derek de Solla Price" in updated.scenes[1].narration_text
+
+
+def test_canonical_timeframe_derives_all_fact_pack_years_bc_and_modern() -> None:
+    """`canonical_timeframe` debe abarcar años BC y fechas modernas válidas (2012, 2021) del fact_pack."""
+    fact_pack = FactPack(
+        topic="The Antikythera Mechanism",
+        source_title="Antikythera mechanism",
+        verified_summary=(
+            "The Antikythera mechanism is an ancient Greek hand-powered orrery dated to between 205 BC and 60 BC. "
+            "Recovered in 1901, it was studied again in 2012 and reconstructed digitally in 2021."
+        ),
+        verified_timeline=[
+            FactSheetDate(date="205 BC", event="Earliest proposed calibration epoch of the device."),
+            FactSheetDate(date="1901", event="Recovered from the Antikythera shipwreck."),
+            FactSheetDate(date="2006", event="Microfocus X-ray tomography reveals hidden text."),
+            FactSheetDate(date="2012", event="Underwater survey returns to the Antikythera wreck site."),
+            FactSheetDate(date="2021", event="UCL researchers publish a new model of the front cosmos display."),
+        ],
+        verified_entities=["Antikythera Mechanism", "National Archaeological Museum", "Athens", "Greece"],
+        key_facts=[
+            "Dated to between 205 BC and 60 BC.",
+            "In 2012, marine archaeologists resumed excavations at the Antikythera wreck.",
+            "In 2021, researchers modeled the concentric planetary rings.",
+        ],
+    )
+    clipped_sb = StoryBible(
+        canonical_subject="Antikythera Mechanism",
+        canonical_location="Antikythera / Athens, Greece",
+        canonical_timeframe="1901-2006",
+        verified_timeline=[
+            StoryBibleTimelineEntry(date="1901", event="Recovered from the Antikythera shipwreck."),
+            StoryBibleTimelineEntry(date="2006", event="X-ray tomography reveals inscriptions."),
+        ],
+        canonical_entities=["Antikythera Mechanism", "Athens", "Greece"],
+        scene_outline=[
+            StoryBibleSceneOutlineItem(
+                scene_index=1,
+                scene_title="Discovery",
+                narrative_focus="1901 recovery",
+                primary_milestone_date="1901",
+                primary_milestone="Recovered from the Antikythera shipwreck.",
+            ),
+            StoryBibleSceneOutlineItem(
+                scene_index=2,
+                scene_title="Duplicate Milestone",
+                narrative_focus="Later study",
+                primary_milestone_date="1901",
+                primary_milestone="Recovered from the Antikythera shipwreck.",
+            ),
+        ],
+    )
+    blueprint = ScriptBlueprint(
+        working_topic="The Antikythera Mechanism",
+        era_and_setting="Ancient Greece and 20th-21st century Athens",
+        core_angle="The ancient geared computer recovered off Antikythera.",
+        tone_profile="investigative_documentary",
+        story_bible=clipped_sb,
+        fact_sheet=FactSheet(
+            canonical_subject="Antikythera Mechanism",
+            real_year="1901",
+            real_location="Antikythera, Greece",
+            entities=[FactSheetEntity(name="Antikythera Mechanism", type="event", verified_role_or_detail="Artifact")],
+            confirmed_facts=["Recovered in 1901."],
+        ),
+        visual_anchors=["Bronze gears"],
+        blocks=[
+            BlueprintBlock(block_index=1, title="Discovery", target_words=100, purpose="hook_paradox", beats=["1901 wreck"]),
+            BlueprintBlock(block_index=2, title="Modern Scans", target_words=100, purpose="turning_point", beats=["2012 survey"]),
+        ],
+    )
+
+    built_sb = stage_script.build_story_bible_from_blueprint(blueprint, fact_pack=fact_pack)
+    assert built_sb.canonical_timeframe == "205 BC-2021"
+    # La escena 2 no debe heredar el hito duplicado de la escena 1
+    assert built_sb.scene_outline[0].primary_milestone_date == "1901"
+    assert built_sb.scene_outline[1].primary_milestone_date is None
+
+    # Mencionar 2012 y 205 BC no debe disparar out_of_timeframe_year
+    issues = validate_scene_against_story_bible(
+        "In 2012, marine researchers revisited the Antikythera Mechanism wreck first calibrated around 205 BC.",
+        built_sb,
+        scene_id=2,
+        fact_pack=fact_pack,
+    )
+    assert issues == []
+
+
+def test_disjoint_scene_fact_plan_assigns_unique_events_per_scene() -> None:
+    """Dos escenas distintas nunca deben recibir el mismo evento o año principal del fact_pack."""
+    fact_pack = FactPack(
+        topic="The Antikythera Mechanism",
+        verified_summary="Recovered in 1901 and studied across the 20th and 21st centuries.",
+        verified_timeline=[
+            FactSheetDate(date="1901", event="Sponge divers find corroded bronze off Antikythera."),
+            FactSheetDate(date="1951", event="Derek de Solla Price begins studying the mechanism."),
+            FactSheetDate(date="1974", event="Radiographs expose internal differential gear trains."),
+            FactSheetDate(date="2006", event="Tomography decodes Greek inscriptions on the plates."),
+        ],
+        verified_entities=["Antikythera Mechanism", "Derek de Solla Price"],
+        key_facts=[
+            "At least 30 bronze gears survived inside the calcified fragments.",
+            "The device tracked the 19-year Metonic cycle and Saros eclipse cycle.",
+        ],
+    )
+    blocks = [
+        BlueprintBlock(block_index=i, title=f"Scene {i}", target_words=100, purpose="turning_point", beats=[f"Beat {i}"])
+        for i in range(1, 5)
+    ]
+    fs = FactSheet(canonical_subject="Antikythera Mechanism", confirmed_facts=[])
+    plan = stage_script.build_disjoint_scene_fact_plan(blocks, fact_pack, fs)
+
+    all_assigned = [fact for entry in plan.values() for fact in entry["assigned_facts"]]
+    # Todos los hechos asignados entre escenas son únicos (sin duplicados)
+    assert len(all_assigned) == len(set(all_assigned))
+    # El evento de 1974 aparece en exactamente UNA escena
+    scenes_with_1974 = [sid for sid, entry in plan.items() if "1974" in entry["assigned_years"]]
+    assert len(scenes_with_1974) == 1
+
+    openings_text = stage_script.build_previous_openings_memory(
+        [
+            (1, "First scene opening about sponge divers. More detail."),
+            (2, "Second scene opening about Valerios Stais. More detail."),
+            (3, "In 1974, new radiographs exposed the gears. More detail."),
+        ]
+    )
+    assert "Scene 1 opening" in openings_text
+    assert "Scene 2 opening" in openings_text
+    assert "Scene 3 opening" in openings_text
+    assert "In 1974, new radiographs exposed the gears." in openings_text

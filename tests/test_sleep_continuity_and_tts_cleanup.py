@@ -483,3 +483,150 @@ def test_sleep_channel_config_preserves_voice_pacing_ambience_and_dark_visuals()
     assert cfg.visual.mode == "atmosphere"
     assert cfg.visual.crossfade_sec == 5.0
     assert cfg.visual.sleep_dim_max_opacity == 0.55
+
+
+def test_sleep_spatial_state_catches_hearth_candle_to_bed_oil_lamp_teleport() -> None:
+    from src.script_guards import detect_sleep_world_state_contradictions
+
+    prev_state = SleepWorldState(
+        current_location="Timber cabin hearth room",
+        current_posture="Seated in the wooden armchair facing the fireplace",
+        active_light_source="single tallow candle on the hearth shelf",
+        used_sensory_motifs=["dimly lit by a single candle"],
+        clothing_worn="woven wool cloak over a linen tunic",
+        time_of_night="late evening",
+        weather="clear night",
+        lighting="single tallow candle on the hearth shelf",
+        last_physical_position="Seated in the wooden armchair facing the fireplace",
+    )
+    teleport_state = SleepWorldState(
+        current_location="Timber cabin sleeping nook",
+        current_posture="Sitting on the edge of the bed",
+        active_light_source="single oil lamp on the bedside table",
+        used_sensory_motifs=["dimly lit by a single oil lamp"],
+        clothing_worn="woven wool cloak over a linen tunic",
+        time_of_night="late evening",
+        weather="clear night",
+        lighting="single oil lamp on the bedside table",
+        last_physical_position="Sitting on the edge of the bed",
+    )
+    teleport_text = (
+        "The sleeping nook is dimly lit by a single oil lamp on the nightstand. "
+        "Warm blankets rest around your knees on the bed while quiet wood creaks."
+    )
+    hits = detect_sleep_world_state_contradictions(prev_state, teleport_state, teleport_text)
+    assert any("transition" in h[2].lower() or "teleport" in h[1].lower() for h in hits)
+    assert any("active_light_source" in h[1] or "light source" in h[2].lower() for h in hits)
+
+    smooth_text = (
+        "You rise slowly from the armchair, blow out the tallow candle, and walk across the floorboards to the sleeping nook. "
+        "Lighting the small oil lamp beside the quilt, you pull back the wool blanket and settle onto the mattress."
+    )
+    smooth_hits = detect_sleep_world_state_contradictions(prev_state, teleport_state, smooth_text)
+    assert smooth_hits == []
+
+
+def test_sleep_sensory_motif_repetition_and_syntactic_monotony_guards() -> None:
+    from src.script_guards import (
+        detect_sleep_sensory_motif_repetition,
+        detect_sleep_syntactic_monotony,
+        extract_sleep_sensory_motifs,
+    )
+
+    block1 = (
+        "The cabin is dimly lit by a single candle resting near the hearth. "
+        "Outside the timber eaves, crickets chirp in the dark grass. "
+        "The night air is cool against the windowpane."
+    )
+    block2 = (
+        "The sleeping corner is dimly lit by a single oil lamp beside the frame. "
+        "Beyond the shutters, crickets chirp softly while the air is cool."
+    )
+    motifs_1 = extract_sleep_sensory_motifs(block1)
+    assert "dimly lit by a single ..." in motifs_1
+    assert "crickets chirp" in motifs_1
+    assert "cool night air" in motifs_1
+
+    rep_hits = detect_sleep_sensory_motif_repetition(
+        [(1, block1, motifs_1), (2, block2, [])],
+        window_blocks=2,
+    )
+    repeated_labels = {label for _, label, _ in rep_hits}
+    assert "dimly lit by a single ..." in repeated_labels
+    assert "crickets chirp" in repeated_labels
+    assert "cool night air" in repeated_labels
+
+    monotonous_gerunds = (
+        "Moonlight rests on the porch, casting pale ribbons across the wood. "
+        "A slow breeze moves through the pines, filling the clearing with resin. "
+        "Low embers shift inside the grate, creating a hush along the walls."
+    )
+    syn_hits = detect_sleep_syntactic_monotony(monotonous_gerunds)
+    assert syn_hits
+
+    varied_prose = (
+        "Silence settles over the timber porch. "
+        "Far across the valley, a slow wind moves through the high pine needles and fades before it reaches the eaves. "
+        "The boards are dry underfoot. "
+        "Inside the hearth room, one low ember glows deep orange beneath a crust of soft grey ash while the kettle cools on its iron hook."
+    )
+    assert detect_sleep_syntactic_monotony(varied_prose) == []
+
+
+def test_sleep_visual_scene_types_low_brightness_and_smooth_crossfade_planning(tmp_path: Path) -> None:
+    from PIL import Image, ImageStat
+
+    from src.models import Scene
+    from src.video_render import plan_sleep_segments
+    from src.visual_scenes import classify_sleep_scene_visual_type, render_sleep_atmosphere_plate
+
+    exterior_scene = Scene(
+        scene_id=1,
+        chapter_title="Moonlit Garden Path",
+        narration_text="You walk along the quiet forest path under pale moonlight and distant stars.",
+        visual_prompt="Dark night exterior forest path under a crescent moon",
+        mood="serene_night",
+    )
+    hearth_scene = Scene(
+        scene_id=2,
+        chapter_title="Beside the Hearth",
+        narration_text="Warm embers settle inside the stone fireplace as a candle burns on the timber mantel.",
+        visual_prompt="Warm dark cabin interior with glowing hearth embers",
+        mood="warm_hearth_glow",
+    )
+    bedroom_scene = Scene(
+        scene_id=3,
+        chapter_title="Quiet Slumber",
+        narration_text="You pull back the quilt on the bed, rest your head on the pillow, and drift off to sleep.",
+        visual_prompt="Dimly lit bedroom with a soft bedside halo",
+        mood="deep_sleep",
+    )
+
+    assert classify_sleep_scene_visual_type(scene=exterior_scene) == "exterior_moon"
+    assert classify_sleep_scene_visual_type(scene=hearth_scene) == "warm_hearth_interior"
+    assert classify_sleep_scene_visual_type(scene=bedroom_scene) == "dim_bedroom"
+
+    for vtype in ("exterior_moon", "warm_hearth_interior", "dim_bedroom"):
+        out = render_sleep_atmosphere_plate(
+            tmp_path / f"sleep_{vtype}.png",
+            theme="cabin_woods",
+            scene_index=0,
+            width=480,
+            height=270,
+            scene_visual_type=vtype,  # type: ignore[arg-type]
+        )
+        assert out.is_file()
+        with Image.open(out) as img:
+            luma = float(ImageStat.Stat(img.convert("L")).mean[0])
+            assert 48.0 <= luma <= 78.0
+
+    # Crossfade suave de 3-5 segundos respetado en videos cortos y largos
+    count_short, seg_short, fade_short = plan_sleep_segments(42.0, crossfade_sec=3.5)
+    assert count_short >= 2
+    assert 3.0 <= fade_short <= 5.0
+    assert seg_short > fade_short * 2.0
+
+    count_long, seg_long, fade_long = plan_sleep_segments(360.0, crossfade_sec=4.0)
+    assert count_long >= 2
+    assert 3.0 <= fade_long <= 5.0
+    assert seg_long > fade_long * 2.0

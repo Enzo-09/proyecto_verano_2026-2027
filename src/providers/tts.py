@@ -25,7 +25,10 @@ import httpx
 from dotenv import load_dotenv
 
 from src.tts_text_normalizer import (
+    apply_tts_phonetic_lexicon,
     clean_single_newlines,
+    load_global_pronunciation_overrides,
+    normalize_english_roman_numerals,
     normalize_text_for_tts,
     normalize_tts_punctuation,
     sanitize_text_for_tts,
@@ -544,6 +547,7 @@ class EdgeTTSProvider(TTSProvider):
         chunk_delay_sec: float = DEFAULT_EDGE_CHUNK_DELAY_SEC,
         fallback_to_kokoro: bool = True,
         kokoro_fallback: KokoroTTSProvider | None = None,
+        pronunciation_overrides: dict[str, str] | None = None,
     ) -> None:
         self.language = language
         self.max_chars = max_chars
@@ -552,7 +556,14 @@ class EdgeTTSProvider(TTSProvider):
         self.chunk_delay_sec = max(0.0, chunk_delay_sec)
         self.fallback_to_kokoro = fallback_to_kokoro
         self._kokoro_fallback = kokoro_fallback
+        self.pronunciation_overrides = dict(pronunciation_overrides or {})
         self._logger = get_logger(__name__)
+
+    def _resolve_pronunciation_overrides(self) -> dict[str, str]:
+        merged = load_global_pronunciation_overrides()
+        if self.pronunciation_overrides:
+            merged.update(self.pronunciation_overrides)
+        return merged
 
     @staticmethod
     def _format_rate(speed: float) -> str:
@@ -564,6 +575,7 @@ class EdgeTTSProvider(TTSProvider):
             self._kokoro_fallback = KokoroTTSProvider(
                 language=self.language,
                 max_chars=self.max_chars,
+                pronunciation_overrides=self.pronunciation_overrides,
             )
         return self._kokoro_fallback
 
@@ -583,6 +595,15 @@ class EdgeTTSProvider(TTSProvider):
             ) from exc
 
         sanitized_text = normalize_tts_punctuation(clean_single_newlines(sanitize_text_for_tts(cleaned_text))) or cleaned_text
+        if self.language.strip().lower().startswith("en"):
+            sanitized_text = normalize_english_roman_numerals(sanitized_text)
+        overrides = self._resolve_pronunciation_overrides()
+        if overrides:
+            sanitized_text = apply_tts_phonetic_lexicon(
+                sanitized_text,
+                language=self.language,
+                custom_lexicon=overrides,
+            )
         chunks = split_text_for_tts(sanitized_text, max_chars=self.max_chars)
         rate = self._format_rate(speed)
         target_wav = Path(output_wav)
@@ -666,6 +687,7 @@ class KokoroLocalProvider(TTSProvider):
         lang_code: str | None = None,
         timeout: float = 120.0,
         max_chars: int = DEFAULT_MAX_CHARS,
+        pronunciation_overrides: dict[str, str] | None = None,
     ) -> None:
         load_dotenv()
         self.base_url = (base_url if base_url is not None else os.getenv("KOKORO_BASE_URL")) or None
@@ -674,7 +696,14 @@ class KokoroLocalProvider(TTSProvider):
         self.lang_code = lang_code or (os.getenv("KOKORO_LANG_CODE") or "").strip() or "a"
         self.timeout = timeout
         self.max_chars = max_chars
+        self.pronunciation_overrides = dict(pronunciation_overrides or {})
         self._logger = get_logger(__name__)
+
+    def _resolve_pronunciation_overrides(self) -> dict[str, str]:
+        merged = load_global_pronunciation_overrides()
+        if self.pronunciation_overrides:
+            merged.update(self.pronunciation_overrides)
+        return merged
 
     def _synthesize_via_http(self, chunks: list[str], voice: str, speed: float, target_wav: Path) -> float:
         assert self.base_url is not None
@@ -747,7 +776,11 @@ class KokoroLocalProvider(TTSProvider):
     ) -> float:
         cleaned_text, cleaned_voice = _validate_synthesis_args(text, voice, speed)
         lang_hint = "en" if self.lang_code in {"a", "b"} else self.lang_code
-        normalized_text = normalize_text_for_tts(cleaned_text, language=lang_hint)
+        normalized_text = normalize_text_for_tts(
+            cleaned_text,
+            language=lang_hint,
+            phonetic_lexicon=self._resolve_pronunciation_overrides(),
+        )
         chunks = split_text_for_tts(normalized_text, max_chars=self.max_chars)
         target_wav = Path(output_wav)
         if self.base_url:
@@ -802,6 +835,7 @@ class KokoroTTSProvider(TTSProvider):
         download_timeout: float = 300.0,
         model_url: str = KOKORO_MODEL_URL,
         voices_url: str = KOKORO_VOICES_URL,
+        pronunciation_overrides: dict[str, str] | None = None,
     ) -> None:
         self.language = language
         self.lang = resolve_kokoro_lang(language)
@@ -810,11 +844,18 @@ class KokoroTTSProvider(TTSProvider):
         self.download_timeout = download_timeout
         self.model_url = model_url
         self.voices_url = voices_url
+        self.pronunciation_overrides = dict(pronunciation_overrides or {})
         self._kokoro: Any = None
         self._blended_style_cache: dict[str, Any] = {}
         self._logger = get_logger(__name__)
         self.last_duration_ms: int = 0
         self.last_cost_usd: float = 0.0
+
+    def _resolve_pronunciation_overrides(self) -> dict[str, str]:
+        merged = load_global_pronunciation_overrides()
+        if self.pronunciation_overrides:
+            merged.update(self.pronunciation_overrides)
+        return merged
 
     @property
     def model_path(self) -> Path:
@@ -941,7 +982,11 @@ class KokoroTTSProvider(TTSProvider):
 
         engine = self._get_engine()
         resolved_voice, effective_lang = self.resolve_voice_and_lang(cleaned_voice, engine=engine)
-        normalized_text = normalize_text_for_tts(cleaned_text, language=self.language)
+        normalized_text = normalize_text_for_tts(
+            cleaned_text,
+            language=self.language,
+            phonetic_lexicon=self._resolve_pronunciation_overrides(),
+        )
         chunks = split_text_for_tts(normalized_text, max_chars=self.max_chars)
         if not chunks:
             raise ValueError("El texto a sintetizar no produjo fragmentos válidos.")
@@ -1006,15 +1051,23 @@ def build_tts_provider(
     provider_name: str,
     *,
     language: str = "en",
+    pronunciation_overrides: dict[str, str] | None = None,
 ) -> TTSProvider:
     """Factory centralizada para instanciar el proveedor TTS configurado en un canal."""
     normalized = provider_name.strip().lower()
     if normalized in {"edge", "edge_tts", "edge-tts"}:
-        return EdgeTTSProvider(language=language, fallback_to_kokoro=True)
+        return EdgeTTSProvider(
+            language=language,
+            fallback_to_kokoro=True,
+            pronunciation_overrides=pronunciation_overrides,
+        )
     if normalized == "kokoro":
-        return KokoroTTSProvider(language=language)
+        return KokoroTTSProvider(
+            language=language,
+            pronunciation_overrides=pronunciation_overrides,
+        )
     if normalized in {"kokoro_local", "kokoro-local"}:
-        return KokoroLocalProvider()
+        return KokoroLocalProvider(pronunciation_overrides=pronunciation_overrides)
     if normalized == "elevenlabs":
         return ElevenLabsProvider()
     raise ValueError(

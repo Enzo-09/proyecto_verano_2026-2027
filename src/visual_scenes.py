@@ -1027,7 +1027,21 @@ _TIMELINE_MONTH_NUM: dict[str, int] = {
     "december": 12, "dec": 12, "diciembre": 12,
 }
 _YEAR_RANGE_RE = re.compile(r"\b(\d{3,4})\s*[-–—]\s*(\d{2,4})\b")
-_BC_ERA_RE = re.compile(r"\b(\d{1,4})\s*(?:B\.?C\.?E?\.?|A\.?C\.?)\b", re.IGNORECASE)
+_BC_ERA_RE = re.compile(r"\b(\d{1,4})\s*(?:B\.?C\.?E?\.?|A\.?C\.?)(?!\w)", re.IGNORECASE)
+_AD_SUFFIX_RE = re.compile(r"\b(\d{1,4})\s*(?:A\.?\s*D\.?|C\.?\s*E\.?)(?!\w)", re.IGNORECASE)
+_AD_PREFIX_RE = re.compile(r"(?<!\w)(?:A\.?\s*D\.?|C\.?\s*E\.?)\s*(\d{1,4})\b", re.IGNORECASE)
+_BC_NORMALIZE_RE = re.compile(r"\b(\d{1,4})\s*(?:B\.?\s*C\.?\s*E?\.?|A\.?\s*C\.?)(?!\w)", re.IGNORECASE)
+
+
+def normalize_timeline_date_label(raw_date: str) -> str:
+    """Normaliza etiquetas de fecha de línea de tiempo (`'1431 AD'` -> `'1431'`, `'A.D. 1431'` -> `'1431'`)."""
+    cleaned = sanitize_archival_date(raw_date) or " ".join((raw_date or "").strip().split())
+    if not cleaned:
+        return ""
+    cleaned = _AD_SUFFIX_RE.sub(r"\1", cleaned)
+    cleaned = _AD_PREFIX_RE.sub(r"\1", cleaned)
+    cleaned = _BC_NORMALIZE_RE.sub(r"\1 BC", cleaned)
+    return " ".join(cleaned.split()).strip()
 
 
 def _parse_timeline_date_span(raw_date: str) -> tuple[int, int, int, int | None]:
@@ -1083,19 +1097,26 @@ def extract_distinct_timeline_entries(
     historical_card: HistoricalCard | None = None,
     story_bible: StoryBible | None = None,
 ) -> list[tuple[str, str]]:
-    """Extrae entradas de línea temporal ordenadas cronológicamente y sin rangos redundantes/solapados."""
+    """Extrae entradas de línea temporal ordenadas cronológicamente y sin años o rangos redundantes."""
     raw_entries: list[tuple[str, str]] = []
     seen_dates: set[str] = set()
+    seen_year_only_keys: set[tuple[int, int, int, int | None]] = set()
 
     def _add(date_raw: str, event_raw: str) -> None:
-        dt = sanitize_archival_date(date_raw) or " ".join(date_raw.strip().split())
+        dt = normalize_timeline_date_label(date_raw)
         ev = " ".join(event_raw.strip().split())
         if not dt or not ev:
             return
         norm_key = re.sub(r"[^a-z0-9]+", " ", dt.lower()).strip()
         if not norm_key or norm_key in seen_dates:
             return
+        sy, sm, sd, ey = _parse_timeline_date_span(dt)
+        span_key = (sy, sm, sd, ey)
+        if sy != 999999 and span_key in seen_year_only_keys:
+            return
         seen_dates.add(norm_key)
+        if sy != 999999:
+            seen_year_only_keys.add(span_key)
         raw_entries.append((dt, ev))
 
     effective_bible = story_bible or (blueprint.story_bible if blueprint is not None else None)
@@ -1139,14 +1160,23 @@ def extract_distinct_timeline_entries(
     # Ordenar estrictamente en orden cronológico ascendente por año/mes/día de inicio
     filtered.sort(key=lambda t: (t[0], t[1], t[2], 1 if t[3] is not None else 0))
 
-    # Eliminar rangos solapados residuales que comiencen en el mismo año o estén contenidos en otro ya incluido
+    # Eliminar rangos solapados residuales y nodos duplicados del mismo año sin mes/día distinto
     final_entries: list[tuple[str, str]] = []
     seen_ranges: list[tuple[int, int]] = []
-    for sy, _sm, _sd, ey, dt, ev in filtered:
+    seen_exact_years: set[tuple[int, int, int]] = set()
+    for sy, sm, sd, ey, dt, ev in filtered:
         if ey is not None:
             if any(prev_s <= sy <= prev_e or prev_s <= ey <= prev_e for prev_s, prev_e in seen_ranges):
                 continue
             seen_ranges.append((sy, ey))
+        elif sy != 999999:
+            ymd = (sy, sm, sd)
+            if ymd in seen_exact_years:
+                continue
+            # Si ya existe un hito más específico (con mes/día) o un hito genérico para el mismo año sin mes/día distinto
+            if sm == 0 and sd == 0 and any(py == sy for py, _pm, _pd in seen_exact_years):
+                continue
+            seen_exact_years.add(ymd)
         final_entries.append((dt, ev))
 
     return final_entries
@@ -1554,6 +1584,38 @@ def is_valid_archival_quote(quote: str | None) -> bool:
     return True
 
 
+_RISE_PHASE_RE = re.compile(
+    r"\b(?:rise|rose|golden\s+age|peak|zenith|height\s+of|flourish(?:ed|ing)?|prosper(?:ed|ity|ous)?|"
+    r"built|construction|commissioned|expanded|expansion|founded|founding|thrived|auge|esplendor)\b",
+    re.IGNORECASE,
+)
+_DECLINE_PHASE_RE = re.compile(
+    r"\b(?:decline|declined|collapse|collapsed|fall|fell|downfall|abandon(?:ed|ment)?|ruin|ruins|"
+    r"sacked|destroyed|destruction|deserted|vanished|end\s+of\s+the\s+empire|colapso|declive|ca[ií]da|abandono)\b",
+    re.IGNORECASE,
+)
+_QUOTE_YEAR_RE = re.compile(r"\b(1[0-9]{3}|20[0-2][0-9])\b")
+
+
+def _quote_contradicts_scene(quote: str, scene_text: str | None) -> bool:
+    """Devuelve True si una cita contradice el año o la fase narrativa (auge vs declive) de la escena."""
+    if not scene_text or not scene_text.strip():
+        return False
+    scene_years = set(_QUOTE_YEAR_RE.findall(scene_text))
+    quote_years = set(_QUOTE_YEAR_RE.findall(quote))
+    if scene_years and quote_years and not (scene_years & quote_years):
+        return True
+    scene_is_rise_only = bool(_RISE_PHASE_RE.search(scene_text)) and not bool(_DECLINE_PHASE_RE.search(scene_text))
+    quote_is_decline = bool(_DECLINE_PHASE_RE.search(quote))
+    if scene_is_rise_only and quote_is_decline:
+        return True
+    scene_is_decline_only = bool(_DECLINE_PHASE_RE.search(scene_text)) and not bool(_RISE_PHASE_RE.search(scene_text))
+    quote_is_rise_only = bool(_RISE_PHASE_RE.search(quote)) and not bool(_DECLINE_PHASE_RE.search(quote))
+    if scene_is_decline_only and quote_is_rise_only:
+        return True
+    return False
+
+
 def extract_primary_quote(
     scene_text: str | None,
     *,
@@ -1562,8 +1624,9 @@ def extract_primary_quote(
     fact_sheet: FactSheet | None = None,
     used_quotes: set[str] | None = None,
     segment_index: int = 0,
+    require_scene_match: bool = False,
 ) -> str | None:
-    """Extrae únicamente una cita primaria verificada y sana desde `verified_quotes` (nunca citas fabricadas)."""
+    """Extrae únicamente una cita primaria verificada, sana y coherente con la escena actual."""
     seen = used_quotes if used_quotes is not None else set()
 
     verified_pool: list[str] = []
@@ -1586,7 +1649,7 @@ def extract_primary_quote(
     if not verified_norm_map:
         return None
 
-    # Si la escena cita explícitamente una de las citas verificadas, priorizar esa
+    # 1) Si la escena cita explícitamente una de las citas verificadas, priorizar esa
     if scene_text and scene_text.strip():
         scene_low = scene_text.casefold()
         for match in _QUOTED_TEXT_RE.finditer(scene_text):
@@ -1598,14 +1661,30 @@ def extract_primary_quote(
             if qkey in scene_low and qkey not in seen:
                 return qval
 
-    valid_list = list(verified_norm_map.values())
-    n = len(valid_list)
-    for offset in range(n):
-        cand = valid_list[(segment_index + offset) % n]
-        if cand.casefold() not in seen:
-            return cand
+    # 2) Filtrar citas que contradigan el año o la fase narrativa (ej. cita de declive en escena de auge)
+    compatible_quotes = [
+        qval
+        for qkey, qval in verified_norm_map.items()
+        if qkey not in seen and not _quote_contradicts_scene(qval, scene_text)
+    ]
+    if not compatible_quotes:
+        return None
 
-    return None
+    # 3) Si hay texto de escena, priorizar citas que compartan términos de contenido con esta escena
+    if scene_text and scene_text.strip():
+        scene_tokens = {w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ0-9]{4,}", scene_text)}
+        scored = [
+            (len(scene_tokens & {w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ0-9]{4,}", q)}), q)
+            for q in compatible_quotes
+        ]
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        if scored[0][0] >= 1:
+            return scored[0][1]
+        if require_scene_match:
+            return None
+
+    n = len(compatible_quotes)
+    return compatible_quotes[segment_index % n]
 
 
 def _extract_location_tag(
@@ -3215,6 +3294,29 @@ def _best_matching_sentence_or_fact(
     return bullets[:3]
 
 
+_FORBIDDEN_TEMPLATE_PLACEHOLDER_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pat, re.IGNORECASE)
+    for pat in (
+        r"\blast\s+confirmed\s+sighting\s+near\s+the\s+catacombs\b",
+        r"\bunmade\s+bed\b",
+        r"\bmissing\s+horse\b",
+        r"\bverified\s+archival\s+record\s+logged\s+at\b",
+    )
+)
+
+
+def contains_hardcoded_evidence_placeholder(bullet: str, scene_text: str | None = None) -> bool:
+    """Detecta bullets placeholder hardcodeados de plantillas ajenas (ej. 'unmade bed', 'missing horse', 'catacombs')."""
+    if not bullet or not bullet.strip():
+        return True
+    scene_low = (scene_text or "").casefold()
+    for pat in _FORBIDDEN_TEMPLATE_PLACEHOLDER_PATTERNS:
+        m = pat.search(bullet)
+        if m and m.group(0).casefold() not in scene_low:
+            return True
+    return False
+
+
 def build_evidence_card_data(
     *,
     file_number: int,
@@ -3226,6 +3328,7 @@ def build_evidence_card_data(
     blueprint: ScriptBlueprint | None = None,
     story_bible: StoryBible | None = None,
     used_excerpts: set[str] | None = None,
+    used_evidence_bullets: set[str] | None = None,
     theme: str = "generic_archive",
     segment_index: int = 0,
 ) -> EvidenceCardData:
@@ -3347,41 +3450,79 @@ def build_evidence_card_data(
     )
     title = _ARCHIVAL_ISO_JAN1_RE.sub(r"\1", title)
 
-    # 7) Key Evidence bullets (priorizar bullets estructurados 6–12 palabras del JSON; validar sin cortes ni finales colgantes)
+    # 7) Key Evidence bullets: derivados EXCLUSIVAMENTE de esta escena (nunca placeholders hardcodeados ni bullets repetidos)
+    prior_bullets = used_evidence_bullets if used_evidence_bullets is not None else set()
+
+    def _is_bullet_already_used(candidate: str) -> bool:
+        norm = candidate.casefold().strip()
+        if norm in prior_bullets:
+            return True
+        return any(_bullet_token_overlap(candidate, prev) >= 0.65 for prev in prior_bullets)
+
     key_evidence: list[str] = []
     if evidence_bullets:
         for bullet in validate_evidence_bullets(evidence_bullets, min_words=5, max_words=12):
+            if contains_hardcoded_evidence_placeholder(bullet, scene_text):
+                continue
             if matched_date and _contains_conflicting_date(bullet, matched_date):
+                continue
+            if _is_bullet_already_used(bullet):
                 continue
             key_evidence.append(bullet)
             if len(key_evidence) >= 3:
                 break
 
-    if len(key_evidence) < 3:
-        facts_pool: list[str] = []
+    if len(key_evidence) < 3 and (scene_text is None or scene_text.strip()):
+        # Si hay `scene_text`, solo usar hechos de fact_sheet que coincidan léxicamente con ESTA escena (>= 2 palabras en común).
+        # Si `scene_text is None` y no se pasaron `evidence_bullets`, usar hechos verificados de la ficha sin placeholders.
+        raw_facts_pool: list[str] = []
         if fs is not None:
-            facts_pool.extend(fs.confirmed_facts)
+            raw_facts_pool.extend(fs.confirmed_facts)
         if historical_card is not None:
-            facts_pool.extend(historical_card.verifiable_facts)
+            raw_facts_pool.extend(historical_card.verifiable_facts)
         if timeline_entries:
-            facts_pool.extend(
+            raw_facts_pool.extend(
                 ev for dt, ev in timeline_entries if dt.casefold() == matched_date.casefold()
             )
+        if scene_text and scene_text.strip():
+            scene_words = {w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ0-9]{4,}", scene_text)}
+            scene_matched_facts = [
+                f
+                for f in raw_facts_pool
+                if f
+                and f.strip()
+                and not contains_hardcoded_evidence_placeholder(f, scene_text)
+                and len(scene_words & {w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ0-9]{4,}", f)}) >= 2
+            ]
+        elif not evidence_bullets:
+            scene_matched_facts = [
+                f
+                for f in raw_facts_pool
+                if f and f.strip() and not contains_hardcoded_evidence_placeholder(f, None)
+            ]
+        else:
+            scene_matched_facts = []
         fallback_bullets = _best_matching_sentence_or_fact(
             scene_text,
-            facts_pool,
+            scene_matched_facts,
             segment_index,
             canonical_date=matched_date,
         )
         for fb in validate_evidence_bullets(fallback_bullets, min_words=5, max_words=12):
+            if contains_hardcoded_evidence_placeholder(fb, scene_text):
+                continue
+            if _is_bullet_already_used(fb):
+                continue
             if any(_bullet_token_overlap(fb, existing) >= 0.55 for existing in key_evidence):
                 continue
             key_evidence.append(fb)
             if len(key_evidence) >= 3:
                 break
 
-    if not key_evidence:
-        key_evidence = [f"Verified archival record logged at {location} ({matched_date})."]
+    # Nunca rellenar con texto genérico/placeholder hardcodeado si esta escena no tiene evidencia nueva válida.
+    if used_evidence_bullets is not None:
+        for b in key_evidence:
+            used_evidence_bullets.add(b.casefold().strip())
 
     # 8) Excerpt anti-repetición: usar SOLO una cita nueva no vista en `used_excerpts`; si no hay, ocultar el bloque.
     excerpt_label = ""
@@ -3469,6 +3610,7 @@ def render_documentary_plate(
     evidence_card_number: int | None = None,
     primary_quote: str | None = None,
     used_excerpts: set[str] | None = None,
+    used_evidence_bullets: set[str] | None = None,
     active_timeline_index: int | None = None,
     total_segments: int = 1,
 ) -> Path:
@@ -3492,7 +3634,11 @@ def render_documentary_plate(
     if shot_type == "transmission_excerpt":
         if primary_quote and primary_quote.strip():
             cand_q = " ".join(primary_quote.strip().split()).strip('"“”')
-            if is_valid_archival_quote(cand_q) and (used_excerpts is None or cand_q.casefold() not in used_excerpts):
+            if (
+                is_valid_archival_quote(cand_q)
+                and not _quote_contradicts_scene(cand_q, scene_text)
+                and (used_excerpts is None or cand_q.casefold() not in used_excerpts)
+            ):
                 resolved_quote = cand_q
         else:
             resolved_quote = extract_primary_quote(
@@ -3502,6 +3648,7 @@ def render_documentary_plate(
                 fact_sheet=fact_sheet,
                 used_quotes=used_excerpts,
                 segment_index=segment_index,
+                require_scene_match=True,
             )
         if not resolved_quote:
             shot_type = "evidence_dossier"
@@ -3521,6 +3668,40 @@ def render_documentary_plate(
         )
         if len(validated_map_labels) < 2:
             shot_type = "evidence_dossier"
+
+    # Validar que `evidence_dossier` tenga bullets reales y no repetidos para esta escena;
+    # si no los tiene, cambiar a un template visual compatible (`archival_landscape`) sin inventar placeholders.
+    prepared_evidence_card: EvidenceCardData | None = None
+    if shot_type == "evidence_dossier":
+        card_num = (
+            evidence_card_number
+            if evidence_card_number is not None and evidence_card_number >= 1
+            else (segment_index + 1)
+        )
+        preview_excerpts = set(used_excerpts) if used_excerpts is not None else None
+        preview_bullets = set(used_evidence_bullets) if used_evidence_bullets is not None else None
+        candidate_card = build_evidence_card_data(
+            file_number=card_num,
+            scene_text=scene_text,
+            chapter_title=chapter_title,
+            evidence_bullets=evidence_bullets,
+            fact_sheet=fact_sheet,
+            historical_card=historical_card,
+            blueprint=blueprint,
+            story_bible=effective_bible,
+            used_excerpts=preview_excerpts,
+            used_evidence_bullets=preview_bullets,
+            theme=theme,
+            segment_index=segment_index,
+        )
+        if not candidate_card.key_evidence:
+            shot_type = "archival_landscape"
+        else:
+            prepared_evidence_card = candidate_card
+            if used_excerpts is not None and preview_excerpts is not None:
+                used_excerpts.update(preview_excerpts)
+            if used_evidence_bullets is not None and preview_bullets is not None:
+                used_evidence_bullets.update(preview_bullets)
 
     if shot_type == "map_route":
         canvas = _vertical_gradient(width, height, (13, 21, 30), (22, 31, 40))
@@ -3694,20 +3875,8 @@ def render_documentary_plate(
         overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
 
-        card_num = evidence_card_number if evidence_card_number is not None and evidence_card_number >= 1 else (segment_index + 1)
-        card_data = build_evidence_card_data(
-            file_number=card_num,
-            scene_text=scene_text,
-            chapter_title=chapter_title,
-            evidence_bullets=evidence_bullets,
-            fact_sheet=fact_sheet,
-            historical_card=historical_card,
-            blueprint=blueprint,
-            story_bible=effective_bible,
-            used_excerpts=used_excerpts,
-            theme=theme,
-            segment_index=segment_index,
-        )
+        assert prepared_evidence_card is not None
+        card_data = prepared_evidence_card
 
         # Marco proporcional ocupando 10%..80% vertical (dejando tercio inferior limpio para subtítulos)
         card_x0, card_y0 = int(width * 0.10), int(height * 0.08)
@@ -4525,6 +4694,7 @@ def _resolve_sleep_palette(
     theme: str,
     sleep_scene_bible: SleepSceneBible | None,
     sky_obscured: bool,
+    scene_visual_type: str | None = None,
 ) -> tuple[
     tuple[int, int, int],
     tuple[int, int, int],
@@ -4533,7 +4703,7 @@ def _resolve_sleep_palette(
     tuple[int, int, int],
     bool,
 ]:
-    """Deriva una paleta nocturna/crepuscular homogénea desde `sleep_scene_bible` (setting_bible) y `theme`."""
+    """Deriva una paleta nocturna/crepuscular homogénea desde `scene_visual_type`, `sleep_scene_bible` y `theme`."""
     bible_text = ""
     if sleep_scene_bible is not None:
         bible_text = " ".join(
@@ -4547,44 +4717,130 @@ def _resolve_sleep_palette(
     is_water = theme in _WATER_SLEEP_THEMES or any(
         tok in bible_text for tok in ("pier", "dock", "harbor", "harbour", "ocean", "sea", "seaside", "waves", "waterfront", "river")
     )
-    is_warm_interior = (
-        theme in {"cabin_woods", "interior_apothecary", "renaissance_city"}
-        or any(tok in bible_text for tok in ("hearth", "fireplace", "candle", "lantern", "amber", "cabin", "apothecary"))
-    )
-    is_snow = theme in {"snow_mountains", "arctic_ice"} or any(
-        tok in bible_text for tok in ("snow", "frost", "winter", "glacier", "alpine")
-    )
-
-    if is_water:
-        top_rgb = (10, 18, 36)
-        bottom_rgb = (22, 36, 56)
-        warm_rgb = (218, 158, 86)
-        cool_rgb = (84, 130, 188)
-        mist_rgb = (116, 150, 190)
-    elif is_warm_interior:
-        top_rgb = (18, 17, 26)
-        bottom_rgb = (42, 30, 32)
-        warm_rgb = (238, 164, 82)
-        cool_rgb = (108, 118, 148)
-        mist_rgb = (158, 134, 118)
-    elif is_snow:
-        top_rgb = (10, 18, 34)
-        bottom_rgb = (26, 38, 54)
-        warm_rgb = (186, 196, 218)
-        cool_rgb = (92, 138, 192)
-        mist_rgb = (146, 170, 198)
+    if scene_visual_type == "dim_bedroom":
+        top_rgb = (11, 13, 24)
+        bottom_rgb = (24, 22, 32)
+        warm_rgb = (192, 142, 86)
+        cool_rgb = (78, 90, 128)
+        mist_rgb = (106, 108, 134)
+        is_water = False
+    elif scene_visual_type == "warm_hearth_interior":
+        top_rgb = (18, 15, 22)
+        bottom_rgb = (44, 28, 26)
+        warm_rgb = (242, 156, 74)
+        cool_rgb = (98, 102, 128)
+        mist_rgb = (162, 124, 102)
+        is_water = False
+    elif scene_visual_type == "exterior_moon":
+        if is_water:
+            top_rgb = (10, 18, 36)
+            bottom_rgb = (22, 36, 56)
+            warm_rgb = (212, 162, 96)
+            cool_rgb = (86, 132, 190)
+            mist_rgb = (118, 150, 190)
+        else:
+            top_rgb = (9, 16, 33)
+            bottom_rgb = (22, 32, 49)
+            warm_rgb = (196, 162, 108)
+            cool_rgb = (88, 126, 186)
+            mist_rgb = (120, 146, 184)
     else:
-        top_rgb = (10, 17, 32)
-        bottom_rgb = (25, 33, 49)
-        warm_rgb = (214, 160, 90)
-        cool_rgb = (94, 128, 182)
-        mist_rgb = (124, 148, 182)
+        is_warm_interior = (
+            theme in {"cabin_woods", "interior_apothecary", "renaissance_city"}
+            or any(tok in bible_text for tok in ("hearth", "fireplace", "candle", "lantern", "amber", "cabin", "apothecary"))
+        )
+        is_snow = theme in {"snow_mountains", "arctic_ice"} or any(
+            tok in bible_text for tok in ("snow", "frost", "winter", "glacier", "alpine")
+        )
+
+        if is_water:
+            top_rgb = (10, 18, 36)
+            bottom_rgb = (22, 36, 56)
+            warm_rgb = (218, 158, 86)
+            cool_rgb = (84, 130, 188)
+            mist_rgb = (116, 150, 190)
+        elif is_warm_interior:
+            top_rgb = (18, 17, 26)
+            bottom_rgb = (42, 30, 32)
+            warm_rgb = (238, 164, 82)
+            cool_rgb = (108, 118, 148)
+            mist_rgb = (158, 134, 118)
+        elif is_snow:
+            top_rgb = (10, 18, 34)
+            bottom_rgb = (26, 38, 54)
+            warm_rgb = (186, 196, 218)
+            cool_rgb = (92, 138, 192)
+            mist_rgb = (146, 170, 198)
+        else:
+            top_rgb = (10, 17, 32)
+            bottom_rgb = (25, 33, 49)
+            warm_rgb = (214, 160, 90)
+            cool_rgb = (94, 128, 182)
+            mist_rgb = (124, 148, 182)
 
     if sky_obscured:
         top_rgb = (max(8, top_rgb[0] - 2), max(12, top_rgb[1] - 2), max(18, top_rgb[2] - 6))
         bottom_rgb = (max(16, bottom_rgb[0] - 2), max(22, bottom_rgb[1] - 4), max(28, bottom_rgb[2] - 8))
 
     return top_rgb, bottom_rgb, warm_rgb, cool_rgb, mist_rgb, is_water
+
+
+_SLEEP_BEDROOM_RE = re.compile(
+    r"\b(?:bed|bedroom|bedside|mattress|pillow|quilt|blanket|sheets?|cot|bunk|slumber|drift(?:ing)?\s+off|asleep|bedstead)\b",
+    re.IGNORECASE,
+)
+_SLEEP_WARM_INTERIOR_RE = re.compile(
+    r"\b(?:fireplace|hearth|hearthside|embers?|chimney|candle|armchair|hearth\s+fire|kettle|teapot|cabin\s+interior|timber\s+walls|study|parlor|parlour|indoors?|wooden\s+chair)\b",
+    re.IGNORECASE,
+)
+_SLEEP_EXTERIOR_MOON_RE = re.compile(
+    r"\b(?:moon|moonlight|stars?|starry|night\s+sky|garden|forest|woods|path|trail|porch|veranda|courtyard|pier|dock|harbor|harbour|lake|river|meadow|hills?|outdoor|outside)\b",
+    re.IGNORECASE,
+)
+
+
+def classify_sleep_scene_visual_type(
+    *,
+    scene: Scene | None = None,
+    blueprint: ScriptBlueprint | None = None,
+    theme: str = "",
+    segment_index: int = 0,
+    total_segments: int = 1,
+) -> Literal["exterior_moon", "warm_hearth_interior", "dim_bedroom"]:
+    """Clasifica sutilmente una escena `sleep_history` en `exterior_moon`, `warm_hearth_interior` o `dim_bedroom`."""
+    parts: list[str] = []
+    if scene is not None:
+        if scene.chapter_title:
+            parts.append(scene.chapter_title)
+        if scene.mood:
+            parts.append(scene.mood)
+        if scene.visual_prompt:
+            parts.append(scene.visual_prompt)
+        if scene.narration_text:
+            parts.append(scene.narration_text[:450])
+    elif blueprint is not None and blueprint.sleep_scene_bible is not None:
+        locs = blueprint.sleep_scene_bible.location_progression
+        if locs:
+            loc_idx = min(len(locs) - 1, int((segment_index / max(1, total_segments)) * len(locs)))
+            parts.append(locs[loc_idx])
+        parts.append(blueprint.sleep_scene_bible.historical_setting)
+    if theme:
+        parts.append(theme.replace("_", " "))
+
+    corpus = " ".join(parts)
+    bedroom_hits = len(_SLEEP_BEDROOM_RE.findall(corpus))
+    hearth_hits = len(_SLEEP_WARM_INTERIOR_RE.findall(corpus))
+    exterior_hits = len(_SLEEP_EXTERIOR_MOON_RE.findall(corpus))
+
+    if bedroom_hits >= 2 or (bedroom_hits >= 1 and bedroom_hits >= hearth_hits and bedroom_hits >= exterior_hits):
+        return "dim_bedroom"
+    if hearth_hits >= 1 and hearth_hits >= exterior_hits:
+        return "warm_hearth_interior"
+    if exterior_hits >= 1:
+        return "exterior_moon"
+    if theme in {"cabin_woods", "interior_apothecary"}:
+        return "warm_hearth_interior"
+    return "exterior_moon"
 
 
 def _draw_soft_bokeh_layer(
@@ -4647,13 +4903,13 @@ def render_sleep_atmosphere_plate(
     modern_era: bool = False,
     environment_lock: EnvironmentLock | None = None,
     sleep_scene_bible: SleepSceneBible | None = None,
+    scene_visual_type: Literal["exterior_moon", "warm_hearth_interior", "dim_bedroom"] | None = None,
 ) -> Path:
     """Genera una de 6 capas atmosféricas nocturnas minimalistas y homogéneas (20%–30% luminancia).
 
-    Elimina siluetas vectoriales planas tipo clipart y mantiene un lenguaje visual coherente
-    durante todo el video (gradientes nocturnos suaves, bokeh cálido lento, neblina/partículas
-    sutiles y reflejos tenues acordes a la paleta del `sleep_scene_bible`), respetando
-    `environment_lock` (`weather`, `sky_visible`).
+    Vincula sutilmente la paleta y capas oscuras al tipo de escena (`exterior_moon`,
+    `warm_hearth_interior`, `dim_bedroom`) manteniendo brillo bajo apto para dormir y
+    evitando apariciones/desapariciones bruscas de la luna entre segmentos exteriores.
     """
     _ = modern_era
     variant_idx = scene_index % SLEEP_VARIANT_COUNT
@@ -4673,9 +4929,16 @@ def render_sleep_atmosphere_plate(
         theme,
         sleep_scene_bible,
         sky_obscured,
+        scene_visual_type=scene_visual_type,
     )
 
     canvas = _vertical_gradient(width, height, top_rgb, bottom_rgb)
+
+    amber_alpha = 88 if sky_obscured else 108
+    if scene_visual_type == "dim_bedroom":
+        amber_alpha = 68
+    elif scene_visual_type == "warm_hearth_interior":
+        amber_alpha = 116
 
     _draw_radial_glow(
         canvas,
@@ -4683,7 +4946,7 @@ def render_sleep_atmosphere_plate(
         height * amber_xy[1],
         width * 0.38,
         warm_rgb,
-        88 if sky_obscured else 108,
+        amber_alpha,
     )
     _draw_radial_glow(
         canvas,
@@ -4691,10 +4954,13 @@ def render_sleep_atmosphere_plate(
         height * cool_xy[1],
         width * 0.30,
         cool_rgb,
-        48 if sky_obscured else 66,
+        42 if scene_visual_type == "dim_bedroom" else (48 if sky_obscured else 66),
     )
 
-    is_interior = theme in _INTERIOR_ENVIRONMENTS
+    is_interior = (
+        theme in _INTERIOR_ENVIRONMENTS
+        or scene_visual_type in {"warm_hearth_interior", "dim_bedroom"}
+    )
     if not is_interior and not sky_obscured:
         _draw_stars_and_particles(
             canvas,
@@ -4708,16 +4974,26 @@ def render_sleep_atmosphere_plate(
         _draw_stars_and_particles(
             canvas,
             rng=rng,
-            count=int(spec["mote_count"]),
+            count=max(16, int(spec["mote_count"]) // 2) if scene_visual_type == "dim_bedroom" else int(spec["mote_count"]),
             color=warm_rgb,
-            max_alpha=82,
+            max_alpha=58 if scene_visual_type == "dim_bedroom" else 82,
             y_max_ratio=0.88,
         )
 
-    _draw_mist_bands(canvas, y_ratios=mist_ratios, color=mist_rgb, alpha=34)
+    _draw_mist_bands(canvas, y_ratios=mist_ratios, color=mist_rgb, alpha=26 if scene_visual_type == "dim_bedroom" else 34)
 
-    # Todas las 6 variantes usan el mismo lenguaje atmosférico minimalista (cero siluetas vectoriales clipart)
-    if composition == "wide_landscape":
+    # Capas específicas sutiles por tipo de escena (manteniendo siempre lenguaje minimalista de bajo contraste)
+    if scene_visual_type == "warm_hearth_interior":
+        _draw_soft_bokeh_layer(canvas, rng=rng, count=14, color=warm_rgb, max_alpha=54, y_min_ratio=0.34, y_max_ratio=0.84)
+        _draw_radial_glow(canvas, width * 0.50, height * 0.72, width * 0.30, warm_rgb, 118)
+        _draw_radial_glow(canvas, width * 0.50, height * 0.78, width * 0.16, (250, 194, 110), 112)
+        _draw_mist_bands(canvas, y_ratios=(0.66, 0.78), color=mist_rgb, alpha=30)
+    elif scene_visual_type == "dim_bedroom":
+        # Halo tenue lateral tipo lámpara de mesa baja + atmósfera ultra calmada de dormitorio
+        _draw_radial_glow(canvas, width * 0.74, height * 0.62, width * 0.24, warm_rgb, 78)
+        _draw_soft_bokeh_layer(canvas, rng=rng, count=8, color=warm_rgb, max_alpha=32, y_min_ratio=0.30, y_max_ratio=0.76)
+        _draw_mist_bands(canvas, y_ratios=(0.58, 0.74), color=mist_rgb, alpha=24)
+    elif composition == "wide_landscape":
         # Horizonte atmosférico ultra suave + resplandor cálido crepuscular + bokeh tenue
         _draw_radial_glow(canvas, width * float(spec["focus_x"]), height * 0.66, width * 0.32, warm_rgb, 112)
         if is_water:
@@ -4803,25 +5079,25 @@ def render_sleep_atmosphere_plate(
             width=width,
             height=height,
         )
-    elif not is_interior and bool(spec["draw_moon"]):
-        # Como máximo UNA luna creciente sutil y solo cuando el cielo está despejado (`sky_visible=True`)
-        moon_xy = spec["moon_xy"]  # type: ignore[assignment]
+    elif not is_interior and (scene_visual_type == "exterior_moon" or (scene_visual_type is None and bool(spec["draw_moon"]))):
+        # En escenas `exterior_moon` la luna se mantiene estable en la misma posición suave para no desaparecer de golpe
+        moon_xy = (0.20, 0.21) if scene_visual_type == "exterior_moon" else spec["moon_xy"]  # type: ignore[assignment]
         _draw_single_crescent_moon(
             canvas,
             cx_ratio=float(moon_xy[0]),
             cy_ratio=float(moon_xy[1]),
             radius_ratio=0.030,
             sky_rgb=top_rgb,
-            alpha=125,
+            alpha=118,
         )
 
-    _draw_vignette(canvas, strength=115)
+    _draw_vignette(canvas, strength=124 if scene_visual_type == "dim_bedroom" else 115)
 
     rgb = canvas.convert("RGB")
     mean_luma = ImageStat.Stat(rgb.convert("L")).mean[0]
-    target_min, target_max = 51.0, 76.0
+    target_min, target_max = (49.0, 62.0) if scene_visual_type == "dim_bedroom" else (51.0, 74.0)
     if mean_luma > 0.0 and (mean_luma < target_min or mean_luma > target_max):
-        target_luma = 62.0 if mean_luma < target_min else 72.0
+        target_luma = (54.0 if scene_visual_type == "dim_bedroom" else 62.0) if mean_luma < target_min else (60.0 if scene_visual_type == "dim_bedroom" else 70.0)
         factor = target_luma / mean_luma
         rgb = rgb.point(lambda p: max(0, min(255, int(round(p * factor)))))
 

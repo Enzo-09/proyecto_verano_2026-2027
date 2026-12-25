@@ -8,8 +8,11 @@ perspectiva prohibidos lleguen al pipeline de audio).
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from typing import Any, Literal
 
 from src.tts_text_normalizer import (
@@ -390,6 +393,117 @@ _PHYSICAL_TRANSITION_WORDS_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SLEEP_POSTURE_FAMILIES: dict[str, tuple[str, ...]] = {
+    "seated": (
+        "seated",
+        "sitting",
+        "sit in",
+        "sit on",
+        "armchair",
+        "wooden chair",
+        "rocking chair",
+        "stool",
+        "bench",
+    ),
+    "lying": (
+        "lying",
+        "reclining",
+        "in bed",
+        "on the bed",
+        "onto the bed",
+        "beneath the blanket",
+        "under the blanket",
+        "beneath the quilt",
+        "under the quilt",
+        "against the pillow",
+        "on the mattress",
+        "tucked in",
+        "stretched out",
+    ),
+    "standing_walking": (
+        "standing",
+        "stand beside",
+        "stand near",
+        "walking",
+        "strolling",
+        "pacing",
+    ),
+}
+
+_SLEEP_SUBROOM_ZONES: dict[str, tuple[str, ...]] = {
+    "hearth_zone": ("fireplace", "hearth", "hearthside", "chimney", "armchair", "mantel"),
+    "bed_zone": ("bed", "bedroom", "bedside", "mattress", "quilt", "cot", "bunk", "pillow", "bedstead"),
+    "porch_exterior": ("porch", "veranda", "garden", "courtyard", "path", "trail", "forest", "woods", "pier", "dock"),
+}
+
+_SLEEP_POSTURE_TRANSITION_RE = re.compile(
+    r"\b(?:you\s+rise|rising\s+(?:slowly\s+)?from|stand\s+up|stands\s+up|push(?:es)?\s+yourself\s+up|lift(?:s)?\s+yourself|"
+    r"step|steps|stepping|walk|walks|walking|cross|crosses|crossing|move|moves|moving|"
+    r"leave|leaves|leaving|turn(?:s)?\s+away|head|heads|make(?:s)?\s+your\s+way|"
+    r"climb(?:s)?\s+into|lie(?:s)?\s+down|lay(?:s)?\s+down|settle(?:s)?\s+(?:onto|into|back|down)|"
+    r"sink(?:s)?\s+(?:onto|into)|pull(?:s)?\s+back\s+the\s+(?:blanket|quilt|covers?)|"
+    r"sit(?:s)?\s+down|lower(?:s)?\s+yourself|draw(?:s)?\s+the\s+(?:blanket|quilt))\b",
+    re.IGNORECASE,
+)
+
+_SLEEP_LIGHT_SOURCE_FAMILIES: dict[str, tuple[str, ...]] = {
+    "candle": ("candle", "candlelight", "tallow candle", "beeswax candle"),
+    "oil_lamp": ("oil lamp", "kerosene lamp", "brass lamp", "bedside lamp"),
+    "lantern": ("lantern", "iron lantern", "storm lantern"),
+    "hearth": ("hearth", "fireplace", "embers", "firelight", "hearth fire"),
+    "torch": ("torch", "torches", "torchlit"),
+    "moonlight": ("moonlight", "crescent moon", "pale moon"),
+}
+
+_SLEEP_LIGHT_TRANSITION_RE = re.compile(
+    r"\b(?:blow(?:s)?\s+out|snuff(?:s)?\s+out|extinguish(?:es)?|pick(?:s)?\s+up|"
+    r"carry|carries|carrying|light(?:s)?|kindle(?:s)?|strike(?:s)?\s+a\s+match|"
+    r"turn(?:s)?\s+down|trim(?:s)?\s+the\s+wick|set(?:s)?\s+(?:the\s+|your\s+)?(?:candle|lamp|lantern)\s+down|"
+    r"leave(?:s)?\s+the\s+(?:candle|hearth|fire|lamp)|bring(?:s)?\s+(?:the\s+|your\s+)?(?:candle|lamp|lantern))\b",
+    re.IGNORECASE,
+)
+
+_SLEEP_SENSORY_MOTIF_TEMPLATES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "dimly lit by a single ...",
+        re.compile(
+            r"\bdimly\s+lit\s+by\s+(?:a\s+single|one|a\s+lone)\s+[a-z]+(?:\s+[a-z]+)?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "crickets chirp",
+        re.compile(r"\bcrickets?\s+(?:chirp(?:s|ing)?|sing(?:s|ing)?|call(?:s|ing)?)\b", re.IGNORECASE),
+    ),
+    (
+        "cool night air",
+        re.compile(
+            r"\b(?:(?:the\s+)?(?:night\s+|evening\s+)?air\s+is\s+cool|cool\s+(?:night|evening|forest|autumn|winter|mountain)\s+air)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "soft flickering glow",
+        re.compile(
+            r"\b(?:soft|warm|gentle|faint)\s+(?:flicker(?:ing)?\s+)?glow\s+of\s+(?:the\s+|a\s+)?[a-z]+(?:\s+[a-z]+)?\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_SLEEP_SENSORY_EXTRACT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(?:scent|smell|aroma)\s+of\s+(?:the\s+)?([a-z]+(?:\s+[a-z]+){0,2})\b", re.IGNORECASE),
+    re.compile(r"\b(?:sound|hum|murmur|rustle|whisper|crackle)\s+of\s+(?:the\s+)?([a-z]+(?:\s+[a-z]+){0,2})\b", re.IGNORECASE),
+)
+
+_CLAUSE_GERUND_TAIL_RE = re.compile(
+    r",\s+(?:casting|filling|creating|sending|leaving|bringing|wrapping|bathing|washing|painting|"
+    r"weaving|carrying|drifting|spilling|softening|settling|illuminating|echoing|lulling|guiding|"
+    r"inviting|allowing|making|giving|turning|glowing|flickering|shimmering|swaying|rustling|"
+    r"[a-z]{4,}ing)\b[^.!?]{3,}[.!?]?$",
+    re.IGNORECASE,
+)
+
 _GENERIC_DOC_OPENING_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(pattern, re.IGNORECASE)
     for pattern in (
@@ -401,6 +515,31 @@ _GENERIC_DOC_OPENING_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"\bdeep\s+in\s+the\s+heart\s+of\b",
         r"\ben\s+el\s+coraz[oó]n\s+de\b",
         r"\bbajo\s+las\s+bulliciosas\s+calles\b",
+        r"\bexperienced\s+a\s+significant\s+period\s+of\s+rule\b",
+        r",\s*centered\s+in\s+[A-ZÀ-Ý][a-zà-ÿ]+(?:\s+[A-ZÀ-Ý][a-zà-ÿ]+)?,\s*(?:was|experienced|emerged|flourished|ruled)\b",
+        r"\b(?:was|is)\s+(?:a|an)\s+(?:major|significant|prominent|ancient|powerful)\s+(?:empire|civilization|kingdom|dynasty)\s+(?:that|which|centered|located)\b",
+    )
+)
+
+_SCRIPT_META_COMMENTARY_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"\bthis\s+scene\b",
+        r"\bin\s+this\s+scene\b",
+        r"\bthis\s+chapter\b",
+        r"\bin\s+this\s+chapter\b",
+        r"\bsetting\s+the\s+stage\b",
+        r"\bsets\s+the\s+stage\s+for\b",
+        r"\bin\s+this\s+section\b",
+        r"\bthis\s+section\b",
+        r"\bintroduces\s+the\b",
+        r"\besta\s+escena\b",
+        r"\ben\s+esta\s+escena\b",
+        r"\ben\s+este\s+cap[ií]tulo\b",
+        r"\beste\s+cap[ií]tulo\b",
+        r"\ben\s+esta\s+secci[oó]n\b",
+        r"\bpreparando\s+el\s+terreno\b",
+        r"\bintroduce\s+el\s+contexto\b",
     )
 )
 
@@ -455,13 +594,33 @@ def normalize_channel_mode(mode: str | None) -> str:
     return _CHANNEL_MODE_ALIASES.get(key, key)
 
 
-def _strip_quoted_spans(text: str) -> str:
-    return _QUOTED_SPAN_RE.sub(" ", text)
+def _strip_quoted_spans(text: str, verified_quotes: Sequence[str] | None = None) -> str:
+    if verified_quotes is None:
+        return _QUOTED_SPAN_RE.sub(" ", text)
+    verified_norm = [
+        re.sub(r"\W+", " ", q).strip().lower()
+        for q in verified_quotes
+        if q and q.strip()
+    ]
+    if not verified_norm:
+        return text
+
+    def _replace_if_verified(match: re.Match[str]) -> str:
+        inner = re.sub(r"\W+", " ", match.group(0)).strip().lower()
+        if inner and any(inner in v or v in inner for v in verified_norm):
+            return " "
+        return match.group(0)
+
+    return _QUOTED_SPAN_RE.sub(_replace_if_verified, text)
 
 
-def detect_second_person_perspective(text: str) -> list[str]:
-    """Detecta pronombres o giros en 2.ª persona fuera de citas textuales directas."""
-    unquoted = _strip_quoted_spans(text)
+def detect_second_person_perspective(
+    text: str,
+    *,
+    verified_quotes: Sequence[str] | None = None,
+) -> list[str]:
+    """Detecta pronombres o giros en 2.ª persona fuera de citas textuales verificadas."""
+    unquoted = _strip_quoted_spans(text, verified_quotes=verified_quotes)
     matches: list[str] = []
     seen: set[str] = set()
     for pattern in _SECOND_PERSON_PATTERNS:
@@ -607,12 +766,29 @@ def _get_world_state_field(state: Any, field_name: str) -> str:
     return str(val).strip() if val is not None else ""
 
 
+def _extract_family_match(text: str, families: dict[str, tuple[str, ...]]) -> str | None:
+    lowered = text.lower()
+    for family, terms in families.items():
+        if any(re.search(rf"(?<!\w){re.escape(term)}(?!\w)", lowered) for term in terms):
+            return family
+    return None
+
+
+def _extract_all_family_matches(text: str, families: dict[str, tuple[str, ...]]) -> set[str]:
+    lowered = text.lower()
+    found: set[str] = set()
+    for family, terms in families.items():
+        if any(re.search(rf"(?<!\w){re.escape(term)}(?!\w)", lowered) for term in terms):
+            found.add(family)
+    return found
+
+
 def detect_sleep_world_state_contradictions(
     prev_state: Any | None,
     curr_state: Any | None,
     curr_text: str,
 ) -> list[tuple[str, str, str]]:
-    """Valida continuidad de `world_state` entre escena N y escena N+1 (ubicación, vestimenta, transición, luz).
+    """Valida continuidad de `world_state` entre escena N y escena N+1 (ubicación, postura, luz, vestimenta).
 
     Devuelve lista de `(issue_type, quote, fix_instruction)`.
     """
@@ -624,9 +800,18 @@ def detect_sleep_world_state_contradictions(
     curr_loc = _get_world_state_field(curr_state, "current_location")
     prev_clothing = _get_world_state_field(prev_state, "clothing_worn")
     curr_clothing = _get_world_state_field(curr_state, "clothing_worn")
-    prev_pos = _get_world_state_field(prev_state, "last_physical_position")
-    prev_light = _get_world_state_field(prev_state, "lighting")
-    curr_light = _get_world_state_field(curr_state, "lighting")
+    prev_pos = _get_world_state_field(prev_state, "current_posture") or _get_world_state_field(
+        prev_state, "last_physical_position"
+    )
+    curr_pos = _get_world_state_field(curr_state, "current_posture") or _get_world_state_field(
+        curr_state, "last_physical_position"
+    )
+    prev_light = _get_world_state_field(prev_state, "active_light_source") or _get_world_state_field(
+        prev_state, "lighting"
+    )
+    curr_light = _get_world_state_field(curr_state, "active_light_source") or _get_world_state_field(
+        curr_state, "lighting"
+    )
 
     # 1. Consistencia de vestimenta (no cambiar silenciosamente de 'woven cloak' a 'heavy wool coat')
     prev_garments = _extract_outer_garment_families(prev_clothing)
@@ -647,17 +832,23 @@ def detect_sleep_world_state_contradictions(
                 )
             )
 
-    # 2. Consistencia de ubicación y transición física explícita desde `last_physical_position`
+    # 2. Consistencia de ubicación, sub-zona y transición física explícita desde `current_posture` / `last_physical_position`
     opening_paras = [p.strip() for p in _PARAGRAPH_SPLIT_RE.split(curr_text.strip()) if p.strip()]
     opening_head = ""
     if opening_paras:
         first_sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(opening_paras[0]) if s.strip()]
         opening_head = " ".join(first_sents[:3])
 
+    has_physical_transition = bool(
+        _PHYSICAL_TRANSITION_WORDS_RE.search(opening_head) or _SLEEP_POSTURE_TRANSITION_RE.search(opening_head)
+    )
+
     prev_domain = _infer_paragraph_scene_domain(f"{prev_loc} {prev_pos}")
     curr_domain = _infer_paragraph_scene_domain(f"{curr_loc} {opening_head}")
+    reported_loc_jump = False
     if prev_domain and curr_domain and prev_domain != curr_domain:
         if frozenset({prev_domain, curr_domain}) in _INCOMPATIBLE_SENTENCE_DOMAINS:
+            reported_loc_jump = True
             violations.append(
                 (
                     "continuity_reset",
@@ -665,39 +856,77 @@ def detect_sleep_world_state_contradictions(
                     (
                         f"Teleportation detected between incompatible environments ('{prev_loc}' -> '{curr_loc}'). "
                         f"Stay in the same continuous setting or narrate a smooth, explicit physical transition "
-                        f"starting directly from last_physical_position: '{prev_pos}'."
+                        f"starting directly from current_posture/last_physical_position: '{prev_pos}'."
                     ),
                 )
             )
-        elif not _PHYSICAL_TRANSITION_WORDS_RE.search(opening_head):
+        elif not has_physical_transition:
+            reported_loc_jump = True
             violations.append(
                 (
                     "continuity_reset",
                     f"missing transition: '{prev_pos}' -> '{curr_loc}'",
                     (
                         f"Scene changed location from '{prev_loc}' to '{curr_loc}' without an explicit physical transition. "
-                        f"Open with 2-3 smooth sentences moving physically from '{prev_pos}'."
+                        f"Open with 2-3 slow physical transition sentences (rising, walking, settling) starting from '{prev_pos}'."
                     ),
                 )
             )
     elif prev_loc and curr_loc:
         prev_tokens = set(_content_tokens(prev_loc))
         curr_tokens = set(_content_tokens(curr_loc))
-        overlap = (len(prev_tokens & curr_tokens) / max(1, min(len(prev_tokens), len(curr_tokens)))) if (prev_tokens and curr_tokens) else 1.0
-        if overlap < 0.35 and opening_head and not _PHYSICAL_TRANSITION_WORDS_RE.search(opening_head):
+        overlap = (
+            (len(prev_tokens & curr_tokens) / max(1, min(len(prev_tokens), len(curr_tokens))))
+            if (prev_tokens and curr_tokens)
+            else 1.0
+        )
+        if overlap < 0.35 and opening_head and not has_physical_transition:
+            reported_loc_jump = True
             violations.append(
                 (
                     "continuity_reset",
                     f"missing transition: '{prev_loc}' -> '{curr_loc}'",
                     (
                         f"Location shifted from '{prev_loc}' to '{curr_loc}' without an explicit physical transition. "
-                        f"Begin this scene by moving smoothly from '{prev_pos}'."
+                        f"Begin this scene by moving slowly from '{prev_pos}' (standing, walking, settling)."
                     ),
                 )
             )
 
-    # 3. Consistencia de iluminación (no saltar de lámpara/hogar a antorchas sin transición de lugar)
-    if prev_light and curr_light:
+    # 2b. Consistencia de sub-zona (ej. frente a la chimenea -> en la cama) y postura (`current_posture`)
+    if not reported_loc_jump and opening_head:
+        prev_zone = _extract_family_match(f"{prev_loc} {prev_pos}", _SLEEP_SUBROOM_ZONES)
+        curr_zone = _extract_family_match(f"{curr_loc} {curr_pos} {opening_head}", _SLEEP_SUBROOM_ZONES)
+        if prev_zone and curr_zone and prev_zone != curr_zone and not has_physical_transition:
+            violations.append(
+                (
+                    "continuity_reset",
+                    f"sub-room teleport: {prev_zone} ('{prev_loc}') -> {curr_zone} ('{curr_loc or opening_head[:80]}')",
+                    (
+                        f"Teleportation detected from {prev_zone} to {curr_zone} without physical movement. "
+                        f"Write 2-3 slow, natural transition sentences (rising from '{prev_pos}', walking across the room, "
+                        f"settling into '{curr_loc or curr_zone}')."
+                    ),
+                )
+            )
+        else:
+            prev_posture = _extract_family_match(prev_pos, _SLEEP_POSTURE_FAMILIES)
+            curr_posture_source = curr_pos if (curr_pos and curr_pos != prev_pos) else opening_head
+            curr_posture = _extract_family_match(curr_posture_source, _SLEEP_POSTURE_FAMILIES)
+            if prev_posture and curr_posture and prev_posture != curr_posture and not has_physical_transition:
+                violations.append(
+                    (
+                        "continuity_reset",
+                        f"posture jump: '{prev_pos}' ({prev_posture}) -> '{curr_pos or opening_head[:80]}' ({curr_posture})",
+                        (
+                            f"Posture changed abruptly from {prev_posture} ('{prev_pos}') to {curr_posture} without transition. "
+                            "Narrate the slow physical movement (standing up, stepping slowly, sitting or lying down)."
+                        ),
+                    )
+                )
+
+    # 3. Consistencia de fuente de luz (`active_light_source` / `lighting`)
+    if prev_light and (curr_light or opening_head):
         prev_has_torch = bool(re.search(r"\btorch(?:es|lit)?\b", prev_light, re.IGNORECASE))
         curr_has_torch = bool(re.search(r"\btorch(?:es|lit)?\b", curr_light, re.IGNORECASE))
         if not prev_has_torch and curr_has_torch and prev_domain == "indoor_wooden_cabin":
@@ -710,6 +939,158 @@ def detect_sleep_world_state_contradictions(
                         "Preserve consistent, gentle nocturnal lighting across scenes."
                     ),
                 )
+            )
+        else:
+            prev_lights = _extract_all_family_matches(prev_light, _SLEEP_LIGHT_SOURCE_FAMILIES)
+            curr_state_lights = _extract_all_family_matches(curr_light, _SLEEP_LIGHT_SOURCE_FAMILIES)
+            portable_lights = {"candle", "oil_lamp", "lantern"}
+            prev_portable = prev_lights & portable_lights
+            curr_portable = curr_state_lights & portable_lights
+            if not curr_portable and not has_physical_transition:
+                curr_portable = _extract_all_family_matches(opening_head, _SLEEP_LIGHT_SOURCE_FAMILIES) & portable_lights
+            if (
+                prev_portable
+                and curr_portable
+                and not (prev_portable & curr_portable)
+                and not _SLEEP_LIGHT_TRANSITION_RE.search(curr_text)
+            ):
+                violations.append(
+                    (
+                        "prop_contradiction",
+                        f"active_light_source swap: '{prev_light}' -> '{curr_light or ', '.join(sorted(curr_portable))}'",
+                        (
+                            f"Active light source switched silently from '{prev_light}' to '{curr_light or ', '.join(sorted(curr_portable))}'. "
+                            "Either keep the same light source or narrate blowing out/carrying/lighting it naturally."
+                        ),
+                    )
+                )
+
+    return violations
+
+
+def extract_sleep_sensory_motifs(text: str) -> list[str]:
+    """Extrae motivos y plantillas sensoriales recurrentes de una escena `sleep_history` para exclusión temporal."""
+    if not text or not text.strip():
+        return []
+    motifs: list[str] = []
+    seen: set[str] = set()
+
+    def _add(label: str) -> None:
+        cleaned = " ".join(label.split()).strip().lower()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            motifs.append(cleaned)
+
+    for canonical_label, pattern in _SLEEP_SENSORY_MOTIF_TEMPLATES:
+        for match in pattern.finditer(text):
+            _add(canonical_label)
+            exact = " ".join(match.group(0).split()).strip().lower()
+            if exact and exact != canonical_label:
+                _add(exact)
+
+    for pattern in _SLEEP_SENSORY_EXTRACT_PATTERNS:
+        for match in pattern.finditer(text):
+            phrase = " ".join(match.group(0).split()).strip().lower()
+            if len(phrase) >= 8:
+                _add(phrase)
+
+    return motifs
+
+
+def detect_sleep_sensory_motif_repetition(
+    blocks_data: Sequence[tuple[int, str, Sequence[str]]],
+    *,
+    window_blocks: int = 2,
+) -> list[tuple[int, str, int]]:
+    """Detecta repetición de motivos/frases sensoriales dentro de una escena o en escenas cercanas (`window_blocks`).
+
+    `blocks_data` contiene tuplas `(block_index, narration_text, declared_used_sensory_motifs)`.
+    Devuelve lista de `(block_index, repeated_motif, origin_block_index)`.
+    """
+    violations: list[tuple[int, str, int]] = []
+    seen_violations: set[tuple[int, str]] = set()
+    recent_motifs: list[tuple[int, str]] = []  # (origin_block_index, canonical_motif)
+
+    for blk_idx, text, declared_motifs in blocks_data:
+        if not text:
+            continue
+
+        # 1) Repetición de la misma plantilla sensorial >= 2 veces dentro del mismo bloque
+        for canonical_label, pattern in _SLEEP_SENSORY_MOTIF_TEMPLATES:
+            hits = list(pattern.finditer(text))
+            if len(hits) >= 2:
+                key = (blk_idx, canonical_label)
+                if key not in seen_violations:
+                    seen_violations.add(key)
+                    violations.append((blk_idx, canonical_label, blk_idx))
+
+        # 2) Repetición contra bloques recientes dentro de `window_blocks`
+        curr_motifs = set(extract_sleep_sensory_motifs(text))
+        lowered_text = " ".join(text.lower().split())
+        for origin_idx, motif in recent_motifs:
+            if blk_idx <= origin_idx or (blk_idx - origin_idx) > window_blocks:
+                continue
+            matched = motif in curr_motifs or (len(motif) >= 10 and motif in lowered_text)
+            if matched:
+                key = (blk_idx, motif)
+                if key not in seen_violations:
+                    seen_violations.add(key)
+                    violations.append((blk_idx, motif, origin_idx))
+
+        # Registrar motivos de este bloque para los bloques siguientes
+        block_motifs: list[str] = list(curr_motifs)
+        for item in declared_motifs:
+            cleaned = " ".join(str(item).split()).strip().lower()
+            if len(cleaned) >= 6 and cleaned not in block_motifs:
+                block_motifs.append(cleaned)
+        for m in block_motifs:
+            recent_motifs.append((blk_idx, m))
+
+    return violations
+
+
+def detect_sleep_syntactic_monotony(text: str) -> list[str]:
+    """Detecta efecto IA monótono: cadenas de `cláusula + gerundio` o longitud de oración casi idéntica."""
+    if not text or not text.strip():
+        return []
+    violations: list[str] = []
+    sentences: list[str] = []
+    for para in _PARAGRAPH_SPLIT_RE.split(text.strip()):
+        sentences.extend(s.strip() for s in _SENTENCE_SPLIT_RE.split(para.strip()) if s.strip())
+
+    if len(sentences) < 3:
+        return []
+
+    # 1) Cadenas de 3+ oraciones seguidas con patrón `cláusula + , gerundio`
+    gerund_flags = [bool(_CLAUSE_GERUND_TAIL_RE.search(sent)) for sent in sentences]
+    streak = 0
+    max_streak = 0
+    for flag in gerund_flags:
+        if flag:
+            streak += 1
+            max_streak = max(max_streak, streak)
+        else:
+            streak = 0
+    if max_streak >= 3:
+        violations.append(
+            f"Syntactic monotony: {max_streak} consecutive sentences use the same 'clause + gerund' (, ...ing) structure"
+        )
+    elif len(sentences) >= 5:
+        gerund_ratio = sum(gerund_flags) / len(sentences)
+        if gerund_ratio >= 0.45:
+            violations.append(
+                f"Syntactic monotony: {round(gerund_ratio * 100)}% of sentences end with repetitive ', <gerund>ing' tails"
+            )
+
+    # 2) Longitud de oraciones excesivamente uniforme (baja desviación estándar en >= 6 oraciones)
+    if len(sentences) >= 6:
+        word_counts = [len(_WORD_TOKEN_RE.findall(s)) for s in sentences]
+        mean_len = sum(word_counts) / len(word_counts)
+        variance = sum((c - mean_len) ** 2 for c in word_counts) / len(word_counts)
+        std_dev = variance ** 0.5
+        if std_dev < 2.2:
+            violations.append(
+                f"Uniform sentence length monotony (mean={mean_len:.1f} words, std={std_dev:.2f} across {len(sentences)} sentences)"
             )
 
     return violations
@@ -1775,6 +2156,21 @@ def run_script_console_qa_gate(
                 )
             )
 
+        meta_hits = detect_script_meta_commentary(text)
+        if meta_hits:
+            report.findings.append(
+                ScriptQAFinding(
+                    severity="error",
+                    category="meta_commentary",
+                    scene_id=scene_id,
+                    samples=tuple(meta_hits[:6]),
+                    message=(
+                        f"Escena {scene_id}: meta-comentario de guion prohibido detectado en narration_text "
+                        f"({', '.join(meta_hits[:6])})."
+                    ),
+                )
+            )
+
         if word_count == 0:
             report.findings.append(
                 ScriptQAFinding(
@@ -1800,6 +2196,26 @@ def run_script_console_qa_gate(
                     category="section_length",
                     scene_id=scene_id,
                     message=f"Escena {scene_id}: sección excesivamente larga ({word_count} palabras).",
+                )
+            )
+
+    if len(scenes) >= 2:
+        scene_texts = [str(getattr(sc, "narration_text", "") or "") for sc in scenes]
+        scene_ids = [getattr(sc, "scene_id", idx + 1) for idx, sc in enumerate(scenes)]
+        for ov in detect_consecutive_scenes_overlaps(scene_texts):
+            curr_sid = scene_ids[ov.scene_index - 1] if 1 <= ov.scene_index <= len(scene_ids) else ov.scene_index
+            prev_sid = scene_ids[ov.prev_scene_index - 1] if 1 <= ov.prev_scene_index <= len(scene_ids) else ov.prev_scene_index
+            report.findings.append(
+                ScriptQAFinding(
+                    severity="warning",
+                    category="consecutive_scene_overlap",
+                    scene_id=curr_sid,
+                    samples=ov.shared_ngrams[:4],
+                    message=(
+                        f"Escena {curr_sid}: alto solapamiento de n-gramas con la Escena {prev_sid} "
+                        f"(similitud={ov.overlap_ratio:.2f}, n-gramas compartidos={ov.shared_count}: "
+                        f"{', '.join(ov.shared_ngrams[:3])})."
+                    ),
                 )
             )
 
@@ -2511,18 +2927,85 @@ def _format_canonical_date_human(date_str: str, year: int | None, month: int | N
     return date_str
 
 
+_BC_YEAR_RANGE_RE = re.compile(
+    r"\b(\d{1,4})\s*(?:–|-|to)\s*(\d{1,4})\s*(?:BC|BCE)\b",
+    re.IGNORECASE,
+)
+_BC_YEAR_SINGLE_RE = re.compile(
+    r"\b(\d{1,4})\s*(?:BC|BCE)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_signed_years(text: str) -> list[int]:
+    """Extrae años con signo (`BC`/`BCE` negativos, 4 dígitos modernos positivos) de un texto."""
+    if not text:
+        return []
+    years: list[int] = []
+    # 1) Rangos BC/BCE (ej. "150-100 BC" -> -150, -100)
+    consumed_spans: list[tuple[int, int]] = []
+    for match in _BC_YEAR_RANGE_RE.finditer(text):
+        consumed_spans.append(match.span())
+        for grp in (match.group(1), match.group(2)):
+            val = int(grp)
+            if 1 <= val <= 5000:
+                years.append(-val)
+
+    def _in_consumed(start: int, end: int) -> bool:
+        return any(s <= start and end <= e for s, e in consumed_spans)
+
+    # 2) Años individuales BC/BCE (ej. "205 BC" -> -205)
+    for match in _BC_YEAR_SINGLE_RE.finditer(text):
+        if _in_consumed(*match.span()):
+            continue
+        consumed_spans.append(match.span())
+        val = int(match.group(1))
+        if 1 <= val <= 5000:
+            years.append(-val)
+
+    # 3) Años modernos de 4 dígitos (1000..2099) que no fueron parte de una mención BC/BCE
+    for match in _FOUR_DIGIT_YEAR_RE.finditer(text):
+        if _in_consumed(*match.span()):
+            continue
+        years.append(int(match.group(0)))
+
+    return years
+
+
+def _collect_fact_pack_corpus(fact_pack: Any) -> str:
+    if fact_pack is None:
+        return ""
+    parts: list[str] = []
+    for attr in ("topic", "source_title", "verified_summary"):
+        val = getattr(fact_pack, attr, None)
+        if isinstance(val, str) and val.strip():
+            parts.append(val.strip())
+    for entry in getattr(fact_pack, "verified_timeline", ()) or ():
+        d = getattr(entry, "date", "")
+        e = getattr(entry, "event", "")
+        if d:
+            parts.append(str(d))
+        if e:
+            parts.append(str(e))
+    for fact in getattr(fact_pack, "key_facts", ()) or ():
+        if isinstance(fact, str) and fact.strip():
+            parts.append(fact.strip())
+    return " ".join(parts)
+
+
 def validate_scene_against_story_bible(
     scene_text: str,
     story_bible: Any,
     *,
     scene_id: int = 1,
+    fact_pack: Any | None = None,
 ) -> list[SceneStoryBibleIssue]:
     """Valida deterministamente UNA escena individual de `02_script.json` contra `StoryBible`.
 
     Verifica:
     a) Debe mencionar al menos una entidad de `canonical_subject` / `canonical_entities`.
     b) No debe introducir ciudades/países ajenos a `canonical_location` (salvo que figuren en `story_bible`)
-       ni años fuera de `canonical_timeframe` (salvo que figuren explícitamente en `story_bible`).
+       ni años fuera de `canonical_timeframe` (salvo que figuren explícitamente en `story_bible` o `fact_pack`).
     c) Si menciona un hito de `verified_timeline` o una fecha día+mes, no debe contradecir la fecha canónica.
     """
     issues: list[SceneStoryBibleIssue] = []
@@ -2538,7 +3021,9 @@ def validate_scene_against_story_bible(
     verified_timeline = list(getattr(story_bible, "verified_timeline", ()) or ())
 
     bible_corpus = _collect_story_bible_corpus(story_bible)
-    bible_corpus_lower = bible_corpus.casefold()
+    fact_pack_corpus = _collect_fact_pack_corpus(fact_pack)
+    combined_corpus = f"{bible_corpus} {fact_pack_corpus}".strip()
+    bible_corpus_lower = combined_corpus.casefold()
 
     # a) Debe mencionar al menos una entidad de canonical_subject / canonical_entities
     anchors = [a for a in (canonical_subject, *canonical_entities) if a]
@@ -2579,21 +3064,21 @@ def validate_scene_against_story_bible(
                 )
             )
 
-    # b.2) No debe introducir años fuera de canonical_timeframe (salvo los explícitos en story_bible)
-    timeframe_years = [int(y) for y in _FOUR_DIGIT_YEAR_RE.findall(canonical_timeframe)]
-    explicit_bible_years = {int(y) for y in _FOUR_DIGIT_YEAR_RE.findall(bible_corpus)}
-    if timeframe_years or explicit_bible_years:
+    # b.2) No debe introducir años fuera de canonical_timeframe (salvo los explícitos en story_bible o fact_pack)
+    timeframe_years = extract_signed_years(canonical_timeframe)
+    explicit_allowed_years = set(extract_signed_years(combined_corpus))
+    if timeframe_years or explicit_allowed_years:
         tf_min = min(timeframe_years) if timeframe_years else None
         tf_max = max(timeframe_years) if timeframe_years else None
         bad_years: list[str] = []
-        for y_str in _FOUR_DIGIT_YEAR_RE.findall(scene_text):
-            y_val = int(y_str)
-            if y_val in explicit_bible_years:
+        for y_val in extract_signed_years(scene_text):
+            if y_val in explicit_allowed_years:
                 continue
             if tf_min is not None and tf_max is not None and tf_min <= y_val <= tf_max:
                 continue
-            if y_str not in bad_years:
-                bad_years.append(y_str)
+            y_label = f"{abs(y_val)} BC" if y_val < 0 else str(y_val)
+            if y_label not in bad_years:
+                bad_years.append(y_label)
         if bad_years:
             issues.append(
                 SceneStoryBibleIssue(
@@ -2602,7 +3087,7 @@ def validate_scene_against_story_bible(
                     quote=", ".join(bad_years[:4]),
                     reason=(
                         f"Scene {scene_id} introduces year(s) outside canonical_timeframe "
-                        f"('{canonical_timeframe}') and not present in story_bible: {', '.join(bad_years[:4])}."
+                        f"('{canonical_timeframe}') and not present in story_bible/fact_pack: {', '.join(bad_years[:4])}."
                     ),
                 )
             )
@@ -2691,8 +3176,10 @@ def validate_scene_against_story_bible(
 def validate_script_scenes_against_story_bible(
     script: Any,
     story_bible: Any,
+    *,
+    fact_pack: Any | None = None,
 ) -> dict[int, list[SceneStoryBibleIssue]]:
-    """Audita CADA escena de `02_script.json` contra `StoryBible`. Devuelve `{scene_id: [issues]}`."""
+    """Audita CADA escena de `02_script.json` contra `StoryBible` (y `FactPack` si existe). Devuelve `{scene_id: [issues]}`."""
     if script is None or story_bible is None:
         return {}
     failures: dict[int, list[SceneStoryBibleIssue]] = {}
@@ -2703,6 +3190,7 @@ def validate_script_scenes_against_story_bible(
             text,
             story_bible,
             scene_id=scene_id,
+            fact_pack=fact_pack,
         )
         if scene_issues:
             failures[scene_id] = scene_issues
@@ -2779,3 +3267,765 @@ def detect_chronological_regression(block_texts: Sequence[str]) -> list[tuple[in
         high_water_year = max(high_water_year, max(years)) if high_water_year is not None else max(years)
 
     return regressions
+
+
+# ---------------------------------------------------------------------------
+# Detectores pre-TTS de meta-comentarios de guion y solapamiento entre escenas
+# ---------------------------------------------------------------------------
+
+
+def detect_script_meta_commentary(text: str) -> list[str]:
+    """Detecta meta-comentarios o resúmenes estructurales dentro de `narration_text`.
+
+    Bloquea frases como 'this scene', 'this chapter', 'setting the stage',
+    'in this section', 'introduces the' y sus equivalentes en español.
+    """
+    if not text or not text.strip():
+        return []
+    matches: list[str] = []
+    seen: set[str] = set()
+    for pattern in _SCRIPT_META_COMMENTARY_PATTERNS:
+        for match in pattern.finditer(text):
+            snippet = match.group(0).strip()
+            key = snippet.casefold()
+            if snippet and key not in seen:
+                seen.add(key)
+                matches.append(snippet)
+    return matches
+
+
+def strip_script_meta_sentences(text: str) -> tuple[str, list[str]]:
+    """Elimina oraciones que contengan meta-comentarios de guion como fallback determinista.
+
+    Devuelve `(texto_limpio, meta_frases_encontradas)`. Si todas las oraciones contenían
+    meta-comentarios, devuelve las frases detectadas sin vaciar el texto original.
+    """
+    if not text or not text.strip():
+        return text, []
+    found = detect_script_meta_commentary(text)
+    if not found:
+        return text, []
+
+    cleaned_paragraphs: list[str] = []
+    for para in _PARAGRAPH_SPLIT_RE.split(text.strip()):
+        sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(para.strip()) if s.strip()]
+        kept = [s for s in sentences if not detect_script_meta_commentary(s)]
+        if kept:
+            cleaned_paragraphs.append(" ".join(kept))
+
+    if not cleaned_paragraphs:
+        return text.strip(), found
+    return "\n\n".join(cleaned_paragraphs), found
+
+
+_ENTITY_MASK_SENTINEL = "\u241e"
+CONSECUTIVE_OVERLAP_WARNING_THRESHOLD = 0.15
+CONSECUTIVE_OVERLAP_BLOCKING_THRESHOLD = 0.22
+
+
+@dataclass(frozen=True, slots=True)
+class ConsecutiveSceneOverlap:
+    """Solapamiento de n-gramas entre dos escenas consecutivas (warning 0.15–0.21, blocker >= 0.22)."""
+
+    prev_scene_index: int
+    scene_index: int
+    overlap_ratio: float
+    opening_overlap_ratio: float
+    shared_count: int
+    shared_ngrams: tuple[str, ...]
+    severity: Literal["warning", "blocker"] = "blocker"
+
+
+def collect_overlap_excluded_entities(
+    *,
+    story_bible: Any | None = None,
+    fact_pack: Any | None = None,
+    fact_sheet: Any | None = None,
+    topic: str | None = None,
+    extra_entities: Sequence[str] = (),
+) -> list[str]:
+    """Recopila entidades canónicas del tema (título, museos, lugares, entidades) a enmascarar antes de medir overlap."""
+    raw: list[str] = []
+
+    def _add(value: str | None) -> None:
+        if not value or not isinstance(value, str):
+            return
+        cleaned = re.sub(r"\s+", " ", value).strip(" ,.;:()[]\"'’")
+        if len(cleaned) < 3:
+            return
+        raw.append(cleaned)
+        # Si es título con subtítulo ("The Antikythera Mechanism: ..."), incluir también la cabeza
+        for sep in (":", "—", " - "):
+            if sep in cleaned:
+                head = cleaned.split(sep, 1)[0].strip()
+                if len(head) >= 3:
+                    raw.append(head)
+                break
+        # Quitar artículo inicial ("The Antikythera Mechanism" -> "Antikythera Mechanism")
+        no_article = re.sub(r"^(?:the|a|an|el|la|los|las)\s+", "", cleaned, flags=re.IGNORECASE).strip()
+        if len(no_article) >= 3 and no_article != cleaned:
+            raw.append(no_article)
+
+    _add(topic)
+    if story_bible is not None:
+        _add(getattr(story_bible, "canonical_subject", None))
+        loc = getattr(story_bible, "canonical_location", None)
+        _add(loc)
+        if isinstance(loc, str):
+            for part in re.split(r"[,/]", loc):
+                _add(part)
+        for ent in getattr(story_bible, "canonical_entities", ()) or ():
+            _add(str(ent))
+
+    if fact_pack is not None:
+        _add(getattr(fact_pack, "topic", None))
+        _add(getattr(fact_pack, "source_title", None))
+        for ent in getattr(fact_pack, "verified_entities", ()) or ():
+            _add(str(ent))
+
+    if fact_sheet is not None:
+        _add(getattr(fact_sheet, "canonical_subject", None))
+        for loc_attr in ("real_location", "exact_location"):
+            loc_val = getattr(fact_sheet, loc_attr, None)
+            _add(loc_val)
+            if isinstance(loc_val, str):
+                for part in re.split(r"[,/]", loc_val):
+                    _add(part)
+        for person in getattr(fact_sheet, "key_people", ()) or ():
+            _add(str(person))
+        for ent_obj in getattr(fact_sheet, "entities", ()) or ():
+            _add(getattr(ent_obj, "name", None))
+
+    for extra in extra_entities:
+        _add(extra)
+
+    dedup: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        key = item.casefold()
+        if key not in seen:
+            seen.add(key)
+            dedup.append(item)
+    dedup.sort(key=len, reverse=True)
+    return dedup
+
+
+def _mask_canonical_entities(text: str, excluded_entities: Sequence[str] = ()) -> str:
+    """Enmascara entidades canónicas con un separador de segmento para no inflar n-gramas compartidos."""
+    if not text or not excluded_entities:
+        return text
+    masked = text
+    candidates = sorted(
+        {re.sub(r"\s+", " ", str(e)).strip() for e in excluded_entities if str(e).strip() and len(str(e).strip()) >= 3},
+        key=len,
+        reverse=True,
+    )
+    for ent in candidates:
+        pattern = re.compile(rf"(?<!\w){re.escape(ent)}(?!\w)", re.IGNORECASE)
+        masked = pattern.sub(f" {_ENTITY_MASK_SENTINEL} ", masked)
+    return masked
+
+
+def _scene_content_ngrams(
+    text: str,
+    ngram_size: int = 3,
+    *,
+    excluded_entities: Sequence[str] = (),
+) -> set[tuple[str, ...]]:
+    masked = _mask_canonical_entities(text, excluded_entities) if excluded_entities else text
+    segments = masked.split(_ENTITY_MASK_SENTINEL)
+    grams: set[tuple[str, ...]] = set()
+    for seg in segments:
+        tokens = _WORD_TOKEN_RE.findall(seg.lower())
+        if len(tokens) < ngram_size:
+            continue
+        for i in range(len(tokens) - ngram_size + 1):
+            gram = tuple(tokens[i : i + ngram_size])
+            content_hits = sum(
+                1 for tok in gram if (len(tok) >= 3 or tok.isdigit()) and tok not in _GUARD_STOPWORDS
+            )
+            if content_hits >= 2:
+                grams.add(gram)
+    return grams
+
+
+def detect_consecutive_scene_overlap(
+    prev_text: str,
+    curr_text: str,
+    *,
+    prev_scene_index: int = 1,
+    scene_index: int = 2,
+    ngram_size: int = 3,
+    similarity_threshold: float = CONSECUTIVE_OVERLAP_BLOCKING_THRESHOLD,
+    warning_threshold: float = CONSECUTIVE_OVERLAP_WARNING_THRESHOLD,
+    opening_similarity_threshold: float = CONSECUTIVE_OVERLAP_BLOCKING_THRESHOLD,
+    min_shared_ngrams: int = 3,
+    opening_words: int = 80,
+    excluded_entities: Sequence[str] = (),
+) -> ConsecutiveSceneOverlap | None:
+    """Detecta si una escena repite el contenido/introducción de la escena anterior mediante n-gram overlap.
+
+    - Enmascara `excluded_entities` antes de extraer n-gramas para eliminar falsos positivos por entidades del tema.
+    - `overlap >= similarity_threshold` (0.22 por defecto) -> `severity="blocker"`.
+    - `warning_threshold <= overlap < similarity_threshold` (0.15–0.21) -> `severity="warning"` (no bloqueante).
+    """
+    if not prev_text or not curr_text:
+        return None
+    prev_grams = _scene_content_ngrams(prev_text, ngram_size=ngram_size, excluded_entities=excluded_entities)
+    curr_grams = _scene_content_ngrams(curr_text, ngram_size=ngram_size, excluded_entities=excluded_entities)
+    if not prev_grams or not curr_grams:
+        return None
+
+    shared = sorted(" ".join(g) for g in (prev_grams & curr_grams))
+    overlap_ratio = len(shared) / min(len(prev_grams), len(curr_grams))
+
+    curr_head_text = " ".join(curr_text.split()[:opening_words])
+    curr_head_grams = _scene_content_ngrams(
+        curr_head_text,
+        ngram_size=ngram_size,
+        excluded_entities=excluded_entities,
+    )
+    head_shared = sorted(" ".join(g) for g in (prev_grams & curr_head_grams)) if curr_head_grams else []
+    opening_overlap_ratio = (len(head_shared) / len(curr_head_grams)) if curr_head_grams else 0.0
+
+    min_count = max(2, min(min_shared_ngrams, 3))
+    effective_full = overlap_ratio if len(shared) >= min_count else 0.0
+    effective_head = opening_overlap_ratio if len(head_shared) >= min_count else 0.0
+    effective_ratio = max(effective_full, effective_head)
+
+    is_blocker = (effective_full >= similarity_threshold) or (effective_head >= opening_similarity_threshold)
+    is_warning = (not is_blocker) and (effective_ratio >= warning_threshold)
+
+    if not (is_blocker or is_warning):
+        return None
+
+    reported = tuple((head_shared if (effective_head > effective_full and head_shared) else shared)[:6])
+    return ConsecutiveSceneOverlap(
+        prev_scene_index=prev_scene_index,
+        scene_index=scene_index,
+        overlap_ratio=round(effective_ratio, 4),
+        opening_overlap_ratio=round(opening_overlap_ratio, 4),
+        shared_count=max(len(shared), len(head_shared)),
+        shared_ngrams=reported,
+        severity="blocker" if is_blocker else "warning",
+    )
+
+
+def detect_consecutive_scenes_overlaps(
+    scene_texts: Sequence[str],
+    *,
+    ngram_size: int = 3,
+    similarity_threshold: float = CONSECUTIVE_OVERLAP_BLOCKING_THRESHOLD,
+    warning_threshold: float = CONSECUTIVE_OVERLAP_WARNING_THRESHOLD,
+    opening_similarity_threshold: float = CONSECUTIVE_OVERLAP_BLOCKING_THRESHOLD,
+    min_shared_ngrams: int = 3,
+    opening_words: int = 80,
+    excluded_entities: Sequence[str] = (),
+) -> list[ConsecutiveSceneOverlap]:
+    """Evalúa todos los pares consecutivos `(escena i, escena i+1)` buscando solapamiento de n-gramas."""
+    overlaps: list[ConsecutiveSceneOverlap] = []
+    for idx in range(len(scene_texts) - 1):
+        hit = detect_consecutive_scene_overlap(
+            scene_texts[idx],
+            scene_texts[idx + 1],
+            prev_scene_index=idx + 1,
+            scene_index=idx + 2,
+            ngram_size=ngram_size,
+            similarity_threshold=similarity_threshold,
+            warning_threshold=warning_threshold,
+            opening_similarity_threshold=opening_similarity_threshold,
+            min_shared_ngrams=min_shared_ngrams,
+            opening_words=opening_words,
+            excluded_entities=excluded_entities,
+        )
+        if hit is not None:
+            overlaps.append(hit)
+    return overlaps
+
+
+# ---------------------------------------------------------------------------
+# Anti-looping de aperturas, guard de entidades contra FactPack, citas y pulp
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class RepeatedSceneOpening:
+    """Detecta que una escena abre con >60% de similitud respecto de una escena anterior."""
+
+    prev_scene_index: int
+    scene_index: int
+    similarity_ratio: float
+    match_kind: Literal["first_sentence", "opening_tokens"]
+    prev_opening: str
+    curr_opening: str
+
+
+def _normalize_ascii_lower(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return stripped.casefold()
+
+
+def _opening_tokens(text: str) -> list[str]:
+    return _WORD_TOKEN_RE.findall(_normalize_ascii_lower(text))
+
+
+def _first_sentence_text(text: str) -> str:
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    parts = _SENTENCE_SPLIT_RE.split(stripped, maxsplit=1)
+    return parts[0].strip()
+
+
+def _token_sequence_similarity(tokens_a: Sequence[str], tokens_b: Sequence[str]) -> float:
+    if not tokens_a or not tokens_b:
+        return 0.0
+    seq_ratio = SequenceMatcher(None, tokens_a, tokens_b).ratio()
+    counter_a = Counter(tokens_a)
+    counter_b = Counter(tokens_b)
+    overlap = sum((counter_a & counter_b).values())
+    bag_ratio = overlap / max(len(tokens_a), len(tokens_b))
+    return max(seq_ratio, bag_ratio)
+
+
+def detect_repeated_scene_opening(
+    prev_text: str,
+    curr_text: str,
+    *,
+    prev_scene_index: int = 1,
+    scene_index: int = 2,
+    threshold: float = 0.60,
+    prefix_tokens: int = 10,
+) -> RepeatedSceneOpening | None:
+    """Bloquea si la 1.ª oración o los primeros 8-10 tokens normalizados coinciden en >60%."""
+    if not prev_text or not curr_text:
+        return None
+
+    prev_sent = _first_sentence_text(prev_text)
+    curr_sent = _first_sentence_text(curr_text)
+    prev_sent_toks = _opening_tokens(prev_sent)
+    curr_sent_toks = _opening_tokens(curr_sent)
+
+    sent_ratio = (
+        _token_sequence_similarity(prev_sent_toks, curr_sent_toks)
+        if len(prev_sent_toks) >= 4 and len(curr_sent_toks) >= 4
+        else 0.0
+    )
+
+    prev_all_toks = _opening_tokens(prev_text)
+    curr_all_toks = _opening_tokens(curr_text)
+    win = max(8, min(prefix_tokens, len(prev_all_toks), len(curr_all_toks)))
+    prefix_ratio = (
+        _token_sequence_similarity(prev_all_toks[:win], curr_all_toks[:win])
+        if len(prev_all_toks) >= 6 and len(curr_all_toks) >= 6
+        else 0.0
+    )
+
+    if sent_ratio <= threshold and prefix_ratio <= threshold:
+        return None
+
+    if sent_ratio >= prefix_ratio:
+        return RepeatedSceneOpening(
+            prev_scene_index=prev_scene_index,
+            scene_index=scene_index,
+            similarity_ratio=round(sent_ratio, 4),
+            match_kind="first_sentence",
+            prev_opening=prev_sent[:160],
+            curr_opening=curr_sent[:160],
+        )
+    return RepeatedSceneOpening(
+        prev_scene_index=prev_scene_index,
+        scene_index=scene_index,
+        similarity_ratio=round(prefix_ratio, 4),
+        match_kind="opening_tokens",
+        prev_opening=" ".join(prev_all_toks[:win]),
+        curr_opening=" ".join(curr_all_toks[:win]),
+    )
+
+
+def detect_repeated_scene_openings(
+    scene_texts: Sequence[str],
+    *,
+    threshold: float = 0.60,
+    prefix_tokens: int = 10,
+) -> list[RepeatedSceneOpening]:
+    """Compara la apertura de cada escena i contra TODAS las escenas anteriores j < i."""
+    findings: list[RepeatedSceneOpening] = []
+    for curr_idx in range(1, len(scene_texts)):
+        best_hit: RepeatedSceneOpening | None = None
+        for prev_idx in range(curr_idx):
+            hit = detect_repeated_scene_opening(
+                scene_texts[prev_idx],
+                scene_texts[curr_idx],
+                prev_scene_index=prev_idx + 1,
+                scene_index=curr_idx + 1,
+                threshold=threshold,
+                prefix_tokens=prefix_tokens,
+            )
+            if hit is not None and (best_hit is None or hit.similarity_ratio > best_hit.similarity_ratio):
+                best_hit = hit
+        if best_hit is not None:
+            findings.append(best_hit)
+    return findings
+
+
+@dataclass(frozen=True, slots=True)
+class UnverifiedEntityFinding:
+    """Nombre propio de persona detectado fuera de `fact_pack.verified_entities`."""
+
+    entity: str
+    location: Literal["chapter_title", "narration_text"]
+    context: str
+
+
+_PERSON_CANDIDATE_RE = re.compile(
+    r"\b([A-ZÀ-Ý][a-zà-ÿ'’-]{1,22}"
+    r"(?:\s+(?:(?:de|da|di|del|della|van|von|der|den|la|le)\s+)?"
+    r"[A-ZÀ-Ý][a-zà-ÿ'’-]{1,22}){1,3})\b"
+)
+
+_PERSON_LEADING_NON_NAMES = frozenset(
+    {
+        "in", "on", "at", "by", "for", "from", "with", "into", "after", "before",
+        "during", "however", "although", "while", "when", "where", "since", "until",
+        "within", "through", "amidst", "among", "according", "including", "near",
+        "off", "under", "over", "about", "around", "recognizing", "realizing",
+        "discovered", "found", "examined", "published", "over", "each", "these",
+        "this", "that", "those", "one", "some", "many", "most", "now", "as",
+        "and", "but", "yet", "still", "even", "here", "there", "the", "a", "an",
+        "its", "his", "her", "their", "our", "initial", "detailed", "modern",
+        "historical", "ancient", "early", "late", "further", "later", "final",
+    }
+)
+
+_NON_PERSON_PHRASE_TOKENS = frozenset(
+    {
+        "sea", "ocean", "island", "islands", "museum", "university", "institute",
+        "academy", "college", "library", "archive", "archives", "ministry",
+        "department", "empire", "kingdom", "republic", "century", "era", "age",
+        "period", "war", "battle", "expedition", "mechanism", "device", "computer",
+        "calendar", "cycle", "shipwreck", "wreck", "coast", "bay", "gulf", "strait",
+        "river", "lake", "mountain", "mountains", "valley", "desert", "forest",
+        "harbor", "harbour", "port", "city", "town", "street", "square", "palace",
+        "temple", "church", "cathedral", "basilica", "bridge", "tower", "castle",
+        "fort", "park", "station", "hotel", "hospital", "prison", "court",
+        "council", "committee", "society", "foundation", "project", "program",
+        "research", "team", "group", "greece", "greek", "hellenistic", "roman",
+        "byzantine", "mediterranean", "aegean", "atlantic", "pacific", "european",
+        "american", "british", "french", "german", "italian", "spanish", "egyptian",
+        "world", "national", "royal", "archaeological", "scientific", "astronomical",
+        "solar", "lunar", "olympic", "corinthian", "athenian", "spartan", "macedonian",
+        "ptolemaic", "january", "february", "march", "april", "may", "june", "july",
+        "august", "september", "october", "november", "december", "monday", "tuesday",
+        "wednesday", "thursday", "friday", "saturday", "sunday", "spring", "summer",
+        "autumn", "winter", "north", "south", "east", "west", "core", "mystery",
+        "discovery", "analysis", "context", "significance", "design", "components",
+        "interpretations", "symbol", "ingenuity", "function", "examination",
+        "investigation", "evidence", "theories", "legacy", "athens", "antikythera",
+        "rhodes", "syracuse", "paris", "london", "rome", "berlin", "nuremberg",
+        "brazil", "egypt", "france", "germany", "italy", "spain", "england",
+        "bronze", "gold", "silver", "iron", "copper", "stone", "wood", "wooden",
+        "gear", "gears", "wheel", "wheels", "dial", "dials", "fragment", "fragments",
+        "artifact", "artifacts", "artefact", "artefacts", "recovery", "voyage",
+        "wreckage", "depths", "secret", "secrets", "hidden", "lost", "first",
+        "last", "second", "third", "new", "old", "great", "dark", "deep", "silent",
+        "forgotten", "unknown", "unexplained", "strange", "true", "real", "shadow",
+        "shadows", "light", "night", "dawn", "dusk", "storm", "fog", "mist", "water",
+        "waters", "fire", "ice", "snow", "mask", "masks", "lead", "letter", "letters",
+        "note", "notes", "map", "maps", "chart", "charts", "log", "logs", "file",
+        "files", "case", "trail", "path", "road", "door", "room", "hall", "box",
+        "chest", "coin", "coins", "helmet", "crown", "sword", "ship", "boat",
+        "vessel", "crew", "diver", "divers", "captain", "king", "queen", "prince",
+        "emperor", "pharaoh", "oracle", "eclipse", "eclipses", "star", "stars",
+        "moon", "sun", "planet", "planets", "sky", "heavens", "time", "clock",
+        "clockwork", "engine", "machine", "instrument", "tool", "code", "script",
+        "inscription", "inscriptions", "text", "book", "scroll", "manuscript",
+        "record", "records", "report", "reports", "study", "theory", "debate",
+        "answer", "question", "truth", "aftermath", "origin", "origins", "birth",
+        "rise", "fall", "collapse", "decline", "death", "end", "fate", "return",
+        "search", "hunt", "quest", "journey", "crossing", "arrival", "departure",
+        "disappearance", "vanishing", "custody", "cellar", "attack",
+    }
+)
+
+_PERSON_ROLE_OR_ACTION_CUE_RE = re.compile(
+    r"\b(?:archaeologist|historian|curator|scholar|scholars|researcher|researchers|"
+    r"scientist|scientists|professor|doctor|diver|divers|captain|author|writer|"
+    r"expert|experts|explorer|astronomer|mathematician|engineer|investigator|"
+    r"detective|witness|inspector|director|specialist|physicist|philologist|"
+    r"explains|explained|noted|notes|discovered|found|published|reported|examined|"
+    r"argued|concluded|claimed|wrote|said|stated|studied|analyzed|analysed|"
+    r"recorded|records|research|analysis|findings|contributed|proposed|suggested|"
+    r"theorized|hypothesized|identified|spent|felt|realized|like|by)\b",
+    re.IGNORECASE,
+)
+
+_NAME_PARTICLES = frozenset({"de", "da", "di", "del", "della", "van", "von", "der", "den", "la", "le", "of", "the"})
+
+
+def _normalize_entity_tokens(entity: str) -> list[str]:
+    norm = _normalize_ascii_lower(entity)
+    return [tok for tok in _WORD_TOKEN_RE.findall(norm) if tok and tok not in _NAME_PARTICLES]
+
+
+def _is_entity_verified(candidate: str, verified_entities_norm: Sequence[tuple[str, set[str]]]) -> bool:
+    cand_norm = _normalize_ascii_lower(candidate).strip()
+    cand_tokens = set(_normalize_entity_tokens(candidate))
+    if not cand_tokens:
+        return True
+    for ver_norm, ver_tokens in verified_entities_norm:
+        if cand_norm == ver_norm or cand_norm in ver_norm:
+            return True
+        # Todos los tokens significativos del candidato aparecen en la MISMA entidad verificada
+        # (ej. "Derek Price" coincide con "Derek de Solla Price", pero "Marie Thymara Rãe" no coincide con "Marie Curie")
+        if ver_tokens and cand_tokens.issubset(ver_tokens):
+            return True
+    return False
+
+
+def _clean_person_candidate(raw: str) -> str | None:
+    words = raw.strip(" ,.;:()[]\"'’").split()
+    while words and _normalize_ascii_lower(words[0]) in _PERSON_LEADING_NON_NAMES:
+        words.pop(0)
+    if len(words) < 2:
+        return None
+    norm_words = [_normalize_ascii_lower(w) for w in words]
+    if any(w in _NON_PERSON_PHRASE_TOKENS for w in norm_words):
+        return None
+    # Al menos dos palabras sustantivas (sin contar partículas) de longitud >= 2
+    substantive = [w for w in norm_words if w not in _NAME_PARTICLES]
+    if len(substantive) < 2 or any(len(w) < 2 for w in substantive):
+        return None
+    return " ".join(words)
+
+
+def detect_unverified_person_entities(
+    text: str,
+    verified_entities: Sequence[str],
+    *,
+    chapter_title: str | None = None,
+    extra_allowed: Sequence[str] = (),
+) -> list[UnverifiedEntityFinding]:
+    """Detecta nombres propios de personas ausentes de `fact_pack.verified_entities`.
+
+    Revisa `chapter_title` (cualquier nombre propio Capitalizado+Capitalizado no verificado)
+    y `narration_text` (pares Capitalizado+Capitalizado asociados a roles/verbos de
+    investigación/cita o repetidos >= 2 veces en la escena).
+    """
+    all_verified = [e for e in (*verified_entities, *extra_allowed) if e and str(e).strip()]
+    if not all_verified:
+        return []
+
+    verified_norm: list[tuple[str, set[str]]] = [
+        (_normalize_ascii_lower(str(e)).strip(), set(_normalize_entity_tokens(str(e))))
+        for e in all_verified
+    ]
+
+    findings: list[UnverifiedEntityFinding] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    # 1) Revisión estricta de chapter_title
+    if chapter_title and chapter_title.strip():
+        for match in _PERSON_CANDIDATE_RE.finditer(chapter_title):
+            prefix = chapter_title[max(0, match.start() - 6) : match.start()].lower()
+            if re.search(r"\b(?:the|a|an)\s+$", prefix):
+                continue
+            cleaned = _clean_person_candidate(match.group(1))
+            if not cleaned:
+                continue
+            if _is_entity_verified(cleaned, verified_norm):
+                continue
+            key = ("chapter_title", _normalize_ascii_lower(cleaned))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                findings.append(
+                    UnverifiedEntityFinding(
+                        entity=cleaned,
+                        location="chapter_title",
+                        context=chapter_title.strip()[:120],
+                    )
+                )
+
+    # 2) Revisión en narration_text
+    if text and text.strip():
+        candidate_hits: dict[str, list[tuple[str, int, int]]] = {}
+        for match in _PERSON_CANDIDATE_RE.finditer(text):
+            cleaned = _clean_person_candidate(match.group(1))
+            if not cleaned:
+                continue
+            if _is_entity_verified(cleaned, verified_norm):
+                continue
+            norm_key = _normalize_ascii_lower(cleaned)
+            candidate_hits.setdefault(norm_key, []).append((cleaned, match.start(), match.end()))
+
+        for norm_key, occurrences in candidate_hits.items():
+            display_name, first_start, first_end = occurrences[0]
+            has_cue = False
+            snippet = text[max(0, first_start - 45) : min(len(text), first_end + 55)].strip()
+            for _, start, end in occurrences:
+                window = text[max(0, start - 50) : min(len(text), end + 60)]
+                # Chequeo de posesivo directo ('s / ’s) o verbo/rol de investigación/cita
+                after_char = text[end : end + 3]
+                if after_char.startswith(("'s", "’s")) or _PERSON_ROLE_OR_ACTION_CUE_RE.search(window):
+                    has_cue = True
+                    snippet = window.strip()
+                    break
+            if has_cue or len(occurrences) >= 2:
+                key = ("narration_text", norm_key)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    findings.append(
+                        UnverifiedEntityFinding(
+                            entity=display_name,
+                            location="narration_text",
+                            context=re.sub(r"\s+", " ", snippet)[:140],
+                        )
+                    )
+
+    return findings
+
+
+_LONG_SINGLE_QUOTE_RE = re.compile(r"(?<!\w)'([^'\n]{35,350})'(?!\w)")
+_DOUBLE_QUOTE_CONTENT_RE = re.compile(r'["“«]([^"”»\n]{20,350})["”»]')
+
+
+def _collect_fact_pack_corpus(fact_pack: Any) -> str:
+    if fact_pack is None:
+        return ""
+    parts: list[str] = [
+        str(getattr(fact_pack, "topic", "") or ""),
+        str(getattr(fact_pack, "source_title", "") or ""),
+        str(getattr(fact_pack, "verified_summary", "") or ""),
+    ]
+    for item in getattr(fact_pack, "verified_timeline", ()) or ():
+        parts.append(f"{getattr(item, 'date', '')} {getattr(item, 'event', '')}")
+    for ent in getattr(fact_pack, "verified_entities", ()) or ():
+        parts.append(str(ent))
+    for fact in getattr(fact_pack, "key_facts", ()) or ():
+        parts.append(str(fact))
+    for quote in getattr(fact_pack, "verified_quotes", ()) or ():
+        parts.append(str(quote))
+    return " ".join(p for p in parts if p)
+
+
+def detect_unverified_quotes_against_fact_pack(
+    text: str,
+    fact_pack: Any,
+) -> list[str]:
+    """Detecta citas textuales inventadas entre comillas que no existen en `fact_pack`."""
+    if not text or fact_pack is None:
+        return []
+    corpus_norm = re.sub(r"\W+", " ", _normalize_ascii_lower(_collect_fact_pack_corpus(fact_pack))).strip()
+    verified_quotes_norm = [
+        re.sub(r"\W+", " ", _normalize_ascii_lower(str(q))).strip()
+        for q in (getattr(fact_pack, "verified_quotes", ()) or ())
+        if str(q).strip()
+    ]
+
+    fabricated: list[str] = []
+    seen: set[str] = set()
+    for regex in (_DOUBLE_QUOTE_CONTENT_RE, _LONG_SINGLE_QUOTE_RE):
+        for match in regex.finditer(text):
+            raw_quote = match.group(1).strip()
+            if len(raw_quote.split()) < 6:
+                continue
+            q_norm = re.sub(r"\W+", " ", _normalize_ascii_lower(raw_quote)).strip()
+            if not q_norm:
+                continue
+            if any(q_norm in v or v in q_norm for v in verified_quotes_norm):
+                continue
+            if q_norm in corpus_norm:
+                continue
+            if q_norm not in seen:
+                seen.add(q_norm)
+                fabricated.append(raw_quote[:160])
+    return fabricated
+
+
+_TECH_QUANTITY_CLAIM_RE = re.compile(
+    r"\b(?:over\s+|more\s+than\s+|at\s+least\s+|nearly\s+|about\s+|approximately\s+)?"
+    r"(\d{1,3}(?:,\d{3})+|\d{2,})\s+(?:interlocking\s+|meshing\s+|bronze\s+|metal\s+|intricate\s+)?"
+    r"(gears?|parts?|components?|pieces?|teeth|fragments?|dials?|waterwheels?|levers?|wheels?|pulleys?)\b",
+    re.IGNORECASE,
+)
+
+_ALIEN_MECHANISM_TERMS: tuple[str, ...] = (
+    "waterwheel",
+    "waterwheels",
+    "steam engine",
+    "steam-powered",
+    "pendulum clock",
+    "catacombs",
+    "crypt",
+    "crypts",
+)
+
+
+def detect_fact_pack_contradictions(
+    text: str,
+    fact_pack: Any,
+) -> list[str]:
+    """Detecta cifras técnicas o mecanismos ajenos/contradictorios respecto del `fact_pack`."""
+    if not text or fact_pack is None:
+        return []
+    corpus = _collect_fact_pack_corpus(fact_pack)
+    corpus_lower = _normalize_ascii_lower(corpus)
+    corpus_numbers = {n.replace(",", "") for n in re.findall(r"\b\d+(?:,\d{3})*\b", corpus)}
+
+    violations: list[str] = []
+    seen: set[str] = set()
+
+    for match in _TECH_QUANTITY_CLAIM_RE.finditer(text):
+        num_str = match.group(1).replace(",", "")
+        unit = match.group(2).lower()
+        if num_str not in corpus_numbers:
+            msg = f"Unverified numeric/mechanism claim '{match.group(0)}' (number {match.group(1)} for '{unit}' not in fact_pack)"
+            key = msg.casefold()
+            if key not in seen:
+                seen.add(key)
+                violations.append(msg)
+
+    text_lower = _normalize_ascii_lower(text)
+    for term in _ALIEN_MECHANISM_TERMS:
+        if re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text_lower) and not re.search(
+            rf"(?<!\w){re.escape(term)}(?!\w)", corpus_lower
+        ):
+            msg = f"Alien mechanism/setting term '{term}' not present in fact_pack"
+            key = msg.casefold()
+            if key not in seen:
+                seen.add(key)
+                violations.append(msg)
+
+    return violations
+
+
+_PULP_FICTIONALIZATION_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pat, re.IGNORECASE)
+    for pat in (
+        r"\beyes?\s+(?:sparkled|glinted|widened|gleamed|shone)\b",
+        r"\btattered\s+(?:coat|cloak|jacket|clothes)\b",
+        r"\bwearing\s+a\s+flashlight\b",
+        r"\bscent\s+of\s+decay\b",
+        r"\bthick\s+with\s+the\s+scent\s+of\b",
+        r"\b(?:could\s+almost\s+hear|can\s+almost\s+hear)\s+the\s+(?:whispers|echoes)\b",
+        r"\bfelt\s+a\s+sense\s+of\s+(?:awe|excitement|wonder|dread)\b",
+        r"\bair\s+was\s+heavy\s+with\s+the\s+weight\s+of\b",
+    )
+)
+
+
+def detect_pulp_fictionalization(text: str) -> list[str]:
+    """Detecta narración novelada/pulp prohibida en documentales objetivos (`archive_documentary`)."""
+    if not text or not text.strip():
+        return []
+    hits: list[str] = []
+    seen: set[str] = set()
+    for pat in _PULP_FICTIONALIZATION_PATTERNS:
+        for match in pat.finditer(text):
+            val = match.group(0).strip()
+            key = val.casefold()
+            if val and key not in seen:
+                seen.add(key)
+                hits.append(val)
+    return hits

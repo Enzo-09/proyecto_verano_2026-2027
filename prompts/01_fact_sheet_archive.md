@@ -6,9 +6,13 @@ Devolvé ÚNICAMENTE JSON válido con el esquema indicado abajo.
 
 TEMA BLINDADO: esta ficha trata EXCLUSIVAMENTE sobre "{{topic}}". Si el tema es solo un nicho o categoría general, elegí UN único caso concreto y real dentro de ese nicho. Prohibido usar casos, personas, lugares, vehículos, países, siglos o fechas de otros temas reales.
 
+GROUNDING EXTERNO VERIFICADO (`FACT PACK` — FUENTE DE VERDAD CERRADA):
+{{fact_pack_json}}
+
 REGLAS ESTRICTAS DE VERIFICACIÓN DOCUMENTAL (CERO ALUCINACIONES):
+0. ANCLAJE AL FACT PACK: Si `FACT PACK` contiene datos reales (`verified_summary`, `verified_timeline`, `verified_entities`, `key_facts`), TODA persona, lugar, institución, fecha y cifra de esta ficha DEBE provenir EXCLUSIVAMENTE de `FACT PACK`. PROHIBIDO inventar nombres de historiadores, curadores, arqueólogos, testigos o personajes que no figuren en `verified_entities`. PROHIBIDO inventar citas textuales entre comillas que no existan en `FACT PACK`. PROHIBIDO inventar cifras o mecanismos ajenos a `FACT PACK`.
 1. `canonical_subject`: nombre canónico, concreto y exacto del caso histórico del episodio.
-2. `real_year` y `exact_period`: año o mes/año REAL del evento principal (formato `"<MES> <AÑO>"`, `"<AÑO>"` o `"<N> BC"`). PROHIBIDO usar fechas placeholder como `"YYYY-01-01"` o rangos amplios de varios siglos. Si solo se conoce el año o mes, escribí únicamente el año o el mes y año.
+2. `real_year` y `exact_period`: año o mes/año REAL del evento principal (formato `"<MES> <AÑO>"`, `"<AÑO>"` o `"<N> BC"`). PROHIBIDO usar fechas placeholder como `"YYYY-01-01"` o rangos amplios de varios siglos. Si solo se conoce el año o mes, escribí únicamente el año o el mes y año. RESTRICCIÓN ESTRICTA DE PRECISIÓN HISTÓRICA: si no estás 100% seguro de un año exacto o del nombre de un rey/gobernante/personaje, usá una referencia histórica verificable y general (ej. `"early 12th century"`, `"late 14th century"`, `"a successor ruler"`) en lugar de inventar fechas o nombres inexistentes.
 3. `thumbnail_date_label`: etiqueta ultra corta de fecha/época para miniatura (1 a 3 palabras), coherente con `real_year` / `exact_period` (nunca `YYYY-01-01`).
 4. `real_location` y `specific_location`: ubicación geográfica exacta y verificable (lugar concreto, ciudad, región y país). NUNCA inventes direcciones postales, museos ni orígenes alternativos.
 5. `setting_type`: clasificá el escenario físico real del caso en UNA de estas etiquetas exactas para seleccionar fondos visuales coherentes: `coastal_hill | urban_archive | maritime | forest | mountain_snow | desert | interior_archive | aerial | volcanic_climate`. Elegí la etiqueta que corresponda estrictamente al escenario real (usá `maritime` únicamente si el caso ocurre efectivamente en el mar; para zonas terrestres o costeras en tierra firme usá `urban_archive`, `interior_archive`, `forest`, `coastal_hill`, etc.).

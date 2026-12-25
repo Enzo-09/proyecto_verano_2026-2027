@@ -6,7 +6,10 @@ sin modificar jamás los artefactos persistidos para subtítulos o metadatos.
 
 from __future__ import annotations
 
+from pathlib import Path
 import re
+
+import yaml
 
 _ONES: tuple[str, ...] = (
     "zero",
@@ -361,6 +364,144 @@ _LEAD_METAL_AFTER_RE = re.compile(
 
 # Diccionario fonético / de reemplazo por defecto extensible por usuario o etapa.
 DEFAULT_TTS_PHONETIC_LEXICON: dict[str, str] = {}
+DEFAULT_PRONUNCIATION_OVERRIDES_PATH = Path("config") / "pronunciation_overrides.yaml"
+
+_ROMAN_TO_ORDINAL_EN: dict[str, str] = {
+    "I": "first",
+    "II": "second",
+    "III": "third",
+    "IV": "fourth",
+    "V": "fifth",
+    "VI": "sixth",
+    "VII": "seventh",
+    "VIII": "eighth",
+    "IX": "ninth",
+    "X": "tenth",
+    "XI": "eleventh",
+    "XII": "twelfth",
+    "XIII": "thirteenth",
+    "XIV": "fourteenth",
+    "XV": "fifteenth",
+    "XVI": "sixteenth",
+    "XVII": "seventeenth",
+    "XVIII": "eighteenth",
+    "XIX": "nineteenth",
+    "XX": "twentieth",
+    "XXI": "twenty-first",
+    "XXII": "twenty-second",
+    "XXIII": "twenty-third",
+    "XXIV": "twenty-fourth",
+    "XXV": "twenty-fifth",
+}
+
+_ROMAN_TO_CARDINAL_EN: dict[str, str] = {
+    "II": "Two",
+    "III": "Three",
+    "IV": "Four",
+    "V": "Five",
+    "VI": "Six",
+    "VII": "Seven",
+    "VIII": "Eight",
+    "IX": "Nine",
+    "X": "Ten",
+    "XI": "Eleven",
+    "XII": "Twelve",
+    "XIII": "Thirteen",
+    "XIV": "Fourteen",
+    "XV": "Fifteen",
+    "XVI": "Sixteen",
+    "XVII": "Seventeen",
+    "XVIII": "Eighteen",
+    "XIX": "Nineteen",
+    "XX": "Twenty",
+}
+
+# Ordenados de mayor a menor longitud para evitar matches parciales en regex.
+_ROMAN_ALL_PATTERN = "|".join(sorted(_ROMAN_TO_ORDINAL_EN.keys(), key=len, reverse=True))
+_ROMAN_GE2_PATTERN = "|".join(
+    sorted((k for k in _ROMAN_TO_ORDINAL_EN if k != "I"), key=len, reverse=True)
+)
+_ROMAN_CARDINAL_PATTERN = "|".join(sorted(_ROMAN_TO_CARDINAL_EN.keys(), key=len, reverse=True))
+
+_REGNAL_TITLES_PATTERN = (
+    r"King|Queen|Emperor|Empress|Pope|Pharaoh|Tsar|Czar|Sultan|Prince|Princess|"
+    r"Duke|Duchess|Archduke|Kaiser|Shah|Caliph|Grand\s+Duke|Elector|Margrave|Landgrave"
+)
+
+_NON_REGNAL_PREFIXES: tuple[str, ...] = (
+    "World War",
+    "War",
+    "Chapter",
+    "Part",
+    "Act",
+    "Scene",
+    "Book",
+    "Volume",
+    "Section",
+    "Phase",
+    "Stage",
+    "Type",
+    "Class",
+    "Grade",
+    "Tier",
+    "Level",
+    "Mark",
+    "Model",
+    "Apollo",
+    "Voyager",
+    "Gemini",
+    "Mercury",
+    "Saturn",
+    "Division",
+    "Corps",
+    "Army",
+    "Legion",
+    "Article",
+    "Amendment",
+    "Figure",
+    "Table",
+    "Appendix",
+    "Block",
+    "Sector",
+    "Zone",
+    "Deck",
+    "Pier",
+    "Bunker",
+    "Episode",
+    "Series",
+)
+_NON_REGNAL_PREFIX_RE = re.compile(
+    r"\b(" + "|".join(re.escape(p) for p in _NON_REGNAL_PREFIXES) + r")\s+(" + _ROMAN_CARDINAL_PATTERN + r")\b"
+)
+
+# Título monárquico/papal + 1-2 nombres propios capitalizados + número romano (incluyendo I -> the First).
+_TITLED_MONARCH_ROMAN_RE = re.compile(
+    rf"\b(?P<title>{_REGNAL_TITLES_PATTERN})\s+"
+    rf"(?P<name>[A-ZÀ-Ý][a-zà-ÿ]{{2,}}(?:\s+[A-ZÀ-Ý][a-zà-ÿ]{{2,}})?)\s+"
+    rf"(?P<roman>{_ROMAN_ALL_PATTERN})(?P<poss>'s)?\b"
+)
+
+# Nombre propio capitalizado + número romano >= II (excluyendo el pronombre "I" y palabras no-nombre).
+_STANDALONE_MONARCH_ROMAN_RE = re.compile(
+    rf"\b(?P<name>[A-ZÀ-Ý][a-zà-ÿ]{{2,}})\s+(?P<roman>{_ROMAN_GE2_PATTERN})(?P<poss>'s)?\b"
+)
+
+_NON_MONARCH_CAPITALIZED_WORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "but", "for", "nor", "yet", "from", "with", "into", "onto", "over",
+        "under", "after", "before", "during", "when", "where", "while", "since", "until",
+        "this", "that", "these", "those", "there", "here", "then", "now", "soon", "still",
+        "just", "only", "even", "each", "every", "some", "many", "most", "all", "however",
+        "although", "because", "meanwhile", "inside", "outside", "beneath", "beyond",
+        "across", "through", "around", "behind", "beside", "between", "against", "toward",
+        "towards", "first", "second", "third", "one", "two", "three", "yesterday", "today",
+        "tomorrow", "war", "chapter", "part", "act", "scene", "book", "volume", "section",
+        "phase", "stage", "type", "class", "grade", "tier", "level", "mark", "model",
+        "apollo", "voyager", "gemini", "mercury", "saturn", "division", "corps", "army",
+        "legion", "article", "amendment", "figure", "table", "appendix", "block", "sector",
+        "zone", "deck", "pier", "bunker", "episode", "series",
+    }
+)
 
 _MONTH_DATE_RE = re.compile(
     r"\b("
@@ -820,8 +961,77 @@ def normalize_tts_abbreviations(text: str, *, language: str = "en") -> str:
     return result
 
 
+def normalize_english_roman_numerals(text: str) -> str:
+    """Normaliza números romanos en inglés a lectura hablada natural solo para TTS.
+
+    - Nombres de monarcas/papas/gobernantes: `Suryavarman II` -> `Suryavarman the Second`,
+      `King Henry I` -> `King Henry the First`, `Pope John Paul II` -> `Pope John Paul the Second`,
+      `Suryavarman II's` -> `Suryavarman the Second's`.
+    - Prefijos estructurales/no monárquicos: `World War II` -> `World War Two`, `Part III` -> `Part Three`.
+    - Nunca altera el pronombre `"I"` ni siglas/acrónimos (`CIA`, `USA`, `an IV drip`).
+    """
+    if not text:
+        return ""
+
+    # 1. Prefijos no monárquicos (World War II -> World War Two, Part III -> Part Three)
+    result = _NON_REGNAL_PREFIX_RE.sub(
+        lambda m: f"{m.group(1)} {_ROMAN_TO_CARDINAL_EN[m.group(2)]}",
+        text,
+    )
+
+    # 2. Título explícito + Nombre + número romano (incluye I -> the First)
+    def _replace_titled(match: re.Match[str]) -> str:
+        title = match.group("title")
+        name = match.group("name")
+        roman = match.group("roman")
+        poss = match.group("poss") or ""
+        ordinal = _ROMAN_TO_ORDINAL_EN[roman]
+        return f"{title} {name} the {ordinal.capitalize()}{poss}"
+
+    result = _TITLED_MONARCH_ROMAN_RE.sub(_replace_titled, result)
+
+    # 3. Nombre propio capitalizado + número romano >= II (sin tocar el pronombre "I")
+    def _replace_standalone(match: re.Match[str]) -> str:
+        name = match.group("name")
+        if name.lower() in _NON_MONARCH_CAPITALIZED_WORDS:
+            return match.group(0)
+        roman = match.group("roman")
+        poss = match.group("poss") or ""
+        ordinal = _ROMAN_TO_ORDINAL_EN[roman]
+        return f"{name} the {ordinal.capitalize()}{poss}"
+
+    result = _STANDALONE_MONARCH_ROMAN_RE.sub(_replace_standalone, result)
+    return result
+
+
+def load_global_pronunciation_overrides(
+    path: str | Path | None = None,
+) -> dict[str, str]:
+    """Carga el diccionario global opcional de `pronunciation_overrides` desde YAML."""
+    target = Path(path) if path is not None else DEFAULT_PRONUNCIATION_OVERRIDES_PATH
+    if not target.is_file():
+        return {}
+    try:
+        raw = yaml.safe_load(target.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    mapping = raw.get("pronunciation_overrides", raw)
+    if not isinstance(mapping, dict):
+        return {}
+    overrides: dict[str, str] = {}
+    for key, val in mapping.items():
+        if isinstance(key, str) and isinstance(val, str):
+            k = key.strip()
+            v = val.strip()
+            if k and v:
+                overrides[k] = v
+    return overrides
+
+
 def _match_case(source: str, replacement: str) -> str:
-    if source.isupper():
+    if source.isupper() and "-" not in replacement:
         return replacement.upper()
     if source[:1].isupper():
         return replacement[:1].upper() + replacement[1:]
@@ -854,7 +1064,7 @@ def apply_tts_phonetic_lexicon(
     if custom_lexicon:
         merged_lexicon.update(custom_lexicon)
 
-    for term, replacement in merged_lexicon.items():
+    for term, replacement in sorted(merged_lexicon.items(), key=lambda kv: len(kv[0]), reverse=True):
         clean_term = term.strip()
         clean_repl = replacement.strip()
         if not clean_term or not clean_repl:
@@ -875,8 +1085,10 @@ def normalize_text_for_tts(
 
     1. Elimina encabezados Markdown, numeración de capítulos/escenas, acotaciones `[...]` y comillas rotas.
     2. Une saltos de línea simples dentro de cada párrafo (preservando `\\n\\n`).
-    3. En inglés, convierte fechas con coma y años de 4 dígitos, expande abreviaturas (Dr., Mr., etc.)
-       y aplica el diccionario fonético/homógrafos (`lead` metal -> `led`) solo en memoria para TTS.
+    3. En inglés, normaliza números romanos de monarcas/títulos (`Suryavarman II` -> `Suryavarman the Second`),
+       convierte fechas con coma y años de 4 dígitos, expande abreviaturas (Dr., Mr., etc.)
+       y aplica el diccionario fonético/homógrafos (`lead` metal -> `led`, `pronunciation_overrides`)
+       solo en memoria para TTS.
     """
     sanitized = sanitize_text_for_tts(text)
     cleaned = clean_single_newlines(sanitized)
@@ -884,6 +1096,7 @@ def normalize_text_for_tts(
     if not cleaned:
         return ""
     if _is_english_language(language):
+        cleaned = normalize_english_roman_numerals(cleaned)
         cleaned = normalize_english_dates_and_years(cleaned)
         cleaned = normalize_tts_abbreviations(cleaned, language=language)
     cleaned = apply_tts_phonetic_lexicon(cleaned, language=language, custom_lexicon=phonetic_lexicon)

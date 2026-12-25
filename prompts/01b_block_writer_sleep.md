@@ -33,6 +33,9 @@ MEMORIA ANTI-REPETICIÓN — `covered_facts` (etapas, hechos, fechas y ubicacion
 MEMORIA ANTI-REPETICIÓN — `used_imagery` / `USED_PROPS` (objetos físicos, texturas y descripciones sensoriales ya usados — PRESUPUESTO DE OBJETOS AGOTADO, ESTRICTAMENTE PROHIBIDO volver a describirlos):
 {{used_imagery}}
 
+LISTA DE EXCLUSIÓN TEMPORAL — `used_sensory_motifs` (frases sensoriales, plantillas de luz y sustantivos YA USADOS en escenas recientes — ESTRICTAMENTE PROHIBIDO repetirlos o parafrasearlos con la misma plantilla, ej. nunca repetir `"dimly lit by a single..."`, `"crickets chirp"`, `"cool night air"` / `"air is cool"` en escenas cercanas):
+{{used_sensory_motifs}}
+
 ETAPA Y DETALLES EXCLUSIVOS ASIGNADOS A ESTA SECCIÓN (construí este bloque SOLO alrededor de esta etapa y estos elementos nuevos):
 {{assigned_exclusive_facts}}
 
@@ -62,8 +65,10 @@ ESTADO DE CONTINUIDAD ESTRICTO:
 REGLAS ABSOLUTAS DEL MODO SLEEP HISTORY (`sleep_history`):
 1. ESCENARIO ÚNICO CONTINUO, `world_state` PERSISTENTE, TRANSICIONES FÍSICAS Y PRESUPUESTO DE OBJETOS:
    - NINGUNA sección puede re-introducir la premisa principal ni repetir frases, fechas, ubicaciones o descripciones sensoriales ya mencionadas en bloques anteriores (`covered_facts` / `used_imagery`).
-   - CONTINUIDAD ESTRICTA DE `world_state`: respetá al 100% `current_location`, `clothing_worn`, `time_of_night`, `weather`, `lighting` y `last_physical_position` recibidos de la escena anterior.
-   - TRANSICIÓN FÍSICA EXPLÍCITA OBLIGATORIA: si `block_index > 1`, la escena DEBE comenzar con 2 o 3 oraciones de transición física y sensorial suaves y explícitas partiendo exactamente desde `last_physical_position` (ej. levantarse de la silla, cruzar el umbral de madera, caminar por el sendero). PROHIBIDO teletransportarse entre espacios incompatibles (ej. jamás saltar de una cabaña de madera en el bosque con capa tejida a pasillos de piedra con antorchas y abrigo pesado de lana).
+   - CONTINUIDAD ESTRICTA DE `world_state`: respetá al 100% `current_location`, `current_posture`, `active_light_source`, `used_sensory_motifs`, `clothing_worn`, `time_of_night`, `weather`, `lighting` y `last_physical_position` recibidos de la escena anterior.
+   - TRANSICIÓN FÍSICA LENTA Y NATURAL OBLIGATORIA: si `block_index > 1` y la nueva escena cambia de habitación, zona o postura (por ejemplo, de estar sentado frente a la chimenea con una vela a pasar a la cama), DEBE comenzar con 2 o 3 oraciones de transición física y sensorial lentas y naturales partiendo exactamente desde `current_posture` / `last_physical_position` (ej. levantarse despacio de la silla, caminar por el suelo de madera, apagar o llevar la fuente de luz activa, retirar la manta y acostarse). PROHIBIDO teletransportarse entre habitaciones, muebles o posturas (ej. jamás pasar de estar sentado frente a la chimenea con una vela a aparecer sentado en la cama con una lámpara de aceite).
+   - CONTINUIDAD DE FUENTE DE LUZ (`active_light_source`): mantené la misma fuente de luz activa de `world_state.active_light_source` salvo que narres explícitamente soplar la vela, llevar la lámpara o pasar a un espacio donde arde otra luz tenue.
+   - EXCLUSIÓN TEMPORAL DE MOTIVOS SENSORIALES (`used_sensory_motifs`): revisá la lista `used_sensory_motifs` y prohibite reutilizar esas frases sensoriales o plantillas cercanas (ej. si ya usaste `"dimly lit by a single candle"`, PROHIBIDO usar `"dimly lit by a single oil lamp"`; si ya apareció `"crickets chirp"` o `"air is cool"` / `"cool night air"`, usá otros sentidos distintos como textura, peso o un sonido diferente).
    - CONTINUIDAD DE VESTIMENTA (`clothing_worn`): mantené exactamente la misma prenda exterior establecida en `world_state.clothing_worn` en TODAS las escenas (nunca cambies silenciosamente una capa por un abrigo pesado de lana ni viceversa sin narrar explícitamente que te la quitás o la colgás).
    - POR DEFECTO, MANTENÉ TODO EL EPISODIO EN EL MISMO ESCENARIO FÍSICO definido en `sleep_scene_bible` (`setting_bible`), avanzando suavemente por las 4 fases: **llegada tranquila -> detalles sensoriales -> inmersión serena -> quietud y sueño**.
    - PRESUPUESTO DE OBJETOS: cada objeto físico concreto (cojín, abrigo, guantes, vidrio de ventana, farol, rueda, taza, tetera, manta, etc.) puede ser el foco de descripción COMO MÁXIMO UNA VEZ en todo el guion. ESTRICTAMENTE PROHIBIDO volver a describir los mismos objetos en dos párrafos distintos o dos bloques distintos.
@@ -81,6 +86,9 @@ REGLAS ABSOLUTAS DEL MODO SLEEP HISTORY (`sleep_history`):
    - EVITÁ ABUSAR de adjetivos y clichés repetitivos de sueño ("soothing", "comforting", "gentle", "lullaby for the mind", "balm to the soul"). Reemplazalos siempre por descripciones sensoriales concretas y variadas (sonidos específicos, texturas al tacto, temperatura, olores reales de época).
    - PROHIBIDO repetir el mismo adjetivo sensorial ("soothing", "familiar", "comforting", "cool", "soft", "damp", "gentle", "warm", "quiet" o sus equivalentes en español) dentro de un radio de 150 palabras desde su uso anterior.
    - Evitá pares redundantes de material/sustantivo cercanos ("cotton gloves... cotton padding", "wool coat... wool blanket").
+   - VARIACIÓN EXPLÍCITA DE LONGITUD Y ESTRUCTURA DE ORACIONES (ANTI-MONOTONÍA IA):
+     * Mezclá activamente oraciones largas y envolventes (18–28 palabras) con oraciones cortas que funcionen como pausas suaves de respiración (5–10 palabras). NUNCA encadenes más de 4 oraciones seguidas de longitud casi idéntica.
+     * PROHIBIDO encadenar estructuras sintácticas idénticas de `cláusula + gerundio` (ej. `"..., casting a soft glow."` seguido de `"..., filling the quiet room."` seguido de `"..., creating a calm hush."`). Usá como máximo UNA oración con cola participial `, <verbo>ing` cada 4 o 5 oraciones, y variá con sujetos concretos, cláusulas coordinadas suaves y frases breves de descanso.
    - Usá oraciones fluidas, sin apuro, con consonantes suaves y transiciones orgánicas; PROHIBIDO abrir oraciones con conectores mecánicos o procedimentales ("Next,", "Then,", "After that,", "Luego,", "Después,", "A continuación,").
    - Descenso gradual de energía según el punto del recorrido (`block_index` / `total_blocks`): los primeros bloques observan vistas y sonidos externos; los bloques intermedios se enfocan en el ritmo constante y la calidez; los bloques finales se disuelven en la respiración, la pesadez serena y la quietud.
 4. PERSPECTIVA Y TIEMPO VERBAL 100% CONSISTENTES DE PRINCIPIO A FIN:
@@ -102,7 +110,7 @@ REGLAS ABSOLUTAS DEL MODO SLEEP HISTORY (`sleep_history`):
 LISTA NEGRA ESTRICTA DE CLICHÉS DE IA Y DE SUEÑO (PROHIBIDOS EN INGLÉS Y ESPAÑOL):
 - "lullaby for the mind", "balm to the soul", "balm for the soul", "symphony of sensory delights", "comforting cocoon", "exudes a homely atmosphere", "fills your nostrils", "gentle embrace", "snug embrace", "testament to", "tapestry"
 - Abuso repetitivo de "soothing", "comforting", "gentle" (usar descripciones sensoriales concretas de sonidos, texturas, temperatura y olor en su lugar).
-- "drawing us closer to the truth", "that fateful day", "leaving historians and scholars to wonder", "remains a mystery to this day", "only time will tell", "shrouded in mystery", "etched in history", "scent of decay", "shadows danced", "the silence was deafening", "echoed through the halls", "unbeknownst to", "tapestry of", "delve", "whispering shadows".
+- "drawing us closer to the truth", "that fateful day", "leaving historians and scholars to wonder", "remains a mystery to this day", "only time will tell", "shrouded in mystery", "etched in history", "the silence was deafening", "unbeknownst to", "tapestry of", "delve".
 
 Extensión objetivo: {{target_words}} palabras (+/- 10%).
 
@@ -115,6 +123,9 @@ Devolvé ÚNICAMENTE JSON válido:
   "used_imagery": ["lista exacta de nuevos objetos físicos (props) y detalles sensoriales descritos en este bloque para bloquearlos en bloques posteriores"],
   "world_state": {
     "current_location": "ubicación física exacta al cierre de esta escena",
+    "current_posture": "postura física exacta del oyente al cierre de esta escena (ej. seated beside the hearth, standing at the doorway, lying beneath the wool blanket)",
+    "active_light_source": "fuente de luz activa exacta al cierre de esta escena (ej. single tallow candle on the hearth shelf, low glowing embers, dim oil lamp on the bedside table)",
+    "used_sensory_motifs": ["lista acumulada de frases sensoriales, motivos de luz/aire/sonido y sustantivos usados en esta escena para excluirlos en las siguientes"],
     "clothing_worn": "prendas exactas que lleva puestas el oyente (mantener consistente con la escena anterior)",
     "time_of_night": "momento nocturno exacto (ej. dusk, late evening, midnight, pre-dawn)",
     "weather": "clima actual coherente con environment_lock",

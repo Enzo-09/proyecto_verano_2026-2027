@@ -150,6 +150,20 @@ class FactSheetDate(StrictModel):
         return sanitize_placeholder_date(value)
 
 
+class FactPack(StrictModel):
+    """Paquete de grounding externo verificado previo al outline (`runs/{job_id}/02a_fact_pack.json`)."""
+
+    topic: NonBlankStr
+    source_title: NonBlankStr | None = None
+    source_url: NonBlankStr | None = None
+    verified_summary: NonBlankStr
+    verified_timeline: list[FactSheetDate] = Field(default_factory=list)
+    verified_entities: list[NonBlankStr] = Field(default_factory=list)
+    key_facts: list[NonBlankStr] = Field(default_factory=list)
+    verified_quotes: list[NonBlankStr] = Field(default_factory=list)
+    fetched_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
 class HistoricalCard(StrictModel):
     """Ficha histórica liviana y fact sheet previo al guion (`runs/{job_id}/02a_historical_card.json`)."""
 
@@ -227,14 +241,25 @@ class SleepSceneBible(StrictModel):
 
 
 class SleepWorldState(StrictModel):
-    """Estado físico persistente pasado de la escena N a la escena N+1 en `sleep_history`."""
+    """Estado espacial y físico persistente pasado de la escena N a la escena N+1 en `sleep_history`."""
 
     current_location: NonBlankStr
+    current_posture: NonBlankStr | None = None
+    active_light_source: NonBlankStr | None = None
+    used_sensory_motifs: list[NonBlankStr] = Field(default_factory=list)
     clothing_worn: NonBlankStr
     time_of_night: NonBlankStr
     weather: NonBlankStr
     lighting: NonBlankStr
     last_physical_position: NonBlankStr
+
+    @model_validator(mode="after")
+    def _sync_spatial_aliases(self) -> SleepWorldState:
+        if self.current_posture is None:
+            self.current_posture = self.last_physical_position
+        if self.active_light_source is None:
+            self.active_light_source = self.lighting
+        return self
 
 
 class StoryBibleTimelineEntry(StrictModel):
@@ -618,6 +643,7 @@ class TTSConfig(StrictModel):
     sentence_pause_ms_range: tuple[int, int] | None = None
     paragraph_pause_ms_range: tuple[int, int] | None = None
     scene_pause_ms_range: tuple[int, int] | None = None
+    pronunciation_overrides: dict[NonBlankStr, NonBlankStr] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _validate_voice_pool(self) -> TTSConfig:

@@ -8,7 +8,7 @@ BUSCÁ ESTOS 5 PROBLEMAS:
 4. `tone_mismatch`:
    - En `sleep_history`: tono académico ("some sources suggest", "remains unclear", "historians debate"), falta de progresión espacial/temporal por etapas distintas, adjetivos inflados en vez de prosa simple y táctil, giros dramáticos o terror/angustia.
    - En `archive_documentary`: spoilea la resolución en los primeros 30 segundos, abre con resumen tipo Wikipedia, suena a fanfiction melodramático o no avanza por capas nuevas.
-5. `ai_cliche`: usa clichés prohibidos ("symphony of sensory delights", "comforting cocoon", "exudes a homely atmosphere", "fills your nostrils", "gentle embrace", "snug embrace", "testament to", "tapestry", "drawing us closer to the truth", "that fateful day", "leaving historians and scholars to wonder", "scent of decay", "shadows danced", "delve", etc.).
+5. `ai_cliche`: usa clichés prohibidos ("symphony of sensory delights", "comforting cocoon", "exudes a homely atmosphere", "fills your nostrils", "gentle embrace", "snug embrace", "testament to", "tapestry", "drawing us closer to the truth", "that fateful day", "leaving historians and scholars to wonder", "delve", etc.).
 
 ENTRADA:
 - Tema solicitado (cualquier bloque que hable de otro caso real, persona o lugar ajeno a este tema es `fact_hallucination`): {{topic}}

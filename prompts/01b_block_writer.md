@@ -54,7 +54,9 @@ REGLAS GENERALES DE ESCRITURA:
 
 REGLAS ESTRICTAS SEGÚN MODO:
 - Si `{{channel_mode}} == "archive_documentary"`:
-  - PROHIBIDO spoilear la resolución en los primeros 30 segundos y PROHIBIDO abrir con un resumen tipo Wikipedia. El Hook plantea anomalías concretas y tensión real; cada sección siguiente avanza cronológicamente o abre una capa nueva (testigos reales con contexto, consecuencias específicas, datos precisos).
+  - PROHIBIDO incluir meta-comentarios o resúmenes de escena dentro de `narration_text` (`"This scene..."`, `"In this chapter..."`, `"Setting the stage..."`, `"In this section..."`, `"introduces the..."`).
+  - En la Escena 1, abrí con un hook concreto de 15–25 segundos (misterio, paradoja o imagen vívida en el punto más intrigante) ANTES de dar contexto cronológico; PROHIBIDO spoilear la resolución en los primeros 30 segundos y PROHIBIDO abrir con un resumen tipo Wikipedia. Cada sección siguiente continúa desde las últimas 2–3 oraciones de la anterior sin reiniciar el tema ni repetir `covered_facts`.
+  - RESTRICCIÓN DE PRECISIÓN HISTÓRICA: si no estás seguro de un año exacto o nombre de gobernante, usá referencias verificables generales (ej. `"early 12th century"`) en lugar de inventar nombres o fechas.
   - PROHIBIDO contradicciones retóricas (ej. afirmar una causa como probada/definitiva y luego decir "todavía se debate").
   - FORMATO PARA LOCUCIÓN (TTS): escribí fechas, medidas y cifras técnicas en palabras naturales para ser leídas en voz alta.
 - Si `{{channel_mode}} == "sleep_history"`:
@@ -66,11 +68,8 @@ REGLAS ESTRICTAS SEGÚN MODO:
 LISTA NEGRA DE CLICHÉS DE IA (prohibidos en inglés y sus equivalentes en español):
 - "symphony of sensory delights", "comforting cocoon", "exudes a homely atmosphere", "fills your nostrils", "gentle embrace", "snug embrace", "testament to", "tapestry"
 - "drawing us closer to the truth", "closer to the truth of what happened", "that fateful day", "leaving historians and scholars to wonder", "historians and scholars", "remains a mystery to this day", "only time will tell", "shrouded in mystery", "etched in history"
-- "scent of decay", "ancient decay", "thick with the scent of", "olor a podredumbre"
-- "eerie elongated shadows", "labyrinth of shadows", "shadows danced", "dancing shadows", "sombras danzantes"
-- "chill run down his/her spine", "sent shivers", "escalofrío recorrió su espalda"
 - "the silence was deafening", "el silencio era ensordecedor"
-- "echoed through the halls", "unbeknownst to", "tapestry of", "delve", "whispering shadows"
+- "unbeknownst to", "tapestry of", "delve"
 
 Extensión objetivo: {{target_words}} palabras (+/- 10%).
 

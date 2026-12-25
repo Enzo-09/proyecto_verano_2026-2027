@@ -90,8 +90,17 @@ class AudioStageResult:
     captions_srt_path: Path | None = None
 
 
-def _build_tts_provider(provider_name: str, *, language: str = "en") -> TTSProvider:
-    return build_tts_provider(provider_name, language=language)
+def _build_tts_provider(
+    provider_name: str,
+    *,
+    language: str = "en",
+    pronunciation_overrides: dict[str, str] | None = None,
+) -> TTSProvider:
+    return build_tts_provider(
+        provider_name,
+        language=language,
+        pronunciation_overrides=pronunciation_overrides,
+    )
 
 
 def _try_load_existing_outputs(
@@ -284,6 +293,7 @@ def run_audio_stage(
     provider = tts or _build_tts_provider(
         resolved_channel.tts.provider,
         language=resolved_channel.language,
+        pronunciation_overrides=resolved_channel.tts.pronunciation_overrides or None,
     )
     align_fn = aligner or align_audio_with_whisper
 

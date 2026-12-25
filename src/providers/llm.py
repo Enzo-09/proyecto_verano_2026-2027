@@ -143,6 +143,8 @@ class LLMProvider(ABC):
         json_schema: type[BaseModel] | None = None,
         temperature: float = 0.7,
         max_tokens: int | None = None,
+        frequency_penalty: float | None = None,
+        repeat_penalty: float | None = None,
     ) -> LLMResponse:
         """Genera una respuesta de texto plano o validada contra `json_schema`."""
 
@@ -300,6 +302,8 @@ class OpenAICompatibleLLM(LLMProvider):
         temperature: float,
         max_tokens: int | None,
         response_format: dict[str, Any] | None,
+        frequency_penalty: float | None = None,
+        repeat_penalty: float | None = None,
     ) -> Any:
         kwargs: dict[str, Any] = {
             "model": self.model,
@@ -308,10 +312,17 @@ class OpenAICompatibleLLM(LLMProvider):
         }
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
+        if frequency_penalty is not None:
+            kwargs["frequency_penalty"] = frequency_penalty
         if _is_local_base_url(self.base_url):
+            local_options: dict[str, Any] = {}
             local_num_ctx = _resolve_local_num_ctx(messages, max_tokens, self.num_ctx)
             if local_num_ctx is not None:
-                kwargs["extra_body"] = {"options": {"num_ctx": local_num_ctx}}
+                local_options["num_ctx"] = local_num_ctx
+            if repeat_penalty is not None:
+                local_options["repeat_penalty"] = repeat_penalty
+            if local_options:
+                kwargs["extra_body"] = {"options": local_options}
         if response_format is not None:
             kwargs["response_format"] = response_format
         return self._client.chat.completions.create(**kwargs)
@@ -323,14 +334,29 @@ class OpenAICompatibleLLM(LLMProvider):
         temperature: float,
         max_tokens: int | None,
         json_schema: type[BaseModel] | None,
+        frequency_penalty: float | None = None,
+        repeat_penalty: float | None = None,
     ) -> Any:
         if json_schema is None:
-            return self._call_completion(
-                messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                response_format=None,
-            )
+            try:
+                return self._call_completion(
+                    messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    response_format=None,
+                    frequency_penalty=frequency_penalty,
+                    repeat_penalty=repeat_penalty,
+                )
+            except BadRequestError:
+                if frequency_penalty is None and repeat_penalty is None:
+                    raise
+                self._logger.debug("Endpoint rechazó frequency_penalty/repeat_penalty; reintentando sin penalties.")
+                return self._call_completion(
+                    messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    response_format=None,
+                )
 
         schema_dict = json_schema.model_json_schema()
         formats: list[dict[str, Any] | None] = [
@@ -354,10 +380,22 @@ class OpenAICompatibleLLM(LLMProvider):
                     temperature=temperature,
                     max_tokens=max_tokens,
                     response_format=fmt,
+                    frequency_penalty=frequency_penalty,
+                    repeat_penalty=repeat_penalty,
                 )
             except BadRequestError as exc:
                 last_bad_request = exc
                 if idx == len(formats) - 1:
+                    if frequency_penalty is not None or repeat_penalty is not None:
+                        self._logger.debug(
+                            "Endpoint rechazó frequency_penalty/repeat_penalty; reintentando sin penalties."
+                        )
+                        return self._call_completion(
+                            messages,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            response_format=None,
+                        )
                     raise
                 self._logger.debug(
                     "Endpoint rechazó response_format=%s; probando fallback.",
@@ -374,6 +412,8 @@ class OpenAICompatibleLLM(LLMProvider):
         json_schema: type[BaseModel] | None = None,
         temperature: float = 0.7,
         max_tokens: int | None = None,
+        frequency_penalty: float | None = None,
+        repeat_penalty: float | None = None,
     ) -> LLMResponse:
         system_content = system
         if json_schema is not None:
@@ -401,6 +441,8 @@ class OpenAICompatibleLLM(LLMProvider):
                 temperature=temperature,
                 max_tokens=effective_max_tokens,
                 json_schema=json_schema,
+                frequency_penalty=frequency_penalty,
+                repeat_penalty=repeat_penalty,
             )
 
             first_choice = completion.choices[0] if completion.choices else None

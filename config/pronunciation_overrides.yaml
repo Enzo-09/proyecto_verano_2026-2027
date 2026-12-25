@@ -1,0 +1,9 @@
+# Global TTS pronunciation overrides (applied ONLY in memory before TTS synthesis;
+# subtitles, 02_script.json, and visual overlays always keep the original spelling).
+# Per-channel `tts.pronunciation_overrides` in channels/<channel>.yaml override these entries.
+pronunciation_overrides:
+  Angkor Wat: "Ahng-kor Waht"
+  Angkor: "Ahng-kor"
+  Khmer: "Kuh-mair"
+  Suryavarman: "Soor-yah-var-mahn"
+  Jayavarman: "Jye-ah-var-mahn"

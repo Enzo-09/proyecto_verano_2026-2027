@@ -93,6 +93,24 @@ Origen de la historia capturada para un job.
 
 ---
 
+## 2a-00. `02a_fact_pack.json` — `FactPack`
+
+Paquete de grounding externo verificado obtenido desde Wikipedia (MediaWiki API en inglés) antes del `HistoricalCard` y el `outline` únicamente en modos documentales/históricos (`archive_documentary`). Actúa como lista cerrada de entidades, hitos, hechos comprobables y citas verificadas para evitar alucinaciones.
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `topic` | `string` | Sí | No vacía; tema del job usado para la consulta. |
+| `source_title` | `string \| null` | No (`null`) | Si está presente, no vacía; título del artículo verificado en Wikipedia. |
+| `source_url` | `string \| null` | No (`null`) | Si está presente, no vacía; URL canónica del artículo consultado. |
+| `verified_summary` | `string` | Sí | No vacía; resumen limpio del artículo verificado. |
+| `verified_timeline` | `list[FactSheetDate]` | No (`[]`) | Fechas y eventos reales extraídos del texto (`date`, `event`). |
+| `verified_entities` | `list[string]` | No (`[]`) | Lista cerrada de personas, lugares e instituciones reales mencionadas en la fuente; cada elemento no vacío. |
+| `key_facts` | `list[string]` | No (`[]`) | Lista de hechos concretos comprobables (números, dimensiones, hallazgos, teorías reales); cada elemento no vacío. |
+| `verified_quotes` | `list[string]` | No (`[]`) | Citas textuales directas existentes en la fuente; cada elemento no vacío. |
+| `fetched_at` | `string (datetime ISO-8601 UTC)` | No (UTC actual) | Fecha/hora de obtención. |
+
+---
+
 ## 2a-0. `02a_historical_card.json` — `HistoricalCard` (y `02a_fact_sheet.json` — `FactSheet`)
 
 Ficha histórica de fact-check, coherencia de época y `fact_sheet` estructurado generada antes del blueprint (`prompts/01_fact_sheet_archive.md` para `archive_documentary`, `prompts/01_fact_check_sleep.md` para `sleep_history`, o `prompts/01_fact_check.md` como fallback). En `archive_documentary`, además se persiste `02a_fact_sheet.json` (`FactSheet`) como fuente de verdad previa al guion. También se utiliza para la etiqueta de fecha exacta en la miniatura (`06_metadata.json`).
@@ -153,7 +171,7 @@ Single Source of Truth bloqueada generada antes de redactar las escenas en `arch
 
 ### `SceneRegenerationOutput` (modelo interno de reintento por escena)
 
-Salida JSON estructurada usada por `prompts/01h_regenerate_scene_archive.md` al regenerar selectivamente una escena individual de `02_script.json` que falló el QA determinista contra `StoryBible` (hasta 2 reintentos). Contiene únicamente `narration_text` (`string` no vacía).
+Salida JSON estructurada usada por `prompts/01h_regenerate_scene_archive.md` al regenerar selectivamente una escena individual de `02_script.json` que falló el QA determinista contra `StoryBible` (hasta 3 reintentos). Contiene únicamente `narration_text` (`string` no vacía).
 
 ### `02a_sleep_scene_bible.json` — `SleepSceneBible`
 
@@ -183,11 +201,14 @@ Progreso incremental de bloques redactados en el Paso 2 (`prompts/01b_block_writ
 
 ### `SleepWorldState`
 
-Estado físico compacto y persistente pasado de la escena N a la escena N+1 en `sleep_history` (embebido opcionalmente en `BlockWriterOutput.world_state` y `GeneratedBlockRecord.world_state`) para evitar teletransportaciones de escenario o cambios silenciosos de vestimenta.
+Estado espacial y físico compacto y persistente pasado de la escena N a la escena N+1 en `sleep_history` (embebido opcionalmente en `BlockWriterOutput.world_state` y `GeneratedBlockRecord.world_state`) para evitar teletransportaciones de habitación/postura, cambios silenciosos de fuente de luz o vestimenta y repetición de motivos sensoriales cercanos.
 
 | Campo | Tipo | Requerido | Restricciones |
 | --- | --- | --- | --- |
 | `current_location` | `string` | Sí | No vacía; ubicación física exacta al cierre de la escena. |
+| `current_posture` | `string \| null` | No (`last_physical_position`) | Postura física actual del oyente (ej. `"seated in the wooden armchair beside the hearth"`, `"lying beneath the wool blanket"`); si se omite, hereda `last_physical_position`. |
+| `active_light_source` | `string \| null` | No (`lighting`) | Fuente de luz activa exacta en la escena (ej. `"single tallow candle on the hearth shelf"`, `"low oil lamp on the bedside table"`); si se omite, hereda `lighting`. |
+| `used_sensory_motifs` | `list[string]` | No (`[]`) | Lista acumulada de frases sensoriales y sustantivos ya usados en escenas recientes (`"dimly lit by a single candle"`, `"crickets chirp"`, `"cool night air"`) usada como lista de exclusión temporal; cada elemento no vacío. |
 | `clothing_worn` | `string` | Sí | No vacía; prendas/abrigo que lleva puestos el oyente (ej. `"woven wool cloak over linen tunic"`). |
 | `time_of_night` | `string` | Sí | No vacía; momento de la noche (`"dusk"`, `"late evening"`, `"midnight"`, `"pre-dawn"`, etc.). |
 | `weather` | `string` | Sí | No vacía; clima actual coherente con `environment_lock`. |
@@ -499,6 +520,7 @@ Empaquetado final para publicación en YouTube.
 | `sentence_pause_ms_range` | `[int, int] \| null` | No (`null`) | Rango opcional `[min_ms, max_ms]` para pausas entre oraciones (`0 <= min_ms <= max_ms <= 10000`). |
 | `paragraph_pause_ms_range` | `[int, int] \| null` | No (`null`) | Rango opcional `[min_ms, max_ms]` para pausas entre párrafos (`0 <= min_ms <= max_ms <= 10000`). |
 | `scene_pause_ms_range` | `[int, int] \| null` | No (`null`) | Rango opcional `[min_ms, max_ms]` para pausas entre escenas (`0 <= min_ms <= max_ms <= 10000`). |
+| `pronunciation_overrides` | `dict[string, string]` | No (`{}`) | Diccionario opcional `{término: pronunciación}` aplicado exclusivamente al texto enviado al motor TTS (sin alterar `02_script.json`, subtítulos ni visuales); se combina sobre `config/pronunciation_overrides.yaml` teniendo prioridad los overrides del canal. |
 
 ### `AudioConfig`
 

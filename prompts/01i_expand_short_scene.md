@@ -8,6 +8,8 @@ GOAL — TARGETED EXPANSION WITHOUT PADDING OR REPETITION:
 - Keep timeline chronology strictly consistent (never jump back to an earlier year already concluded unless explicitly framed as a flashback) and NEVER fabricate direct historical quotes or contradictory character fates.
 - NEVER repeat facts, introductions, dates, quotes, or phrasing already covered in other scenes listed below.
 - Maintain strict continuity with `PREVIOUS SCENE TAIL` and do not contradict or preempt `NEXT SCENE OPENING`.
+- STRICT NO-META-TEXT RULE: NEVER include meta-commentary or scene summaries inside `narration_text` ("This scene...", "In this chapter...", "Setting the stage...", "In this section...", "introduces the...").
+- STRICT HISTORICAL PRECISION RULE: If uncertain about an exact year or ruler name, use verifiable general references (e.g., "early 12th century", "a successor ruler") instead of inventing names or dates.
 - Keep objective 3rd-person documentary prose (NO 2nd-person pronouns like "you"/"your", NO Markdown headings, NO chapter/scene numbering, NO bracketed stage directions, NO abbreviated titles with periods like "Dr."/"Mr."/"St.").
 - Use EXCLUSIVELY the exact dates, locations, and entities in `LOCKED STORY BIBLE` and `FACT SHEET`; never invent witnesses, addresses, or unrelated cases.
 

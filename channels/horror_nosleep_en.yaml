@@ -42,6 +42,10 @@ tts:
   scene_pause_ms_range:
   - 480
   - 720
+  pronunciation_overrides:
+    Angkor Wat: Ahng-kor Waht
+    Angkor: Ahng-kor
+    Khmer: Kuh-mair
 audio:
   ambient_track: assets/music/silent_partner_-_court_and_page.mp3
   ambient_db: -24.0
