@@ -254,7 +254,9 @@ Guion estructurado y narrable.
 | `mood` | `string` | Sí | No vacía. |
 | `environment` | `string \| null` | No (`null`) | Si está presente, no vacía; etiqueta temática de escenario heredada del blueprint o inferida para filtrar b-roll, escenas procedurales y miniaturas. |
 | `pause_after_ms` | `integer` | No (`600`) | `>= 0`. |
-| `evidence_bullets` | `list[string]` | No (`[]`) | Lista opcional de bullets concisos y completos (6–12 palabras cada uno, sin cortes ni preposiciones colgantes) para tarjetas `KEY EVIDENCE`. |
+| `evidence_bullets` | `list[string]` | No (`[]`) | Lista opcional de bullets concisos y completos (8–18 palabras cada uno, sin cortes ni preposiciones colgantes) para tarjetas `KEY EVIDENCE`. |
+| `primary_year` | `string \| null` | No (`null`) | Si está presente, no vacía; año principal o rango temporal único de la escena (ej. `"1947"` o `"1940–1952"`) usado como fuente de verdad compartida por HUD y tarjetas visuales. |
+| `date_label` | `string \| null` | No (`null`) | Si está presente, no vacía; etiqueta de fecha completa o rango de la escena (ej. `"JUNE 5, 1947"` o `"1940–1952"`) unificada entre HUD, encabezado y tarjetas. |
 
 **Invariantes:**
 - `scenes` no puede estar vacía.
@@ -558,8 +560,8 @@ Empaquetado final para publicación en YouTube.
 | `fallback_loop_asset` | `string \| null` | No (`null`) | Si está presente, no vacía. Loop seguro dentro de `assets/loops/` usado cuando no hay match de época o el `loop_asset` es incompatible con `era_and_setting`. |
 | `rotation_clip_count` | `integer \| null` | No (`null`) | Si está presente, `1 <= rotation_clip_count <= 20`. Cantidad base de segmentos visuales (en `archive_documentary` largos se subdivide automáticamente en segmentos de `doc_segment_min_sec`–`doc_segment_max_sec`). |
 | `crossfade_sec` | `float` | No (`1.5`) | `0.0 <= crossfade_sec <= 6.0`. Duración del crossfade suave entre clips/escenas (`0.6`–`1.0`s en `archive_documentary`, `4.0`–`6.0`s en `sleep_history`). |
-| `doc_segment_min_sec` | `float` | No (`10.0`) | `3.0 <= doc_segment_min_sec <= 18.0`. Duración mínima objetivo por segmento visual en `archive_documentary`. |
-| `doc_segment_max_sec` | `float` | No (`18.0`) | `5.0 <= doc_segment_max_sec <= 20.0` y `>= doc_segment_min_sec`. Duración máxima estricta por segmento visual en `archive_documentary` (nunca > 20s seguidos). |
+| `doc_segment_min_sec` | `float` | No (`6.5`) | `3.0 <= doc_segment_min_sec <= 18.0`. Duración mínima objetivo por segmento visual en `archive_documentary`. |
+| `doc_segment_max_sec` | `float` | No (`10.0`) | `5.0 <= doc_segment_max_sec <= 20.0` y `>= doc_segment_min_sec`. Duración máxima objetivo por segmento visual en `archive_documentary` (los gráficos vectoriales estáticos/de movimiento mínimo se acotan estrictamente a `<= 10.0s`). |
 | `enable_doc_overlays` | `bool` | No (`true`) | Habilita placas minimalistas opcionales de fecha/lugar o citas de transmisión en `archive_documentary`. |
 | `sleep_dim_start_sec` | `float` | No (`300.0`) | `>= 0.0`. Segundo en que inicia el oscurecimiento gradual (`sleep dim`) en `sleep_history` (minuto 5 por defecto). |
 | `sleep_dim_end_sec` | `float` | No (`600.0`) | `>= sleep_dim_start_sec`. Segundo en que concluye el oscurecimiento gradual en `sleep_history` (minuto 10 por defecto). |

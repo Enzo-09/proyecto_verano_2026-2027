@@ -14,7 +14,11 @@ import numpy as np
 from dotenv import load_dotenv
 
 from src.models import ScriptDocument, TimestampsDocument, WordTimestamp, save_json_model
-from src.tts_text_normalizer import sanitize_text_for_tts
+from src.tts_text_normalizer import (
+    detect_markdown_syntax,
+    sanitize_display_text,
+    strip_markdown_formatting,
+)
 from src.utils import get_logger, run_cmd
 
 # Alias compatible con el contrato `TimestampsDocument` de `src/models.py` y `CONTRACTS.md`.
@@ -44,6 +48,124 @@ _ASS_TAG_RE = re.compile(r"\{[^}]*\}")
 _ASS_DIALOGUE_LINE_RE = re.compile(
     r"^Dialogue:\s*\d+,([^,]+),([^,]+),[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,(.*)$"
 )
+_DASH_COMPOUND_TRAILING_RE = re.compile(r"^(.+[—–])([A-Za-zÀ-ÿ]+)$")
+_TERMINAL_SENTENCE_PUNCT_RE = re.compile(r'[.!?…]["”’\'\)\]]*$')
+
+# Artículos, preposiciones y determinantes que NO deben quedar huérfanos al final de un cue de subtítulo.
+_ORPHAN_CUE_TRAILING_WORDS: frozenset[str] = frozenset(
+    {
+        # Inglés
+        "the", "a", "an",
+        "of", "in", "on", "at", "to", "for", "from", "with", "by",
+        "into", "onto", "through", "over", "under", "between", "among", "about",
+        "as", "and", "or", "but", "nor", "than", "that",
+        "their", "his", "her", "its", "our", "your", "my", "this", "these", "those",
+        # Español
+        "el", "la", "los", "las", "un", "una", "unos", "unas",
+        "de", "del", "al", "en", "con", "por", "para", "sin",
+        "hacia", "entre", "sobre", "tras", "ante", "bajo", "desde", "hasta",
+        "y", "e", "o", "u", "ni", "pero", "que",
+        "su", "sus", "mi", "mis", "tu", "tus",
+    }
+)
+
+
+def _is_orphan_cue_word(token: str) -> bool:
+    """Devuelve True si `token` es un artículo/preposición huérfano sin puntuación final de oración."""
+    stripped = (token or "").strip()
+    if not stripped or _TERMINAL_SENTENCE_PUNCT_RE.search(stripped):
+        return False
+    norm = _EDGE_PUNCT_RE.sub("", stripped).casefold()
+    return norm in _ORPHAN_CUE_TRAILING_WORDS
+
+
+def _rebalance_orphan_cue_endings(groups: list[list[WordTimestamp]]) -> list[list[WordTimestamp]]:
+    """Rebalancea cortes de cues para no dejar artículos/preposiciones huérfanos al final de un bloque.
+
+    Soporta tanto palabras sueltas (`"pleas for"` -> mueve `"for"` al cue siguiente) como
+    compuestos con raya (`"two merchant vessels—the"` -> `"two merchant vessels—"` + `"the ..."`).
+    """
+    if len(groups) < 2:
+        return groups
+
+    rebalanced: list[list[WordTimestamp]] = [list(g) for g in groups]
+
+    for idx in range(len(rebalanced) - 1):
+        curr = rebalanced[idx]
+        nxt = rebalanced[idx + 1]
+        if not curr or not nxt:
+            continue
+
+        # Hasta 2 movimientos por frontera (ej. "in the") sin vaciar jamás el cue actual
+        for _ in range(2):
+            if not curr:
+                break
+            last = curr[-1]
+            last_text = last.word.strip()
+
+            # Caso 1: compuesto con em-dash/en-dash acabado en artículo/preposición (ej. "vessels—the")
+            dash_match = _DASH_COMPOUND_TRAILING_RE.match(last_text)
+            if dash_match and _is_orphan_cue_word(dash_match.group(2)):
+                left_tok = dash_match.group(1)
+                right_tok = dash_match.group(2)
+                total_len = max(1, len(left_tok) + len(right_tok))
+                dur = max(0, last.end_ms - last.start_ms)
+                split_ms = last.start_ms + round(dur * (len(left_tok) / total_len))
+                split_ms = max(last.start_ms, min(last.end_ms, split_ms))
+                curr[-1] = WordTimestamp(
+                    word=left_tok,
+                    start_ms=last.start_ms,
+                    end_ms=split_ms,
+                    probability=last.probability,
+                )
+                nxt.insert(
+                    0,
+                    WordTimestamp(
+                        word=right_tok,
+                        start_ms=split_ms,
+                        end_ms=last.end_ms,
+                        probability=last.probability,
+                    ),
+                )
+                break
+
+            # Caso 2: última palabra suelta es artículo/preposición huérfano y el cue tiene >= 2 palabras
+            if len(curr) >= 2 and _is_orphan_cue_word(last_text):
+                moved = curr.pop()
+                nxt.insert(0, moved)
+                continue
+
+            break
+
+    return [g for g in rebalanced if g]
+
+
+def check_subtitles_file_for_markdown(path: str | Path) -> list[str]:
+    """Escanea un archivo `.ass` o `.srt` y devuelve cualquier sintaxis Markdown remanente."""
+    file_path = Path(path)
+    if not file_path.is_file():
+        return []
+    raw = file_path.read_text(encoding="utf-8", errors="replace")
+    suffix = file_path.suffix.lower()
+    if suffix == ".ass":
+        dialogue_texts: list[str] = []
+        for line in raw.splitlines():
+            match = _ASS_DIALOGUE_LINE_RE.match(line.strip())
+            if not match:
+                continue
+            cleaned = _ASS_TAG_RE.sub("", match.group(3)).replace(r"\N", " ").replace(r"\n", " ").strip()
+            if cleaned:
+                dialogue_texts.append(cleaned)
+        return detect_markdown_syntax("\n".join(dialogue_texts))
+
+    # SRT: inspeccionar solo líneas de texto (no índices ni líneas `HH:MM:SS,mmm --> ...`)
+    text_lines: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.isdigit() or "-->" in stripped:
+            continue
+        text_lines.append(stripped)
+    return detect_markdown_syntax("\n".join(text_lines))
 
 DEFAULT_STYLE: dict[str, Any] = {
     "style_name": "Default",
@@ -357,7 +479,7 @@ def group_words_for_subtitles(
 
     if current:
         groups.append(current)
-    return groups
+    return _rebalance_orphan_cue_endings(groups)
 
 
 def _build_karaoke_line(group: list[WordTimestamp]) -> tuple[str, str, str]:
@@ -381,7 +503,8 @@ def _build_karaoke_line(group: list[WordTimestamp]) -> tuple[str, str, str]:
 
         w_end_cs = max(cursor_cs + 1, round(word.end_ms / 10))
         dur_cs = w_end_cs - cursor_cs
-        parts.append(f"{{\\kf{dur_cs}}}{_escape_ass_text(word.word)}")
+        clean_word = strip_markdown_formatting(word.word, drop_heading_lines=False) or word.word
+        parts.append(f"{{\\kf{dur_cs}}}{_escape_ass_text(clean_word)}")
         cursor_cs = w_end_cs
 
     line_end_cs = max(cursor_cs, round(group[-1].end_ms / 10))
@@ -397,14 +520,16 @@ def _wrap_two_balanced_lines(text: str, max_chars_per_line: int = DEFAULT_DOC_MA
         return cleaned
 
     words = cleaned.split(" ")
-    best_split: tuple[int, str, str] | None = None
+    best_split: tuple[tuple[int, int], str, str] | None = None
     for idx in range(1, len(words)):
         left = " ".join(words[:idx])
         right = " ".join(words[idx:])
         if len(left) <= max_chars_per_line and len(right) <= max_chars_per_line:
             diff = abs(len(left) - len(right))
-            if best_split is None or diff < best_split[0]:
-                best_split = (diff, left, right)
+            orphan_penalty = 1 if _is_orphan_cue_word(words[idx - 1]) else 0
+            score = (orphan_penalty, diff)
+            if best_split is None or score < best_split[0]:
+                best_split = (score, left, right)
 
     if best_split is not None:
         return f"{best_split[1]}\\N{best_split[2]}"
@@ -453,7 +578,7 @@ def group_words_for_documentary_ass(
 
     if current:
         groups.append(current)
-    return groups
+    return _rebalance_orphan_cue_endings(groups)
 
 
 def _build_clean_dialogue_line(
@@ -465,6 +590,7 @@ def _build_clean_dialogue_line(
     start_ms = max(0, group[0].start_ms)
     end_ms = max(start_ms + 100, group[-1].end_ms)
     raw_text = " ".join(w.word.strip() for w in group if w.word.strip())
+    raw_text = strip_markdown_formatting(raw_text, drop_heading_lines=False)
     escaped = _escape_ass_text(raw_text)
     wrapped = _wrap_two_balanced_lines(escaped, max_chars_per_line=max_chars_per_line)
     return format_ass_timestamp(start_ms), format_ass_timestamp(end_ms), wrapped
@@ -781,9 +907,16 @@ def align_timestamps_with_script(
     ASR crudos como `"made of light"` en vez de `"made of lead"`), preservando el timing de Whisper.
     """
     if isinstance(script, ScriptDocument):
-        script_text = " ".join(sanitize_text_for_tts(scene.narration_text) for scene in script.scenes)
+        script_text = " ".join(
+            sanitize_display_text(scene.narration_text, language=script.language, drop_heading_lines=True)
+            for scene in script.scenes
+        )
     else:
-        script_text = sanitize_text_for_tts(str(script))
+        script_text = sanitize_display_text(
+            str(script),
+            language=timestamps.language,
+            drop_heading_lines=True,
+        )
 
     script_tokens = script_text.split()
     if not script_tokens or not timestamps.words:
@@ -910,7 +1043,7 @@ def group_words_for_srt(
 
     if current:
         groups.append(current)
-    return groups
+    return _rebalance_orphan_cue_endings(groups)
 
 
 def compile_srt_captions(
@@ -934,7 +1067,7 @@ def compile_srt_captions(
         start_ms = group[0].start_ms
         end_ms = max(start_ms + 100, group[-1].end_ms)
         text = " ".join(w.word.strip() for w in group if w.word.strip())
-        text = re.sub(r"\*+", "", text).strip()
+        text = strip_markdown_formatting(text, drop_heading_lines=False).strip()
         if not text:
             continue
         blocks.append(

@@ -24,6 +24,7 @@ from src.db import create_job, get_job, init_db, update_job_stage
 from src.models import (
     AudioManifest,
     ChannelConfig,
+    FactPack,
     FactSheet,
     HistoricalCard,
     ScriptBlueprint,
@@ -42,6 +43,9 @@ from src.providers.image import (
 )
 from src.providers.llm import unload_ollama_models_for_vram_hygiene
 from src.script_guards import (
+    check_historical_temporal_consistency,
+    collect_verified_brief_corpus,
+    collect_verified_brief_timeline_years,
     enforce_script_qa_gate,
     log_script_console_qa_report,
     run_script_console_qa_gate,
@@ -51,6 +55,7 @@ from src.subtitles import (
     SUBTITLES_FILENAME,
     TIMESTAMPS_FILENAME,
     align_timestamps_with_script,
+    check_subtitles_file_for_markdown,
     compile_ass_subtitles,
     compile_srt_captions,
     count_ass_dialogue_lines,
@@ -69,6 +74,12 @@ from src.video_render import (
     get_media_duration_sec,
     render_atmosphere_video,
     render_scenes_video,
+)
+from src.visual_scenes import (
+    _extract_year_bounds,
+    is_broken_or_incomplete_bullet,
+    is_truncated_or_broken_title,
+    validate_map_route_node_specs,
 )
 
 SCRIPT_FILENAME = "02_script.json"
@@ -116,6 +127,64 @@ def escape_ffmpeg_filter_path(path: str | Path) -> str:
     return raw
 
 
+def validate_scenes_visual_payload(
+    script: ScriptDocument,
+    *,
+    channel_mode: str = "archive_documentary",
+    map_nodes: list[dict[str, Any]] | None = None,
+    brief_corpus: str = "",
+    timeline_years: list[int] | tuple[int, ...] = (),
+) -> list[str]:
+    """Validador determinístico pre-render de escenas/fichas: bloquea títulos truncados, nodos de mapa inválidos, anacronismos y discrepancias de año."""
+    errors: list[str] = []
+
+    if map_nodes is not None:
+        ok_map, _valid_nodes, map_reasons = validate_map_route_node_specs(map_nodes)
+        if not ok_map:
+            errors.extend(f"map_nodes: {r}" for r in map_reasons)
+
+    if channel_mode != "archive_documentary":
+        return errors
+
+    for scene in script.scenes:
+        if scene.chapter_title:
+            title_err = is_truncated_or_broken_title(scene.chapter_title, max_words=5)
+            if title_err is not None:
+                errors.append(f"scene {scene.scene_id} chapter_title: {title_err}")
+
+        ref_date = scene.date_label or scene.primary_year
+        ref_bounds = _extract_year_bounds(ref_date) if ref_date else None
+        ref_years = list(ref_bounds) if ref_bounds is not None else []
+
+        for b_idx, bullet in enumerate(scene.evidence_bullets, start=1):
+            b_err = is_broken_or_incomplete_bullet(bullet)
+            if b_err is not None:
+                errors.append(f"scene {scene.scene_id} evidence_bullets[{b_idx}]: {b_err}")
+            if ref_bounds is not None:
+                b_bounds = _extract_year_bounds(bullet)
+                if b_bounds is not None and not (
+                    ref_bounds[0] <= b_bounds[0] <= ref_bounds[1]
+                    and ref_bounds[0] <= b_bounds[1] <= ref_bounds[1]
+                ):
+                    errors.append(
+                        f"scene {scene.scene_id} year discrepancy: scene date {ref_date!r} "
+                        f"conflicts with evidence_bullets[{b_idx}] ({b_bounds[0]}–{b_bounds[1]})"
+                    )
+            for hc_issue in check_historical_temporal_consistency(
+                bullet,
+                scene_id=scene.scene_id,
+                source="evidence_bullet",
+                reference_years=ref_years,
+                brief_corpus=brief_corpus,
+                timeline_years=timeline_years,
+            ):
+                errors.append(
+                    f"scene {scene.scene_id} evidence_bullets[{b_idx}] ({hc_issue.kind}): {hc_issue.reason}"
+                )
+
+    return errors
+
+
 def validate_subtitles_for_burn_in(
     subtitles_path: str | Path | None,
     captions_srt_path: str | Path | None = None,
@@ -139,6 +208,11 @@ def validate_subtitles_for_burn_in(
         raise RuntimeError(
             f"SUBTITLES_MISSING_OR_EMPTY: `burn_subtitles=True` pero `{ass_file}` tiene 0 líneas de diálogo."
         )
+    ass_md_hits = check_subtitles_file_for_markdown(ass_file)
+    if ass_md_hits:
+        raise RuntimeError(
+            f"MARKDOWN_SYNTAX_ERROR: `{ass_file}` contiene sintaxis Markdown prohibida ({', '.join(ass_md_hits[:6])})."
+        )
 
     if captions_srt_path is not None:
         srt_file = Path(captions_srt_path)
@@ -150,6 +224,11 @@ def validate_subtitles_for_burn_in(
         if srt_count <= 0:
             raise RuntimeError(
                 f"SUBTITLES_MISSING_OR_EMPTY: `burn_subtitles=True` pero `{srt_file}` tiene 0 bloques de diálogo."
+            )
+        srt_md_hits = check_subtitles_file_for_markdown(srt_file)
+        if srt_md_hits:
+            raise RuntimeError(
+                f"MARKDOWN_SYNTAX_ERROR: `{srt_file}` contiene sintaxis Markdown prohibida ({', '.join(srt_md_hits[:6])})."
             )
 
     return ass_file, dialogue_count
@@ -468,16 +547,48 @@ def run_video_stage(
             if job_cfg is not None and job_cfg.source_mode != "reddit" and job_cfg.custom_topic
             else None
         )
+        fact_pack: FactPack | None = None
+        fact_pack_path = run_dir / "02a_fact_pack.json"
+        if fact_pack_path.is_file():
+            try:
+                fact_pack = load_json_model(FactPack, fact_pack_path)
+            except (ValidationError, ValueError, OSError):
+                fact_pack = None
+
         qa_report = run_script_console_qa_gate(
             script,
             channel_cfg=resolved_channel,
             blueprint=blueprint,
             historical_card=historical_card,
+            fact_pack=fact_pack,
             requested_topic=requested_topic,
             test_mode=test_mode,
         )
         log_script_console_qa_report(job_id, qa_report, stage_label="PRE-RENDER", logger=logger)
         enforce_script_qa_gate(job_id, qa_report, stage_label="PRE-RENDER")
+
+        brief_corpus = collect_verified_brief_corpus(
+            fact_pack=fact_pack,
+            blueprint=blueprint,
+            historical_card=historical_card,
+            story_bible=story_bible,
+        )
+        timeline_years = collect_verified_brief_timeline_years(
+            fact_pack=fact_pack,
+            blueprint=blueprint,
+            historical_card=historical_card,
+            story_bible=story_bible,
+        )
+        visual_payload_errors = validate_scenes_visual_payload(
+            script,
+            channel_mode=resolved_channel.channel_mode,
+            brief_corpus=brief_corpus,
+            timeline_years=timeline_years,
+        )
+        if visual_payload_errors:
+            raise RuntimeError(
+                "VISUAL_PAYLOAD_VALIDATION_ERROR: " + " | ".join(visual_payload_errors[:8])
+            )
 
         # Higiene de VRAM: liberar modelos LLM de Ollama (`keep_alive: 0`) antes de cargar imágenes GPU / FFmpeg NVENC
         unload_ollama_models_for_vram_hygiene(

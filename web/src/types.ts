@@ -707,12 +707,18 @@ export interface ChannelOAuthFlowState {
   started_at: string;
   finished_at: string | null;
   error: string | null;
+  warning?: string | null;
+  youtube_channel_id?: string | null;
+  youtube_channel_title?: string | null;
+  youtube_custom_url?: string | null;
 }
 
 export type ChannelOAuthStatusKind =
   | "connected"
   | "expired"
   | "needs_auth"
+  | "missing_token"
+  | "missing_secret"
   | "missing_client_secret"
   | "error"
   | string;
@@ -722,8 +728,16 @@ export interface ChannelAuthStatusItem {
   display_name: string;
   has_client_secret: boolean;
   has_token: boolean;
+  has_refresh_token?: boolean;
   status: ChannelOAuthStatusKind;
   error: string | null;
+  youtube_channel_id?: string | null;
+  youtube_channel_title?: string | null;
+  youtube_custom_url?: string | null;
+  connected_at?: string | null;
+  expected_youtube_handle?: string | null;
+  handle_mismatch?: boolean;
+  handle_warning?: string | null;
   gcp_project_key: string | null;
   uploads_today: number;
   channel_uploads_today: number;
@@ -747,6 +761,7 @@ export interface ProjectQuotaSummary {
 
 export interface ChannelsAuthStatusResponse {
   date_utc: string;
+  redirect_uri?: string;
   channels: ChannelAuthStatusItem[];
   projects: ProjectQuotaSummary[];
 }
@@ -755,7 +770,15 @@ export interface StartChannelAuthResponse {
   channel_id: string;
   status: string;
   timeout_sec: number;
+  auth_url: string;
+  redirect_uri: string;
   flow: ChannelOAuthFlowState;
+}
+
+export interface DisconnectChannelAuthResponse {
+  channel_id: string;
+  status: string;
+  removed: boolean;
 }
 
 export interface BatchUploadItemPayload {

@@ -130,8 +130,8 @@ def _sample_channel(*, channel_mode: str, template: str) -> ChannelConfig:
 def test_documentary_segment_planner_never_exceeds_20s(duration_sec: float) -> None:
     count, seg_dur, fade_d = plan_documentary_segments(duration_sec, crossfade_sec=0.8)
     assert count >= 2
-    assert 10.0 <= seg_dur <= 18.0
-    assert seg_dur < 20.0
+    assert 6.0 <= seg_dur <= 10.0
+    assert seg_dur <= 10.0
     assert 0.6 <= fade_d <= 1.0
 
 

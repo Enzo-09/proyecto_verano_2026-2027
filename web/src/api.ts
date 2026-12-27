@@ -12,6 +12,7 @@ import type {
   CreateJobPayload,
   CreateJobResponse,
   CuratedTTSVoice,
+  DisconnectChannelAuthResponse,
   ExperimentsResponse,
   JobDetailResponse,
   JobListItem,
@@ -537,10 +538,23 @@ export async function fetchChannelsAuthStatus(): Promise<ChannelsAuthStatusRespo
   return requestJson<ChannelsAuthStatusResponse>("/api/channels/auth-status");
 }
 
-export async function startChannelOAuth(slug: string): Promise<StartChannelAuthResponse> {
+export async function startChannelOAuth(
+  slug: string,
+  options?: { force?: boolean },
+): Promise<StartChannelAuthResponse> {
+  const qs = options?.force ? "?force=true" : "";
   return requestJson<StartChannelAuthResponse>(
-    `/api/channels/${encodeURIComponent(slug)}/auth/start`,
+    `/api/channels/${encodeURIComponent(slug)}/auth/start${qs}`,
     { method: "POST" },
+  );
+}
+
+export async function disconnectChannelOAuth(
+  slug: string,
+): Promise<DisconnectChannelAuthResponse> {
+  return requestJson<DisconnectChannelAuthResponse>(
+    `/api/channels/${encodeURIComponent(slug)}/auth`,
+    { method: "DELETE" },
   );
 }
 

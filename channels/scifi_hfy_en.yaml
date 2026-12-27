@@ -2,6 +2,7 @@ channel_id: scifi_hfy_en
 name: Bedtime History
 tagline: null
 description: null
+expected_youtube_handle: '@Bedtime-History01'
 channel_mode: sleep_history
 language: en
 niche: relaxing_bedtime_history_for_sleep

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import html
 import importlib
 import io
 import json
@@ -12,6 +13,7 @@ import mimetypes
 import os
 import random
 import re
+import secrets
 import shutil
 import tempfile
 import threading
@@ -27,7 +29,7 @@ import httpx
 import yaml
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -103,11 +105,20 @@ from src.youtube_uploader import (
     DEFAULT_OAUTH_FLOW_TIMEOUT_SEC,
     FORCED_PRIVACY_STATUS,
     MAX_TITLE_CHARS,
+    SHARED_CLIENT_SECRET_FILENAME,
     YOUTUBE_DAILY_QUOTA_LIMIT,
     YOUTUBE_DAILY_VIDEOS_ESTIMATE,
+    DuplicateYouTubeChannelError,
+    build_channel_oauth_authorization_url,
+    check_expected_handle_mismatch,
+    complete_channel_oauth_callback,
+    disconnect_channel_oauth,
     get_channel_credential_paths,
     get_gcp_project_key,
+    get_oauth_redirect_uri,
     inspect_channel_oauth_status,
+    normalize_youtube_handle,
+    resolve_client_secret_path,
     run_channel_oauth_flow,
     upload_video,
 )
@@ -1358,72 +1369,241 @@ class BackgroundTaskRegistry:
 
 
 class OAuthFlowRegistry:
-    """Registro thread-safe de flujos OAuth locales en segundo plano por canal."""
+    """Registro thread-safe de flujos OAuth web con `state` validado en backend por canal."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._flows_by_channel: dict[str, dict[str, Any]] = {}
+        self._pending_states: dict[str, dict[str, Any]] = {}
+
+    def _prune_expired_locked(self, now_mono: float) -> None:
+        expired_states = [
+            st for st, info in self._pending_states.items() if now_mono >= float(info["expires_at_mono"])
+        ]
+        for st in expired_states:
+            info = self._pending_states.pop(st)
+            cid = info["channel_id"]
+            flow = self._flows_by_channel.get(cid)
+            if flow is not None and flow.get("flow_id") == info["flow_id"] and flow.get("status") == "running":
+                flow["status"] = "timeout"
+                flow["finished_at"] = _utc_now_iso()
+                flow["error"] = (
+                    f"El flujo OAuth para `{cid}` expiró sin completarse. Volvé a hacer clic en Conectar."
+                )
 
     def get(self, channel_id: str) -> dict[str, Any] | None:
         with self._lock:
+            self._prune_expired_locked(time.monotonic())
             flow = self._flows_by_channel.get(channel_id)
             return dict(flow) if flow is not None else None
 
-    def start(
+    def clear(self, channel_id: str) -> None:
+        with self._lock:
+            self._flows_by_channel.pop(channel_id, None)
+            stale = [st for st, info in self._pending_states.items() if info["channel_id"] == channel_id]
+            for st in stale:
+                self._pending_states.pop(st, None)
+
+    def start_web_flow(
         self,
         channel_id: str,
         *,
         credentials_dir: Path,
+        redirect_uri: str,
         timeout_sec: float = DEFAULT_OAUTH_FLOW_TIMEOUT_SEC,
+        force: bool = False,
     ) -> dict[str, Any]:
+        now_mono = time.monotonic()
         with self._lock:
+            self._prune_expired_locked(now_mono)
             existing = self._flows_by_channel.get(channel_id)
             if existing is not None and existing.get("status") == "running":
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Ya hay un flujo OAuth en curso para el canal `{channel_id}`.",
-                )
+                if not force:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Ya hay un flujo OAuth en curso para el canal `{channel_id}`.",
+                    )
+                stale = [st for st, info in self._pending_states.items() if info["channel_id"] == channel_id]
+                for st in stale:
+                    self._pending_states.pop(st, None)
+
+            flow_id = uuid.uuid4().hex[:12]
+            state = f"{channel_id}:{secrets.token_urlsafe(24)}"
+
+        auth_url, code_verifier = build_channel_oauth_authorization_url(
+            channel_id,
+            state=state,
+            redirect_uri=redirect_uri,
+            credentials_dir=credentials_dir,
+        )
+
+        with self._lock:
             flow_state = {
-                "flow_id": uuid.uuid4().hex[:12],
+                "flow_id": flow_id,
                 "channel_id": channel_id,
                 "status": "running",
                 "timeout_sec": int(timeout_sec),
                 "started_at": _utc_now_iso(),
                 "finished_at": None,
                 "error": None,
+                "warning": None,
+                "youtube_channel_id": None,
+                "youtube_channel_title": None,
+                "youtube_custom_url": None,
             }
             self._flows_by_channel[channel_id] = flow_state
+            self._pending_states[state] = {
+                "state": state,
+                "flow_id": flow_id,
+                "channel_id": channel_id,
+                "redirect_uri": redirect_uri,
+                "code_verifier": code_verifier,
+                "expires_at_mono": time.monotonic() + float(timeout_sec),
+            }
             snapshot = dict(flow_state)
 
-        def _runner() -> None:
-            logger = get_logger(__name__)
-            try:
-                run_channel_oauth_flow(
-                    channel_id,
-                    credentials_dir=credentials_dir,
-                    timeout_sec=timeout_sec,
-                )
-            except TimeoutError as exc:
-                logger.warning("Flujo OAuth expirado para canal=%s: %s", channel_id, exc)
-                with self._lock:
-                    self._flows_by_channel[channel_id]["status"] = "timeout"
-                    self._flows_by_channel[channel_id]["finished_at"] = _utc_now_iso()
-                    self._flows_by_channel[channel_id]["error"] = str(exc)
-            except Exception as exc:
-                logger.exception("Error en flujo OAuth para canal=%s", channel_id)
-                with self._lock:
-                    self._flows_by_channel[channel_id]["status"] = "failed"
-                    self._flows_by_channel[channel_id]["finished_at"] = _utc_now_iso()
-                    self._flows_by_channel[channel_id]["error"] = str(exc)
-            else:
-                with self._lock:
-                    self._flows_by_channel[channel_id]["status"] = "completed"
-                    self._flows_by_channel[channel_id]["finished_at"] = _utc_now_iso()
-                    self._flows_by_channel[channel_id]["error"] = None
+        return {
+            "flow": snapshot,
+            "auth_url": auth_url,
+            "redirect_uri": redirect_uri,
+            "state": state,
+        }
 
-        thread = threading.Thread(target=_runner, name=f"oauth-{channel_id}", daemon=True)
-        thread.start()
-        return snapshot
+    def consume_state(self, state: str) -> dict[str, Any] | None:
+        cleaned = (state or "").strip()
+        if not cleaned:
+            return None
+        with self._lock:
+            self._prune_expired_locked(time.monotonic())
+            entry = self._pending_states.pop(cleaned, None)
+            return dict(entry) if entry is not None else None
+
+    def mark_completed(self, channel_id: str, *, result: dict[str, Any]) -> None:
+        with self._lock:
+            flow = self._flows_by_channel.get(channel_id)
+            if flow is None:
+                flow = {
+                    "flow_id": uuid.uuid4().hex[:12],
+                    "channel_id": channel_id,
+                    "timeout_sec": int(DEFAULT_OAUTH_FLOW_TIMEOUT_SEC),
+                    "started_at": _utc_now_iso(),
+                }
+                self._flows_by_channel[channel_id] = flow
+            flow["status"] = "completed"
+            flow["finished_at"] = _utc_now_iso()
+            flow["error"] = None
+            flow["warning"] = result.get("handle_warning")
+            flow["youtube_channel_id"] = result.get("youtube_channel_id")
+            flow["youtube_channel_title"] = result.get("youtube_channel_title")
+            flow["youtube_custom_url"] = result.get("youtube_custom_url")
+
+    def mark_failed(self, channel_id: str, *, error: str) -> None:
+        with self._lock:
+            flow = self._flows_by_channel.get(channel_id)
+            if flow is None:
+                flow = {
+                    "flow_id": uuid.uuid4().hex[:12],
+                    "channel_id": channel_id,
+                    "timeout_sec": int(DEFAULT_OAUTH_FLOW_TIMEOUT_SEC),
+                    "started_at": _utc_now_iso(),
+                }
+                self._flows_by_channel[channel_id] = flow
+            flow["status"] = "failed"
+            flow["finished_at"] = _utc_now_iso()
+            flow["error"] = error
+            flow["warning"] = None
+
+
+def _render_oauth_callback_html(
+    *,
+    ok: bool,
+    channel_id: str | None,
+    title: str,
+    message: str,
+    warning: str | None = None,
+    youtube_channel_title: str | None = None,
+    youtube_custom_url: str | None = None,
+) -> str:
+    payload = {
+        "type": "yt_oauth_result",
+        "ok": ok,
+        "channel_id": channel_id,
+        "message": message,
+        "warning": warning,
+        "youtube_channel_title": youtube_channel_title,
+        "youtube_custom_url": youtube_custom_url,
+    }
+    payload_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    badge_color = "#10b981" if ok else "#f43f5e"
+    badge_bg = "rgba(16,185,129,0.12)" if ok else "rgba(244,63,94,0.12)"
+    warning_block = (
+        f'<div class="warn"><strong>Advertencia:</strong> {html.escape(warning)}</div>'
+        if warning
+        else ""
+    )
+    auto_close_ms = 4000 if warning else (1600 if ok else 0)
+    auto_close_js = (
+        f"setTimeout(function() {{ window.close(); }}, {auto_close_ms});"
+        if auto_close_ms > 0
+        else ""
+    )
+    return f"""<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{html.escape(title)} · YT Story Lab</title>
+  <style>
+    body {{
+      margin: 0; font-family: system-ui, -apple-system, sans-serif;
+      background: #09090b; color: #f4f4f5;
+      display: flex; min-height: 100vh; align-items: center; justify-content: center; padding: 24px;
+    }}
+    .card {{
+      max-width: 480px; width: 100%; border-radius: 14px;
+      border: 1px solid #27272a; background: #18181b; padding: 24px;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.45);
+    }}
+    .badge {{
+      display: inline-block; padding: 4px 10px; border-radius: 999px;
+      font-size: 12px; font-weight: 600; color: {badge_color}; background: {badge_bg};
+      border: 1px solid {badge_color}; margin-bottom: 12px;
+    }}
+    h1 {{ margin: 0 0 10px; font-size: 18px; }}
+    p {{ margin: 0 0 14px; font-size: 14px; line-height: 1.5; color: #d4d4d8; }}
+    .warn {{
+      margin: 12px 0; padding: 10px 12px; border-radius: 8px;
+      background: rgba(245,158,11,0.14); border: 1px solid rgba(245,158,11,0.45);
+      color: #fde68a; font-size: 13px; line-height: 1.45;
+    }}
+    button {{
+      margin-top: 8px; padding: 8px 14px; border-radius: 8px; border: 1px solid #3f3f46;
+      background: #27272a; color: #f4f4f5; font-size: 13px; cursor: pointer;
+    }}
+    button:hover {{ background: #3f3f46; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">{"Conexión completada" if ok else "Error de conexión"}</div>
+    <h1>{html.escape(title)}</h1>
+    <p>{html.escape(message)}</p>
+    {warning_block}
+    <button type="button" onclick="window.close()">Cerrar ventana</button>
+  </div>
+  <script>
+    (function() {{
+      var data = {payload_json};
+      try {{
+        if (window.opener && !window.opener.closed) {{
+          window.opener.postMessage(data, "*");
+        }}
+      }} catch (e) {{}}
+      {auto_close_js}
+    }})();
+  </script>
+</body>
+</html>"""
 
 
 def create_app(
@@ -2401,11 +2581,24 @@ def create_app(
             "projects": projects_summary,
         }
 
+    def _load_expected_youtube_handles() -> dict[str, str | None]:
+        handles: dict[str, str | None] = {}
+        if channels_root.is_dir():
+            for yaml_path in sorted(channels_root.glob("*.yaml")):
+                try:
+                    cfg, _ = load_channel_config(yaml_path, channels_dir=channels_root)
+                    handles[cfg.channel_id] = normalize_youtube_handle(cfg.expected_youtube_handle)
+                except Exception:
+                    continue
+        return handles
+
     @api.get("/api/channels/auth-status")
     async def get_channels_auth_status() -> dict[str, Any]:
         channels_info = _load_channels_summary()
+        expected_handles = _load_expected_youtube_handles()
         quota_summary = _build_quota_summary()
         channels_quota = quota_summary["channels"]
+        redirect_uri = get_oauth_redirect_uri()
 
         inspections = await asyncio.gather(
             *(
@@ -2421,14 +2614,28 @@ def create_app(
         items: list[dict[str, Any]] = []
         for (cid, display_name), diag in zip(channels_info, inspections):
             q = channels_quota[cid]
+            expected_handle = expected_handles.get(cid)
+            yt_custom_url = diag.get("youtube_custom_url")
+            handle_mismatch, handle_warning = check_expected_handle_mismatch(
+                yt_custom_url,
+                expected_handle,
+            )
             items.append(
                 {
                     "channel_id": cid,
                     "display_name": display_name,
                     "has_client_secret": bool(diag["has_client_secret"]),
                     "has_token": bool(diag["has_token"]),
+                    "has_refresh_token": bool(diag.get("has_refresh_token", False)),
                     "status": diag["status"],
                     "error": diag.get("error"),
+                    "youtube_channel_id": diag.get("youtube_channel_id"),
+                    "youtube_channel_title": diag.get("youtube_channel_title"),
+                    "youtube_custom_url": yt_custom_url,
+                    "connected_at": diag.get("connected_at"),
+                    "expected_youtube_handle": expected_handle,
+                    "handle_mismatch": handle_mismatch,
+                    "handle_warning": handle_warning,
                     "gcp_project_key": q["gcp_project_key"],
                     "uploads_today": q["uploads_today"],
                     "channel_uploads_today": q["channel_uploads_today"],
@@ -2442,37 +2649,174 @@ def create_app(
 
         return {
             "date_utc": quota_summary["date_utc"],
+            "redirect_uri": redirect_uri,
             "channels": items,
             "projects": quota_summary["projects"],
         }
 
     @api.post("/api/channels/{slug}/auth/start", status_code=202)
-    def start_channel_oauth_endpoint(slug: str) -> dict[str, Any]:
+    def start_channel_oauth_endpoint(
+        slug: str,
+        force: bool = Query(default=False, description="Si es true, reemplaza un flujo OAuth pendiente anterior."),
+    ) -> dict[str, Any]:
         clean_slug = _validate_channel_slug(slug)
         channel_yaml = channels_root / f"{clean_slug}.yaml"
         if not channel_yaml.is_file():
             raise HTTPException(status_code=404, detail=f"Canal no encontrado: {clean_slug}")
 
-        client_secret_path, _ = get_channel_credential_paths(clean_slug, credentials_root)
-        if not client_secret_path.is_file():
+        client_secret_path = resolve_client_secret_path(clean_slug, credentials_root)
+        if client_secret_path is None:
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    f"Falta el archivo `{clean_slug}_client_secret.json` en `{credentials_root}`. "
-                    "Descargá tus credenciales OAuth 2.0 desde Google Cloud Console y guardalas ahí antes de conectar."
+                    f"Falta el archivo `{SHARED_CLIENT_SECRET_FILENAME}` (o `{clean_slug}_client_secret.json`) "
+                    f"en `{credentials_root}`. Descargá tus credenciales OAuth 2.0 desde Google Cloud Console "
+                    "y guardalas ahí antes de conectar."
                 ),
             )
 
-        flow = oauth_flows.start(
+        redirect_uri = get_oauth_redirect_uri()
+        started = oauth_flows.start_web_flow(
             clean_slug,
             credentials_dir=credentials_root,
+            redirect_uri=redirect_uri,
             timeout_sec=DEFAULT_OAUTH_FLOW_TIMEOUT_SEC,
+            force=force,
         )
         return {
             "channel_id": clean_slug,
             "status": "started",
             "timeout_sec": int(DEFAULT_OAUTH_FLOW_TIMEOUT_SEC),
-            "flow": flow,
+            "auth_url": started["auth_url"],
+            "redirect_uri": started["redirect_uri"],
+            "flow": started["flow"],
+        }
+
+    @api.get("/api/auth/youtube/callback", response_class=HTMLResponse)
+    async def youtube_oauth_callback_endpoint(
+        state: str = Query(default=""),
+        code: str = Query(default=""),
+        error: str = Query(default=""),
+        error_description: str = Query(default=""),
+    ) -> HTMLResponse:
+        logger = get_logger(__name__)
+        pending = oauth_flows.consume_state(state)
+        if pending is None:
+            msg = (
+                "El parámetro `state` de OAuth es inválido o expiró. "
+                "Cerrá esta ventana y volvé a hacer clic en '+ Conectar' desde el tablero."
+            )
+            return HTMLResponse(
+                content=_render_oauth_callback_html(
+                    ok=False,
+                    channel_id=None,
+                    title="Sesión OAuth inválida o expirada",
+                    message=msg,
+                ),
+                status_code=400,
+            )
+
+        channel_id = str(pending["channel_id"])
+        redirect_uri = str(pending["redirect_uri"])
+        code_verifier = pending.get("code_verifier")
+
+        if error.strip():
+            detail = f"Autorización cancelada o rechazada por Google ({error.strip()})"
+            if error_description.strip():
+                detail = f"{detail}: {error_description.strip()}"
+            oauth_flows.mark_failed(channel_id, error=detail)
+            return HTMLResponse(
+                content=_render_oauth_callback_html(
+                    ok=False,
+                    channel_id=channel_id,
+                    title=f"No se pudo conectar {channel_id}",
+                    message=detail,
+                ),
+                status_code=400,
+            )
+
+        if not code.strip():
+            detail = "Google no devolvió el código de autorización (`code`)."
+            oauth_flows.mark_failed(channel_id, error=detail)
+            return HTMLResponse(
+                content=_render_oauth_callback_html(
+                    ok=False,
+                    channel_id=channel_id,
+                    title=f"Error al conectar {channel_id}",
+                    message=detail,
+                ),
+                status_code=400,
+            )
+
+        expected_handles = _load_expected_youtube_handles()
+        display_names = dict(_load_channels_summary())
+
+        try:
+            result = await asyncio.to_thread(
+                complete_channel_oauth_callback,
+                channel_id,
+                code=code.strip(),
+                redirect_uri=redirect_uri,
+                code_verifier=code_verifier,
+                credentials_dir=credentials_root,
+                expected_youtube_handle=expected_handles.get(channel_id),
+                channel_display_names=display_names,
+            )
+        except DuplicateYouTubeChannelError as exc:
+            logger.warning("Rechazada vinculación duplicada para canal=%s: %s", channel_id, exc)
+            oauth_flows.mark_failed(channel_id, error=str(exc))
+            return HTMLResponse(
+                content=_render_oauth_callback_html(
+                    ok=False,
+                    channel_id=channel_id,
+                    title="Cuenta de Marca duplicada",
+                    message=str(exc),
+                ),
+                status_code=409,
+            )
+        except Exception as exc:
+            logger.exception("Error completando callback OAuth para canal=%s", channel_id)
+            oauth_flows.mark_failed(channel_id, error=str(exc))
+            return HTMLResponse(
+                content=_render_oauth_callback_html(
+                    ok=False,
+                    channel_id=channel_id,
+                    title=f"Error al conectar {channel_id}",
+                    message=str(exc),
+                ),
+                status_code=400,
+            )
+
+        oauth_flows.mark_completed(channel_id, result=result)
+        yt_title = result.get("youtube_channel_title") or channel_id
+        yt_handle = result.get("youtube_custom_url")
+        label = f"{yt_title} ({yt_handle})" if yt_handle else yt_title
+        return HTMLResponse(
+            content=_render_oauth_callback_html(
+                ok=True,
+                channel_id=channel_id,
+                title=f"✓ {label}",
+                message=f"Canal de YouTube vinculado correctamente al slot `{channel_id}`.",
+                warning=result.get("handle_warning"),
+                youtube_channel_title=result.get("youtube_channel_title"),
+                youtube_custom_url=yt_handle,
+            ),
+            status_code=200,
+        )
+
+    @api.delete("/api/channels/{slug}/auth")
+    def disconnect_channel_oauth_endpoint(slug: str) -> dict[str, Any]:
+        clean_slug = _validate_channel_slug(slug)
+        channel_yaml = channels_root / f"{clean_slug}.yaml"
+        if not channel_yaml.is_file():
+            raise HTTPException(status_code=404, detail=f"Canal no encontrado: {clean_slug}")
+
+        removed = disconnect_channel_oauth(clean_slug, credentials_dir=credentials_root)
+        oauth_flows.clear(clean_slug)
+        return {
+            "channel_id": clean_slug,
+            "status": "disconnected",
+            "removed": removed,
         }
 
     @api.get("/api/channels")

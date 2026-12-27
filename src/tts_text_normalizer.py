@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+from typing import Callable
 
 import yaml
 
@@ -84,6 +85,14 @@ _PARAGRAPH_BREAK_RE = re.compile(r"\n[ \t]*\n+")
 _HORIZONTAL_WS_RE = re.compile(r"[ \t\f\v]+")
 
 _MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.*)$")
+_MARKDOWN_HEADING_PREFIX_RE = re.compile(r"^\s*#{1,6}\s+", re.MULTILINE)
+_MARKDOWN_BLOCKQUOTE_PREFIX_RE = re.compile(r"^\s*(?:>\s*)+", re.MULTILINE)
+_MARKDOWN_LINK_RE = re.compile(r"\[([^\]\n]+)\]\((?:[^()\s\n]+|\([^()\s\n]*\))*(?:\s+\"[^\"\n]*\")?\)")
+_MARKDOWN_FENCED_CODE_RE = re.compile(r"```[A-Za-z0-9_+-]*\s*\n?([\s\S]*?)```")
+_MARKDOWN_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_MD_ASTERISK_WRAPPED_RE = re.compile(r"\*{1,3}([^*\n]+?)\*{1,3}")
+_MD_UNDERSCORE_WRAPPED_RE = re.compile(r"(?<!\w)_{1,3}([^_\n]+?)_{1,3}(?!\w)")
+_MD_BULLET_LINE_RE = re.compile(r"^\s*\*\s+", re.MULTILINE)
 _CHAPTER_SCENE_PREFIX_RE = re.compile(
     r"^\s*(?:chapter|scene|part|act|section|block|cap[ií]tulo|escena|parte|secci[oó]n|bloque)"
     r"\s+(?:\d+|[IVXLCDM]+)\s*(?:[:.\-–—]\s*|\s*$)",
@@ -92,6 +101,12 @@ _CHAPTER_SCENE_PREFIX_RE = re.compile(
 _NUMBERED_LINE_PREFIX_RE = re.compile(r"^\s*\d{1,3}[.)]\s+")
 _BRACKET_STAGE_DIR_RE = re.compile(r"\[[^\]\n]{1,80}\]")
 _MD_BOLD_RE = re.compile(r"\*\*([^*\n]+)\*\*|__([^_\n]+)__")
+_MD_DETECT_UNDERSCORE_RE = re.compile(r"(?<!\w)_{1,3}[^\s_\n](?:[^_\n]*?[^\s_\n])?_{1,3}(?!\w)")
+_MD_DETECT_HEADING_RE = re.compile(r"(?:^|\n)\s*#{1,6}\s+\S")
+_MD_DETECT_BLOCKQUOTE_RE = re.compile(r"(?:^|\n)\s*>\s+\S")
+_MD_DETECT_LINK_RE = re.compile(r"\[[^\]\n]+\]\([^)\n]+\)")
+_MD_DETECT_ASTERISK_RE = re.compile(r"\*[^*\n]{0,80}\*|\*")
+_MD_DETECT_BACKTICK_RE = re.compile(r"`[^`\n]{0,80}`|`")
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,.;:!?])")
 _SENTENCE_END_PUNCT_RE = re.compile(r"[.!?…]")
 # Divide únicamente por fin de oración completa (`.`, `?`, `!`).
@@ -369,6 +384,19 @@ DEFAULT_PRONUNCIATION_OVERRIDES_PATH = Path("config") / "pronunciation_overrides
 DEFAULT_PRONUNCIATION_LEXICON_PATH = Path("config") / "pronunciation_lexicon.json"
 JOB_PRONUNCIATION_LEXICON_FILENAME = "pronunciation_lexicon.json"
 
+_TTS_PHONETIC_HOOKS: list[Callable[[str, str], str]] = []
+
+
+def register_tts_phonetic_hook(hook: Callable[[str, str], str]) -> None:
+    """Registra un hook extensible aplicado SOLO sobre `tts_text` (nunca sobre `display_text`)."""
+    if hook not in _TTS_PHONETIC_HOOKS:
+        _TTS_PHONETIC_HOOKS.append(hook)
+
+
+def clear_tts_phonetic_hooks() -> None:
+    """Limpia los hooks fonéticos globales registrados (útil para tests)."""
+    _TTS_PHONETIC_HOOKS.clear()
+
 _ROMAN_TO_ORDINAL_EN: dict[str, str] = {
     "I": "first",
     "II": "second",
@@ -630,9 +658,197 @@ def _balance_straight_double_quotes(text: str) -> str:
     return result
 
 
+def strip_markdown_formatting(text: str, *, drop_heading_lines: bool = False) -> str:
+    """Elimina de forma determinística todo formato Markdown dejando solo texto plano limpio.
+
+    Limpia:
+    - Links `[texto](url)` -> `texto`
+    - Bloques de código ```` ```...``` ```` y código inline `` `texto` `` -> `texto`
+    - Citas blockquote `> texto` -> `texto`
+    - Encabezados `#`, `##`, ... (eliminando la línea si `drop_heading_lines=True` o el prefijo `# `)
+    - Negritas/itálicas `*texto*`, `**texto**`, `***texto***`, `_texto_`, `__texto__`, `___texto___`
+      (incluyendo posesivos adyacentes como `*Il Piccolo*'s` -> `Il Piccolo's`)
+    - Asteriscos y backticks residuales sueltos.
+    """
+    if not text:
+        return ""
+    result = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    # 1. Links Markdown [texto](url) -> texto (antes de cualquier limpieza de corchetes)
+    result = _MARKDOWN_LINK_RE.sub(r"\1", result)
+
+    # 2. Bloques de código y código inline (antes de normalizar apóstrofes donde ` -> ')
+    result = _MARKDOWN_FENCED_CODE_RE.sub(r"\1", result)
+    result = _MARKDOWN_INLINE_CODE_RE.sub(r"\1", result)
+    result = result.replace("`", "")
+
+    # 3. Blockquotes (`> `) y encabezados (`# `)
+    result = _MARKDOWN_BLOCKQUOTE_PREFIX_RE.sub("", result)
+    if drop_heading_lines:
+        kept: list[str] = []
+        for line in result.split("\n"):
+            if _MARKDOWN_HEADING_RE.match(line):
+                continue
+            kept.append(line)
+        result = "\n".join(kept)
+    else:
+        result = _MARKDOWN_HEADING_PREFIX_RE.sub("", result)
+
+    # 4. Bullets de lista con `* `
+    result = _MD_BULLET_LINE_RE.sub("", result)
+
+    # 5. Envoltorios `*...*` y `_..._` (iterativo para anidados como `**_texto_**`)
+    for _ in range(4):
+        prev = result
+        result = _MD_ASTERISK_WRAPPED_RE.sub(r"\1", result)
+        result = _MD_UNDERSCORE_WRAPPED_RE.sub(r"\1", result)
+        if result == prev:
+            break
+
+    # 6. Cualquier asterisco suelto remanente
+    result = result.replace("*", "")
+
+    # 7. Compactar espacios horizontales por línea preservando saltos de párrafo
+    cleaned_lines = [
+        _SPACE_BEFORE_PUNCT_RE.sub(r"\1", _HORIZONTAL_WS_RE.sub(" ", line).strip())
+        for line in result.split("\n")
+    ]
+    return "\n".join(cleaned_lines).strip()
+
+
+def detect_markdown_syntax(text: str) -> list[str]:
+    """Detecta cualquier sintaxis Markdown remanente (`*`, `_palabra_`, `` ` ``, `#`, `>`, `[t](url)`)."""
+    if not text:
+        return []
+    findings: list[str] = []
+    seen: set[str] = set()
+
+    def _add(sample: str) -> None:
+        cleaned = sample.strip().replace("\n", " ")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            findings.append(cleaned)
+
+    for match in _MD_DETECT_LINK_RE.finditer(text):
+        _add(match.group(0))
+    for match in _MD_DETECT_ASTERISK_RE.finditer(text):
+        _add(match.group(0))
+    for match in _MD_DETECT_UNDERSCORE_RE.finditer(text):
+        _add(match.group(0))
+    for match in _MD_DETECT_BACKTICK_RE.finditer(text):
+        _add(match.group(0))
+    for match in _MD_DETECT_HEADING_RE.finditer(text):
+        _add(match.group(0))
+    for match in _MD_DETECT_BLOCKQUOTE_RE.finditer(text):
+        _add(match.group(0))
+
+    return findings
+
+
+_ENGLISH_MONTHS_PATTERN = (
+    r"January|February|March|April|May|June|July|August|September|October|November|December"
+)
+_ORDINAL_WORD_TO_DAY: dict[str, int] = {v: k for k, v in _DAY_ORDINALS.items()}
+_ORDINAL_WORD_PATTERN = "|".join(
+    sorted((re.escape(w) for w in _ORDINAL_WORD_TO_DAY), key=len, reverse=True)
+).replace(r"\-", r"[-\s]")
+
+_WORD_TO_ONE: dict[str, int] = {word: idx for idx, word in enumerate(_ONES)}
+_WORD_TO_TEN: dict[str, int] = {word: val * 10 for val, word in _TENS.items()}
+
+_CENTURY_11_19_WORDS = "|".join(_ONES[11:20])
+_TENS_WORDS = "|".join(_TENS.values())
+_ONES_1_9_WORDS = "|".join(_ONES[1:10])
+_TEENS_10_19_WORDS = "|".join(_ONES[10:20])
+
+_SPELLED_YEAR_1100_1999_RE = re.compile(
+    rf"\b(?P<century>{_CENTURY_11_19_WORDS})\s+"
+    rf"(?:"
+    rf"(?P<hundred>hundred)"
+    rf"|oh[-\s](?P<oh_one>{_ONES_1_9_WORDS})"
+    rf"|(?P<teen>{_TEENS_10_19_WORDS})"
+    rf"|(?P<tens>{_TENS_WORDS})(?:[-\s](?P<ones>{_ONES_1_9_WORDS}))?"
+    rf")\b",
+    re.IGNORECASE,
+)
+
+_SPELLED_YEAR_2010_2099_RE = re.compile(
+    rf"\b(?P<century>twenty)\s+"
+    rf"(?:"
+    rf"(?P<teen>{_TEENS_10_19_WORDS})"
+    rf"|(?P<tens>{_TENS_WORDS})(?:[-\s](?P<ones>{_ONES_1_9_WORDS}))?"
+    rf")\b",
+    re.IGNORECASE,
+)
+
+_SPELLED_YEAR_2000_2009_RE = re.compile(
+    rf"\b(?P<prefix>in|of|by|since|until|from|around|circa|after|before|during)\s+"
+    rf"two\s+thousand(?:\s+(?:and\s+)?(?P<ones>{_ONES_1_9_WORDS}))?\b"
+    rf"(?!\s+(?:years?|months?|days?|miles?|feet|meters?|metres|kilometers?|km|men|women|people|soldiers|crew|ships?|vessels?|tons?|pounds?|dollars?|euros?)\b)",
+    re.IGNORECASE,
+)
+
+_SPELLED_MONTH_DAY_YEAR_RE = re.compile(
+    rf"\b(?P<month>{_ENGLISH_MONTHS_PATTERN})\s+"
+    rf"(?:(?P<ord_day>{_ORDINAL_WORD_PATTERN})|(?P<num_day>\d{{1,2}})(?:st|nd|rd|th)?)"
+    rf"\s*,\s*(?P<year>1[1-9]\d{{2}}|20\d{{2}})\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_spelled_year_match(match: re.Match[str]) -> str:
+    century_word = match.group("century").lower()
+    century = 20 if century_word == "twenty" else _WORD_TO_ONE[century_word]
+    if match.groupdict().get("hundred"):
+        return str(century * 100)
+    if match.groupdict().get("oh_one"):
+        return str(century * 100 + _WORD_TO_ONE[match.group("oh_one").lower()])
+    if match.group("teen"):
+        return str(century * 100 + _WORD_TO_ONE[match.group("teen").lower()])
+    tens = _WORD_TO_TEN[match.group("tens").lower()]
+    ones = _WORD_TO_ONE[match.group("ones").lower()] if match.group("ones") else 0
+    return str(century * 100 + tens + ones)
+
+
+def normalize_spelled_english_dates_to_digits(text: str) -> str:
+    """Convierte años y fechas deletreados en inglés (`nineteen forty`, `June fifth, nineteen forty-seven`) a dígitos (`1940`, `June 5, 1947`).
+
+    Se usa exclusivamente para `display_text` (guion final, subtítulos, Evidence Files, Timelines y HUDs),
+    evitando que expansiones fonéticas o años escritos en palabras por el LLM se filtren en pantalla.
+    """
+    if not text:
+        return ""
+    result = _SPELLED_YEAR_1100_1999_RE.sub(_parse_spelled_year_match, text)
+    result = _SPELLED_YEAR_2010_2099_RE.sub(_parse_spelled_year_match, result)
+    result = _SPELLED_YEAR_2000_2009_RE.sub(
+        lambda m: f"{m.group('prefix')} {2000 + (_WORD_TO_ONE[m.group('ones').lower()] if m.group('ones') else 0)}",
+        result,
+    )
+
+    def _replace_month_day_year(match: re.Match[str]) -> str:
+        month = match.group("month")
+        year = match.group("year")
+        if match.group("ord_day"):
+            ord_key = re.sub(r"\s+", "-", match.group("ord_day").strip().lower())
+            day_num = _ORDINAL_WORD_TO_DAY.get(ord_key)
+            if day_num is None:
+                return match.group(0)
+            return f"{month} {day_num}, {year}"
+        return f"{month} {int(match.group('num_day'))}, {year}"
+
+    result = _SPELLED_MONTH_DAY_YEAR_RE.sub(_replace_month_day_year, result)
+    return result
+
+
 def _strip_structural_markers_from_paragraph(raw_para: str, *, has_other_paragraphs: bool = False) -> str:
-    """Limpia encabezados Markdown, numeración de capítulos/escenas, corchetes y comillas rotas."""
-    lines = [line.strip() for line in raw_para.splitlines() if line.strip()]
+    """Limpia encabezados Markdown, numeración de capítulos/escenas, corchetes, formato Markdown y comillas rotas."""
+    # Limpiar links y código inline primero para que `[texto](url)` no sea borrado por `_BRACKET_STAGE_DIR_RE`
+    # ni `` `texto` `` sea convertido en comillas simples por `_TYPOGRAPHIC_APOSTROPHE_TABLE`.
+    pre_cleaned = _MARKDOWN_LINK_RE.sub(r"\1", raw_para)
+    pre_cleaned = _MARKDOWN_FENCED_CODE_RE.sub(r"\1", pre_cleaned)
+    pre_cleaned = _MARKDOWN_INLINE_CODE_RE.sub(r"\1", pre_cleaned).replace("`", "")
+
+    lines = [line.strip() for line in pre_cleaned.splitlines() if line.strip()]
     if not lines:
         return ""
 
@@ -640,7 +856,8 @@ def _strip_structural_markers_from_paragraph(raw_para: str, *, has_other_paragra
     can_drop_heading = len(lines) > 1 or has_other_paragraphs
 
     for line in lines:
-        # 0. Eliminar acotaciones entre corchetes antes de evaluar encabezados/puntuación
+        # 0. Eliminar blockquotes (`> `) y acotaciones entre corchetes antes de evaluar encabezados/puntuación
+        line = _MARKDOWN_BLOCKQUOTE_PREFIX_RE.sub("", line)
         line = _BRACKET_STAGE_DIR_RE.sub(" ", line)
         line = _HORIZONTAL_WS_RE.sub(" ", line).strip()
         if not line:
@@ -689,8 +906,8 @@ def _strip_structural_markers_from_paragraph(raw_para: str, *, has_other_paragra
     joined = " ".join(kept_lines)
     # 4. Acotaciones entre corchetes (`[pause]`, `[music]`, etc.)
     joined = _BRACKET_STAGE_DIR_RE.sub(" ", joined)
-    # 5. Negritas Markdown residuales
-    joined = _MD_BOLD_RE.sub(lambda m: m.group(1) or m.group(2) or "", joined)
+    # 5. Todo formato Markdown residual (`*...*`, `**...**`, `_..._`, `__...__`, `` `...` ``, `#`, `>`, links)
+    joined = strip_markdown_formatting(joined, drop_heading_lines=False)
     # 6. Comillas tipográficas, mal cerradas, posesivos rotos, comillas simples literales y tokens pegados
     joined = _balance_paired_quotes(joined, "“", "”")
     joined = _balance_paired_quotes(joined, "«", "»")
@@ -1168,20 +1385,68 @@ def apply_tts_phonetic_lexicon(
     return result
 
 
+def sanitize_display_text(
+    text: str,
+    *,
+    language: str = "en",
+    drop_heading_lines: bool = False,
+) -> str:
+    """Sanitizador determinístico obligatorio para `display_text` (guion, subtítulos, Evidence Files, Timelines y HUDs).
+
+    - Elimina bloques `<think>...</think>` y todo formato Markdown (`*`, `**`, `_`, `__`, `` ` ``, `#`, `>`, `[t](url)`).
+    - Limpia posesivos/comillas/acotaciones sin mutar ni expandir años/fechas a palabras.
+    - En inglés, convierte años y fechas deletreados por el LLM (`nineteen forty`, `June fifth, nineteen forty-seven`)
+      de vuelta a dígitos normales (`1940`, `June 5, 1947`).
+    """
+    if not text:
+        return ""
+    stripped = _TTS_THINK_CLOSED_RE.sub("", text)
+    stripped = _TTS_THINK_UNCLOSED_RE.sub("", stripped)
+    stripped = _TTS_THINK_STRAY_CLOSE_RE.sub("", stripped)
+    if drop_heading_lines:
+        cleaned = sanitize_text_for_tts(stripped)
+    else:
+        normalized = stripped.replace("\r\n", "\n").replace("\r", "\n")
+        raw_paragraphs = [p for p in _PARAGRAPH_BREAK_RE.split(normalized) if p.strip()]
+        paragraphs: list[str] = []
+        for raw_para in raw_paragraphs:
+            para = strip_markdown_formatting(raw_para, drop_heading_lines=False)
+            para = _BRACKET_STAGE_DIR_RE.sub(" ", para)
+            para = _balance_paired_quotes(para, "“", "”")
+            para = _balance_paired_quotes(para, "«", "»")
+            para = normalize_typographic_quotes(para)
+            para = _balance_straight_double_quotes(para)
+            para = repair_broken_possessives(para)
+            para = strip_literal_single_quotes(para)
+            para = split_suspicious_glued_tokens(para)
+            para = clean_stuttered_word_repetitions(para)
+            para = _HORIZONTAL_WS_RE.sub(" ", para).strip()
+            para = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", para).strip()
+            if para:
+                paragraphs.append(para)
+        cleaned = "\n\n".join(paragraphs)
+
+    if _is_english_language(language):
+        cleaned = normalize_spelled_english_dates_to_digits(cleaned)
+    return cleaned
+
+
 def normalize_text_for_tts(
     text: str,
     *,
     language: str = "en",
     phonetic_lexicon: dict[str, str] | None = None,
+    phonetic_hook: Callable[[str, str], str] | None = None,
 ) -> str:
-    """Normaliza y sanitiza texto justo antes de enviarlo al motor TTS.
+    """Construye una copia efímera `tts_text` justo antes de enviarla al motor TTS, sin mutar `display_text`.
 
-    1. Elimina encabezados Markdown, numeración de capítulos/escenas, acotaciones `[...]` y comillas rotas.
+    1. Elimina encabezados Markdown, formato Markdown (`*`, `_`, `` ` ``, `#`, `>`, `[t](url)`),
+       numeración de capítulos/escenas, acotaciones `[...]` y comillas rotas.
     2. Une saltos de línea simples dentro de cada párrafo (preservando `\\n\\n`).
     3. En inglés, normaliza números romanos de monarcas/títulos (`Suryavarman II` -> `Suryavarman the Second`),
        convierte fechas con coma y años de 4 dígitos, expande abreviaturas (Dr., Mr., etc.)
        y aplica el diccionario fonético/homógrafos (`lead` metal -> `led`, `pronunciation_overrides`)
-       solo en memoria para TTS.
+       más cualquier hook fonético extensible solo en memoria para TTS.
     """
     sanitized = sanitize_text_for_tts(text)
     cleaned = clean_single_newlines(sanitized)
@@ -1193,4 +1458,24 @@ def normalize_text_for_tts(
         cleaned = normalize_english_dates_and_years(cleaned)
         cleaned = normalize_tts_abbreviations(cleaned, language=language)
     cleaned = apply_tts_phonetic_lexicon(cleaned, language=language, custom_lexicon=phonetic_lexicon)
+    for registered_hook in _TTS_PHONETIC_HOOKS:
+        cleaned = registered_hook(cleaned, language)
+    if phonetic_hook is not None:
+        cleaned = phonetic_hook(cleaned, language)
     return cleaned
+
+
+def build_tts_text(
+    display_text: str,
+    *,
+    language: str = "en",
+    phonetic_lexicon: dict[str, str] | None = None,
+    phonetic_hook: Callable[[str, str], str] | None = None,
+) -> str:
+    """Alias explícito que produce la copia efímera `tts_text` desde `display_text` solo para el motor TTS."""
+    return normalize_text_for_tts(
+        display_text,
+        language=language,
+        phonetic_lexicon=phonetic_lexicon,
+        phonetic_hook=phonetic_hook,
+    )

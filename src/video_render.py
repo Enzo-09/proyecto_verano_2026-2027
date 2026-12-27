@@ -32,6 +32,7 @@ from src.visual_scenes import (
     DocumentaryOverlay,
     DocumentaryShotType,
     _is_modern_era,
+    build_evidence_card_data,
     classify_documentary_shot,
     classify_sleep_scene_visual_type,
     extract_distinct_timeline_entries,
@@ -48,7 +49,11 @@ from src.visual_scenes import (
     render_documentary_plate,
     render_sleep_atmosphere_plate,
     resolve_active_timeline_index,
+    resolve_scene_date_truth,
     resolve_sleep_segment_theme,
+    validate_evidence_card,
+    validate_hud_card_date_consistency,
+    validate_timeline_entries,
 )
 
 _HEADERED_DOC_PLATES: frozenset[str] = frozenset(
@@ -75,8 +80,10 @@ DEFAULT_FPS = 30
 DEFAULT_FADE_SEC = 0.3
 DEFAULT_CROSSFADE_SEC = 1.5
 DEFAULT_DOC_CROSSFADE_SEC = 0.8
-DEFAULT_DOC_SEGMENT_MIN_SEC = 10.0
-DEFAULT_DOC_SEGMENT_MAX_SEC = 18.0
+DEFAULT_DOC_SEGMENT_MIN_SEC = 6.5
+DEFAULT_DOC_SEGMENT_MAX_SEC = 10.0
+DOC_STATIC_GRAPHIC_MAX_SEC = 10.0
+DOC_MAX_CONSECUTIVE_VECTOR_PLATES = 3
 DEFAULT_SLEEP_CROSSFADE_SEC = 5.0
 SLEEP_MIN_LOOP_RECYCLE_SEC = 270.0
 SLEEP_KEN_BURNS_ZOOM_MAX = 1.04
@@ -1132,6 +1139,55 @@ def select_era_coherent_loops(
     return []
 
 
+@dataclass(slots=True)
+class DocumentaryBeatSpec:
+    """Especificación determinística de un beat visual documental (duración, tipo de plano, B-roll y fecha unificada)."""
+
+    segment_index: int
+    duration_sec: float
+    is_broll: bool
+    shot_type: DocumentaryShotType | None
+    broll_path: Path | None = None
+    primary_year: str = ""
+    date_label: str = ""
+
+
+def validate_documentary_beat_plan(
+    beats: list[DocumentaryBeatSpec],
+    *,
+    has_broll_pool: bool = False,
+    max_static_sec: float = DOC_STATIC_GRAPHIC_MAX_SEC,
+    max_consecutive_vectors: int = DOC_MAX_CONSECUTIVE_VECTOR_PLATES,
+) -> tuple[bool, list[str]]:
+    """Valida ritmo visual documental: <= 10s en gráficos estáticos, sin layouts repetidos seguidos y cuota mínima de B-roll."""
+    reasons: list[str] = []
+    consecutive_vectors = 0
+    prev_graphic_shot: DocumentaryShotType | None = None
+
+    for beat in beats:
+        if not beat.is_broll:
+            if beat.duration_sec > max_static_sec + 1e-6:
+                reasons.append(
+                    f"beat {beat.segment_index} ({beat.shot_type}) exceeds max static graphic duration "
+                    f"({beat.duration_sec:.2f}s > {max_static_sec:.2f}s)"
+                )
+            if prev_graphic_shot is not None and beat.shot_type == prev_graphic_shot:
+                reasons.append(
+                    f"beat {beat.segment_index} repeats identical graphic layout '{beat.shot_type}' in consecutive beats"
+                )
+            prev_graphic_shot = beat.shot_type
+            consecutive_vectors += 1
+            if has_broll_pool and consecutive_vectors > max_consecutive_vectors:
+                reasons.append(
+                    f"beat {beat.segment_index} exceeds B-roll interleave quota "
+                    f"({consecutive_vectors} consecutive vector plates > {max_consecutive_vectors})"
+                )
+        else:
+            consecutive_vectors = 0
+
+    return (len(reasons) == 0), reasons
+
+
 def plan_documentary_segments(
     audio_duration: float,
     *,
@@ -1142,28 +1198,30 @@ def plan_documentary_segments(
 ) -> tuple[int, float, float]:
     """Calcula `(segment_count, segment_duration_sec, effective_crossfade_sec)` para `archive_documentary`.
 
-    Para videos >= 20s garantiza segmentos de `min_sec` a `max_sec` (10–18s, nunca > 20s seguidos)
-    y crossfades suaves de 0.6s–1.0s. Para clips de prueba muy cortos (< 20s) mantiene compatibilidad
-    con `rotation_clip_count`.
+    Impone un tope estricto de `<= 10.0s` para gráficos estáticos o de movimiento mínimo
+    (evitando planos congelados de 18–20s) con crossfades suaves de 0.6s–1.0s.
     """
     if audio_duration < 20.0:
         desired = rotation_clip_count if rotation_clip_count is not None else DEFAULT_DOCUMENTARY_ROTATION_CLIPS
         segment_count = max(2, min(desired, int(audio_duration // 3.0)))
         fade_d = max(0.25, min(crossfade_sec, 1.0))
         seg_dur = (audio_duration + (segment_count - 1) * fade_d) / float(segment_count)
+        while seg_dur > DOC_STATIC_GRAPHIC_MAX_SEC and segment_count < 60:
+            segment_count += 1
+            seg_dur = (audio_duration + (segment_count - 1) * fade_d) / float(segment_count)
         if seg_dur <= fade_d * 2.2:
             fade_d = max(0.25, seg_dur / 3.0)
             seg_dur = (audio_duration + (segment_count - 1) * fade_d) / float(segment_count)
         return segment_count, seg_dur, fade_d
 
-    clamped_max = min(20.0, max(5.0, max_sec))
+    clamped_max = min(DOC_STATIC_GRAPHIC_MAX_SEC, max(5.0, max_sec))
     clamped_min = min(clamped_max, max(3.0, min_sec))
     fade_d = max(0.6, min(crossfade_sec, 1.0))
     target_avg = (clamped_min + clamped_max) / 2.0
 
     segment_count = max(2, math.ceil((audio_duration - fade_d) / max(1.0, target_avg - fade_d)))
     seg_dur = (audio_duration + (segment_count - 1) * fade_d) / float(segment_count)
-    while seg_dur > clamped_max and segment_count < 600:
+    while seg_dur > clamped_max and segment_count < 900:
         segment_count += 1
         seg_dur = (audio_duration + (segment_count - 1) * fade_d) / float(segment_count)
     if seg_dur <= fade_d * 2.2:
@@ -1758,7 +1816,6 @@ def render_atmosphere_video(
                 historical_card,
                 story_bible=effective_bible,
             )
-            from src.visual_scenes import validate_evidence_card, validate_timeline_entries
 
             timeline_is_valid, _timeline_err = validate_timeline_entries(
                 timeline_entries,
@@ -1770,6 +1827,10 @@ def render_atmosphere_video(
             max_timeline_nodes = min(5, distinct_timeline_count)
             last_used_src: Path | None = None
             last_chapter_key: str | None = None
+            consecutive_vector_plates = 0
+            broll_cursor = 0
+            broll_pool: list[Path] = [*real_video_loops, *real_image_assets]
+            planned_beats: list[DocumentaryBeatSpec] = []
             step_sec = max(0.1, seg_dur - fade_d)
 
             for idx in range(segment_count):
@@ -1787,161 +1848,181 @@ def render_atmosphere_video(
                 if chapter_key:
                     last_chapter_key = chapter_key
 
-                paragraph_text = " ".join(
-                    part
-                    for part in (
-                        scene.chapter_title if scene else None,
-                        scene.narration_text if scene else None,
-                        scene.visual_prompt if scene else None,
-                    )
-                    if part
-                )
-                primary_quote = extract_primary_quote(
-                    scene.narration_text if scene else None,
-                    blueprint=blueprint,
+                # Fuente única de verdad temporal para TODO el segmento (HUD + tarjeta + encabezado)
+                seg_primary_year, seg_date_label = resolve_scene_date_truth(
+                    scene=scene,
+                    scene_text=scene.narration_text if scene else None,
+                    chapter_title=chapter_title or None,
+                    evidence_bullets=scene.evidence_bullets if scene else None,
                     historical_card=historical_card,
-                    used_quotes=used_excerpts,
-                    segment_index=idx,
-                    require_scene_match=True,
-                )
-                can_advance_timeline = (
-                    distinct_timeline_count >= 3 and last_timeline_node < max_timeline_nodes - 1
-                )
-                has_numeric = has_real_numeric_data(
-                    paragraph_text,
                     blueprint=blueprint,
-                    historical_card=historical_card,
-                )
-                shot_type = classify_documentary_shot(
-                    paragraph_text,
+                    story_bible=effective_bible,
                     segment_index=idx,
-                    prev_shot=prev_shot,
-                    recent_shots=recent_shots[-5:],
-                    theme=episode_theme,
-                    theme_category=episode_theme_category,
-                    has_primary_quote=bool(primary_quote),
-                    distinct_date_count=distinct_timeline_count if can_advance_timeline else 0,
-                    has_numeric_data=has_numeric,
                 )
+                canonical_seg_date = seg_date_label if seg_date_label != "ARCHIVAL RECORD" else ""
 
-                # Evitar repetir `map_route` idéntico o sin al menos 2 waypoints distintos (origen != destino)
-                if shot_type == "map_route":
-                    map_places = extract_map_place_labels(
+                # Intercalar B-roll / metraje atmosférico al menos cada 2–3 planos vectoriales
+                chosen_src: Path | None = None
+                used_plate_shot: DocumentaryShotType | None = None
+                if broll_pool and consecutive_vector_plates >= 2:
+                    candidate_broll = broll_pool[broll_cursor % len(broll_pool)]
+                    broll_cursor += 1
+                    chosen_src = candidate_broll
+                    consecutive_vector_plates = 0
+
+                if chosen_src is None:
+                    paragraph_text = " ".join(
+                        part
+                        for part in (
+                            scene.chapter_title if scene else None,
+                            scene.narration_text if scene else None,
+                            scene.visual_prompt if scene else None,
+                        )
+                        if part
+                    )
+                    primary_quote = extract_primary_quote(
                         scene.narration_text if scene else None,
-                        story_bible=effective_bible,
                         blueprint=blueprint,
                         historical_card=historical_card,
-                        fact_sheet=fact_sheet,
-                        max_labels=3,
-                    )
-                    map_sig = "|".join(map_places)
-                    if len(map_places) < 2 or map_sig in used_map_signatures:
-                        compat = get_compatible_shot_types(
-                            episode_theme_category,
-                            has_primary_quote=bool(primary_quote),
-                            distinct_date_count=distinct_timeline_count if can_advance_timeline else 0,
-                            has_numeric_data=has_numeric,
-                        )
-                        alt = next(
-                            (s for s in compat if s != "map_route" and s != prev_shot and s not in recent_shots[-3:]),
-                            next((s for s in compat if s != "map_route"), "evidence_dossier"),
-                        )
-                        shot_type = alt
-                    else:
-                        used_map_signatures.add(map_sig)
-
-                # Evitar repetir exactamente el mismo gráfico de `timeline_card` en escenas posteriores
-                planned_active_tl_idx: int | None = None
-                if shot_type == "timeline_card":
-                    tl_slice = timeline_entries[:max_timeline_nodes]
-                    planned_active_tl_idx = resolve_active_timeline_index(
-                        tl_slice,
-                        scene_text=scene.narration_text if scene else None,
-                        chapter_title=chapter_title or None,
-                        story_bible=effective_bible,
+                        used_quotes=used_excerpts,
                         segment_index=idx,
-                        total_segments=segment_count,
-                        min_index=last_timeline_node + 1,
+                        require_scene_match=True,
                     )
-                    tl_sig = "|".join(dt for dt, _ in tl_slice) + f"#active={planned_active_tl_idx}"
-                    if tl_sig in used_timeline_signatures:
+                    can_advance_timeline = (
+                        distinct_timeline_count >= 3 and last_timeline_node < max_timeline_nodes - 1
+                    )
+                    has_numeric = has_real_numeric_data(
+                        paragraph_text,
+                        blueprint=blueprint,
+                        historical_card=historical_card,
+                    )
+                    shot_type = classify_documentary_shot(
+                        paragraph_text,
+                        segment_index=idx,
+                        prev_shot=prev_shot,
+                        recent_shots=recent_shots[-5:],
+                        theme=episode_theme,
+                        theme_category=episode_theme_category,
+                        has_primary_quote=bool(primary_quote),
+                        distinct_date_count=distinct_timeline_count if can_advance_timeline else 0,
+                        has_numeric_data=has_numeric,
+                    )
+
+                    # Evitar repetir `map_route` idéntico o sin al menos 2 ubicaciones geográficas verificables
+                    if shot_type == "map_route":
+                        map_places = extract_map_place_labels(
+                            scene.narration_text if scene else None,
+                            story_bible=effective_bible,
+                            blueprint=blueprint,
+                            historical_card=historical_card,
+                            fact_sheet=fact_sheet,
+                            max_labels=3,
+                        )
+                        map_sig = "|".join(map_places)
+                        if len(map_places) < 2 or map_sig in used_map_signatures:
+                            compat = get_compatible_shot_types(
+                                episode_theme_category,
+                                has_primary_quote=bool(primary_quote),
+                                distinct_date_count=distinct_timeline_count if can_advance_timeline else 0,
+                                has_numeric_data=has_numeric,
+                            )
+                            alt = next(
+                                (s for s in compat if s != "map_route" and s != prev_shot and s not in recent_shots[-3:]),
+                                next((s for s in compat if s != "map_route" and s != prev_shot), "evidence_dossier"),
+                            )
+                            shot_type = alt
+                        else:
+                            used_map_signatures.add(map_sig)
+
+                    # Evitar repetir exactamente el mismo gráfico de `timeline_card` en beats seguidos o posteriores
+                    planned_active_tl_idx: int | None = None
+                    if shot_type == "timeline_card":
+                        tl_slice = timeline_entries[:max_timeline_nodes]
+                        planned_active_tl_idx = resolve_active_timeline_index(
+                            tl_slice,
+                            scene_text=scene.narration_text if scene else None,
+                            chapter_title=chapter_title or None,
+                            story_bible=effective_bible,
+                            segment_index=idx,
+                            total_segments=segment_count,
+                            min_index=last_timeline_node + 1,
+                        )
+                        tl_sig = "|".join(dt for dt, _ in tl_slice) + f"#active={planned_active_tl_idx}"
+                        if tl_sig in used_timeline_signatures or prev_shot == "timeline_card":
+                            compat = get_compatible_shot_types(
+                                episode_theme_category,
+                                has_primary_quote=bool(primary_quote),
+                                distinct_date_count=0,
+                                has_numeric_data=has_numeric,
+                            )
+                            shot_type = next(
+                                (s for s in compat if s != "timeline_card" and s != prev_shot and s not in recent_shots[-3:]),
+                                next((s for s in compat if s != "timeline_card" and s != prev_shot), "evidence_dossier"),
+                            )
+                            planned_active_tl_idx = None
+                        else:
+                            used_timeline_signatures.add(tl_sig)
+
+                    # Evitar repetir Evidence File con el mismo header/date consecutivo, video_title en subject,
+                    # títulos truncados, bullets rotos o discrepancias de año
+                    planned_evidence_card: Any = None
+                    if shot_type == "evidence_dossier":
+                        preview_card = build_evidence_card_data(
+                            file_number=evidence_card_counter + 1,
+                            scene=scene,
+                            canonical_date_override=canonical_seg_date or None,
+                            scene_text=scene.narration_text if scene else None,
+                            chapter_title=chapter_title or None,
+                            evidence_bullets=scene.evidence_bullets if scene else None,
+                            fact_sheet=fact_sheet,
+                            historical_card=historical_card,
+                            blueprint=blueprint,
+                            story_bible=effective_bible,
+                            used_excerpts=set(used_excerpts),
+                            used_evidence_bullets=set(used_evidence_bullets),
+                            video_title=script.title if script else None,
+                            theme=episode_theme,
+                            segment_index=idx,
+                        )
+                        card_ok, _card_reasons = validate_evidence_card(
+                            preview_card,
+                            video_title=script.title if script else None,
+                            prev_card=last_evidence_card,
+                        )
+                        ev_sig = (
+                            f"{preview_card.title.casefold()}|{preview_card.date.casefold()}|"
+                            + "||".join(b.casefold() for b in preview_card.key_evidence)
+                        )
+                        if not card_ok or not preview_card.key_evidence or ev_sig in used_evidence_signatures:
+                            compat = get_compatible_shot_types(
+                                episode_theme_category,
+                                has_primary_quote=bool(primary_quote),
+                                distinct_date_count=distinct_timeline_count if can_advance_timeline else 0,
+                                has_numeric_data=has_numeric,
+                            )
+                            shot_type = next(
+                                (s for s in compat if s != "evidence_dossier" and s != prev_shot and s not in recent_shots[-3:]),
+                                next((s for s in compat if s != "evidence_dossier" and s != prev_shot), "archival_landscape"),
+                            )
+                        else:
+                            used_evidence_signatures.add(ev_sig)
+                            planned_evidence_card = preview_card
+
+                    # Garantía estricta anti-repetición en dos beats gráficos seguidos
+                    if prev_shot is not None and shot_type == prev_shot:
                         compat = get_compatible_shot_types(
                             episode_theme_category,
                             has_primary_quote=bool(primary_quote),
                             distinct_date_count=0,
                             has_numeric_data=has_numeric,
                         )
-                        shot_type = next(
-                            (s for s in compat if s != "timeline_card" and s != prev_shot and s not in recent_shots[-3:]),
-                            next((s for s in compat if s != "timeline_card"), "evidence_dossier"),
-                        )
-                        planned_active_tl_idx = None
-                    else:
-                        used_timeline_signatures.add(tl_sig)
+                        shot_type = next((s for s in compat if s != prev_shot), "archival_landscape")
 
-                # Evitar repetir Evidence File con el mismo header/date consecutivo, video_title en subject o bullets rotos
-                planned_evidence_card: Any = None
-                if shot_type == "evidence_dossier":
-                    from src.visual_scenes import build_evidence_card_data
-
-                    preview_card = build_evidence_card_data(
-                        file_number=evidence_card_counter + 1,
-                        scene_text=scene.narration_text if scene else None,
-                        chapter_title=chapter_title or None,
-                        evidence_bullets=scene.evidence_bullets if scene else None,
-                        fact_sheet=fact_sheet,
-                        historical_card=historical_card,
-                        blueprint=blueprint,
-                        story_bible=effective_bible,
-                        used_excerpts=set(used_excerpts),
-                        used_evidence_bullets=set(used_evidence_bullets),
-                        video_title=script.title if script else None,
-                        theme=episode_theme,
-                        segment_index=idx,
-                    )
-                    card_ok, _card_reasons = validate_evidence_card(
-                        preview_card,
-                        video_title=script.title if script else None,
-                        prev_card=last_evidence_card,
-                    )
-                    ev_sig = (
-                        f"{preview_card.title.casefold()}|{preview_card.date.casefold()}|"
-                        + "||".join(b.casefold() for b in preview_card.key_evidence)
-                    )
-                    if not card_ok or not preview_card.key_evidence or ev_sig in used_evidence_signatures:
-                        compat = get_compatible_shot_types(
-                            episode_theme_category,
-                            has_primary_quote=bool(primary_quote),
-                            distinct_date_count=distinct_timeline_count if can_advance_timeline else 0,
-                            has_numeric_data=has_numeric,
-                        )
-                        shot_type = next(
-                            (s for s in compat if s != "evidence_dossier" and s != prev_shot and s not in recent_shots[-3:]),
-                            next((s for s in compat if s != "evidence_dossier"), "archival_landscape"),
-                        )
-                    else:
-                        used_evidence_signatures.add(ev_sig)
-                        planned_evidence_card = preview_card
-
-                prev_shot = shot_type
-                recent_shots.append(shot_type)
-
-                # Intercalar loops de video/imágenes reales como máximo 1 de cada 4 segmentos
-                # (nunca repetidos seguidos) y usar las placas temáticas/evidencia en el resto
-                # para garantizar >= 6-8 visuales distintos cada 2 minutos.
-                chosen_src: Path | None = None
-                used_plate_shot: DocumentaryShotType | None = None
-                if real_image_assets and idx % 4 == 1:
-                    candidate_img = real_image_assets[(idx // 4) % len(real_image_assets)]
-                    if candidate_img != last_used_src:
-                        chosen_src = candidate_img
-                elif real_video_loops and idx % 4 == 3:
-                    candidate_vid = real_video_loops[(idx // 4) % len(real_video_loops)]
-                    if candidate_vid != last_used_src:
-                        chosen_src = candidate_vid
-
-                if chosen_src is None:
+                    prev_shot = shot_type
+                    recent_shots.append(shot_type)
                     used_plate_shot = shot_type
+                    consecutive_vector_plates += 1
+
                     card_num: int | None = None
                     active_tl_idx: int | None = None
                     if shot_type == "evidence_dossier":
@@ -1972,6 +2053,8 @@ def render_atmosphere_video(
                         width=width,
                         height=height,
                         modern_era=modern_era,
+                        scene=scene,
+                        canonical_date_override=canonical_seg_date or None,
                         historical_card=historical_card,
                         blueprint=blueprint,
                         fact_sheet=fact_sheet,
@@ -1990,6 +2073,18 @@ def render_atmosphere_video(
                     )
                     if shot_type == "evidence_dossier" and planned_evidence_card is not None:
                         last_evidence_card = planned_evidence_card
+
+                planned_beats.append(
+                    DocumentaryBeatSpec(
+                        segment_index=idx,
+                        duration_sec=seg_dur,
+                        is_broll=(used_plate_shot is None),
+                        shot_type=used_plate_shot,
+                        broll_path=chosen_src if used_plate_shot is None else None,
+                        primary_year=seg_primary_year,
+                        date_label=seg_date_label,
+                    )
+                )
                 last_used_src = chosen_src
 
                 # Nunca superponer `ARCHIVE LOG` sobre placas que ya tienen su propio encabezado (`EVIDENCE FILE #XX`, etc.)
@@ -2002,6 +2097,8 @@ def render_atmosphere_video(
                 if allow_overlay_on_segment:
                     ov: DocumentaryOverlay | None = extract_documentary_overlay(
                         scene.narration_text,
+                        scene=scene,
+                        canonical_date_override=canonical_seg_date or None,
                         historical_card=historical_card,
                         blueprint=blueprint,
                         story_bible=effective_bible,
@@ -2013,12 +2110,24 @@ def render_atmosphere_video(
                         segment_index=idx,
                     )
                     if ov is not None:
-                        overlay_png = render_documentary_overlay_png(
+                        hud_ok, hud_reasons = validate_hud_card_date_consistency(
                             ov,
-                            tmp_dir / f"overlay_{idx:03d}.png",
-                            width=width,
-                            height=height,
+                            canonical_date=canonical_seg_date or None,
+                            scene_text=scene.narration_text if scene else None,
                         )
+                        if hud_ok:
+                            overlay_png = render_documentary_overlay_png(
+                                ov,
+                                tmp_dir / f"overlay_{idx:03d}.png",
+                                width=width,
+                                height=height,
+                            )
+                        else:
+                            log.warning(
+                                "Segmento %d: overlay HUD descartado por discrepancia temporal: %s",
+                                idx,
+                                "; ".join(hud_reasons),
+                            )
 
                 seg_out = tmp_dir / f"seg_{idx:03d}.mp4"
                 segment_paths.append(
@@ -2037,6 +2146,13 @@ def render_atmosphere_video(
                         logger=log,
                     )
                 )
+
+            plan_ok, plan_reasons = validate_documentary_beat_plan(
+                planned_beats,
+                has_broll_pool=bool(broll_pool),
+            )
+            if not plan_ok:
+                log.warning("Auditoría de ritmo visual documental reportó advertencias: %s", "; ".join(plan_reasons))
 
             _compose_crossfaded_segments(
                 segment_paths,

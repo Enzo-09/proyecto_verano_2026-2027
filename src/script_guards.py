@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 from src.tts_text_normalizer import (
     detect_broken_possessives,
+    detect_markdown_syntax,
     detect_suspicious_glued_tokens,
     normalize_typographic_quotes,
 )
@@ -2352,6 +2353,89 @@ def _strip_capitalized_proper_noun_sequences(text: str) -> str:
     return _CAPITALIZED_PROPER_NOUN_SEQ_RE.sub(_mask_seq, masked)
 
 
+_ENGLISH_ACCEPTED_DIACRITIC_LOANWORDS: frozenset[str] = frozenset(
+    {
+        "rubáiyát",
+        "khayyám",
+        "tamám",
+        "café",
+        "cafés",
+        "naïve",
+        "naïveté",
+        "résumé",
+        "résumés",
+        "façade",
+        "façades",
+        "exposé",
+        "exposés",
+        "attaché",
+        "attachés",
+        "protégé",
+        "protégés",
+        "cliché",
+        "clichés",
+        "fiancé",
+        "fiancée",
+        "soirée",
+        "soirées",
+        "doppelgänger",
+        "vis-à-vis",
+        "tête-à-tête",
+        "éclair",
+        "entrée",
+        "matinée",
+        "mémoire",
+        "passé",
+        "risqué",
+        "déjà",
+        "voilà",
+        "über",
+        "pièce",
+        "résistance",
+        "fête",
+    }
+)
+
+_SPANISH_PORTUGUESE_DIACRITIC_COMMON_WORDS: frozenset[str] = frozenset(
+    {
+        "mañana", "estación", "corazón", "canción", "información", "investigación",
+        "también", "además", "después", "había", "tenía", "podía", "sabía",
+        "día", "días", "años", "año", "niño", "niña", "señor", "señora",
+        "está", "están", "será", "aquí", "allí", "todavía", "más", "sí",
+        "él", "cómo", "dónde", "cuándo", "quién", "qué", "porqué", "sólo",
+        "são", "não", "então", "também", "vocês", "você", "estão", "português",
+        "español", "frío", "vacío", "río", "música", "público", "último",
+        "número", "búsqueda", "pérdida", "trágico", "misterióso", "lámpara",
+    }
+)
+
+
+def _is_isolated_literary_or_proper_diacritic_loanword(word: str) -> bool:
+    """Permite préstamos propios o títulos literarios aislados con diacríticos latinos en inglés (ej. `Rubáiyát`)."""
+    if not word:
+        return False
+    low = word.lower()
+    if (
+        low in _SPANISH_HIGH_CONFIDENCE_TOKENS
+        or low in _PORTUGUESE_HIGH_CONFIDENCE_TOKENS
+        or low in _SPANISH_COMMON_STOPWORDS
+        or low in _SPANISH_PORTUGUESE_DIACRITIC_COMMON_WORDS
+    ):
+        return False
+    non_ascii = [ch for ch in word if ord(ch) > 127 and ch not in _ALLOWED_EN_NON_ASCII_CHARS]
+    if not non_ascii:
+        return False
+    # Solo aceptar diacríticos latinos (nunca cirílico, CJK, griego, árabe, etc.)
+    if not all(unicodedata.name(ch, "").startswith("LATIN ") for ch in non_ascii):
+        return False
+    if low in _ENGLISH_ACCEPTED_DIACRITIC_LOANWORDS:
+        return True
+    # Título literario o nombre propio aislado en Title Case (ej. `Rubáiyát`, `Khayyám`, `Tamám`, `Émile`)
+    if word[0].isupper() and len(word) >= 3 and not word.isupper():
+        return True
+    return False
+
+
 def detect_foreign_language_and_charset(
     text: str,
     *,
@@ -2411,6 +2495,8 @@ def detect_foreign_language_and_charset(
                 ch for ch in cleaned_word if ord(ch) > 127 and ch not in _ALLOWED_EN_NON_ASCII_CHARS
             ]
             if bad_chars:
+                if _is_isolated_literary_or_proper_diacritic_loanword(cleaned_word):
+                    continue
                 _push(cleaned_word)
 
         return hits
@@ -2439,6 +2525,7 @@ def run_script_console_qa_gate(
     channel_cfg: Any | None = None,
     blueprint: Any | None = None,
     historical_card: Any | None = None,
+    fact_pack: Any | None = None,
     requested_topic: str | None = None,
     test_mode: bool = False,
 ) -> ScriptConsoleQAReport:
@@ -2464,11 +2551,48 @@ def run_script_console_qa_gate(
         effective_mode
     )
 
+    title_text = str(getattr(script, "title", "") or "")
+    title_md_hits = detect_markdown_syntax(title_text)
+    if title_md_hits:
+        report.findings.append(
+            ScriptQAFinding(
+                severity="error",
+                category="markdown_syntax",
+                scene_id=None,
+                samples=tuple(title_md_hits[:6]),
+                message=(
+                    f"MARKDOWN_SYNTAX_ERROR — título del guion contiene sintaxis Markdown prohibida "
+                    f"({', '.join(title_md_hits[:6])})."
+                ),
+            )
+        )
+
     for scene in scenes:
         scene_id = getattr(scene, "scene_id", None)
         text = str(getattr(scene, "narration_text", "") or "")
+        chapter_title = str(getattr(scene, "chapter_title", "") or "")
+        evidence_bullets = getattr(scene, "evidence_bullets", None) or ()
         word_count = len(text.split())
         total_words += word_count
+
+        scene_md_hits: list[str] = []
+        for field_text in (text, chapter_title, *(str(b or "") for b in evidence_bullets)):
+            for hit in detect_markdown_syntax(field_text):
+                if hit not in scene_md_hits:
+                    scene_md_hits.append(hit)
+        if scene_md_hits:
+            report.findings.append(
+                ScriptQAFinding(
+                    severity="error",
+                    category="markdown_syntax",
+                    scene_id=scene_id,
+                    samples=tuple(scene_md_hits[:6]),
+                    message=(
+                        f"Escena {scene_id}: MARKDOWN_SYNTAX_ERROR — sintaxis Markdown prohibida detectada "
+                        f"({', '.join(scene_md_hits[:6])})."
+                    ),
+                )
+            )
 
         glued = detect_suspicious_glued_tokens(text)
         if glued:
@@ -2649,9 +2773,141 @@ def run_script_console_qa_gate(
                 )
             )
 
+        if effective_mode == "archive_documentary":
+            filler_hits = detect_encyclopedic_filler(text)
+            if filler_hits:
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="warning",
+                        category="encyclopedic_filler",
+                        scene_id=scene_id,
+                        samples=tuple(filler_hits[:4]),
+                        message=(
+                            f"Escena {scene_id}: relleno enciclopédico genérico detectado "
+                            f"({'; '.join(filler_hits[:3])})."
+                        ),
+                    )
+                )
+
+            simultaneity_hits = detect_simultaneity_across_different_years(text)
+            if simultaneity_hits:
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error",
+                        category="chronological_discipline",
+                        scene_id=scene_id,
+                        samples=tuple(simultaneity_hits[:3]),
+                        message=(
+                            f"Escena {scene_id}: conector de simultaneidad incoherente entre años distintos "
+                            f"({'; '.join(simultaneity_hits[:2])})."
+                        ),
+                    )
+                )
+
+            is_final_scene = bool(scenes) and (scene is scenes[-1])
+            chaos_hits = detect_intra_scene_chronological_chaos(
+                text,
+                is_final_scene=is_final_scene,
+            )
+            if chaos_hits:
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="warning",
+                        category="chronological_discipline",
+                        scene_id=scene_id,
+                        samples=tuple(chaos_hits[:3]),
+                        message=(
+                            f"Escena {scene_id}: saltos cronológicos caóticos intra-escena "
+                            f"({'; '.join(chaos_hits[:2])})."
+                        ),
+                    )
+                )
+
+            if chapter_title:
+                bad_title_reason = is_unnatural_or_ungrammatical_chapter_title(chapter_title)
+                if bad_title_reason:
+                    report.findings.append(
+                        ScriptQAFinding(
+                            severity="warning",
+                            category="chapter_title_quality",
+                            scene_id=scene_id,
+                            samples=(chapter_title,),
+                            message=f"Escena {scene_id}: chapter_title poco natural ({bad_title_reason}).",
+                        )
+                    )
+
+    if effective_mode == "archive_documentary":
+        brief_corpus = collect_verified_brief_corpus(
+            fact_pack=fact_pack,
+            blueprint=blueprint,
+            historical_card=historical_card,
+        )
+        timeline_years = collect_verified_brief_timeline_years(
+            fact_pack=fact_pack,
+            blueprint=blueprint,
+            historical_card=historical_card,
+        )
+        for scene in scenes:
+            scene_id = getattr(scene, "scene_id", None)
+            text = str(getattr(scene, "narration_text", "") or "")
+            scene_ref_years: list[int] = []
+            for date_attr in (getattr(scene, "date_label", None), getattr(scene, "primary_year", None)):
+                if date_attr:
+                    scene_ref_years.extend(extract_signed_years(str(date_attr)))
+            for hc_issue in check_historical_temporal_consistency(
+                text,
+                scene_id=scene_id,
+                source="narration",
+                reference_years=scene_ref_years,
+                brief_corpus=brief_corpus,
+                timeline_years=timeline_years,
+            ):
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error" if hc_issue.kind == "historical_anachronism" else "warning",
+                        category="historical_consistency",
+                        scene_id=scene_id,
+                        samples=(hc_issue.quote,),
+                        message=f"Escena {scene_id} ({hc_issue.kind}): {hc_issue.reason}",
+                    )
+                )
+            for bullet in (getattr(scene, "evidence_bullets", None) or ()):
+                for hc_issue in check_historical_temporal_consistency(
+                    str(bullet or ""),
+                    scene_id=scene_id,
+                    source="evidence_bullet",
+                    reference_years=scene_ref_years,
+                    brief_corpus=brief_corpus,
+                    timeline_years=timeline_years,
+                ):
+                    report.findings.append(
+                        ScriptQAFinding(
+                            severity="error" if hc_issue.kind in {"historical_anachronism", "ungrounded_actor"} else "warning",
+                            category="historical_consistency",
+                            scene_id=scene_id,
+                            samples=(hc_issue.quote,),
+                            message=f"Escena {scene_id} evidence_bullet ({hc_issue.kind}): {hc_issue.reason}",
+                        )
+                    )
+
     if len(scenes) >= 2:
         scene_texts = [str(getattr(sc, "narration_text", "") or "") for sc in scenes]
         scene_ids = [getattr(sc, "scene_id", idx + 1) for idx, sc in enumerate(scenes)]
+        if effective_mode == "archive_documentary":
+            for restart_pos, restart_snippet in detect_canned_restart_openings(scene_texts):
+                curr_sid = scene_ids[restart_pos - 1] if 1 <= restart_pos <= len(scene_ids) else restart_pos
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="warning",
+                        category="canned_restart_opening",
+                        scene_id=curr_sid,
+                        samples=(restart_snippet,),
+                        message=(
+                            f"Escena {curr_sid}: apertura enlatada de reinicio detectada "
+                            f"({restart_snippet!r}). Retomar directamente sin reiniciar la cronología."
+                        ),
+                    )
+                )
         for ov in detect_consecutive_scenes_overlaps(scene_texts):
             curr_sid = scene_ids[ov.scene_index - 1] if 1 <= ov.scene_index <= len(scene_ids) else ov.scene_index
             prev_sid = scene_ids[ov.prev_scene_index - 1] if 1 <= ov.prev_scene_index <= len(scene_ids) else ov.prev_scene_index
@@ -2880,6 +3136,7 @@ def log_script_console_qa_report(
 
 _BLOCKING_QA_GATE_CATEGORIES: frozenset[str] = frozenset(
     {
+        "markdown_syntax",
         "meta_commentary",
         "scene_continuity_or_restart",
         "banned_llm_name",
@@ -2888,8 +3145,18 @@ _BLOCKING_QA_GATE_CATEGORIES: frozenset[str] = frozenset(
         "repeated_scene_opening",
         "duplicate_sentence",
         "section_length",
+        "chronological_discipline",
     }
 )
+
+
+def enforce_no_markdown_in_text(text: str, *, context: str = "output") -> None:
+    """Rechaza cualquier texto visible (guion, subtítulo o gráfico) que todavía contenga sintaxis Markdown."""
+    hits = detect_markdown_syntax(text)
+    if hits:
+        raise DeterministicQAGateError(
+            f"MARKDOWN_SYNTAX_ERROR [{context}]: sintaxis Markdown prohibida detectada ({', '.join(hits[:6])})."
+        )
 
 
 def enforce_script_qa_gate(
@@ -4343,6 +4610,184 @@ def detect_chronological_regression(block_texts: Sequence[str]) -> list[tuple[in
     return regressions
 
 
+_SIMULTANEITY_CONNECTOR_RE = re.compile(
+    r"\b(?:simultaneously|at\s+the\s+same\s+time|at\s+that\s+(?:exact\s+|very\s+)?moment|"
+    r"in\s+parallel|al\s+mismo\s+tiempo|simult[aá]neamente)\b",
+    re.IGNORECASE,
+)
+
+_UNGRAMMATICAL_TITLE_LEAD_WORDS: frozenset[str] = frozenset(
+    {
+        "passed", "remained", "added", "became", "continued", "followed", "yielded",
+        "revealed", "claimed", "reported", "suggested", "believed", "seemed", "appeared",
+        "triggered", "prompted", "highlighted", "indicated", "confirmed", "failed",
+        "emerged", "resurfaced", "began", "started", "ended", "occurred", "happened",
+        "pointed", "sparked", "noted", "stated", "showed", "proved", "left", "made",
+        "took", "gave", "went", "came", "later", "earlier", "simultaneously", "meanwhile",
+        "however", "although", "despite", "following", "during", "around", "within",
+        "without", "beneath", "across", "through", "years", "months", "days", "decades",
+    }
+)
+
+_TITLE_GENERIC_SUFFIXES: frozenset[str] = frozenset(
+    {"record", "records", "findings", "events", "notes", "report", "case", "theory"}
+)
+
+_TITLE_DANGLING_TAIL_WORDS: frozenset[str] = frozenset(
+    {
+        "of", "the", "in", "on", "at", "to", "for", "with", "by", "and", "or", "but",
+        "a", "an", "from", "into", "onto", "upon", "as", "that", "which", "who",
+    }
+)
+
+
+def is_unnatural_or_ungrammatical_chapter_title(title: str) -> str | None:
+    """Valida que `chapter_title` sea una frase natural y gramatical en inglés.
+
+    Rechaza artefactos truncados o gramaticalmente rotos como `"1978: Passed Record"`,
+    `"1978 Passed Record"`, `"Passed Record"`, finales colgantes o elipsis.
+    Devuelve una razón textual si es inválido, o `None` si es válido.
+    """
+    cleaned = " ".join((title or "").split()).strip()
+    if not cleaned:
+        return "empty chapter_title"
+    if "..." in cleaned or "…" in cleaned:
+        return f"truncated chapter_title with ellipsis: {cleaned!r}"
+    if cleaned.endswith((":", ";", ",", "-", "–", "—")):
+        return f"dangling punctuation in chapter_title: {cleaned!r}"
+
+    # Separar prefijo opcional de año (ej. "1978: Passed Record" o "1978 Passed Record")
+    year_prefix_match = re.match(r"^(?:1\d{3}|20\d{2})(?:\s*[:–—-]\s*|\s+)(.+)$", cleaned)
+    body = year_prefix_match.group(1).strip() if year_prefix_match else cleaned
+    body_tokens = [re.sub(r"^[^A-Za-zÀ-ÿ]+|[^A-Za-zÀ-ÿ'-]+$", "", tok) for tok in body.split()]
+    body_tokens = [tok for tok in body_tokens if tok]
+    if not body_tokens:
+        return f"chapter_title has no descriptive words: {cleaned!r}"
+
+    first_low = body_tokens[0].lower()
+    last_low = body_tokens[-1].lower()
+    if last_low in _TITLE_DANGLING_TAIL_WORDS:
+        return f"dangling tail word '{body_tokens[-1]}' in chapter_title: {cleaned!r}"
+
+    # Ej. "1978: Passed Record", "1978 Passed Findings", "Passed Record"
+    if first_low in _UNGRAMMATICAL_TITLE_LEAD_WORDS:
+        if year_prefix_match or (len(body_tokens) <= 3 and last_low in _TITLE_GENERIC_SUFFIXES):
+            return (
+                f"ungrammatical lead token '{body_tokens[0]}' in chapter_title: {cleaned!r}"
+            )
+        if len(body_tokens) == 1:
+            return f"single non-noun token '{body_tokens[0]}' in chapter_title: {cleaned!r}"
+
+    return None
+
+
+def detect_simultaneity_across_different_years(text: str) -> list[str]:
+    """Detecta conectores de simultaneidad ('Simultaneously', 'At the same time') entre eventos de años distintos."""
+    if not text or not text.strip():
+        return []
+    hits: list[str] = []
+    seen: set[str] = set()
+
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+    for para in paragraphs:
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", para) if s.strip()]
+        recent_years: list[int] = []
+        for sent in sentences:
+            sent_years = [int(y) for y in _CHRONO_YEAR_RE.findall(sent)]
+            for match in _SIMULTANEITY_CONNECTOR_RE.finditer(sent):
+                connector = match.group(0).strip()
+                before_text = sent[: match.start()]
+                after_text = sent[match.end() :]
+                before_years = [int(y) for y in _CHRONO_YEAR_RE.findall(before_text)]
+                after_years = [int(y) for y in _CHRONO_YEAR_RE.findall(after_text)]
+
+                # Caso 1: mismo enunciado une dos años distintos con 'Simultaneously' / 'At the same time'
+                if before_years and after_years:
+                    y1, y2 = before_years[-1], after_years[0]
+                    if y1 != y2:
+                        msg = f"{connector!r} bridges different years ({y1} vs {y2})"
+                        if msg.casefold() not in seen:
+                            seen.add(msg.casefold())
+                            hits.append(msg)
+                        continue
+
+                # Caso 2: oración abre con conector de simultaneidad y salta a un año distinto del activo en el párrafo
+                if match.start() <= 20 and after_years and recent_years:
+                    y_curr = after_years[0]
+                    if y_curr not in recent_years:
+                        y_prev = recent_years[-1]
+                        msg = f"{connector!r} bridges different years ({y_prev} vs {y_curr})"
+                        if msg.casefold() not in seen:
+                            seen.add(msg.casefold())
+                            hits.append(msg)
+
+            if sent_years:
+                recent_years = sent_years[-2:]
+
+    return hits
+
+
+def detect_intra_scene_chronological_chaos(
+    text: str,
+    *,
+    is_final_scene: bool = False,
+) -> list[str]:
+    """Detecta saltos caóticos entre múltiples décadas dentro de una misma escena no final.
+
+    Salvo en la escena final de cierre/legado (`is_final_scene=True`), una escena debe mantenerse
+    enfocada en su ventana temporal asignada y no saltar caóticamente entre 3–4 décadas (ej. 1978 -> 1948 -> 2022 -> 1959).
+    """
+    if is_final_scene or not text or not text.strip():
+        return []
+
+    hits: list[str] = []
+
+    def _ordered_unique_consecutive(years: list[int]) -> list[int]:
+        out: list[int] = []
+        for y in years:
+            if not out or out[-1] != y:
+                out.append(y)
+        return out
+
+    def _is_non_monotonic(years: list[int]) -> bool:
+        if len(years) < 3:
+            return False
+        has_up = any(years[i] > years[i - 1] for i in range(1, len(years)))
+        has_down = any(years[i] < years[i - 1] for i in range(1, len(years)))
+        return has_up and has_down
+
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+    for p_idx, para in enumerate(paragraphs, start=1):
+        p_years = _ordered_unique_consecutive([int(y) for y in _CHRONO_YEAR_RE.findall(para)])
+        distinct_years = sorted(set(p_years))
+        distinct_decades = {y // 10 for y in distinct_years}
+        if len(distinct_years) >= 3:
+            span = distinct_years[-1] - distinct_years[0]
+            if len(distinct_decades) >= 4 or (
+                len(distinct_decades) >= 3 and span >= 25 and _is_non_monotonic(p_years)
+            ):
+                seq = " -> ".join(str(y) for y in p_years[:6])
+                hits.append(
+                    f"paragraph {p_idx} jumps chaotically across {len(distinct_decades)} decades ({seq})"
+                )
+
+    if not hits:
+        all_years = _ordered_unique_consecutive([int(y) for y in _CHRONO_YEAR_RE.findall(text)])
+        distinct_all = sorted(set(all_years))
+        distinct_decades_all = {y // 10 for y in distinct_all}
+        if len(distinct_all) >= 3:
+            span = distinct_all[-1] - distinct_all[0]
+            if len(distinct_decades_all) >= 4 or (
+                len(distinct_decades_all) >= 3 and span >= 25 and _is_non_monotonic(all_years)
+            ):
+                seq = " -> ".join(str(y) for y in all_years[:6])
+                hits.append(
+                    f"scene jumps chaotically across {len(distinct_decades_all)} decades ({seq})"
+                )
+
+    return hits
+
+
 # ---------------------------------------------------------------------------
 # Detectores pre-TTS de meta-comentarios de guion y solapamiento entre escenas
 # ---------------------------------------------------------------------------
@@ -5519,3 +5964,319 @@ def detect_excessive_in_period_scene_openings(
     if len(matched) <= max_allowed:
         return []
     return matched[max_allowed:]
+
+
+# ---------------------------------------------------------------------------
+# Contratos de alcance, aperturas enlatadas de reinicio, relleno enciclopédico
+# y chequeo rápido de consistencia histórica/temporal (guion + Evidence Cards)
+# ---------------------------------------------------------------------------
+
+_CANNED_RESTART_OPENING_RE = re.compile(
+    r"^\s*(?:"
+    r"The\s+year\s+was\s+\d{3,4}\b"
+    r"|It\s+was\s+(?:the\s+year\s+)?\d{3,4}\b"
+    r"|Back\s+in\s+(?:the\s+year\s+)?\d{3,4}\b"
+    r"|El\s+a[ñn]o\s+era\s+\d{3,4}\b"
+    r"|Corr[ií]a\s+el\s+a[ñn]o\s+\d{3,4}\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def detect_canned_restart_opening(scene_text: str) -> str | None:
+    """Detecta aperturas enlatadas de reinicio como `'The year was 1948.'` al inicio de una escena o párrafo."""
+    if not scene_text or not scene_text.strip():
+        return None
+    for para in _PARAGRAPH_SPLIT_RE.split(scene_text.strip()):
+        cleaned = para.strip()
+        if not cleaned:
+            continue
+        first_sent = _first_sentence_text(cleaned)
+        if first_sent and _CANNED_RESTART_OPENING_RE.match(first_sent):
+            return first_sent[:100].strip()
+    return None
+
+
+def detect_canned_restart_openings(
+    scene_texts: Sequence[str],
+    *,
+    exclude_scene1: bool = True,
+) -> list[tuple[int, str]]:
+    """Detecta escenas (por defecto 2..N) que usan aperturas enlatadas de reinicio como `'The year was 1948.'`."""
+    hits: list[tuple[int, str]] = []
+    for idx, text in enumerate(scene_texts, start=1):
+        if exclude_scene1 and idx == 1:
+            continue
+        snippet = detect_canned_restart_opening(text)
+        if snippet is not None:
+            hits.append((idx, snippet))
+    return hits
+
+
+_ENCYCLOPEDIC_FILLER_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pat, re.IGNORECASE)
+    for pat in (
+        r"\b(?:radio\s+transmissions?|maritime\s+radio|wireless\s+telegraphy|telegraphy|shipping\s+lanes?|maritime\s+communications?)\s+(?:were|was)\s+(?:critical|vital|crucial|essential)\s+for\s+(?:maritime\s+safety|navigation|global\s+trade|communication|safety)\b",
+        r"\bthe\s+timing\s+(?:is|was)\s+(?:especially\s+|particularly\s+)?significant\b",
+        r"\b(?:europe|the\s+world|the\s+continent)\s+was\s+(?:deeply\s+)?(?:embroiled|engulfed|locked)\s+in\s+(?:world\s+war|war|conflict|turmoil)\b",
+        r"\b(?:played|plays)\s+a\s+(?:crucial|vital|pivotal|critical|essential)\s+role\s+in\s+(?:maritime\s+safety|global\s+trade|navigation|shaping\s+history|human\s+history)\b",
+        r"\b(?:it\s+is\s+(?:important|worth)\s+(?:to\s+note|noting)\s+that|to\s+understand\s+this\s+(?:case|mystery|event|story),?\s+one\s+must)\b",
+        r"\b(?:was|were)\s+(?:a\s+)?(?:critical|vital|essential|crucial)\s+(?:lifeline|component|backbone)\s+(?:of|for)\s+(?:maritime|modern|daily|commercial|global)\b",
+    )
+)
+
+
+def detect_encyclopedic_filler(text: str) -> list[str]:
+    """Detecta párrafos/frases de relleno enciclopédico genérico que no aportan pistas concretas al caso."""
+    if not text or not text.strip():
+        return []
+    hits: list[str] = []
+    seen: set[str] = set()
+    for pat in _ENCYCLOPEDIC_FILLER_PATTERNS:
+        for match in pat.finditer(text):
+            val = match.group(0).strip()
+            key = val.casefold()
+            if val and key not in seen:
+                seen.add(key)
+                hits.append(val)
+    return hits
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalConsistencyIssue:
+    """Hallazgo determinista de inconsistencia histórica/temporal en guion o tarjetas de evidencia."""
+
+    scene_id: int | None
+    source: Literal["narration", "evidence_bullet", "evidence_card"]
+    kind: Literal["historical_anachronism", "ungrounded_actor", "timeline_year_contradiction"]
+    quote: str
+    reason: str
+
+
+# Instituciones y entidades con año mínimo histórico verificable (evita anacronismos graves como Deutsche Bundespost en 1940)
+_INSTITUTION_MIN_YEAR_RULES: tuple[tuple[str, re.Pattern[str], int], ...] = (
+    ("Deutsche Bundespost", re.compile(r"\bDeutsche\s+Bundespost\b", re.IGNORECASE), 1950),
+    ("NATO", re.compile(r"\b(?:NATO|North\s+Atlantic\s+Treaty\s+Organization)\b", re.IGNORECASE), 1949),
+    ("CIA", re.compile(r"\b(?:CIA|Central\s+Intelligence\s+Agency)\b", re.IGNORECASE), 1947),
+    ("United Nations", re.compile(r"\bUnited\s+Nations\b", re.IGNORECASE), 1945),
+    ("Federal Republic of Germany / West Germany", re.compile(r"\b(?:Federal\s+Republic\s+of\s+Germany|West\s+Germany|East\s+Germany)\b", re.IGNORECASE), 1949),
+    ("European Union", re.compile(r"\bEuropean\s+Union\b", re.IGNORECASE), 1993),
+    ("Cold War", re.compile(r"\bCold\s+War\b", re.IGNORECASE), 1946),
+    ("Soviet Union / USSR", re.compile(r"\b(?:Soviet\s+Union|USSR)\b", re.IGNORECASE), 1922),
+)
+
+# Patrones de actividad bélica de la Segunda Guerra Mundial anacrónicos en años >= 1946
+_WWII_ACTIVE_COMBAT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "active Allied patrols intercepting Japanese vessels/forces",
+        re.compile(
+            r"\b(?:Allies|Allied\s+(?:forces?|patrols?|ships?|vessels?|navy))\b[^.!?]{0,90}"
+            r"\b(?:patrol(?:l?ing|s|led)?|intercept(?:ing|ed|s)?|hunt(?:ing|ed)?)\b[^.!?]{0,70}"
+            r"\b(?:Japanese|Axis|Imperial\s+Japanese)\s+(?:ships?|vessels?|submarines?|forces?|fleet|raiders?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "intercepting Japanese ships/forces",
+        re.compile(
+            r"\b(?:patrol(?:l?ing|s|led)?|intercept(?:ing|ed|s)?)\b[^.!?]{0,60}"
+            r"\b(?:Japanese|Imperial\s+Japanese)\s+(?:ships?|vessels?|submarines?|forces?|fleet)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "ongoing World War II combat",
+        re.compile(
+            r"\bWorld\s+War\s+(?:II|2|Two)\s+(?:was\s+)?(?:raging|underway|ongoing|in\s+full\s+swing)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "active Nazi patrols/occupation",
+        re.compile(
+            r"\bNazi\s+(?:patrols?|submarines?|U-boats?|occupation\s+forces?)\s+(?:were\s+)?(?:active|patrolling|operating|hunting)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_RETROSPECTIVE_WAR_FRAMING_RE = re.compile(
+    r"\b(?:during\s+World\s+War|during\s+the\s+war|wartime|former|years?\s+earlier|before\s+1945|in\s+194[0-5]|after\s+the\s+war\s+ended)\b",
+    re.IGNORECASE,
+)
+
+# Actores geopolíticos/institucionales de alto riesgo que NO deben inventarse en fichas/bullets si no están en el brief
+_HIGH_RISK_GROUNDED_ACTOR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Deutsche Bundespost", re.compile(r"\bDeutsche\s+Bundespost\b", re.IGNORECASE)),
+    ("Gestapo", re.compile(r"\bGestapo\b", re.IGNORECASE)),
+    ("KGB", re.compile(r"\bKGB\b")),
+    ("CIA", re.compile(r"\b(?:CIA|Central\s+Intelligence\s+Agency)\b", re.IGNORECASE)),
+    ("MI6", re.compile(r"\bMI6\b")),
+    ("NATO", re.compile(r"\bNATO\b")),
+    ("Allied patrols / forces", re.compile(r"\bAllied\s+(?:patrols?|forces?|vessels?|ships?|navy)\b", re.IGNORECASE)),
+    ("Japanese ships / forces", re.compile(r"\bJapanese\s+(?:ships?|vessels?|submarines?|forces?|fleet)\b", re.IGNORECASE)),
+    ("Axis forces", re.compile(r"\bAxis\s+(?:forces?|ships?|powers?|vessels?)\b", re.IGNORECASE)),
+)
+
+
+def collect_verified_brief_corpus(
+    *,
+    fact_pack: Any | None = None,
+    blueprint: Any | None = None,
+    historical_card: Any | None = None,
+    fact_sheet: Any | None = None,
+    story_bible: Any | None = None,
+) -> str:
+    """Combina el texto verificado del dossier/brief del job (`fact_pack`, `fact_sheet`, `historical_card`, `story_bible`)."""
+    parts: list[str] = []
+    if fact_pack is not None:
+        parts.append(_collect_fact_pack_corpus(fact_pack))
+    eff_fs = fact_sheet or (getattr(blueprint, "fact_sheet", None) if blueprint is not None else None)
+    if eff_fs is not None or historical_card is not None:
+        parts.append(_collect_fact_sheet_corpus(eff_fs, historical_card))
+    eff_sb = story_bible or (getattr(blueprint, "story_bible", None) if blueprint is not None else None)
+    if eff_sb is not None:
+        parts.append(_collect_story_bible_corpus(eff_sb))
+    return " ".join(p.strip() for p in parts if p and p.strip())
+
+
+def collect_verified_brief_timeline_years(
+    *,
+    fact_pack: Any | None = None,
+    blueprint: Any | None = None,
+    historical_card: Any | None = None,
+    fact_sheet: Any | None = None,
+    story_bible: Any | None = None,
+) -> list[int]:
+    """Extrae todos los años verificados del timeline del brief (`fact_pack`, `fact_sheet`, `historical_card`, `story_bible`)."""
+    years: set[int] = set()
+    corpus = collect_verified_brief_corpus(
+        fact_pack=fact_pack,
+        blueprint=blueprint,
+        historical_card=historical_card,
+        fact_sheet=fact_sheet,
+        story_bible=story_bible,
+    )
+    if corpus:
+        years.update(extract_signed_years(corpus))
+    return sorted(years)
+
+
+def check_historical_temporal_consistency(
+    text: str,
+    *,
+    scene_id: int | None = None,
+    source: Literal["narration", "evidence_bullet", "evidence_card"] = "narration",
+    reference_years: Sequence[int] = (),
+    brief_corpus: str = "",
+    timeline_years: Sequence[int] = (),
+) -> list[HistoricalConsistencyIssue]:
+    """Chequeo rápido determinista de consistencia histórica y temporal para guion y tarjetas de evidencia.
+
+    Verifica:
+    1. Anacronismos institucionales (ej. `Deutsche Bundespost` fundada en 1950 citada en contexto <= 1949).
+    2. Anacronismos bélicos activos (ej. patrullas Aliadas interceptando barcos japoneses en 1948 tras el fin de la WWII en 1945).
+    3. Actores institucionales/geopolíticos de alto riesgo ausentes del brief verificado (`brief_corpus`).
+    4. En `evidence_bullet` / `evidence_card`, años citados que contradicen `timeline_years` del brief.
+    """
+    if not text or not text.strip():
+        return []
+
+    issues: list[HistoricalConsistencyIssue] = []
+    seen_keys: set[tuple[str, str]] = set()
+    brief_lower = _normalize_ascii_lower(brief_corpus) if brief_corpus else ""
+
+    text_years = extract_signed_years(text)
+    effective_years = sorted(set(text_years) | {int(y) for y in reference_years if isinstance(y, int)})
+
+    def _add(
+        kind: Literal["historical_anachronism", "ungrounded_actor", "timeline_year_contradiction"],
+        quote: str,
+        reason: str,
+    ) -> None:
+        key = (kind, quote.casefold())
+        if key not in seen_keys:
+            seen_keys.add(key)
+            issues.append(
+                HistoricalConsistencyIssue(
+                    scene_id=scene_id,
+                    source=source,
+                    kind=kind,
+                    quote=quote,
+                    reason=reason,
+                )
+            )
+
+    # 1) Anacronismos por año de fundación de instituciones/entidades conocidas
+    if effective_years:
+        min_context_year = min(effective_years)
+        max_context_year = max(effective_years)
+        for inst_label, pat, founded_year in _INSTITUTION_MIN_YEAR_RULES:
+            match = pat.search(text)
+            if not match:
+                continue
+            # Si la institución ya figura literalmente en el brief verificado, respetarla
+            if brief_lower and pat.search(brief_corpus):
+                continue
+            if max_context_year < founded_year:
+                _add(
+                    "historical_anachronism",
+                    match.group(0),
+                    (
+                        f"Anachronism: '{match.group(0)}' ({inst_label}) did not exist until {founded_year}, "
+                        f"contradicting the context year(s) ({min_context_year}–{max_context_year})."
+                    ),
+                )
+
+        # 2) Anacronismos de combates/patrullas activas de la WWII en años posteriores a 1945
+        if min_context_year >= 1946 and not _RETROSPECTIVE_WAR_FRAMING_RE.search(text):
+            for desc, pat in _WWII_ACTIVE_COMBAT_PATTERNS:
+                match = pat.search(text)
+                if not match:
+                    continue
+                if brief_lower and pat.search(brief_corpus):
+                    continue
+                _add(
+                    "historical_anachronism",
+                    match.group(0)[:140],
+                    (
+                        f"Historical anachronism ({desc}) in post-1945 context (year {min_context_year}): "
+                        "World War II ended in 1945; do not invent wartime patrols or enemies absent from the brief."
+                    ),
+                )
+
+    # 3) Actores institucionales/geopolíticos de alto riesgo ausentes del brief verificado
+    if brief_lower:
+        for actor_label, pat in _HIGH_RISK_GROUNDED_ACTOR_PATTERNS:
+            match = pat.search(text)
+            if not match:
+                continue
+            if pat.search(brief_corpus):
+                continue
+            _add(
+                "ungrounded_actor",
+                match.group(0),
+                (
+                    f"Ungrounded historical actor/institution '{match.group(0)}' ({actor_label}) "
+                    "is not present in the verified job brief/dossier."
+                ),
+            )
+
+    # 4) En bullets/tarjetas, verificar que los años citados no contradigan el timeline del brief
+    if source in {"evidence_bullet", "evidence_card"} and timeline_years and text_years:
+        allowed_set = set(int(y) for y in timeline_years)
+        min_tl = min(allowed_set)
+        max_tl = max(allowed_set)
+        for yr in text_years:
+            if yr not in allowed_set and not (min_tl <= yr <= max_tl):
+                yr_disp = _format_signed_year_label(yr)
+                _add(
+                    "timeline_year_contradiction",
+                    yr_disp,
+                    (
+                        f"Year '{yr_disp}' in {source} falls outside the verified brief timeline "
+                        f"({_format_signed_year_label(min_tl)}–{_format_signed_year_label(max_tl)})."
+                    ),
+                )
+
+    return issues

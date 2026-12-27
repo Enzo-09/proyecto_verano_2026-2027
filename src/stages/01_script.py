@@ -72,7 +72,11 @@ from src.script_guards import (
     SceneStoryBibleIssue,
     ScopeLeakIssue,
     build_forbidden_repeated_facts_block,
+    check_historical_temporal_consistency,
     collect_overlap_excluded_entities,
+    collect_verified_brief_corpus,
+    collect_verified_brief_timeline_years,
+    detect_canned_restart_openings,
     detect_character_name_collision,
     detect_chronological_regression,
     detect_configurable_banned_cliches,
@@ -84,10 +88,12 @@ from src.script_guards import (
     detect_duplicate_sentences_across_scenes,
     detect_duplicate_sentences_in_scene,
     detect_early_resolution_spoiler,
+    detect_encyclopedic_filler,
     detect_excessive_in_period_scene_openings,
     detect_fact_pack_contradictions,
     detect_foreign_language_and_charset,
     detect_generic_documentary_opening,
+    detect_intra_scene_chronological_chaos,
     detect_invented_dialogue,
     detect_meta_leaks,
     detect_premature_wrapup_cliches,
@@ -104,8 +110,10 @@ from src.script_guards import (
     detect_scene_scope_leak,
     detect_script_meta_commentary,
     detect_second_person_perspective,
+    detect_simultaneity_across_different_years,
     detect_unverified_person_entities,
     detect_unverified_quotes_against_fact_pack,
+    is_unnatural_or_ungrammatical_chapter_title,
     detect_sleep_abrupt_scene_jump,
     detect_sleep_alert_words,
     detect_sleep_archetype_leakage,
@@ -169,7 +177,7 @@ from src.topic_guard import (
     validate_topic_alignment,
     write_topic_lock,
 )
-from src.tts_text_normalizer import sanitize_text_for_tts
+from src.tts_text_normalizer import sanitize_display_text, sanitize_text_for_tts
 from src.utils import generate_job_id, get_logger, load_effective_channel_config
 
 SOURCE_FILENAME = "01_source.json"
@@ -1384,15 +1392,21 @@ def _extract_primary_year_label(text: str) -> str:
 
 
 def _cap_title_words(title: str, max_words: int = 5, max_chars: int = 45) -> str:
+    from src.visual_scenes import _DANGLING_END_WORDS
+
     cleaned = re.sub(r"\s+", " ", (title or "").strip()).strip(" -–—:;,.")
     words = cleaned.split()
     if len(words) > max_words:
         words = words[:max_words]
-    result = " ".join(words)
-    if len(result) > max_chars:
-        while len(words) > 1 and len(" ".join(words)) > max_chars:
+    while len(words) > 1 and len(" ".join(words)) > max_chars:
+        words.pop()
+    while len(words) > 1:
+        tail = re.sub(r"[^A-Za-zÀ-ÿ0-9]+$", "", words[-1]).casefold()
+        if not tail or tail in _DANGLING_END_WORDS:
             words.pop()
-        result = " ".join(words)[:max_chars]
+        else:
+            break
+    result = " ".join(words)
     return result.rstrip(" -–—:;,.")
 
 
@@ -1415,6 +1429,8 @@ def derive_chapter_title_from_narration(
     primary_year = opening_year or _extract_primary_year_label(narration_text)
     opening_signed = extract_signed_years(opening_year) if opening_year else []
 
+    from src.visual_scenes import _DANGLING_END_WORDS, is_truncated_or_broken_title
+
     if existing_title and existing_title.strip():
         cand = existing_title.strip()
         cand_words = cand.split()
@@ -1436,6 +1452,8 @@ def derive_chapter_title_from_narration(
         if (
             1 <= len(cand_words) <= 5
             and len(cand) <= 45
+            and is_truncated_or_broken_title(cand, max_words=5) is None
+            and is_unnatural_or_ungrammatical_chapter_title(cand) is None
             and not _ESSAY_GENERIC_TITLE_RE.search(cand)
             and not is_modern_mismatch
             and not has_wrong_year
@@ -1450,8 +1468,16 @@ def derive_chapter_title_from_narration(
             return f"{yr} Digital Reconstruction" if yr else "Digital Reconstruction Model"
         if any(k in zone_cf for k in ("x-ray", "tomography", "fluorescence", "radiography", "imaging techniques", "advanced imaging")):
             return f"{yr} Advanced Imaging Analysis" if yr else "Advanced Imaging Analysis"
-        if any(k in zone_cf for k in ("inscription", "deciphering", "synodic cycle", "greek letters", "manuscript", "cipher")):
+        if any(k in zone_cf for k in ("dna", "genealog", "genetic", "hair samples", "familial dna")):
+            return f"{yr} DNA Genealogy Analysis" if yr else "DNA Genealogy Analysis"
+        if any(k in zone_cf for k in ("cryptograph", "cipher", "coded message", "handwritten text", "decryption")):
+            return f"{yr} Cryptographic Analysis" if yr else "Cryptographic Analysis"
+        if any(k in zone_cf for k in ("inscription", "deciphering", "synodic cycle", "greek letters", "manuscript")):
             return f"{yr} Deciphering the Inscriptions" if yr else "Deciphering the Inscriptions"
+        if any(k in zone_cf for k in ("inquest", "coroner")):
+            return f"{yr} Coroner Inquest" if yr else "The Coroner Inquest"
+        if any(k in zone_cf for k in ("suitcase", "cloakroom", "railway station")):
+            return f"{yr} Railway Station Suitcase" if yr else "The Unclaimed Suitcase"
         if any(k in zone_cf for k in ("shipwreck", "sponge divers", "sunken ship", "salvage operation", "wreck site")):
             return f"{yr} Shipwreck Discovery" if yr else "The Shipwreck Discovery"
         if any(k in zone_cf for k in ("museum", "first formal study", "first systematic study", "noticed a gear", "noticed the gear")):
@@ -1464,52 +1490,73 @@ def derive_chapter_title_from_narration(
             return f"{yr} Bronze Gear Mechanics" if yr else "Bronze Gear Mechanics"
         if any(k in zone_cf for k in ("autopsy", "forensic", "police", "detective", "investigation")):
             return f"{yr} Forensic Investigation" if yr else "The Forensic Investigation"
+        if any(k in zone_cf for k in ("witness", "sighting", "eyewitness")):
+            return f"{yr} Witness Accounts" if yr else "Witness Accounts"
         if any(k in zone_cf for k in ("expedition", "voyage", "vanished", "disappearance", "search party")):
             return f"{yr} Disappearance Investigation" if yr else "The Disappearance Investigation"
+        if any(k in zone_cf for k in ("distress", "morse", "sos", "radio signal", "transmission")):
+            return f"{yr} Distress Signal" if yr else "The Distress Signal"
+        if any(k in zone_cf for k in ("newspaper", "press", "published", "article", "initial reports", "early reports")):
+            return f"{yr} Press Reports" if yr else "Early Press Reports"
+        if any(k in zone_cf for k in ("coast guard", "proceedings", "maritime", "merchant marine", "registry", "lloyd")):
+            return f"{yr} Maritime Records" if yr else "Official Maritime Records"
+        if any(k in zone_cf for k in ("cargo", "sulfuric", "cyanide", "explosion", "fire", "boiler", "fumes")):
+            return f"{yr} Cargo Hypothesis" if yr else "The Cargo Hypothesis"
+        if any(k in zone_cf for k in ("theory", "theories", "hoax", "legend", "folklore", "unexplained", "mystery")):
+            return f"{yr} Competing Theories" if yr else "Competing Theories"
         return None
 
     base = _pick_base(opening_cf, primary_year) or _pick_base(full_cf, primary_year)
     if not base:
-        # Fallback genérico derivado de palabras clave reales de la primera oración
-        first_sent = sentences[0] if sentences else narration_text
-        raw_tokens = re.findall(r"[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ'-]{3,}", first_sent)
-        keywords: list[str] = []
-        seen_kw: set[str] = set()
-        for tok in raw_tokens:
-            low = tok.casefold()
-            if low in _TITLE_STOPWORDS or low in seen_kw:
-                continue
-            seen_kw.add(low)
-            keywords.append(tok.capitalize() if tok.islower() else tok)
-            if len(keywords) >= (3 if primary_year else 4):
-                break
-        if primary_year and keywords:
-            base = f"{primary_year} {' '.join(keywords)}"
-        elif keywords:
-            base = " ".join(keywords)
-        elif primary_year:
+        # Prohibido cortar las primeras N palabras crudas de la oración: construir un título completo y estructurado.
+        if primary_year:
             base = f"Events of {primary_year}"
         else:
-            base = f"Chapter {scene_id}"
+            base = f"Archival Record {scene_id}"
 
     candidate = _cap_title_words(base, max_words=5)
+    if (
+        is_truncated_or_broken_title(candidate, max_words=5) is not None
+        or is_unnatural_or_ungrammatical_chapter_title(candidate) is not None
+    ):
+        candidate = f"Events of {primary_year}" if primary_year else f"Archival Record {scene_id}"
     if candidate.casefold() not in used_cf:
         return candidate
 
-    # Desambiguación determinista manteniendo <= 5 palabras si otra escena ya usó el mismo título
+    # Desambiguación determinista manteniendo <= 5 palabras completas y gramaticales si otra escena ya usó el mismo título
+    _non_noun_title_words = {
+        "passed", "remained", "added", "became", "continued", "followed", "yielded",
+        "revealed", "claimed", "reported", "suggested", "believed", "seemed", "appeared",
+        "triggered", "prompted", "highlighted", "indicated", "confirmed", "failed",
+        "emerged", "resurfaced", "began", "started", "ended", "occurred", "happened",
+        "pointed", "sparked", "noted", "stated", "showed", "proved", "later", "earlier",
+        "simultaneously", "meanwhile", "however", "although", "despite", "following",
+        "during", "around", "within", "without", "beneath", "across", "through",
+        "years", "months", "days", "decades", "further", "another", "several", "initial",
+    }
     extra_tokens = re.findall(r"[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ'-]{4,}", opening_zone)
     cand_cf = candidate.casefold()
     for tok in extra_tokens:
         low = tok.casefold()
-        if low in _TITLE_STOPWORDS or low in cand_cf:
+        if (
+            low in _TITLE_STOPWORDS
+            or low in _DANGLING_END_WORDS
+            or low in _non_noun_title_words
+            or low in cand_cf
+            or low.endswith(("ed", "ly", "ing"))
+        ):
             continue
         label = tok.capitalize() if tok.islower() else tok
-        alt_base = f"{primary_year} {label} Study" if primary_year else f"{label} Findings"
+        alt_base = f"{primary_year} {label} Record" if primary_year else f"{label} Findings"
         alt = _cap_title_words(alt_base, max_words=5)
-        if alt.casefold() not in used_cf:
+        if (
+            alt.casefold() not in used_cf
+            and is_truncated_or_broken_title(alt, max_words=5) is None
+            and is_unnatural_or_ungrammatical_chapter_title(alt) is None
+        ):
             return alt
 
-    return _cap_title_words(f"{candidate} {scene_id}", max_words=5)
+    return _cap_title_words(f"Events of {primary_year} Part {scene_id}" if primary_year else f"Archival Record {scene_id}", max_words=5)
 
 
 def align_scene_chapter_titles_to_narration(script: ScriptDocument) -> ScriptDocument:
@@ -1782,11 +1829,15 @@ def align_blueprint_titles_with_fact_plan(
         new_title = blk.title
 
         # Si el título habla de escaneos/imagen moderna pero los años del bloque son anteriores a 1950
-        # (ej. 1901 asignado a "Advanced Imaging Techniques"), derivar el título desde los hechos del bloque.
+        # (ej. 1901 asignado a "Advanced Imaging Techniques"), o si el título es poco natural/gramaticalmente roto,
+        # derivar el título desde los hechos del bloque.
         if (
-            _MODERN_TITLE_CUE_RE.search(blk.title)
-            and signed_years
-            and max(signed_years) < 1950
+            (
+                _MODERN_TITLE_CUE_RE.search(blk.title)
+                and signed_years
+                and max(signed_years) < 1950
+            )
+            or is_unnatural_or_ungrammatical_chapter_title(blk.title) is not None
         ):
             new_title = _derive_chapter_title_from_block_facts(
                 facts,
@@ -1797,18 +1848,40 @@ def align_blueprint_titles_with_fact_plan(
             )
             changed = True
 
+        # Sincronizar `exclusive_facts` con los hechos disjuntos asignados a este bloque (una sola escena dueña)
+        new_exclusive = list(facts) if facts else list(blk.exclusive_facts)
+        if new_exclusive != list(blk.exclusive_facts):
+            changed = True
+
         title_by_idx[blk.block_index] = new_title
-        updated_blocks.append(blk.model_copy(update={"title": new_title}) if new_title != blk.title else blk)
+        if new_title != blk.title or new_exclusive != list(blk.exclusive_facts):
+            updated_blocks.append(
+                blk.model_copy(update={"title": new_title, "exclusive_facts": new_exclusive})
+            )
+        else:
+            updated_blocks.append(blk)
 
     if not changed:
         return blueprint
 
     updated_sb = blueprint.story_bible
     if updated_sb is not None and updated_sb.scene_outline:
-        new_outline = [
-            item.model_copy(update={"scene_title": title_by_idx.get(item.scene_index, item.scene_title)})
-            for item in updated_sb.scene_outline
-        ]
+        new_outline = []
+        for item in updated_sb.scene_outline:
+            entry = scene_fact_plan.get(item.scene_index, {})
+            assigned_years_item = entry.get("assigned_years", ())
+            assigned_facts_item = entry.get("assigned_facts", ())
+            updates: dict[str, Any] = {
+                "scene_title": title_by_idx.get(item.scene_index, item.scene_title)
+            }
+            if assigned_years_item and item.primary_milestone_date:
+                item_years = set(extract_signed_years(item.primary_milestone_date))
+                plan_years = {y for lbl in assigned_years_item for y in extract_signed_years(lbl)}
+                if item_years and plan_years and not (item_years & plan_years):
+                    updates["primary_milestone_date"] = assigned_years_item[0]
+                    if assigned_facts_item:
+                        updates["primary_milestone"] = assigned_facts_item[0][:180]
+            new_outline.append(item.model_copy(update=updates))
         updated_sb = updated_sb.model_copy(update={"scene_outline": new_outline})
 
     return blueprint.model_copy(update={"blocks": updated_blocks, "story_bible": updated_sb})
@@ -1833,7 +1906,22 @@ def build_disjoint_scene_fact_plan(
 
     total_scenes = len(blocks)
     claimed_fact_norms: set[str] = set()
+    claimed_fact_kw_sets: list[set[str]] = []
     claimed_primary_years: dict[int, int] = {}  # signed_year -> owner block_index
+
+    _fact_stopwords = {
+        "that", "this", "with", "from", "were", "have", "been", "into", "their", "about",
+        "after", "before", "around", "same", "time", "found", "body", "case", "man", "near",
+        "later", "also", "which", "when", "where", "there", "these", "those", "some", "more",
+        "other", "over", "under", "through", "during", "between", "within", "without",
+    }
+
+    def _fact_keywords(text: str) -> set[str]:
+        return {
+            tok.lower()
+            for tok in re.findall(r"[A-Za-zÀ-ÿ]{4,}", text)
+            if tok.lower() not in _fact_stopwords
+        }
 
     def _is_already_claimed(text: str) -> bool:
         norm = _normalize_sentence(text)
@@ -1841,10 +1929,19 @@ def build_disjoint_scene_fact_plan(
             return True
         if norm in claimed_fact_norms:
             return True
-        return any(
+        if any(
             difflib.SequenceMatcher(None, norm, existing).ratio() >= 0.72
             for existing in claimed_fact_norms
-        )
+        ):
+            return True
+        kw = _fact_keywords(text)
+        if len(kw) >= 3:
+            for prev_kw in claimed_fact_kw_sets:
+                shared = kw & prev_kw
+                min_len = min(len(kw), len(prev_kw))
+                if min_len >= 3 and len(shared) >= 3 and (len(shared) / min_len) >= 0.60:
+                    return True
+        return False
 
     def _assign_to(block_idx: int, text: str, *, claim_years: bool = True) -> bool:
         cleaned = " ".join(text.split()).strip()
@@ -1856,6 +1953,9 @@ def build_disjoint_scene_fact_plan(
             return False
         norm = _normalize_sentence(cleaned)
         claimed_fact_norms.add(norm)
+        kw = _fact_keywords(cleaned)
+        if kw:
+            claimed_fact_kw_sets.append(kw)
         plan[block_idx]["assigned_facts"].append(cleaned)
         for y in fact_years:
             y_label = _format_signed_year(y)
@@ -2067,17 +2167,56 @@ def build_brief_already_covered_bullets(
     *,
     max_bullets: int = 3,
 ) -> str:
-    """Devuelve 2–3 bullets breves de lo ya contado en escenas `1..i-1` marcados como 'YA CUBIERTO — NO REPETIR'."""
+    """Devuelve bullets breves de lo ya contado en escenas `1..i-1` marcados como 'YA CUBIERTO — NO REPETIR'."""
     if not prev_items:
         return "(none — this is Scene 1)"
-    recent = list(prev_items)[-max_bullets:]
+    recent = list(prev_items)[-max_bullets:] if max_bullets > 0 else list(prev_items)
     lines: list[str] = []
     for scene_idx, title, summary in recent:
         brief = " ".join(summary.split()).strip()[:160]
         if brief:
-            lines.append(f"- Scene {scene_idx} ({title}) — YA CUBIERTO — NO REPETIR: {brief}")
+            lines.append(f"- Scene {scene_idx} ({title}) — ALREADY COVERED (DO NOT RE-INTRODUCE OR RE-EXPLAIN): {brief}")
         else:
-            lines.append(f"- Scene {scene_idx} ({title}) — YA CUBIERTO — NO REPETIR")
+            lines.append(f"- Scene {scene_idx} ({title}) — ALREADY COVERED (DO NOT RE-INTRODUCE OR RE-EXPLAIN)")
+    return "\n".join(lines)
+
+
+def build_this_scene_only_block(
+    *,
+    scene_index: int,
+    assigned_years: Sequence[str],
+    assigned_facts: Sequence[str],
+    fallback_beats: Sequence[str] = (),
+) -> str:
+    """Construye el bloque explícito `THIS SCENE ONLY (must cover)` con la ventana temporal y hechos exclusivos de la escena N."""
+    years_str = ", ".join(y.strip() for y in assigned_years if str(y).strip()) or "(focus strictly on this scene's assigned beats)"
+    items = [str(f).strip() for f in assigned_facts if str(f).strip()]
+    if not items:
+        items = [str(b).strip() for b in fallback_beats if str(b).strip()]
+    lines = [
+        f"Primary time window for Scene {scene_index}: {years_str}",
+    ]
+    if items:
+        for item in items[:6]:
+            lines.append(f"- {item[:220]}")
+    else:
+        lines.append("- Advance directly to this scene's new narrative beat.")
+    return "\n".join(lines)
+
+
+def build_already_covered_all_scenes_block(
+    prev_items: Sequence[tuple[int, str, str]],
+) -> str:
+    """Construye la lista completa `ALREADY COVERED IN SCENES 1..N-1 (DO NOT RE-INTRODUCE OR RE-EXPLAIN)`."""
+    if not prev_items:
+        return "(none — this is Scene 1)"
+    lines: list[str] = []
+    for scene_idx, title, summary in prev_items:
+        brief = " ".join(str(summary or "").split()).strip()[:150]
+        if brief:
+            lines.append(f"- Scene {scene_idx} ({title}): {brief}")
+        else:
+            lines.append(f"- Scene {scene_idx} ({title})")
     return "\n".join(lines)
 
 
@@ -2751,11 +2890,34 @@ def build_story_bible_from_blueprint(
 
     verified_timeline: list[StoryBibleTimelineEntry] = []
     seen_tl: set[tuple[str, str]] = set()
+    seen_tl_year_norms: list[tuple[int, str]] = []
     for item in raw_timeline:
-        pair = (item.date.strip().casefold(), item.event.strip().casefold())
-        if pair not in seen_tl:
-            seen_tl.add(pair)
-            verified_timeline.append(StoryBibleTimelineEntry(date=item.date.strip(), event=item.event.strip()))
+        d_clean = item.date.strip()
+        e_clean = item.event.strip()
+        if not d_clean or not e_clean:
+            continue
+        # Descartar fragmentos obviamente truncados de Wikipedia (ej. "in association with genealogist Colleen M.")
+        if re.search(r"\b[A-Z]\.$", e_clean) and len(e_clean.split()) >= 8:
+            continue
+        pair = (d_clean.casefold(), e_clean.casefold())
+        if pair in seen_tl:
+            continue
+        ev_norm = _normalize_sentence(e_clean)
+        entry_years = extract_signed_years(d_clean) or extract_signed_years(e_clean)
+        primary_yr = entry_years[0] if entry_years else 99999
+        # Evitar duplicados del mismo año con descripción muy parecida
+        if primary_yr != 99999 and any(
+            prev_yr == primary_yr and difflib.SequenceMatcher(None, ev_norm, prev_ev).ratio() >= 0.50
+            for prev_yr, prev_ev in seen_tl_year_norms
+        ):
+            continue
+        seen_tl.add(pair)
+        seen_tl_year_norms.append((primary_yr, ev_norm))
+        verified_timeline.append(StoryBibleTimelineEntry(date=d_clean, event=e_clean))
+
+    verified_timeline.sort(
+        key=lambda tl: (extract_signed_years(tl.date) or extract_signed_years(tl.event) or [99999])[0]
+    )
     max_tl = max(6, len(blueprint.blocks))
     if len(verified_timeline) > max_tl:
         verified_timeline = verified_timeline[:max_tl]
@@ -2791,11 +2953,36 @@ def build_story_bible_from_blueprint(
             seen_entities.add(cleaned.casefold())
             canonical_entities.append(cleaned)
 
-    # Plan escena por escena desde los bloques del blueprint (cada hito a lo sumo a UNA escena)
+    # Plan escena por escena desde los bloques del blueprint (cada hito a lo sumo a UNA escena,
+    # emparejado por año/contenido real del bloque en lugar de zip ciego por índice)
     scene_outline: list[StoryBibleSceneOutlineItem] = []
-    for idx, blk in enumerate(blueprint.blocks):
+    used_tl_indices: set[int] = set()
+    for blk in blueprint.blocks:
         focus = "; ".join(b.strip() for b in blk.beats if b.strip()) or blk.title
-        tl_item = verified_timeline[idx] if idx < len(verified_timeline) else None
+        blk_text = " ".join([blk.title, *blk.beats, *blk.exclusive_facts])
+        blk_years = set(extract_signed_years(blk_text))
+        blk_words = {w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ]{4,}", blk_text)}
+
+        best_tl_idx: int | None = None
+        best_score = 0
+        for tl_idx, tl_entry in enumerate(verified_timeline):
+            if tl_idx in used_tl_indices:
+                continue
+            tl_years = set(extract_signed_years(f"{tl_entry.date} {tl_entry.event}"))
+            tl_words = {w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ]{4,}", tl_entry.event)}
+            score = 0
+            if blk_years and tl_years and (blk_years & tl_years):
+                score += 10
+            score += len(blk_words & tl_words)
+            if score > best_score:
+                best_score = score
+                best_tl_idx = tl_idx
+
+        tl_item: StoryBibleTimelineEntry | None = None
+        if best_tl_idx is not None and best_score >= 2:
+            used_tl_indices.add(best_tl_idx)
+            tl_item = verified_timeline[best_tl_idx]
+
         scene_outline.append(
             StoryBibleSceneOutlineItem(
                 scene_index=blk.block_index,
@@ -3016,8 +3203,89 @@ def detect_character_reintroductions(blocks: list[GeneratedBlockRecord]) -> list
     return repeated
 
 
+def _consecutive_blocks_share_year_and_subtopic(
+    prev_blk: BlueprintBlock,
+    curr_blk: BlueprintBlock,
+    *,
+    subject_tokens: set[str] | None = None,
+) -> bool:
+    """Detecta si dos bloques consecutivos comparten el mismo año eje y el mismo subtema principal."""
+    prev_text = " ".join([prev_blk.title, *prev_blk.beats, *prev_blk.exclusive_facts])
+    curr_text = " ".join([curr_blk.title, *curr_blk.beats, *curr_blk.exclusive_facts])
+    prev_years = extract_signed_years(prev_text)
+    curr_years = extract_signed_years(curr_text)
+    if not prev_years or not curr_years:
+        return False
+    # Año eje: primer año mencionado en título o beats de cada bloque
+    prev_axis = extract_signed_years(prev_blk.title) or prev_years[:1]
+    curr_axis = extract_signed_years(curr_blk.title) or curr_years[:1]
+    if not (set(prev_axis) & set(curr_axis)):
+        return False
+
+    stop = _TITLE_STOPWORDS | {
+        "that", "this", "with", "from", "were", "have", "been", "into", "their", "about",
+        "after", "before", "around", "same", "time", "found", "case", "later", "also",
+        "which", "when", "where", "there", "these", "those", "some", "more", "other",
+        "record", "records", "investigation", "mystery", "remains", "unsolved",
+    } | (subject_tokens or set())
+    prev_kw = {w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ]{4,}", prev_text) if w.lower() not in stop}
+    curr_kw = {w.lower() for w in re.findall(r"[A-Za-zÀ-ÿ]{4,}", curr_text) if w.lower() not in stop}
+    if not prev_kw or not curr_kw:
+        return False
+    shared = prev_kw & curr_kw
+    min_len = min(len(prev_kw), len(curr_kw))
+    return len(shared) >= 2 and (len(shared) / max(1, min_len)) >= 0.35
+
+
+def _merge_consecutive_blueprint_blocks(
+    prev_blk: BlueprintBlock,
+    curr_blk: BlueprintBlock,
+) -> BlueprintBlock:
+    """Fusiona dos bloques consecutivos que comparten mismo año eje y subtema principal."""
+    merged_beats: list[str] = list(prev_blk.beats)
+    seen_beats = {_normalize_sentence(b) for b in merged_beats}
+    for beat in curr_blk.beats:
+        norm = _normalize_sentence(beat)
+        if norm and norm not in seen_beats:
+            seen_beats.add(norm)
+            merged_beats.append(beat)
+
+    merged_facts: list[str] = list(prev_blk.exclusive_facts)
+    seen_facts = {_normalize_sentence(f) for f in merged_facts}
+    for fact in curr_blk.exclusive_facts:
+        norm = _normalize_sentence(fact)
+        if norm and norm not in seen_facts:
+            seen_facts.add(norm)
+            merged_facts.append(fact)
+
+    merged_reserved: list[str] = list(prev_blk.do_not_reveal_yet)
+    seen_res = {_normalize_sentence(r) for r in merged_reserved}
+    for item in curr_blk.do_not_reveal_yet:
+        norm = _normalize_sentence(item)
+        if norm and norm not in seen_res:
+            seen_res.add(norm)
+            merged_reserved.append(item)
+
+    chosen_title = prev_blk.title
+    if (
+        is_unnatural_or_ungrammatical_chapter_title(prev_blk.title) is not None
+        and is_unnatural_or_ungrammatical_chapter_title(curr_blk.title) is None
+    ):
+        chosen_title = curr_blk.title
+
+    return prev_blk.model_copy(
+        update={
+            "title": chosen_title,
+            "target_words": prev_blk.target_words + curr_blk.target_words,
+            "beats": merged_beats[:6],
+            "exclusive_facts": merged_facts,
+            "do_not_reveal_yet": merged_reserved[:4],
+        }
+    )
+
+
 def sanitize_blueprint_blocks(blueprint: ScriptBlueprint) -> ScriptBlueprint:
-    """Elimina bloques duplicados o bloques meta ('Visual Anchors') generados por error en el blueprint."""
+    """Elimina bloques duplicados o meta ('Visual Anchors') y fusiona bloques consecutivos con mismo año eje y subtema."""
     if len(blueprint.blocks) <= 1:
         return blueprint
 
@@ -3026,6 +3294,13 @@ def sanitize_blueprint_blocks(blueprint: ScriptBlueprint) -> ScriptBlueprint:
         blk for blk in blueprint.blocks if not _BOGUS_META_BLOCK_TITLE_RE.search(blk.title)
     ]
     candidates = non_meta if non_meta else list(blueprint.blocks)
+    subject_tokens = {
+        w.lower()
+        for w in re.findall(
+            r"[A-Za-zÀ-ÿ]{4,}",
+            f"{blueprint.working_topic} {blueprint.fact_sheet.canonical_subject or ''}",
+        )
+    }
 
     unique_blocks: list[BlueprintBlock] = []
     seen_titles: set[str] = set()
@@ -3041,6 +3316,15 @@ def sanitize_blueprint_blocks(blueprint: ScriptBlueprint) -> ScriptBlueprint:
         )
         if unique_blocks and (is_dup_title or is_dup_beats):
             continue
+        # Fusionar bloques consecutivos que compartan el mismo año eje y el mismo subtema principal
+        if unique_blocks and _consecutive_blocks_share_year_and_subtopic(
+            unique_blocks[-1],
+            blk,
+            subject_tokens=subject_tokens,
+        ):
+            unique_blocks[-1] = _merge_consecutive_blueprint_blocks(unique_blocks[-1], blk)
+            seen_beats_texts[-1] = " ".join(unique_blocks[-1].beats)
+            continue
         if norm_title:
             seen_titles.add(norm_title)
         seen_beats_texts.append(beats_joined)
@@ -3051,10 +3335,31 @@ def sanitize_blueprint_blocks(blueprint: ScriptBlueprint) -> ScriptBlueprint:
 
     per_block_words = max(50, round(original_total_words / max(1, len(unique_blocks))))
     reindexed = [
-        blk.model_copy(update={"block_index": idx, "target_words": max(blk.target_words, per_block_words)})
+        blk.model_copy(update={"block_index": idx, "target_words": max(50, min(blk.target_words, per_block_words))})
         for idx, blk in enumerate(unique_blocks, start=1)
     ]
-    return blueprint.model_copy(update={"blocks": reindexed})
+    updated_sb = blueprint.story_bible
+    if updated_sb is not None and updated_sb.scene_outline:
+        new_outline = [
+            StoryBibleSceneOutlineItem(
+                scene_index=blk.block_index,
+                scene_title=blk.title,
+                narrative_focus="; ".join(b.strip() for b in blk.beats if b.strip()) or blk.title,
+                primary_milestone_date=(
+                    updated_sb.scene_outline[blk.block_index - 1].primary_milestone_date
+                    if blk.block_index - 1 < len(updated_sb.scene_outline)
+                    else None
+                ),
+                primary_milestone=(
+                    updated_sb.scene_outline[blk.block_index - 1].primary_milestone
+                    if blk.block_index - 1 < len(updated_sb.scene_outline)
+                    else None
+                ),
+            )
+            for blk in reindexed
+        ]
+        updated_sb = updated_sb.model_copy(update={"scene_outline": new_outline})
+    return blueprint.model_copy(update={"blocks": reindexed, "story_bible": updated_sb})
 
 
 def detect_duplicate_paragraphs(
@@ -3474,6 +3779,9 @@ def run_deterministic_qa(
     *,
     channel_mode: str = "archive_documentary",
     historical_card: HistoricalCard | None = None,
+    fact_pack: FactPack | None = None,
+    fact_sheet: FactSheet | None = None,
+    story_bible: StoryBible | None = None,
     verified_quotes: Sequence[str] = (),
     plan_blocks: Sequence[BlueprintBlock] = (),
     environment_lock: EnvironmentLock | None = None,
@@ -3645,6 +3953,18 @@ def run_deterministic_qa(
                         fix_instruction=(
                             "Rewrite awkward prop/tool/clothing list dump into natural documentary prose; "
                             "integrate material details only when they serve an action, evidence point, or conflict."
+                        ),
+                    )
+                )
+            for filler_hit in detect_encyclopedic_filler(block.narration_text):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="tone_mismatch",
+                        quote=filler_hit[:140],
+                        fix_instruction=(
+                            f"Remove generic encyclopedic filler ('{filler_hit}') and replace with concrete "
+                            "case facts, documented clues, or open investigative questions from the verified brief."
                         ),
                     )
                 )
@@ -4241,6 +4561,77 @@ def run_deterministic_qa(
                     fix_instruction=weak_msg,
                 )
             )
+        # Aperturas enlatadas de reinicio en bloques 2..N ("The year was 1948.", etc.)
+        for restart_pos, restart_snippet in detect_canned_restart_openings(block_texts):
+            target_blk_idx = blocks[restart_pos - 1].block_index
+            issues.append(
+                ScriptQAIssue(
+                    block_index=target_blk_idx,
+                    type="continuity_reset",
+                    quote=restart_snippet[:120],
+                    fix_instruction=(
+                        f"Remove canned restart opening ({restart_snippet!r}) in block {target_blk_idx}. "
+                        "Continue directly from where the previous scene ended without restarting the chronology."
+                    ),
+                )
+            )
+        # Chequeo rápido de consistencia histórica/temporal en narración y evidence_bullets contra el brief
+        brief_corpus = collect_verified_brief_corpus(
+            fact_pack=fact_pack,
+            fact_sheet=fact_sheet,
+            historical_card=historical_card,
+            story_bible=story_bible,
+        )
+        timeline_years = collect_verified_brief_timeline_years(
+            fact_pack=fact_pack,
+            fact_sheet=fact_sheet,
+            historical_card=historical_card,
+            story_bible=story_bible,
+        )
+        for blk in blocks:
+            blk_ref_years: list[int] = []
+            if scene_fact_plan and blk.block_index in scene_fact_plan:
+                for y_lbl in scene_fact_plan[blk.block_index].get("assigned_years", []):
+                    blk_ref_years.extend(extract_signed_years(str(y_lbl)))
+            for hc_issue in check_historical_temporal_consistency(
+                blk.narration_text,
+                scene_id=blk.block_index,
+                source="narration",
+                reference_years=blk_ref_years,
+                brief_corpus=brief_corpus,
+                timeline_years=timeline_years,
+            ):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=blk.block_index,
+                        type="fact_hallucination" if hc_issue.kind == "ungrounded_actor" else "prop_contradiction",
+                        quote=hc_issue.quote[:140],
+                        fix_instruction=(
+                            f"{hc_issue.reason} Keep every employer, institution, geopolitical claim, and date "
+                            "strictly grounded in the verified dossier/brief."
+                        ),
+                    )
+                )
+            for bullet in blk.evidence_bullets:
+                for hc_issue in check_historical_temporal_consistency(
+                    bullet,
+                    scene_id=blk.block_index,
+                    source="evidence_bullet",
+                    reference_years=blk_ref_years,
+                    brief_corpus=brief_corpus,
+                    timeline_years=timeline_years,
+                ):
+                    issues.append(
+                        ScriptQAIssue(
+                            block_index=blk.block_index,
+                            type="fact_hallucination" if hc_issue.kind == "ungrounded_actor" else "prop_contradiction",
+                            quote=hc_issue.quote[:140],
+                            fix_instruction=(
+                                f"Evidence File bullet violation: {hc_issue.reason} "
+                                "Rewrite evidence_bullets strictly from verified brief facts for this scene."
+                            ),
+                        )
+                    )
         # Máximo 2 escenas (excluyendo Escena 1) arrancando con `^In (the )?(\d{1,4}|early|late)` -> WARNING no bloqueante
         for bad_pos, snippet in detect_excessive_in_period_scene_openings(block_texts, max_allowed=2):
             target_blk_idx = blocks[bad_pos - 1].block_index
@@ -4311,6 +4702,43 @@ def merge_qa_reports(
         issues=combined_issues,
         blocks_to_regenerate=sorted(regen_set),
     )
+
+
+def sanitize_script_document(script: ScriptDocument) -> ScriptDocument:
+    """Sanitizador determinístico obligatorio post-LLM sobre todo texto visible/narrado de `02_script.json`.
+
+    - Elimina todo formato Markdown (`*`, `**`, `_`, `__`, `` ` ``, `#`, `>`, `[texto](url)`) en título,
+      títulos de capítulo, narración y `evidence_bullets`.
+    - Mantiene años y fechas en dígitos normales (`1940`, `June 5, 1947`) para `display_text`.
+    """
+    lang = script.language
+    clean_title = sanitize_display_text(script.title, language=lang, drop_heading_lines=False) or script.title.strip()
+    cleaned_scenes: list[Scene] = []
+    for sc in script.scenes:
+        clean_narration = (
+            sanitize_display_text(sc.narration_text, language=lang, drop_heading_lines=True)
+            or sc.narration_text.strip()
+        )
+        clean_chapter = (
+            sanitize_display_text(sc.chapter_title, language=lang, drop_heading_lines=False) or None
+            if sc.chapter_title
+            else None
+        )
+        clean_bullets = [
+            cleaned_b
+            for raw_b in sc.evidence_bullets
+            if (cleaned_b := sanitize_display_text(raw_b, language=lang, drop_heading_lines=False))
+        ]
+        cleaned_scenes.append(
+            sc.model_copy(
+                update={
+                    "chapter_title": clean_chapter,
+                    "narration_text": clean_narration,
+                    "evidence_bullets": clean_bullets,
+                }
+            )
+        )
+    return script.model_copy(update={"title": clean_title, "scenes": cleaned_scenes})
 
 
 def _assemble_script_document(
@@ -4408,13 +4836,15 @@ def _assemble_script_document(
             resolved_title,
         )
 
-    return ScriptDocument(
-        job_id=job_id,
-        channel_id=channel_cfg.channel_id,
-        title=resolved_title,
-        language=channel_cfg.language,
-        target_duration_sec=target_duration_sec,
-        scenes=scenes,
+    return sanitize_script_document(
+        ScriptDocument(
+            job_id=job_id,
+            channel_id=channel_cfg.channel_id,
+            title=resolved_title,
+            language=channel_cfg.language,
+            target_duration_sec=target_duration_sec,
+            scenes=scenes,
+        )
     )
 
 
@@ -4643,6 +5073,44 @@ def _enforce_per_scene_story_bible_qa(
                         f"- SCENE_CONTINUITY_OR_RESTART_ERROR — FORBIDDEN REPEATED FACTS/PHRASES "
                         f"(DO NOT REPEAT): {', '.join(repr(f) for f in ci.repeated_facts[:6])}."
                     )
+
+        # 2d) Disciplina cronológica intra-escena: prohibir conectores de simultaneidad entre años distintos
+        #     y saltos caóticos multi-década en escenas no finales.
+        simultaneity_hits = detect_simultaneity_across_different_years(candidate_scene.narration_text)
+        if simultaneity_hits:
+            hard_reasons.append(
+                f"- [chronological_discipline] Scene {candidate_scene.scene_id} uses incoherent simultaneity "
+                f"connector across different years ({'; '.join(simultaneity_hits[:2])})."
+            )
+            hard_corrections.append(
+                f"- FORBIDDEN SIMULTANEITY ACROSS DIFFERENT YEARS: {'; '.join(simultaneity_hits[:2])}. "
+                "NEVER use 'Simultaneously' or 'At the same time' to link events from different years."
+            )
+
+        is_final_scene_pos = scene_pos == (len(scenes) - 1)
+        chaos_hits = detect_intra_scene_chronological_chaos(
+            candidate_scene.narration_text,
+            is_final_scene=is_final_scene_pos,
+        )
+        if chaos_hits:
+            hard_reasons.append(
+                f"- [chronological_discipline] Scene {candidate_scene.scene_id} (non-final) jumps chaotically "
+                f"across multiple decades ({'; '.join(chaos_hits[:2])}). Stay focused on this scene's assigned time window."
+            )
+            hard_corrections.append(
+                f"- INTRA-SCENE CHRONOLOGICAL CHAOS: {'; '.join(chaos_hits[:2])}. "
+                "Keep this scene focused on its single assigned period/block without bouncing across 3–4 decades."
+            )
+
+        if candidate_scene.chapter_title:
+            bad_title = is_unnatural_or_ungrammatical_chapter_title(candidate_scene.chapter_title)
+            if bad_title:
+                soft_reasons.append(
+                    f"- [chapter_title_quality] Scene {candidate_scene.scene_id} chapter_title is unnatural: {bad_title}."
+                )
+                soft_corrections.append(
+                    f"- FIX chapter_title: replace {candidate_scene.chapter_title!r} with a natural, grammatical English documentary title (<= 5 words)."
+                )
 
         # 3) Anti-looping de aperturas (>= 0.70 contra CUALQUIER escena anterior) y overlap consecutivo (>= 0.30): HARD blocker
         colliding_openings: list[tuple[int, str, float, str]] = []
@@ -5019,7 +5487,7 @@ def _enforce_per_scene_story_bible_qa(
                 if pos > 0
                 else "(none — this is the opening scene)"
             )
-            covered_facts_text = build_brief_already_covered_bullets(
+            covered_facts_text = build_already_covered_all_scenes_block(
                 [
                     (
                         prior.scene_id,
@@ -5027,8 +5495,12 @@ def _enforce_per_scene_story_bible_qa(
                         " ".join(_split_sentences(prior.narration_text)[:1])[:140],
                     )
                     for prior in scenes[:pos]
-                ],
-                max_bullets=3,
+                ]
+            )
+            this_scene_only_text = build_this_scene_only_block(
+                scene_index=current_scene.scene_id,
+                assigned_years=scene_plan_entry.get("assigned_years", ()),
+                assigned_facts=assigned_facts_for_scene,
             )
             previous_openings_text = build_previous_openings_memory(
                 [(prior.scene_id, prior.narration_text) for prior in scenes[:pos]]
@@ -5117,6 +5589,7 @@ def _enforce_per_scene_story_bible_qa(
                     story_bible, current_scene.scene_id
                 ),
                 assigned_facts=assigned_facts_text,
+                this_scene_only_block=this_scene_only_text,
                 assigned_years=assigned_years_for_scene,
                 assigned_entities=assigned_entities_for_scene,
                 allowed_years=assigned_years_for_scene if scene_fact_plan is not None else allowed_years_text,
@@ -6103,6 +6576,38 @@ def enforce_script_deterministic_qa_gate(
                     len(forbidden_phrases),
                     " | ".join(f.message for f in current_findings),
                 )
+                # Construir bloque de alcance `THIS SCENE ONLY` vs `ALREADY COVERED IN SCENES 1..N-1`
+                # para que el reintento localizado sepa exactamente qué hechos nuevos posee la escena N.
+                scene_scope_parts: list[str] = []
+                if blueprint is not None and pos < len(blueprint.blocks):
+                    bp_blk = blueprint.blocks[pos]
+                    blk_years = [
+                        _format_signed_year(y)
+                        for y in extract_signed_years(" ".join([bp_blk.title, *bp_blk.beats, *bp_blk.exclusive_facts]))
+                    ]
+                    this_only_str = build_this_scene_only_block(
+                        scene_index=scene_id,
+                        assigned_years=list(dict.fromkeys(blk_years))[:4],
+                        assigned_facts=bp_blk.exclusive_facts,
+                        fallback_beats=bp_blk.beats,
+                    )
+                    scene_scope_parts.append(f"THIS SCENE ONLY (must cover):\n{this_only_str}")
+                if pos > 0:
+                    already_cov_str = build_already_covered_all_scenes_block(
+                        [
+                            (
+                                prior.scene_id,
+                                prior.chapter_title or f"Scene {prior.scene_id}",
+                                " ".join(_split_sentences(prior.narration_text)[:1])[:140],
+                            )
+                            for prior in scenes[:pos]
+                        ]
+                    )
+                    scene_scope_parts.append(
+                        f"ALREADY COVERED IN SCENES 1..{pos} (DO NOT RE-INTRODUCE OR RE-EXPLAIN):\n{already_cov_str}"
+                    )
+                scene_scope_block = ("\n\n".join(scene_scope_parts) + "\n\n") if scene_scope_parts else ""
+
                 approx_words = max(45, _word_count(current_scene.narration_text))
                 repair_prompt = _render_prompt(
                     prompts_root,
@@ -6114,6 +6619,7 @@ def enforce_script_deterministic_qa_gate(
                     language=channel_cfg.language,
                     failure_details=failure_details,
                     forbidden_repeated_phrases_block=forbidden_repeated_phrases_block,
+                    scene_scope_block=scene_scope_block,
                     continuity_advance_instruction=continuity_advance_instruction,
                     max_same_starter_pct=max_starter_pct,
                     target_words=approx_words,
@@ -6276,6 +6782,7 @@ def _run_preflight_script_qa(
                 f"(mínimo permitido: {min_allowed_preflight_words}); se descarta."
             )
 
+        cleaned_script = sanitize_script_document(cleaned_script)
         save_json_model(cleaned_script, script_path)
         _write_json_atomic(
             {
@@ -6503,12 +7010,52 @@ def _enforce_script_word_count_gate(
                 if pos + 1 < total_scenes
                 else "(none — this is the closing scene)"
             )
-            other_scenes_summary = "\n".join(
-                f"- Scene {other.scene_id} ({other.chapter_title or f'Scene {other.scene_id}'}): "
-                f"{' '.join(_split_sentences(other.narration_text)[:1])}"
-                for other in scenes
-                if other.scene_id != scene.scene_id
-            ) or "(none)"
+            other_scenes_summary = build_already_covered_all_scenes_block(
+                [
+                    (
+                        other.scene_id,
+                        other.chapter_title or f"Scene {other.scene_id}",
+                        " ".join(_split_sentences(other.narration_text)[:1])[:140],
+                    )
+                    for other in scenes
+                    if other.scene_id != scene.scene_id
+                ]
+            )
+            scene_scoped_sb_json = story_bible_json
+            scene_scoped_fs_json = fact_sheet_json
+            this_scene_only_expand = f"Primary focus for Scene {scene.scene_id}: {scene.chapter_title or f'Scene {scene.scene_id}'}"
+            if is_archive and blueprint is not None and pos < len(blueprint.blocks):
+                bp_blk = blueprint.blocks[pos]
+                blk_years = [
+                    _format_signed_year(y)
+                    for y in extract_signed_years(" ".join([bp_blk.title, *bp_blk.beats, *bp_blk.exclusive_facts]))
+                ]
+                plan_entry_expand = {
+                    "assigned_years": list(dict.fromkeys(blk_years))[:4],
+                    "assigned_facts": list(bp_blk.exclusive_facts) or list(bp_blk.beats),
+                    "assigned_entities": (
+                        list(story_bible.canonical_entities[:8])
+                        if story_bible is not None
+                        else [blueprint.fact_sheet.canonical_subject or current_script.title]
+                    ),
+                }
+                this_scene_only_expand = build_this_scene_only_block(
+                    scene_index=scene.scene_id,
+                    assigned_years=plan_entry_expand["assigned_years"],
+                    assigned_facts=bp_blk.exclusive_facts,
+                    fallback_beats=bp_blk.beats,
+                )
+                if story_bible is not None:
+                    scene_scoped_sb_json = build_scoped_story_bible_json(
+                        story_bible,
+                        scene_index=scene.scene_id,
+                        scene_plan_entry=plan_entry_expand,
+                    )
+                scene_scoped_fs_json = _build_compact_fact_sheet_for_block(
+                    blueprint.fact_sheet,
+                    plan_entry_expand,
+                    blueprint.fact_sheet.canonical_subject or current_script.title,
+                )
 
             expand_prompt = _render_prompt(
                 prompts_root,
@@ -6523,9 +7070,10 @@ def _enforce_script_word_count_gate(
                 current_words=current_words,
                 target_scene_words=gate.per_scene_target,
                 min_scene_words=gate.per_scene_min,
-                story_bible_json=story_bible_json,
-                fact_sheet_json=fact_sheet_json,
+                story_bible_json=scene_scoped_sb_json,
+                fact_sheet_json=scene_scoped_fs_json,
                 historical_card_json=historical_card_json,
+                this_scene_only_block=this_scene_only_expand,
                 already_covered_summary=other_scenes_summary,
                 prev_scene_tail=prev_tail,
                 next_scene_opening=next_opening,
@@ -6581,6 +7129,47 @@ def _enforce_script_word_count_gate(
                             scene.scene_id,
                             total_scenes,
                             ", ".join(iss.kind for iss in sb_issues),
+                        )
+                        continue
+                    sim_hits = detect_simultaneity_across_different_years(cleaned_text)
+                    chaos_hits = detect_intra_scene_chronological_chaos(
+                        cleaned_text,
+                        is_final_scene=(pos == total_scenes - 1),
+                    )
+                    if sim_hits or chaos_hits:
+                        logger.warning(
+                            "Job %s: expansión de escena %d/%d rompió disciplina cronológica (%s); se descarta expansión.",
+                            resolved_job_id,
+                            scene.scene_id,
+                            total_scenes,
+                            "; ".join((sim_hits + chaos_hits)[:2]),
+                        )
+                        continue
+                    candidate_seq = [
+                        *(s.narration_text for s in scenes[:pos]),
+                        cleaned_text,
+                        *(s.narration_text for s in scenes[pos + 1 :]),
+                    ]
+                    cont_hits = [
+                        ci
+                        for ci in detect_scene_continuity_or_restart(
+                            candidate_seq,
+                            threshold=0.25,
+                            excluded_entities=collect_overlap_excluded_entities(
+                                story_bible=story_bible,
+                                fact_sheet=blueprint.fact_sheet if blueprint is not None else None,
+                                topic=current_script.title,
+                            ),
+                        )
+                        if ci.scene_index == (pos + 1)
+                    ]
+                    if cont_hits:
+                        logger.warning(
+                            "Job %s: expansión de escena %d/%d introdujo SCENE_CONTINUITY_OR_RESTART_ERROR (%s); se descarta expansión.",
+                            resolved_job_id,
+                            scene.scene_id,
+                            total_scenes,
+                            cont_hits[0].reason,
                         )
                         continue
 
@@ -6664,14 +7253,14 @@ def _enforce_script_word_count_gate(
                 )
 
         if round_improved:
-            current_script = current_script.model_copy(update={"scenes": scenes})
+            current_script = sanitize_script_document(current_script.model_copy(update={"scenes": scenes}))
             save_json_model(current_script, script_path)
         else:
             break
 
     if any_expanded:
         if is_archive:
-            current_script = align_scene_chapter_titles_to_narration(current_script)
+            current_script = sanitize_script_document(align_scene_chapter_titles_to_narration(current_script))
             save_json_model(current_script, script_path)
         final_gate = evaluate_script_word_count_gate(current_script, target_words=target_words)
         logger.info(
@@ -6913,6 +7502,7 @@ def run_script_stage(
             else None
         )
 
+        script = sanitize_script_document(script)
         script = enforce_script_perspective_gate(
             resolved_job_id=resolved_job_id,
             script=script,
@@ -6923,6 +7513,7 @@ def run_script_stage(
             temperature=temperature,
             configured_max_tokens=configured_max_tokens,
         )
+        script = sanitize_script_document(script)
         script = enforce_script_deterministic_qa_gate(
             resolved_job_id=resolved_job_id,
             script=script,
@@ -6936,6 +7527,7 @@ def run_script_stage(
             historical_card=loaded_card,
             test_mode=test_mode,
         )
+        script = sanitize_script_document(script)
         save_json_model(script, script_path)
 
         preflight_topic_validator: Callable[[ScriptDocument], TopicValidationResult] | None = None
@@ -7111,7 +7703,7 @@ def run_script_stage(
                 test_mode=test_mode,
             )
             if repaired_after_preflight != script:
-                script = repaired_after_preflight
+                script = sanitize_script_document(repaired_after_preflight)
                 save_json_model(script, script_path)
 
         has_explicit_word_target = (
@@ -7168,7 +7760,7 @@ def run_script_stage(
                 test_mode=test_mode,
             )
             if repaired_after_expand != script:
-                script = repaired_after_expand
+                script = sanitize_script_document(repaired_after_expand)
                 save_json_model(script, script_path)
 
         if effective_source_type != "reddit":
@@ -7841,20 +8433,21 @@ def _run_original_three_step_pipeline(
             else protagonist_entity
         )
         is_archive_mode = normalize_channel_mode(channel_cfg.channel_mode) == "archive_documentary"
-        already_covered_brief = _compact_multiline_text(
-            build_brief_already_covered_bullets(
-                [
-                    (
-                        rec.block_index,
-                        rec.title,
-                        rec.updated_rolling_summary or " ".join(_split_sentences(rec.narration_text)[:1]),
-                    )
-                    for rec in prev_records
-                ],
-                max_bullets=3,
-            ),
-            max_lines=3,
-            max_chars=240,
+        already_covered_brief = build_already_covered_all_scenes_block(
+            [
+                (
+                    rec.block_index,
+                    rec.title,
+                    rec.updated_rolling_summary or " ".join(_split_sentences(rec.narration_text)[:1]),
+                )
+                for rec in prev_records
+            ]
+        )
+        this_scene_only_block = build_this_scene_only_block(
+            scene_index=block_plan.block_index,
+            assigned_years=scene_plan_entry.get("assigned_years", ()),
+            assigned_facts=scene_plan_entry.get("assigned_facts", ()),
+            fallback_beats=block_plan.beats,
         )
         temporal_split = (
             extract_origin_vs_discovery_dates(fact_pack, blueprint.fact_sheet, historical_card)
@@ -7982,6 +8575,7 @@ def _run_original_three_step_pipeline(
             used_sensory_motifs=used_sensory_motifs,
             assigned_exclusive_facts=assigned_exclusive_facts,
             assigned_facts=assigned_exclusive_facts,
+            this_scene_only_block=this_scene_only_block,
             assigned_years=assigned_years_for_block,
             assigned_entities=assigned_entities_for_block,
             already_covered_brief=already_covered_brief,
@@ -8420,6 +9014,9 @@ def _run_original_three_step_pipeline(
             current_blocks,
             channel_mode=channel_cfg.channel_mode,
             historical_card=historical_card,
+            fact_pack=fact_pack,
+            fact_sheet=blueprint.fact_sheet,
+            story_bible=story_bible,
             verified_quotes=blueprint.fact_sheet.verified_quotes,
             plan_blocks=blocks,
             environment_lock=blueprint.environment_lock,

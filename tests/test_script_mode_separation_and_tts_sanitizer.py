@@ -406,7 +406,7 @@ def test_audio_pipeline_strips_numbered_headers_before_tts(tmp_path: Path) -> No
             Scene(
                 scene_id=1,
                 narration_text=(
-                    "## Chapter 1: Departure\n"
+                    "Chapter 1: Departure\n"
                     "1. The vessel sailed north in November. [pause]"
                 ),
                 visual_prompt="Wooden ship at sea",

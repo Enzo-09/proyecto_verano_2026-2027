@@ -410,6 +410,8 @@ class Scene(StrictModel):
     environment: NonBlankStr | None = None
     pause_after_ms: int = Field(default=600, ge=0)
     evidence_bullets: list[NonBlankStr] = Field(default_factory=list)
+    primary_year: NonBlankStr | None = None
+    date_label: NonBlankStr | None = None
 
 
 class ScriptDocument(StrictModel):
@@ -714,8 +716,8 @@ class VisualConfig(StrictModel):
     fallback_loop_asset: NonBlankStr | None = None
     rotation_clip_count: int | None = Field(default=None, ge=1, le=20)
     crossfade_sec: float = Field(default=1.5, ge=0.0, le=6.0)
-    doc_segment_min_sec: float = Field(default=10.0, ge=3.0, le=18.0)
-    doc_segment_max_sec: float = Field(default=18.0, ge=5.0, le=20.0)
+    doc_segment_min_sec: float = Field(default=6.5, ge=3.0, le=18.0)
+    doc_segment_max_sec: float = Field(default=10.0, ge=5.0, le=20.0)
     enable_doc_overlays: bool = True
     sleep_dim_start_sec: float = Field(default=300.0, ge=0.0)
     sleep_dim_end_sec: float = Field(default=600.0, ge=0.0)
@@ -751,6 +753,7 @@ class ChannelConfig(StrictModel):
     name: NonBlankStr
     tagline: NonBlankStr | None = None
     description: NonBlankStr | None = None
+    expected_youtube_handle: NonBlankStr | None = None
     channel_mode: ChannelMode = "archive_documentary"
     language: LanguageCode
     niche: NonBlankStr

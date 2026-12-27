@@ -2,6 +2,7 @@ channel_id: horror_nosleep_en
 name: Uncharted archive
 tagline: null
 description: null
+expected_youtube_handle: '@UnchartedArchive09'
 channel_mode: archive_documentary
 language: en
 niche: real_mysteries_and_lost_expeditions
@@ -86,8 +87,8 @@ visual:
   fallback_loop_asset: assets/loops/synthetic_dark_loop.mp4
   rotation_clip_count: 8
   crossfade_sec: 0.8
-  doc_segment_min_sec: 10.0
-  doc_segment_max_sec: 18.0
+  doc_segment_min_sec: 6.5
+  doc_segment_max_sec: 10.0
   enable_doc_overlays: true
   sleep_dim_start_sec: 300.0
   sleep_dim_end_sec: 600.0

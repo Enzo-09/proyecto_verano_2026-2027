@@ -3,6 +3,7 @@ import {
   ApiRequestError,
   approveJobScript,
   cancelQueueJob,
+  disconnectChannelOAuth,
   downloadVideoPreview2m,
   enqueueBatchUploads,
   fetchChannelsAuthStatus,
@@ -175,6 +176,7 @@ export function PublishBoardView({
   // OAuth & cuota diaria
   const [authData, setAuthData] = useState<ChannelsAuthStatusResponse | null>(null);
   const [authStartingSlug, setAuthStartingSlug] = useState<string | null>(null);
+  const [authDisconnectingSlug, setAuthDisconnectingSlug] = useState<string | null>(null);
   const [boardNotice, setBoardNotice] = useState<{ kind: "info" | "error"; text: string } | null>(
     null,
   );
@@ -285,6 +287,47 @@ export function PublishBoardView({
     }, 2500);
     return () => window.clearInterval(timer);
   }, [hasRunningOAuth, loadAuthStatus]);
+
+  // Escucha resultado instantáneo desde la ventana popup del callback OAuth
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as
+        | {
+            type?: string;
+            ok?: boolean;
+            channel_id?: string | null;
+            message?: string;
+            warning?: string | null;
+            youtube_channel_title?: string | null;
+            youtube_custom_url?: string | null;
+          }
+        | undefined;
+      if (!data || data.type !== "yt_oauth_result") return;
+      void loadAuthStatus();
+      if (!data.ok) {
+        setBoardNotice({
+          kind: "error",
+          text: data.message || "Error al vincular la cuenta de YouTube.",
+        });
+      } else if (data.warning) {
+        setBoardNotice({
+          kind: "error",
+          text: `Canal conectado con advertencia: ${data.warning}`,
+        });
+      } else {
+        const label =
+          data.youtube_channel_title && data.youtube_custom_url
+            ? `${data.youtube_channel_title} (${data.youtube_custom_url})`
+            : data.youtube_channel_title || data.youtube_custom_url || data.channel_id || "YouTube";
+        setBoardNotice({
+          kind: "info",
+          text: `✓ Canal vinculado correctamente: ${label}.`,
+        });
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [loadAuthStatus]);
 
   // Reloj en vivo para los 4 carriles (GPU, Audio, Render, Miniaturas)
   const activeLanes = useMemo(() => {
@@ -538,15 +581,28 @@ export function PublishBoardView({
     }
   };
 
-  const handleStartOAuth = async (slug: string) => {
+  const handleStartOAuth = async (slug: string, force = false) => {
     setAuthStartingSlug(slug);
     setBoardNotice(null);
     try {
-      const resp = await startChannelOAuth(slug);
-      setBoardNotice({
-        kind: "info",
-        text: `Flujo OAuth iniciado para ${slug}. Completá el inicio de sesión en la ventana del navegador (timeout ${resp.timeout_sec}s).`,
-      });
+      const resp = await startChannelOAuth(slug, { force });
+      const popup = window.open(
+        resp.auth_url,
+        `yt_oauth_${slug}`,
+        "width=560,height=720,menubar=no,toolbar=no,status=no",
+      );
+      if (!popup) {
+        setBoardNotice({
+          kind: "error",
+          text: `El navegador bloqueó el popup de Google para ${slug}. Habilitá popups para este sitio y volvé a intentar.`,
+        });
+      } else {
+        popup.focus();
+        setBoardNotice({
+          kind: "info",
+          text: `Elegí la Cuenta de Marca correspondiente a ${slug} en la ventana de Google (timeout ${resp.timeout_sec}s).`,
+        });
+      }
       await loadAuthStatus();
     } catch (err) {
       setBoardNotice({
@@ -555,6 +611,30 @@ export function PublishBoardView({
       });
     } finally {
       setAuthStartingSlug(null);
+    }
+  };
+
+  const handleDisconnectOAuth = async (slug: string, connectedLabel?: string) => {
+    const label = connectedLabel ? `${slug} (${connectedLabel})` : slug;
+    if (!window.confirm(`¿Desconectar la cuenta de YouTube vinculada a ${label}?`)) {
+      return;
+    }
+    setAuthDisconnectingSlug(slug);
+    setBoardNotice(null);
+    try {
+      await disconnectChannelOAuth(slug);
+      setBoardNotice({
+        kind: "info",
+        text: `Canal ${slug} desconectado de YouTube.`,
+      });
+      await loadAuthStatus();
+    } catch (err) {
+      setBoardNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setAuthDisconnectingSlug(null);
     }
   };
 
@@ -1246,7 +1326,16 @@ export function PublishBoardView({
           };
 
           const oauthRunning = authInfo?.auth_flow?.status === "running" || authStartingSlug === slug;
+          const oauthDisconnecting = authDisconnectingSlug === slug;
           const oauthStatus = authInfo?.status ?? "needs_auth";
+          const connectedYtTitle = authInfo?.youtube_channel_title?.trim() || null;
+          const connectedYtHandle = authInfo?.youtube_custom_url?.trim() || null;
+          const connectedBadgeLabel =
+            connectedYtTitle && connectedYtHandle
+              ? `${connectedYtTitle} (${connectedYtHandle})`
+              : connectedYtTitle || connectedYtHandle || "Conectado";
+          const oauthFlowError =
+            authInfo?.auth_flow?.status === "failed" ? authInfo.auth_flow.error : null;
 
           return (
             <section
@@ -1305,40 +1394,88 @@ export function PublishBoardView({
 
                 {/* Fila secundaria: slug + semáforo OAuth + seleccionar listos */}
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     <span className="font-mono text-[10px] text-zinc-500">{slug}</span>
 
                     {/* Semáforo OAuth */}
                     {oauthRunning ? (
-                      <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200 animate-pulse">
-                        <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-                        Autorizando...
-                      </span>
+                      <div className="inline-flex items-center gap-1">
+                        <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200 animate-pulse">
+                          <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                          Autorizando...
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleStartOAuth(slug, true)}
+                          title="Reabrir ventana de autorización de Google"
+                          className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-300 hover:border-amber-500/50 hover:text-amber-200"
+                        >
+                          ↻
+                        </button>
+                      </div>
                     ) : oauthStatus === "connected" ? (
-                      <span
-                        title="OAuth conectado y válido para YouTube Data API"
-                        className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300"
-                      >
-                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                        Conectado
-                      </span>
+                      <div className="inline-flex max-w-full items-center gap-1">
+                        <span
+                          title={
+                            authInfo?.youtube_channel_id
+                              ? `Conectado a ${connectedBadgeLabel} · ID: ${authInfo.youtube_channel_id}`
+                              : "OAuth conectado y válido para YouTube Data API"
+                          }
+                          className="inline-flex max-w-[230px] items-center gap-1 truncate rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-200"
+                        >
+                          <span className="shrink-0 text-emerald-400">✓</span>
+                          <span className="truncate">{connectedBadgeLabel}</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleStartOAuth(slug, true)}
+                          disabled={oauthDisconnecting}
+                          title="Reconectar o cambiar Cuenta de Marca de este canal"
+                          aria-label={`Reconectar ${slug}`}
+                          className="rounded border border-zinc-800 bg-zinc-950/70 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:border-indigo-500/40 hover:text-indigo-200 disabled:opacity-50"
+                        >
+                          ↻
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDisconnectOAuth(slug, connectedBadgeLabel)}
+                          disabled={oauthDisconnecting}
+                          title="Desconectar este canal de YouTube"
+                          aria-label={`Desconectar ${slug}`}
+                          className="rounded border border-zinc-800 bg-zinc-950/70 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-50"
+                        >
+                          {oauthDisconnecting ? "…" : "×"}
+                        </button>
+                      </div>
                     ) : oauthStatus === "expired" ? (
-                      <button
-                        type="button"
-                        onClick={() => void handleStartOAuth(slug)}
-                        title={authInfo?.error ?? "Token expirado. Clic para reconectar."}
-                        className="inline-flex items-center gap-1 rounded border border-amber-500/50 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/25"
-                      >
-                        <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-                        Token expirado · Reconectar
-                      </button>
-                    ) : oauthStatus === "missing_client_secret" ? (
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleStartOAuth(slug, true)}
+                          title={authInfo?.error ?? "Token expirado. Clic para reconectar."}
+                          className="inline-flex items-center gap-1 rounded border border-amber-500/50 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/25"
+                        >
+                          <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                          Token expirado · Reconectar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDisconnectOAuth(slug)}
+                          disabled={oauthDisconnecting}
+                          title="Desconectar token expirado"
+                          aria-label={`Desconectar ${slug}`}
+                          className="rounded border border-zinc-800 bg-zinc-950/70 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-50"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ) : oauthStatus === "missing_secret" || oauthStatus === "missing_client_secret" ? (
                       <button
                         type="button"
                         onClick={() => void handleStartOAuth(slug)}
                         title={
                           authInfo?.error ??
-                          `Falta credentials/${slug}_client_secret.json`
+                          `Falta credentials/client_secret.json (o credentials/${slug}_client_secret.json)`
                         }
                         className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-medium text-rose-300 hover:bg-rose-500/20"
                       >
@@ -1349,11 +1486,10 @@ export function PublishBoardView({
                       <button
                         type="button"
                         onClick={() => void handleStartOAuth(slug)}
-                        title={authInfo?.error ?? "Conectar cuenta de YouTube vía OAuth local"}
+                        title={authInfo?.error ?? "Conectar Cuenta de Marca de YouTube vía OAuth"}
                         className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-200 hover:bg-indigo-500/25"
                       >
-                        <span className="h-1.5 w-1.5 rounded-full bg-zinc-400" />
-                        Conectar
+                        + Conectar
                       </button>
                     )}
                   </div>
@@ -1370,6 +1506,18 @@ export function PublishBoardView({
                     </button>
                   )}
                 </div>
+
+                {authInfo?.handle_mismatch && authInfo.handle_warning && (
+                  <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-200">
+                    ⚠ {authInfo.handle_warning}
+                  </div>
+                )}
+
+                {oauthFlowError && (
+                  <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-rose-200">
+                    ✕ {oauthFlowError}
+                  </div>
+                )}
               </div>
 
               {/* Lista de tarjetas de la columna */}
