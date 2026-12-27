@@ -12,6 +12,7 @@ REGLAS ESTRICTAS:
 4. `verifiable_facts`: entre 5 y 8 detalles históricos cotidianos verificables (oficios, arquitectura, rutinas, clima, alimentos, iluminación).
 5. `period_material_vocabulary`: entre 5 y 10 objetos, materiales, texturas, iluminación y vestimenta fieles a ESA época y ESE lugar.
 6. `anachronisms_to_avoid`: entre 4 y 8 objetos, tecnologías o términos anacrónicos prohibidos en el guion.
+7. Nombres de época realistas: si mencionás un protagonista o habitante local en la ficha, usá nombres sobrios y fieles a la época/región; PROHIBIDO usar nombres cliché de IA (`Elena Vasquez`, `Marcus Vance`, `Aria`, `Kael`, `Elias`).
 
 ESQUEMA JSON:
 {

@@ -378,3 +378,71 @@ def test_tts_provider_default_and_channel_job_sync_and_edge_broadcast_profile() 
     )
     assert job_cfg.tts_provider == "kokoro"
     assert job_cfg.resolved_channel_config.tts.provider == "kokoro"
+
+
+def test_all_channel_yamls_load_cleanly_and_qa_reads_script_config_fields() -> None:
+    from src.models import Scene, ScriptConfig, ScriptDocument
+    from src.script_guards import run_script_console_qa_gate
+    from src.utils import load_channel_config
+
+    # 1) Defaults y rangos de ScriptConfig
+    default_script_cfg = ScriptConfig()
+    assert default_script_cfg.banned_cliches == []
+    assert default_script_cfg.banned_names == []
+    assert default_script_cfg.max_same_starter_ratio == pytest.approx(0.4)
+    assert ScriptConfig(max_same_starter_ratio=0.0).max_same_starter_ratio == 0.0
+    assert ScriptConfig(max_same_starter_ratio=1.0).max_same_starter_ratio == 1.0
+    with pytest.raises(ValidationError):
+        ScriptConfig(max_same_starter_ratio=-0.01)
+    with pytest.raises(ValidationError):
+        ScriptConfig(max_same_starter_ratio=1.01)
+
+    # 2) Todos los archivos YAML en channels/ deben cargar sin errores de validación Pydantic
+    channel_files = sorted((REPO_ROOT / "channels").glob("*.yaml"))
+    assert len(channel_files) >= 4
+    loaded_channels: dict[str, ChannelConfig] = {}
+    for yaml_path in channel_files:
+        cfg, resolved_path = load_channel_config(yaml_path)
+        assert resolved_path == yaml_path
+        assert isinstance(cfg.script.banned_cliches, list)
+        assert isinstance(cfg.script.banned_names, list)
+        assert 0.0 <= cfg.script.max_same_starter_ratio <= 1.0
+        loaded_channels[cfg.channel_id] = cfg
+
+    # 3) El QA gate lee directamente los 3 campos desde `channel_cfg.script`
+    base = loaded_channels["demo_en"].model_copy(
+        update={
+            "script": ScriptConfig(
+                banned_cliches=["echoing void of eternity"],
+                banned_names=["Professor Sterling"],
+                max_same_starter_ratio=0.25,
+            )
+        }
+    )
+    sample_script = ScriptDocument(
+        job_id="20261227_cfg_qa",
+        channel_id=base.channel_id,
+        title="Test Config Wiring",
+        language="en",
+        target_duration_sec=40,
+        scenes=[
+            Scene(
+                scene_id=1,
+                narration_text=(
+                    "The clock chimed once above the courtyard. "
+                    "The stone steps stayed dry beneath the archway. "
+                    "The lamp flickered near Professor Sterling. "
+                    "The shadows settled across an echoing void of eternity. "
+                    "Rain drifted past the northern shutters. "
+                    "Quiet wind moved along the rafters."
+                ),
+                visual_prompt="Courtyard at night",
+                mood="calm",
+            )
+        ],
+    )
+    report = run_script_console_qa_gate(sample_script, channel_cfg=base)
+    error_categories = {f.category for f in report.errors}
+    assert "banned_cliche" in error_categories
+    assert "banned_llm_name" in error_categories
+    assert "starter_monotony" in error_categories

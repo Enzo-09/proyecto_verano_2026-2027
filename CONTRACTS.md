@@ -496,6 +496,9 @@ Empaquetado final para publicación en YouTube.
 | `max_words` | `integer \| null` | No (`null`) | Si está presente, `>= 1` y `>= min_words` cuando ambos se definen. |
 | `min_scenes` | `integer \| null` | No (`null`) | Si está presente, `>= 1`. |
 | `max_scenes` | `integer \| null` | No (`null`) | Si está presente, `>= 1` y `>= min_scenes` cuando ambos se definen. |
+| `banned_cliches` | `list[string]` | No (`[]`) | Lista configurable por canal de frases cliché prohibidas (matching case-insensitive). |
+| `banned_names` | `list[string]` | No (`[]`) | Lista configurable por canal de nombres cliché/LLM prohibidos (ej. `"Elena Vasquez"`, `"Vance"`). |
+| `max_same_starter_ratio` | `float` | No (`0.4`) | `0.0 <= max_same_starter_ratio <= 1.0`. Proporción máxima permitida de oraciones en una escena que arrancan con el mismo artículo/estructura (`The ...`, `El ...`, `La ...`). |
 
 ### `LLMConfig`
 
@@ -503,6 +506,8 @@ Empaquetado final para publicación en YouTube.
 | --- | --- | --- | --- |
 | `provider` | `string` | Sí | No vacía. |
 | `model` | `string \| null` | No (`null`) | Si está presente, no vacía. Si es `null`, delega en `LLM_DEFAULT_MODEL` de `.env`. |
+| `structured_model` | `string \| null` | No (`null`) | Opcional. Modelo especializado para tareas JSON (`story_bible`, `outline`, metadata). Si es `null`, usa `LLM_STRUCTURED_MODEL` con fallback a `model` / `LLM_DEFAULT_MODEL`. |
+| `prose_model` | `string \| null` | No (`null`) | Opcional. Modelo especializado para redacción y reescritura de prosa narrada. Si es `null`, usa `LLM_PROSE_MODEL` con fallback a `model` / `LLM_DEFAULT_MODEL`. |
 | `temperature` | `float` | No (`0.7`) | `0.0 <= temperature <= 2.0`. |
 | `max_tokens` | `integer \| null` | No (`null`) | Si está presente, `>= 1`. Límite base de tokens de salida para el proveedor LLM. |
 | `num_ctx` | `integer \| null` | No (`null`) | Si está presente, `>= 1024`. Piso explícito de ventana de contexto para endpoints locales (Ollama). |

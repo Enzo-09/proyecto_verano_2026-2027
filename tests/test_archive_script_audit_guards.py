@@ -311,6 +311,7 @@ def test_per_scene_qa_regenerates_scene_with_meta_commentary_and_overlap() -> No
     regen_system = str(fake_llm.calls[0]["system"])
     assert "meta_commentary" in regen_system
     assert "consecutive_scene_overlap" in regen_system
-    assert "Engineers channeled monsoon floods across miles of rice fields." in regen_system
+    assert "Engineers channeled monsoon floods across miles of rice fields." not in regen_system
+    assert "ALREADY_COVERED_DO_NOT_REPEAT" in regen_system
     assert repaired.scenes[0].narration_text == scene_1_text
     assert repaired.scenes[1].narration_text == scene_2_fixed

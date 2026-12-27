@@ -40,12 +40,14 @@ from src.models import (
     load_json_model,
     save_json_model,
 )
+from src.providers.llm import unload_ollama_models_for_vram_hygiene
 from src.providers.tts import (
     TTSProvider,
     build_tts_provider,
 )
 from src.script_guards import (
     PerspectiveViolationError,
+    enforce_script_qa_gate,
     log_script_console_qa_report,
     run_script_console_qa_gate,
     validate_script_for_audio,
@@ -95,11 +97,13 @@ def _build_tts_provider(
     *,
     language: str = "en",
     pronunciation_overrides: dict[str, str] | None = None,
+    job_dir: str | Path | None = None,
 ) -> TTSProvider:
     return build_tts_provider(
         provider_name,
         language=language,
         pronunciation_overrides=pronunciation_overrides,
+        job_dir=job_dir,
     )
 
 
@@ -294,6 +298,7 @@ def run_audio_stage(
         resolved_channel.tts.provider,
         language=resolved_channel.language,
         pronunciation_overrides=resolved_channel.tts.pronunciation_overrides or None,
+        job_dir=run_dir,
     )
     align_fn = aligner or align_audio_with_whisper
 
@@ -327,9 +332,20 @@ def run_audio_stage(
             test_mode=test_mode,
         )
         log_script_console_qa_report(job_id, qa_report, stage_label="PRE-TTS", logger=logger)
+        enforce_script_qa_gate(job_id, qa_report, stage_label="PRE-TTS")
 
         _enforce_topic_guard(job_id, run_dir, script, resolved_channel, logger)
         _enforce_perspective_guard(job_id, script, resolved_channel, logger)
+
+        # Higiene de VRAM: liberar modelos LLM de Ollama (`keep_alive: 0`) antes de cargar Kokoro / faster-whisper
+        unload_ollama_models_for_vram_hygiene(
+            [
+                resolved_channel.llm.prose_model,
+                resolved_channel.llm.structured_model,
+                resolved_channel.llm.model,
+            ],
+            include_env_defaults=True,
+        )
 
         effective_pacing = resolve_pacing_profile(
             resolved_channel.tts.pacing_profile,

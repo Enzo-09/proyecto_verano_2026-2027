@@ -1749,6 +1749,7 @@ def render_atmosphere_video(
             used_evidence_signatures: set[str] = set()
             used_map_signatures: set[str] = set()
             used_timeline_signatures: set[str] = set()
+            last_evidence_card: Any = None
             last_timeline_node = -1
             evidence_card_counter = 0
             episode_theme_category = infer_theme_category(episode_theme)
@@ -1757,6 +1758,14 @@ def render_atmosphere_video(
                 historical_card,
                 story_bible=effective_bible,
             )
+            from src.visual_scenes import validate_evidence_card, validate_timeline_entries
+
+            timeline_is_valid, _timeline_err = validate_timeline_entries(
+                timeline_entries,
+                story_bible=effective_bible,
+            )
+            if not timeline_is_valid:
+                timeline_entries = []
             distinct_timeline_count = len(timeline_entries)
             max_timeline_nodes = min(5, distinct_timeline_count)
             last_used_src: Path | None = None
@@ -1870,7 +1879,8 @@ def render_atmosphere_video(
                     else:
                         used_timeline_signatures.add(tl_sig)
 
-                # Evitar repetir Evidence File con el mismo título/fecha/bullets o sin evidencia nueva para esta escena
+                # Evitar repetir Evidence File con el mismo header/date consecutivo, video_title en subject o bullets rotos
+                planned_evidence_card: Any = None
                 if shot_type == "evidence_dossier":
                     from src.visual_scenes import build_evidence_card_data
 
@@ -1885,14 +1895,20 @@ def render_atmosphere_video(
                         story_bible=effective_bible,
                         used_excerpts=set(used_excerpts),
                         used_evidence_bullets=set(used_evidence_bullets),
+                        video_title=script.title if script else None,
                         theme=episode_theme,
                         segment_index=idx,
+                    )
+                    card_ok, _card_reasons = validate_evidence_card(
+                        preview_card,
+                        video_title=script.title if script else None,
+                        prev_card=last_evidence_card,
                     )
                     ev_sig = (
                         f"{preview_card.title.casefold()}|{preview_card.date.casefold()}|"
                         + "||".join(b.casefold() for b in preview_card.key_evidence)
                     )
-                    if not preview_card.key_evidence or ev_sig in used_evidence_signatures:
+                    if not card_ok or not preview_card.key_evidence or ev_sig in used_evidence_signatures:
                         compat = get_compatible_shot_types(
                             episode_theme_category,
                             has_primary_quote=bool(primary_quote),
@@ -1905,6 +1921,7 @@ def render_atmosphere_video(
                         )
                     else:
                         used_evidence_signatures.add(ev_sig)
+                        planned_evidence_card = preview_card
 
                 prev_shot = shot_type
                 recent_shots.append(shot_type)
@@ -1966,9 +1983,13 @@ def render_atmosphere_video(
                         primary_quote=primary_quote if shot_type == "transmission_excerpt" else None,
                         used_excerpts=used_excerpts,
                         used_evidence_bullets=used_evidence_bullets,
+                        video_title=script.title if script else None,
+                        prev_evidence_card=last_evidence_card,
                         active_timeline_index=active_tl_idx,
                         total_segments=segment_count,
                     )
+                    if shot_type == "evidence_dossier" and planned_evidence_card is not None:
+                        last_evidence_card = planned_evidence_card
                 last_used_src = chosen_src
 
                 # Nunca superponer `ARCHIVE LOG` sobre placas que ya tienen su propio encabezado (`EVIDENCE FILE #XX`, etc.)

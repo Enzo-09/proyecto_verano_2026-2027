@@ -1106,29 +1106,188 @@ def _parse_timeline_date_span(raw_date: str) -> tuple[int, int, int, int | None]
     return (start_y, month, day, None)
 
 
+def _compact_timeline_caption(event_raw: str, *, max_words: int = 12) -> str:
+    """Mantiene la leyenda de timeline en 1 oración concisa (<= 12 palabras) sin truncar a mitad de palabra ni finales colgantes."""
+    cleaned = " ".join((event_raw or "").strip().split())
+    if not cleaned:
+        return ""
+    words = cleaned.split()
+    if len(words) <= max_words:
+        return cleaned
+    # Intentar primero una cláusula natural completa dentro del límite
+    clauses = [
+        c.strip().rstrip(",;:-")
+        for c in re.split(r"[;—–]|,\s+(?:while|although|though|before|after|where|which|leaving|that|and|but)\b", cleaned)
+        if c.strip()
+    ]
+    for clause in clauses:
+        cw = clause.split()
+        if 4 <= len(cw) <= max_words and not _ends_with_dangling_word(clause):
+            return clause.rstrip(".") + ("." if cleaned.endswith(".") else "")
+    trimmed = words[:max_words]
+    while len(trimmed) > 4 and _ends_with_dangling_word(" ".join(trimmed)):
+        trimmed.pop()
+    result = " ".join(trimmed).rstrip(",;:-")
+    return result.rstrip(".") + ("." if cleaned.endswith(".") else "")
+
+
+def _timeline_caption_tokens(caption: str) -> set[str]:
+    stop = {
+        "the", "and", "for", "with", "from", "into", "onto", "that", "this", "was", "were", "are",
+        "had", "has", "have", "its", "his", "her", "their", "colony", "roanoke", "island", "settlers",
+    }
+    return {
+        tok.casefold()
+        for tok in re.findall(r"[A-Za-zÀ-ÿ0-9]{3,}", caption or "")
+        if tok.casefold() not in stop
+    }
+
+
+def _timeline_captions_duplicate(cap_a: str, cap_b: str) -> bool:
+    norm_a = re.sub(r"[^a-z0-9]+", " ", (cap_a or "").casefold()).strip()
+    norm_b = re.sub(r"[^a-z0-9]+", " ", (cap_b or "").casefold()).strip()
+    if not norm_a or not norm_b:
+        return False
+    if norm_a == norm_b or norm_a in norm_b or norm_b in norm_a:
+        return True
+    toks_a = _timeline_caption_tokens(cap_a)
+    toks_b = _timeline_caption_tokens(cap_b)
+    if len(toks_a) >= 2 and len(toks_b) >= 2:
+        overlap = len(toks_a & toks_b) / min(len(toks_a), len(toks_b))
+        if overlap >= 0.65:
+            return True
+    return False
+
+
+def validate_timeline_entries(
+    entries: Sequence[tuple[str, str]],
+    *,
+    story_bible: StoryBible | None = None,
+) -> tuple[bool, list[str]]:
+    """Valida una línea temporal: orden cronológico estricto, cero descripciones duplicadas/contradictorias y fechas en `story_bible`."""
+    reasons: list[str] = []
+    if not entries:
+        return False, ["timeline has no entries"]
+
+    bible_allowed_dates: set[str] = set()
+    bible_allowed_years: set[int] = set()
+    if story_bible is not None and story_bible.verified_timeline:
+        for item in story_bible.verified_timeline:
+            norm_dt = normalize_timeline_date_label(item.date)
+            if norm_dt:
+                bible_allowed_dates.add(re.sub(r"[^a-z0-9]+", " ", norm_dt.casefold()).strip())
+                sy, _sm, _sd, _ey = _parse_timeline_date_span(norm_dt)
+                if sy != 999999:
+                    bible_allowed_years.add(sy)
+
+    prev_key: tuple[int, int, int] | None = None
+    prev_label: str = ""
+    seen_date_to_event: dict[str, str] = {}
+    seen_ymd_to_event: dict[tuple[int, int, int], str] = {}
+    seen_events: list[tuple[str, str]] = []
+
+    for idx, (raw_dt, raw_ev) in enumerate(entries, start=1):
+        norm_dt = normalize_timeline_date_label(raw_dt)
+        ev = " ".join((raw_ev or "").strip().split())
+        if not norm_dt or not ev:
+            reasons.append(f"entry {idx} has empty date or event description")
+            continue
+
+        sy, sm, sd, _ey = _parse_timeline_date_span(norm_dt)
+        curr_key = (sy, sm, sd)
+        dt_norm_key = re.sub(r"[^a-z0-9]+", " ", norm_dt.casefold()).strip()
+
+        # 1) Fechas deben coincidir con `story_bible` si existe
+        if bible_allowed_dates and dt_norm_key not in bible_allowed_dates:
+            reasons.append(
+                f"timeline date '{raw_dt}' (normalized '{norm_dt}') does not match any date in story_bible.verified_timeline"
+            )
+
+        # 2) Orden cronológico estricto ascendente (sin saltos atrás ni fechas duplicadas)
+        if prev_key is not None and sy != 999999 and prev_key[0] != 999999:
+            if curr_key < prev_key:
+                reasons.append(
+                    f"chronological order violation: '{raw_dt}' appears after later date '{prev_label}'"
+                )
+            elif curr_key == prev_key:
+                reasons.append(
+                    f"duplicate/contradictory timeline date '{raw_dt}' (conflicts with '{prev_label}')"
+                )
+
+        # 3) Misma fecha con descripciones contradictorias o duplicadas
+        if dt_norm_key in seen_date_to_event:
+            reasons.append(
+                f"duplicate/contradictory description on date '{raw_dt}': '{ev}' vs '{seen_date_to_event[dt_norm_key]}'"
+            )
+        elif sy != 999999 and curr_key in seen_ymd_to_event:
+            reasons.append(
+                f"duplicate/contradictory description on date '{raw_dt}': '{ev}' vs '{seen_ymd_to_event[curr_key]}'"
+            )
+        else:
+            seen_date_to_event[dt_norm_key] = ev
+            if sy != 999999:
+                seen_ymd_to_event[curr_key] = ev
+
+        # 4) Descripciones duplicadas en fechas distintas
+        for prev_dt, prev_ev in seen_events:
+            if _timeline_captions_duplicate(ev, prev_ev):
+                reasons.append(
+                    f"duplicate/near-duplicate timeline description across dates '{prev_dt}' and '{raw_dt}': '{ev}'"
+                )
+                break
+        seen_events.append((raw_dt, ev))
+
+        # 5) Contradicción interna de año dentro de la propia leyenda vs la fecha del nodo
+        if sy != 999999 and sy > 0:
+            ev_years = [int(y) for y in _YEAR_FOUR_DIGIT_RE.findall(ev)]
+            if ev_years and sy not in ev_years:
+                reasons.append(
+                    f"contradictory year in timeline caption for '{raw_dt}': caption cites {ev_years[0]}"
+                )
+
+        if sy != 999999:
+            prev_key = curr_key
+            prev_label = raw_dt
+
+    return (len(reasons) == 0), reasons
+
+
 def extract_distinct_timeline_entries(
     blueprint: ScriptBlueprint | None = None,
     historical_card: HistoricalCard | None = None,
     story_bible: StoryBible | None = None,
 ) -> list[tuple[str, str]]:
-    """Extrae entradas de línea temporal ordenadas cronológicamente y sin años o rangos redundantes."""
+    """Extrae entradas de línea temporal ordenadas cronológicamente y sin fechas/descripciones duplicadas o contradictorias."""
     raw_entries: list[tuple[str, str]] = []
     seen_dates: set[str] = set()
     seen_year_only_keys: set[tuple[int, int, int, int | None]] = set()
+    seen_event_keys: set[str] = set()
+    seen_captions: list[str] = []
 
     def _add(date_raw: str, event_raw: str) -> None:
         dt = normalize_timeline_date_label(date_raw)
-        ev = " ".join(event_raw.strip().split())
+        ev = _compact_timeline_caption(event_raw, max_words=12)
         if not dt or not ev:
             return
         norm_key = re.sub(r"[^a-z0-9]+", " ", dt.lower()).strip()
-        if not norm_key or norm_key in seen_dates:
+        ev_key = re.sub(r"[^a-z0-9]+", " ", ev.lower()).strip()
+        if not norm_key or norm_key in seen_dates or (ev_key and ev_key in seen_event_keys):
             return
         sy, sm, sd, ey = _parse_timeline_date_span(dt)
+        # Rechazar contradicción interna obvia de año dentro de la descripción
+        if sy != 999999 and sy > 0 and ey is None:
+            ev_years = [int(y) for y in _YEAR_FOUR_DIGIT_RE.findall(ev)]
+            if ev_years and sy not in ev_years:
+                return
         span_key = (sy, sm, sd, ey)
         if sy != 999999 and span_key in seen_year_only_keys:
             return
+        if any(_timeline_captions_duplicate(ev, prev_ev) for prev_ev in seen_captions):
+            return
         seen_dates.add(norm_key)
+        if ev_key:
+            seen_event_keys.add(ev_key)
+        seen_captions.append(ev)
         if sy != 999999:
             seen_year_only_keys.add(span_key)
         raw_entries.append((dt, ev))
@@ -1257,6 +1416,29 @@ def resolve_active_timeline_index(
     return max(clamped_min, segment_index % n)
 
 
+_GENERIC_PLACE_DESCRIPTOR_WORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "island",
+        "colony",
+        "settlement",
+        "fort",
+        "city",
+        "town",
+        "village",
+        "harbor",
+        "harbour",
+        "bay",
+        "port",
+        "site",
+        "ruins",
+        "mystery",
+        "expedition",
+        "lost",
+    }
+)
+
+
 def _normalize_place_key(label: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (label or "").casefold()).strip()
 
@@ -1266,8 +1448,85 @@ def _primary_place_segment(label: str) -> str:
     return _normalize_place_key(head)
 
 
-def _places_collide(place_a: str, place_b: str) -> bool:
-    """Devuelve True si dos waypoints refieren al mismo lugar (exacto, contenido o mismo topónimo principal)."""
+def _core_place_toponym(label: str) -> str:
+    """Devuelve el núcleo del topónimo sin artículos ni sufijos genéricos (ej. 'The Roanoke Colony' -> 'roanoke')."""
+    primary = _primary_place_segment(label)
+    tokens = [tok for tok in primary.split() if tok not in _GENERIC_PLACE_DESCRIPTOR_WORDS]
+    return " ".join(tokens)
+
+
+_GEO_CONTAINMENT_PARENTS: dict[str, frozenset[str]] = {
+    "roanoke": frozenset({"north carolina", "united states", "usa", "us", "north america"}),
+    "roanoke island": frozenset({"north carolina", "united states", "usa", "us", "north america"}),
+    "roanoke colony": frozenset({"roanoke island", "north carolina", "united states", "usa", "north america"}),
+    "croatoan": frozenset({"north carolina", "united states", "usa", "us", "north america"}),
+    "croatoan island": frozenset({"north carolina", "united states", "usa", "us", "north america"}),
+    "hatteras island": frozenset({"north carolina", "united states", "usa", "us", "north america"}),
+    "jamestown": frozenset({"virginia", "united states", "usa", "us", "north america"}),
+    "north carolina": frozenset({"united states", "usa", "us", "north america"}),
+    "virginia": frozenset({"united states", "usa", "us", "north america"}),
+    "california": frozenset({"united states", "usa", "us", "north america"}),
+    "mount wilson": frozenset({"california", "united states", "usa", "us", "north america"}),
+    "plymouth": frozenset({"england", "united kingdom", "uk", "britain", "great britain"}),
+    "london": frozenset({"england", "united kingdom", "uk", "britain", "great britain"}),
+    "england": frozenset({"united kingdom", "uk", "britain", "great britain", "europe"}),
+    "nuremberg": frozenset({"bavaria", "germany", "europe"}),
+    "ansbach": frozenset({"bavaria", "germany", "europe"}),
+    "bavaria": frozenset({"germany", "europe"}),
+    "antikythera": frozenset({"greece", "mediterranean", "europe"}),
+    "athens": frozenset({"greece", "europe"}),
+    "angkor": frozenset({"cambodia", "khmer empire", "southeast asia"}),
+    "angkor wat": frozenset({"angkor", "cambodia", "khmer empire", "southeast asia"}),
+    "niteroi": frozenset({"rio de janeiro", "brazil", "brasil", "south america"}),
+    "morro do vintem": frozenset({"niteroi", "rio de janeiro", "brazil", "brasil", "south america"}),
+    "rio de janeiro": frozenset({"brazil", "brasil", "south america"}),
+    "alexandria": frozenset({"egypt", "ptolemaic egypt", "africa"}),
+    "florence": frozenset({"tuscany", "italy", "europe"}),
+    "paris": frozenset({"france", "europe"}),
+    "oak island": frozenset({"nova scotia", "canada", "north america"}),
+    "nova scotia": frozenset({"canada", "north america"}),
+}
+
+
+def _are_geographically_nested(
+    place_a: str,
+    place_b: str,
+    *,
+    extra_parent_map: dict[str, set[str]] | None = None,
+) -> bool:
+    """Devuelve True si `place_a` está geográficamente contenido dentro de `place_b` o viceversa."""
+    ka = _normalize_place_key(place_a)
+    kb = _normalize_place_key(place_b)
+    ca = _core_place_toponym(place_a)
+    cb = _core_place_toponym(place_b)
+    if not ka or not kb:
+        return False
+
+    def _parents_of(key: str, core: str) -> set[str]:
+        res: set[str] = set()
+        for k in (key, core):
+            if k in _GEO_CONTAINMENT_PARENTS:
+                res.update(_GEO_CONTAINMENT_PARENTS[k])
+            if extra_parent_map and k in extra_parent_map:
+                res.update(extra_parent_map[k])
+        return res
+
+    parents_a = _parents_of(ka, ca)
+    parents_b = _parents_of(kb, cb)
+    if kb in parents_a or (cb and cb in parents_a):
+        return True
+    if ka in parents_b or (ca and ca in parents_b):
+        return True
+    return False
+
+
+def _places_collide(
+    place_a: str,
+    place_b: str,
+    *,
+    extra_parent_map: dict[str, set[str]] | None = None,
+) -> bool:
+    """Devuelve True si dos waypoints refieren al mismo lugar (exacto, contenido, mismo núcleo o anidamiento geográfico)."""
     ka = _normalize_place_key(place_a)
     kb = _normalize_place_key(place_b)
     if not ka or not kb:
@@ -1278,25 +1537,90 @@ def _places_collide(place_a: str, place_b: str) -> bool:
     pb = _primary_place_segment(place_b)
     if pa and pb and (pa == pb or pa in kb or pb in ka):
         return True
+    ca = _core_place_toponym(place_a)
+    cb = _core_place_toponym(place_b)
+    # Rechazar etiquetas genéricas sin topónimo propio (ej. "THE LOST COLONY", "THE SETTLEMENT")
+    if not ca or not cb:
+        return True
+    if ca == cb:
+        return True
+    if _are_geographically_nested(place_a, place_b, extra_parent_map=extra_parent_map):
+        return True
     return False
 
 
-def validate_map_route_waypoints(waypoints: Sequence[str], *, max_labels: int = 3) -> list[str]:
-    """Valida waypoints de mapa: elimina duplicados/superconjuntos y garantiza origen != destino."""
+def validate_map_route_nodes(
+    waypoints: Sequence[str],
+    *,
+    max_labels: int = 3,
+    excluded_parents: set[str] | frozenset[str] | None = None,
+    canonical_location: str | None = None,
+) -> tuple[bool, list[str], list[str]]:
+    """Valida nodos de `map_route`: sin anidamiento geográfico ni duplicados semánticos; devuelve `(ok, valid_nodes, reasons)`."""
+    reasons: list[str] = []
+    parent_keys = {_normalize_place_key(p) for p in (excluded_parents or ()) if p and p.strip()}
+    extra_parent_map: dict[str, set[str]] = {}
+    if canonical_location and "," in canonical_location:
+        parts = [_normalize_place_key(p) for p in canonical_location.split(",") if p.strip()]
+        for i in range(len(parts)):
+            if parts[i]:
+                ancestors = set(parts[i + 1 :])
+                if ancestors:
+                    extra_parent_map.setdefault(parts[i], set()).update(ancestors)
+                    core_i = _core_place_toponym(parts[i])
+                    if core_i:
+                        extra_parent_map.setdefault(core_i, set()).update(ancestors)
+
     valid: list[str] = []
     for raw in waypoints:
         cleaned = " ".join((raw or "").strip().split()).upper()
         if len(cleaned) < 3 or len(cleaned) > 28:
             continue
-        if any(_places_collide(cleaned, existing) for existing in valid):
+        if not _core_place_toponym(cleaned):
+            reasons.append(f"generic/semantic-duplicate node '{cleaned}' lacks a distinct toponym")
+            continue
+        if parent_keys and _normalize_place_key(cleaned) in parent_keys:
+            reasons.append(f"node '{cleaned}' is an administrative parent of another waypoint")
+            continue
+        collided = next(
+            (
+                existing
+                for existing in valid
+                if _places_collide(cleaned, existing, extra_parent_map=extra_parent_map)
+            ),
+            None,
+        )
+        if collided is not None:
+            reasons.append(f"node '{cleaned}' collides semantically or geographically with '{collided}'")
             continue
         valid.append(cleaned)
         if len(valid) >= max(2, max_labels):
             break
 
-    while len(valid) >= 2 and _places_collide(valid[0], valid[-1]):
-        valid.pop()
+    while len(valid) >= 2 and _places_collide(valid[0], valid[-1], extra_parent_map=extra_parent_map):
+        removed = valid.pop()
+        reasons.append(f"destination '{removed}' collides with origin '{valid[0]}'")
 
+    if len(valid) < 2:
+        reasons.append("fewer than 2 distinct non-nested geographic waypoints")
+        return False, [], reasons
+    return (len(reasons) == 0), valid, reasons
+
+
+def validate_map_route_waypoints(
+    waypoints: Sequence[str],
+    *,
+    max_labels: int = 3,
+    excluded_parents: set[str] | frozenset[str] | None = None,
+    canonical_location: str | None = None,
+) -> list[str]:
+    """Valida waypoints de mapa: elimina duplicados/superconjuntos/padres geográficos y garantiza origen != destino."""
+    _ok, valid, _reasons = validate_map_route_nodes(
+        waypoints,
+        max_labels=max_labels,
+        excluded_parents=excluded_parents,
+        canonical_location=canonical_location,
+    )
     return valid if len(valid) >= 2 else []
 
 
@@ -1309,58 +1633,74 @@ def extract_map_place_labels(
     fact_sheet: FactSheet | None = None,
     max_labels: int = 3,
 ) -> list[str]:
-    """Extrae 2–3 nombres de lugares reales distintos (origen != destino) para etiquetar mapas."""
+    """Extrae 2–3 lugares reales DISTINTOS de la misma granularidad (sin enlazar padre-hijo administrativo)."""
     effective_bible = story_bible or (blueprint.story_bible if blueprint is not None else None)
     effective_fs = fact_sheet or (blueprint.fact_sheet if blueprint is not None else None)
     scene_low = (scene_text or "").casefold()
 
     raw_places: list[str] = []
+    admin_parents: set[str] = set()
 
-    def _split_and_push(loc_str: str | None) -> None:
+    def _push_location_hierarchy(loc_str: str | None) -> None:
         if not loc_str or not loc_str.strip():
             return
-        for part in re.split(r"[,;/·\-–—]+", loc_str):
-            cleaned = " ".join(part.strip().split())
+        # Separación jerárquica por comas: el primer segmento contiene el/los lugar(es) locales
+        # (que pueden ser pares separados por `/`, `;`, `·`, `–`, `—` o `->`), y los segmentos posteriores
+        # a la coma representan padres administrativos (estado, provincia, país) que NO deben graficarse como waypoints.
+        comma_parts = [p.strip() for p in loc_str.split(",") if p.strip()]
+        if not comma_parts:
+            return
+        local_head = comma_parts[0]
+        for parent_part in comma_parts[1:]:
+            for sub_parent in re.split(r"[/;·\-–—]+", parent_part):
+                p_clean = " ".join(sub_parent.strip().split())
+                p_key = _normalize_place_key(p_clean)
+                if len(p_key) >= 3 and not p_clean.isdigit() and not _YEAR_FOUR_DIGIT_RE.fullmatch(p_clean):
+                    admin_parents.add(p_key)
+
+        for peer in re.split(r"(?:->|[/;·\-–—]+)", local_head):
+            cleaned = " ".join(peer.strip().split())
             if len(cleaned) >= 3 and not cleaned.isdigit() and not _YEAR_FOUR_DIGIT_RE.fullmatch(cleaned):
                 raw_places.append(cleaned)
 
     if effective_bible is not None:
-        _split_and_push(effective_bible.canonical_location)
-        # También entidades de lugar en `fact_sheet.entities` que estén en `canonical_entities`
+        _push_location_hierarchy(effective_bible.canonical_location)
         if effective_fs is not None:
             for ent in effective_fs.entities:
                 if ent.type == "place":
-                    _split_and_push(ent.name.strip())
-        # En `canonical_entities`, priorizar topónimos que ya aparezcan en `canonical_location` o sin rol de persona
+                    _push_location_hierarchy(ent.name.strip())
         for ent_name in effective_bible.canonical_entities:
             cleaned = ent_name.strip()
             if not cleaned:
                 continue
             if cleaned.casefold() in effective_bible.canonical_location.casefold():
-                _split_and_push(cleaned)
+                _push_location_hierarchy(cleaned)
 
     if effective_fs is not None:
         for ent in effective_fs.entities:
             if ent.type == "place":
-                _split_and_push(ent.name.strip())
-        _split_and_push(effective_fs.real_location)
-        _split_and_push(effective_fs.exact_location)
+                _push_location_hierarchy(ent.name.strip())
+        _push_location_hierarchy(effective_fs.real_location)
+        _push_location_hierarchy(effective_fs.exact_location)
 
     if historical_card is not None:
         for ent in historical_card.real_entities:
             if ent.type == "place":
-                _split_and_push(ent.name.strip())
-        _split_and_push(historical_card.real_location)
-        _split_and_push(historical_card.specific_location)
+                _push_location_hierarchy(ent.name.strip())
+        _push_location_hierarchy(historical_card.real_location)
+        _push_location_hierarchy(historical_card.specific_location)
 
     if blueprint is not None and not raw_places:
-        _split_and_push(blueprint.era_and_setting)
+        _push_location_hierarchy(blueprint.era_and_setting)
 
     deduped: list[str] = []
     seen: set[str] = set()
     for place in raw_places:
         cleaned = " ".join(place.strip().split())
         if len(cleaned) < 3 or len(cleaned) > 28:
+            continue
+        norm_key = _normalize_place_key(cleaned)
+        if not norm_key or norm_key in admin_parents:
             continue
         key = cleaned.casefold()
         if key not in seen:
@@ -1370,11 +1710,23 @@ def extract_map_place_labels(
     if not deduped:
         return []
 
-    # Priorizar lugares mencionados explícitamente en la escena actual, manteniendo orden determinista
-    in_scene = [p for p in deduped if p.casefold() in scene_low]
+    # Priorizar lugares mencionados explícitamente en la escena actual en su orden de aparición (origen -> destino)
+    in_scene = sorted(
+        (p for p in deduped if p.casefold() in scene_low),
+        key=lambda p: scene_low.find(p.casefold()),
+    )
     others = [p for p in deduped if p not in in_scene]
     ordered = [*in_scene, *others]
-    return validate_map_route_waypoints(ordered, max_labels=max_labels)
+    return validate_map_route_waypoints(
+        ordered,
+        max_labels=max_labels,
+        excluded_parents=admin_parents,
+        canonical_location=(
+            effective_bible.canonical_location
+            if effective_bible is not None
+            else (effective_fs.real_location if effective_fs is not None else None)
+        ),
+    )
 
 
 def extract_numeric_data_points(
@@ -1936,11 +2288,30 @@ def extract_documentary_overlay(
         )
 
         date_badge = ""
-        if effective_bible is not None and effective_bible.verified_timeline:
-            date_badge = sanitize_archival_date(effective_bible.verified_timeline[0].date)
-        elif historical_card is not None and historical_card.thumbnail_date_label.strip():
+        if effective_bible is not None and effective_bible.scene_outline and chapter_title:
+            ch_low = chapter_title.strip().casefold()
+            for item in effective_bible.scene_outline:
+                if item.scene_title.strip().casefold() == ch_low and item.primary_milestone_date:
+                    date_badge = sanitize_archival_date(item.primary_milestone_date)
+                    break
+        if not date_badge:
+            tl_entries = extract_distinct_timeline_entries(
+                blueprint=blueprint,
+                historical_card=historical_card,
+                story_bible=effective_bible,
+            )
+            if tl_entries:
+                tl_idx = resolve_active_timeline_index(
+                    tl_entries,
+                    scene_text=cleaned,
+                    chapter_title=chapter_title,
+                    story_bible=effective_bible,
+                    segment_index=segment_index,
+                )
+                date_badge = tl_entries[tl_idx][0]
+        if not date_badge and historical_card is not None and historical_card.thumbnail_date_label.strip():
             date_badge = sanitize_archival_date(historical_card.thumbnail_date_label)
-        elif blueprint is not None and blueprint.fact_sheet.key_dates:
+        elif not date_badge and blueprint is not None and blueprint.fact_sheet.key_dates:
             date_badge = sanitize_archival_date(blueprint.fact_sheet.key_dates[0].date)
 
         secondary = "ARCHIVE LOG"
@@ -3143,6 +3514,44 @@ _LEADING_CONNECTOR_RE = re.compile(
 )
 
 
+_INCOMPLETE_LIST_TAIL_RE = re.compile(
+    r"(?:"
+    r",\s*(?:and|or|including|such\s+as|like|etc\.?|and\s+more|among\s+others)\s*[.!?]?$"
+    r"|\b(?:including|such\s+as|for\s+example|e\.g\.|i\.e\.|consisting\s+of|composed\s+of)\s*[:,-]?\s*$"
+    r"|,\s*$"
+    r"|;\s*$"
+    r"|:\s*$"
+    r"|(?:--|—|–|-)\s*$"
+    r"|(?:\.\.\.|…)\s*$"
+    r"|(?:^|[;,\n]\s*)\d{1,2}\.\s*$"
+    r")",
+    re.IGNORECASE,
+)
+_BROKEN_PUNCT_RE = re.compile(
+    r"(?:,\.|;\.|:\.|!\.|\?\.|-\.|,,|;;|::|\.\.|^[.,;:!?)\]])"
+)
+
+
+def is_broken_or_incomplete_bullet(bullet: str) -> str | None:
+    """Devuelve el motivo si un bullet termina en lista incompleta o tiene puntuación rota; `None` si es válido."""
+    raw = " ".join((bullet or "").strip().lstrip("-•* ").split())
+    if not raw:
+        return "empty bullet"
+    if _BROKEN_PUNCT_RE.search(raw):
+        return f"broken punctuation in bullet: {raw!r}"
+    if _INCOMPLETE_LIST_TAIL_RE.search(raw):
+        return f"incomplete list or trailing separator in bullet: {raw!r}"
+    if raw.count("(") != raw.count(")"):
+        return f"unbalanced parentheses in bullet: {raw!r}"
+    if raw.count('"') % 2 != 0:
+        return f"unbalanced double quotes in bullet: {raw!r}"
+    if raw.count("“") != raw.count("”"):
+        return f"unbalanced typographic quotes in bullet: {raw!r}"
+    if _ends_with_dangling_word(raw):
+        return f"dangling final word in bullet: {raw!r}"
+    return None
+
+
 def _ends_with_dangling_word(text: str) -> bool:
     words = text.strip().rstrip(".!?,;:").split()
     if not words:
@@ -3157,9 +3566,12 @@ def sanitize_evidence_bullet(
     min_words: int = 5,
     max_words: int = 12,
 ) -> str | None:
-    """Valida y limpia un bullet de `KEY EVIDENCE` (6–12 palabras, completo, nunca cortado ni con palabra colgante)."""
+    """Valida y limpia un bullet de `KEY EVIDENCE` (completo, sin listas incompletas ni puntuación rota)."""
     cleaned = " ".join((raw or "").strip().lstrip("-•* ").split())
     if not cleaned:
+        return None
+    # Rechazar de entrada listas incompletas y puntuación rota antes de normalizar
+    if is_broken_or_incomplete_bullet(cleaned) is not None:
         return None
     stripped = _LEADING_CONNECTOR_RE.sub("", cleaned).strip()
     if stripped and len(stripped.split()) >= min_words:
@@ -3175,7 +3587,7 @@ def sanitize_evidence_bullet(
     for cand in [cleaned, *clauses]:
         cand_clean = cand.strip().rstrip(",;:-")
         wc = len(cand_clean.split())
-        if min_words <= wc <= max_words and not _ends_with_dangling_word(cand_clean):
+        if min_words <= wc <= max_words and is_broken_or_incomplete_bullet(cand_clean) is None:
             chosen = cand_clean
             break
 
@@ -3184,6 +3596,8 @@ def sanitize_evidence_bullet(
 
     chosen = chosen[0].upper() + chosen[1:]
     chosen = chosen.rstrip(".") + "."
+    if is_broken_or_incomplete_bullet(chosen) is not None:
+        return None
     return chosen
 
 
@@ -3331,6 +3745,78 @@ def contains_hardcoded_evidence_placeholder(bullet: str, scene_text: str | None 
     return False
 
 
+def sanitize_card_subject(raw: str, *, max_words: int = 6) -> str:
+    """Limpia el sujeto de una Evidence Card (máx. 6 palabras, sin subtítulos de YouTube ni tags separados por comas)."""
+    cleaned = " ".join((raw or "").strip().split())
+    if not cleaned:
+        return ""
+    # Quitar subtítulos clickbait de YouTube después de `:`, `|`, `—`, `–` o ` - `
+    head = re.split(r"\s*(?::|\||—|–|\s-\s)\s*", cleaned, maxsplit=1)[0].strip()
+    if head:
+        cleaned = head
+    # Quitar listas de tags separadas por comas (quedarse con el sujeto principal previo a la primera coma)
+    if "," in cleaned:
+        first_part = cleaned.split(",", 1)[0].strip()
+        if first_part:
+            cleaned = first_part
+    words = cleaned.split()[:max_words]
+    while len(words) > 1 and _ends_with_dangling_word(" ".join(words)):
+        words.pop()
+    return " ".join(words).upper()
+
+
+def _matches_full_video_title(candidate: str, video_title: str | None) -> bool:
+    """Devuelve True si `candidate` pega el `video_title` completo (o un título clickbait con subtítulo de >= 5 palabras)."""
+    if not candidate or not candidate.strip():
+        return False
+    cand_norm = re.sub(r"[^a-z0-9]+", " ", candidate.casefold()).strip()
+    if video_title and video_title.strip():
+        vt_norm = re.sub(r"[^a-z0-9]+", " ", video_title.casefold()).strip()
+        if len(vt_norm.split()) >= 4 and (cand_norm == vt_norm or vt_norm in cand_norm):
+            return True
+    # También bloquear si contiene subtítulo completo estilo YouTube (':' o '|' seguido de >= 3 palabras)
+    if re.search(r"[:|]\s*\S+(?:\s+\S+){2,}", candidate):
+        return True
+    return False
+
+
+def validate_evidence_card(
+    card: EvidenceCardData,
+    *,
+    video_title: str | None = None,
+    prev_card: EvidenceCardData | None = None,
+) -> tuple[bool, list[str]]:
+    """Valida una Evidence Card contra las reglas de grounding (sin header/date consecutivo repetido, sin video_title en subject y sin bullets rotos)."""
+    reasons: list[str] = []
+
+    # 1) Prohibir pegar `video_title` completo en `subject_header` o `subjects`
+    if _matches_full_video_title(card.subject_header, video_title):
+        reasons.append(f"evidence_card subject_header pastes full video_title: {card.subject_header!r}")
+    if _matches_full_video_title(card.subjects, video_title):
+        reasons.append(f"evidence_card subjects pastes full video_title: {card.subjects!r}")
+
+    # 2) Prohibir repetir el mismo header/title o la misma date en tarjetas consecutivas
+    if prev_card is not None:
+        curr_hdr = re.sub(r"[^a-z0-9]+", " ", (card.title or "").casefold()).strip()
+        prev_hdr = re.sub(r"[^a-z0-9]+", " ", (prev_card.title or "").casefold()).strip()
+        if curr_hdr and curr_hdr == prev_hdr:
+            reasons.append(f"consecutive evidence_card repeats the same header/title: {card.title!r}")
+        curr_dt = re.sub(r"[^a-z0-9]+", " ", (card.date or "").casefold()).strip()
+        prev_dt = re.sub(r"[^a-z0-9]+", " ", (prev_card.date or "").casefold()).strip()
+        if curr_dt and curr_dt == prev_dt:
+            reasons.append(f"consecutive evidence_card repeats the same date: {card.date!r}")
+
+    # 3) Rechazar lista vacía o bullets que terminen en listas incompletas o puntuación rota
+    if not card.key_evidence:
+        reasons.append("evidence_card has no valid key_evidence bullets")
+    for bullet in card.key_evidence:
+        err = is_broken_or_incomplete_bullet(bullet)
+        if err is not None:
+            reasons.append(err)
+
+    return (len(reasons) == 0), reasons
+
+
 def build_evidence_card_data(
     *,
     file_number: int,
@@ -3343,6 +3829,7 @@ def build_evidence_card_data(
     story_bible: StoryBible | None = None,
     used_excerpts: set[str] | None = None,
     used_evidence_bullets: set[str] | None = None,
+    video_title: str | None = None,
     theme: str = "generic_archive",
     segment_index: int = 0,
 ) -> EvidenceCardData:
@@ -3351,14 +3838,15 @@ def build_evidence_card_data(
     fs = fact_sheet or (blueprint.fact_sheet if blueprint is not None else None)
     scene_lower = (scene_text or "").casefold()
 
-    # 1) Subject header
-    subject_header = (
-        (effective_bible.canonical_subject.strip().upper() if effective_bible is not None else "")
-        or (fs.canonical_subject.strip().upper() if fs is not None and fs.canonical_subject else "")
-        or (historical_card.canonical_subject.strip().upper() if historical_card is not None and historical_card.canonical_subject else "")
-        or (blueprint.working_topic.strip().upper() if blueprint is not None and blueprint.working_topic.strip() else "")
-        or theme.replace("_", " ").upper()
+    # 1) Subject header (máx. 6 palabras, sin subtítulos de YouTube ni tags con comas)
+    raw_subject = (
+        (effective_bible.canonical_subject.strip() if effective_bible is not None else "")
+        or (fs.canonical_subject.strip() if fs is not None and fs.canonical_subject else "")
+        or (historical_card.canonical_subject.strip() if historical_card is not None and historical_card.canonical_subject else "")
+        or (blueprint.working_topic.strip() if blueprint is not None and blueprint.working_topic.strip() else "")
+        or theme.replace("_", " ")
     )
+    subject_header = sanitize_card_subject(raw_subject, max_words=6) or theme.replace("_", " ").upper()
 
     # 2) Date canónica única (compartida por DATE, título y filtro de KEY EVIDENCE)
     timeline_entries = extract_distinct_timeline_entries(
@@ -3412,11 +3900,14 @@ def build_evidence_card_data(
         or theme.replace("_", " ").title()
     )
 
-    # 4) Subjects / Key People (priorizar entidades mencionadas en la escena actual)
+    # 4) Subjects / Key People (priorizar entidades mencionadas en la escena actual; NUNCA pegar `video_title` completo)
     people_pool: list[str] = []
     if effective_bible is not None:
-        people_pool.append(effective_bible.canonical_subject)
         people_pool.extend(effective_bible.canonical_entities)
+        if effective_bible.canonical_subject and not _matches_full_video_title(
+            effective_bible.canonical_subject, video_title
+        ):
+            people_pool.append(effective_bible.canonical_subject)
     if fs is not None:
         people_pool.extend(fs.key_people)
         people_pool.extend(e.name for e in fs.entities)
@@ -3427,7 +3918,9 @@ def build_evidence_card_data(
     seen_p: set[str] = set()
     for p in people_pool:
         cleaned_p = p.strip()
-        if cleaned_p and cleaned_p.casefold() not in seen_p:
+        if not cleaned_p or _matches_full_video_title(cleaned_p, video_title):
+            continue
+        if cleaned_p.casefold() not in seen_p:
             seen_p.add(cleaned_p.casefold())
             dedup_people.append(cleaned_p)
     in_scene = [
@@ -3475,7 +3968,7 @@ def build_evidence_card_data(
 
     key_evidence: list[str] = []
     if evidence_bullets:
-        for bullet in validate_evidence_bullets(evidence_bullets, min_words=5, max_words=12):
+        for bullet in validate_evidence_bullets(evidence_bullets, min_words=5, max_words=14):
             if contains_hardcoded_evidence_placeholder(bullet, scene_text):
                 continue
             if matched_date and _contains_conflicting_date(bullet, matched_date):
@@ -3522,7 +4015,7 @@ def build_evidence_card_data(
             segment_index,
             canonical_date=matched_date,
         )
-        for fb in validate_evidence_bullets(fallback_bullets, min_words=5, max_words=12):
+        for fb in validate_evidence_bullets(fallback_bullets, min_words=5, max_words=14):
             if contains_hardcoded_evidence_placeholder(fb, scene_text):
                 continue
             if _is_bullet_already_used(fb):
@@ -3625,6 +4118,8 @@ def render_documentary_plate(
     primary_quote: str | None = None,
     used_excerpts: set[str] | None = None,
     used_evidence_bullets: set[str] | None = None,
+    video_title: str | None = None,
+    prev_evidence_card: EvidenceCardData | None = None,
     active_timeline_index: int | None = None,
     total_segments: int = 1,
 ) -> Path:
@@ -3634,14 +4129,19 @@ def render_documentary_plate(
     rng = random.Random(segment_index * 7919 + hash(theme) % 997)
     scale = height / 1080.0
 
-    # Solo permitir `timeline_card` cuando hay >= 3 fechas distintas; si no, usar `evidence_dossier`.
+    # Solo permitir `timeline_card` cuando hay >= 3 fechas distintas Y pasan validación cronológica/story_bible; si no, fallback.
     distinct_timeline_entries = extract_distinct_timeline_entries(
         blueprint,
         historical_card,
         story_bible=effective_bible,
     )
-    if shot_type == "timeline_card" and len(distinct_timeline_entries) < 3:
-        shot_type = "evidence_dossier"
+    if shot_type == "timeline_card":
+        tl_valid, _tl_reasons = validate_timeline_entries(
+            distinct_timeline_entries,
+            story_bible=effective_bible,
+        )
+        if not tl_valid or len(distinct_timeline_entries) < 3:
+            shot_type = "evidence_dossier"
 
     # Nunca usar texto de narración del propio guion ni reciclar citas ya mostradas en `transmission_excerpt`.
     resolved_quote: str | None = None
@@ -3683,8 +4183,8 @@ def render_documentary_plate(
         if len(validated_map_labels) < 2:
             shot_type = "evidence_dossier"
 
-    # Validar que `evidence_dossier` tenga bullets reales y no repetidos para esta escena;
-    # si no los tiene, cambiar a un template visual compatible (`archival_landscape`) sin inventar placeholders.
+    # Validar que `evidence_dossier` tenga bullets reales y pase el grounding de Evidence Card;
+    # si falla, hacer fallback automático a un template visual compatible (`archival_landscape`).
     prepared_evidence_card: EvidenceCardData | None = None
     if shot_type == "evidence_dossier":
         card_num = (
@@ -3705,10 +4205,16 @@ def render_documentary_plate(
             story_bible=effective_bible,
             used_excerpts=preview_excerpts,
             used_evidence_bullets=preview_bullets,
+            video_title=video_title,
             theme=theme,
             segment_index=segment_index,
         )
-        if not candidate_card.key_evidence:
+        card_valid, _card_reasons = validate_evidence_card(
+            candidate_card,
+            video_title=video_title,
+            prev_card=prev_evidence_card,
+        )
+        if not candidate_card.key_evidence or not card_valid:
             shot_type = "archival_landscape"
         else:
             prepared_evidence_card = candidate_card

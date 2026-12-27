@@ -344,13 +344,59 @@ def test_block_writer_prompt_contains_outline_already_covered_and_last_two_sente
         llm=llm,
     )
     system = str(llm.calls[0]["system"])
-    assert "1. Chapter 1" in system and "2. Chapter 2" in system and "<== BLOQUE ACTUAL" in system
-    assert "YA CUBIERTO — NO REPETIR" in system
-    assert "Unique beat 1A" in system  # ya cubierto por el bloque 1
-    # En modo archive_documentary solo se pasa la última oración aislada (nunca el narration_text completo)
-    assert "Fourth sentence, the keepers went silent." in system
+    # Paso 2 (PROSE) compacto: sin outline de otros bloques ni volcado completo de story_bible
+    assert "<== BLOQUE ACTUAL" not in system
+    assert "verified_timeline" not in system
+    # Incluye el beat del bloque actual, entidades relevantes y resumen compacto de lo ya cubierto
+    assert "Unique beat 2A" in system
+    assert "Chapter 1" in system
+    # Cero eco de contexto: nunca se inyectan oraciones crudas de la escena anterior
+    assert "Fourth sentence, the keepers went silent." not in system
     assert "Second sentence about the tower." not in system
-    assert "NO vuelvas a presentar al protagonista" in system
+    # Tamaño acotado (<= ~2000 tokens estimados)
+    assert len(system) // 4 <= 2000
+
+
+def test_paso2_block_writer_prompt_size_is_bounded_for_sleep_and_archive(tmp_path: Path) -> None:
+    """Verifica que el prompt de Paso 2 (PROSE) quede acotado (<= 2000 tokens estimados) incluso con 9 bloques."""
+    for channel_yaml, job_id in (
+        ("channels/scifi_hfy_en.yaml", "20261227_sleep_size"),
+        ("channels/horror_nosleep_en.yaml", "20261227_arch_size"),
+    ):
+        channel_cfg, _ = load_channel_config(REPO_ROOT / channel_yaml)
+        runs_dir = tmp_path / "runs"
+        run_dir = runs_dir / job_id
+        blueprint = _blueprint(num_blocks=9)
+        blueprint.blocks[0].title = "Setting the Scene"
+        save_json_model(blueprint, run_dir / stage_script.BLUEPRINT_FILENAME)
+
+        block1 = BlockWriterOutput(
+            narration_text=(
+                "Keeper Angus Reid checks the brass lamp at Cape Wren Lighthouse as cool sea air drifts across the stone sill."
+            ),
+            updated_rolling_summary="Angus checks the brass lamp at Cape Wren Lighthouse.",
+            updated_active_props_and_setting="Cape Wren Lighthouse, evening, brass lamp.",
+            new_facts_or_names_introduced=["Keeper Angus Reid", "Cape Wren Lighthouse"],
+            used_imagery=["brass lamp", "stone sill"],
+        )
+        qa_pass = ScriptQAReport(passed=True, severity="none", issues=[], blocks_to_regenerate=[])
+        llm = FakeLLM([_resp(block1), _resp(qa_pass)])
+        stage_script.run_script_stage(
+            channel_cfg,
+            job_id=job_id,
+            test_mode=True,
+            runs_dir=runs_dir,
+            prompts_dir=PROMPTS_DIR,
+            db_path=tmp_path / f"{job_id}.db",
+            llm=llm,
+        )
+        system = str(llm.calls[0]["system"])
+        user_prompt = str(llm.calls[0]["prompt"])
+        est_tokens = (len(system) + len(user_prompt)) // 4
+        assert est_tokens <= 2000, f"{channel_yaml} Paso 2 prompt demasiado largo: {est_tokens} tokens estimados"
+        assert "Setting the Scene" in system or "Unique beat 1A" in system
+        assert "verified_timeline" not in system
+        assert "<== BLOQUE ACTUAL" not in system
 
 
 def test_detect_duplicate_paragraphs_flags_only_near_copies() -> None:

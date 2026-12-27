@@ -19,6 +19,22 @@ script:
   max_words: 2250
   min_scenes: 8
   max_scenes: 10
+  banned_cliches:
+  - riddle wrapped in a mystery
+  - remains a riddle
+  - continues to intrigue
+  - enigma puzzled historians
+  - haunting reminder
+  - fraught with danger
+  - stood as a testament
+  banned_names:
+  - Elena Vasquez
+  - Marcus Vance
+  - Vance
+  - Aria
+  - Kael
+  - Elias
+  max_same_starter_ratio: 0.60
 llm:
   provider: ollama
   model: null

@@ -230,6 +230,51 @@ def _check_corpus(
                     result.matched_entities.append(name)
 
 
+def extract_primary_subject(topic: str) -> str:
+    """Extrae el sujeto principal de un tema con subtítulo (ej. antes de `:`, `—`, `–` o ` - `)."""
+    cleaned = topic.strip()
+    if not cleaned:
+        return ""
+    for sep in (":", "—", "–", " - "):
+        if sep in cleaned:
+            head = cleaned.split(sep, 1)[0].strip()
+            if extract_topic_keywords(head):
+                return head
+    return cleaned
+
+
+def title_matches_requested_topic(title: str, requested_topic: str | None) -> bool:
+    """Devuelve True si `title` refleja el tema solicitado y contiene su sujeto principal."""
+    if not requested_topic or not requested_topic.strip():
+        return True
+    if not title or not title.strip():
+        return False
+    overall = topic_coverage(requested_topic, title, min_ratio=0.0)
+    if not overall.ok:
+        return False
+    primary_subject = extract_primary_subject(requested_topic)
+    if primary_subject:
+        subj_cov = topic_coverage(primary_subject, title, min_ratio=0.5)
+        if not subj_cov.ok:
+            return False
+    return True
+
+
+def anchor_script_title_to_topic(
+    title: str,
+    requested_topic: str | None,
+) -> tuple[str, bool]:
+    """Ancla el título del guion al tema solicitado si el LLM alucinó otro sujeto/título.
+
+    Devuelve `(titulo_resuelto, fue_corregido)`.
+    """
+    if not requested_topic or not requested_topic.strip():
+        return title, False
+    if title_matches_requested_topic(title, requested_topic):
+        return title, False
+    return requested_topic.strip(), True
+
+
 def validate_topic_alignment(
     *,
     topic: str | None,

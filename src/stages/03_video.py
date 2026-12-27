@@ -40,7 +40,12 @@ from src.providers.image import (
     generate_scenes_images,
     parse_resolution,
 )
-from src.script_guards import log_script_console_qa_report, run_script_console_qa_gate
+from src.providers.llm import unload_ollama_models_for_vram_hygiene
+from src.script_guards import (
+    enforce_script_qa_gate,
+    log_script_console_qa_report,
+    run_script_console_qa_gate,
+)
 from src.subtitles import (
     CAPTIONS_SRT_FILENAME,
     SUBTITLES_FILENAME,
@@ -472,6 +477,17 @@ def run_video_stage(
             test_mode=test_mode,
         )
         log_script_console_qa_report(job_id, qa_report, stage_label="PRE-RENDER", logger=logger)
+        enforce_script_qa_gate(job_id, qa_report, stage_label="PRE-RENDER")
+
+        # Higiene de VRAM: liberar modelos LLM de Ollama (`keep_alive: 0`) antes de cargar imágenes GPU / FFmpeg NVENC
+        unload_ollama_models_for_vram_hygiene(
+            [
+                resolved_channel.llm.prose_model,
+                resolved_channel.llm.structured_model,
+                resolved_channel.llm.model,
+            ],
+            include_env_defaults=True,
+        )
 
         burn_subs = visual.should_burn_subtitles
         if burn_subs:

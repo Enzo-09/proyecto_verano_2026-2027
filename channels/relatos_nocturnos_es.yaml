@@ -19,6 +19,33 @@ script:
   max_words: 3600
   min_scenes: 8
   max_scenes: 12
+  banned_cliches:
+    - en el corazón de
+    - un escalofriante recordatorio
+    - un testimonio silencioso
+    - sumergirse en el tapiz de
+    - el velo del misterio
+    - bálsamo para el alma
+    - abrazo acogedor
+    - un enigma envuelto en un misterio
+    - el silencio era ensordecedor
+    - escalofrío recorrió su espalda
+    - sigue siendo un misterio hasta hoy
+    - envuelto en misterio
+    - aquel fatídico día
+    - solo el tiempo lo dirá
+  banned_names:
+    - Elena Vásquez
+    - Elena Vasquez
+    - Dr. Vance
+    - Mateo Vance
+    - Marcus Vance
+    - Vance
+    - Elías
+    - Elias
+    - Kael
+    - Aria
+  max_same_starter_ratio: 0.45
 
 llm:
   provider: openai

@@ -6,6 +6,7 @@ sin modificar jamás los artefactos persistidos para subtítulos o metadatos.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
 
@@ -365,6 +366,8 @@ _LEAD_METAL_AFTER_RE = re.compile(
 # Diccionario fonético / de reemplazo por defecto extensible por usuario o etapa.
 DEFAULT_TTS_PHONETIC_LEXICON: dict[str, str] = {}
 DEFAULT_PRONUNCIATION_OVERRIDES_PATH = Path("config") / "pronunciation_overrides.yaml"
+DEFAULT_PRONUNCIATION_LEXICON_PATH = Path("config") / "pronunciation_lexicon.json"
+JOB_PRONUNCIATION_LEXICON_FILENAME = "pronunciation_lexicon.json"
 
 _ROMAN_TO_ORDINAL_EN: dict[str, str] = {
     "I": "first",
@@ -815,10 +818,16 @@ def clean_stuttered_word_repetitions(text: str) -> str:
     return result
 
 
+_TTS_THINK_CLOSED_RE = re.compile(r"<think\b[^>]*>[\s\S]*?</think>", re.IGNORECASE)
+_TTS_THINK_UNCLOSED_RE = re.compile(r"<think\b[^>]*>[\s\S]*$", re.IGNORECASE)
+_TTS_THINK_STRAY_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
+
+
 def sanitize_text_for_tts(text: str) -> str:
     """Post-procesador obligatorio previo al TTS.
 
-    Elimina marcadores estructurales y repeticiones/cortes que nunca deben locutarse:
+    Elimina marcadores estructurales, bloques `<think>...</think>` y repeticiones/cortes que nunca deben locutarse:
+    - Bloques de razonamiento `<think>...</think>` (cerrados o truncados)
     - Encabezados Markdown (`#`, `##`, etc.)
     - Numeración de capítulos/escenas al inicio de línea (`1.`, `2.`, `Chapter 2:`, `Scene 1:`)
     - Corchetes de acotación (`[pause]`, `[music]`, etc.)
@@ -827,7 +836,10 @@ def sanitize_text_for_tts(text: str) -> str:
     """
     if not text:
         return ""
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    stripped = _TTS_THINK_CLOSED_RE.sub("", text)
+    stripped = _TTS_THINK_UNCLOSED_RE.sub("", stripped)
+    stripped = _TTS_THINK_STRAY_CLOSE_RE.sub("", stripped)
+    normalized = stripped.replace("\r\n", "\n").replace("\r", "\n")
     raw_paragraphs = [p for p in _PARAGRAPH_BREAK_RE.split(normalized) if p.strip()]
     has_other = len(raw_paragraphs) > 1
     paragraphs: list[str] = []
@@ -1028,6 +1040,87 @@ def load_global_pronunciation_overrides(
             if k and v:
                 overrides[k] = v
     return overrides
+
+
+def _parse_pronunciation_lexicon_json_file(path: Path, *, language: str = "en") -> dict[str, str]:
+    """Lee un `pronunciation_lexicon.json` opcional en formato plano `{term: phonetic}` o por idioma `{lang: {term: phonetic}}`."""
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+
+    norm_lang = (language or "en").strip().lower().replace("_", "-")
+    base_lang = norm_lang.split("-", 1)[0]
+
+    entries: dict[str, str] = {}
+    # 1) Entradas planas (término -> pronunciación) o sección global `default`
+    default_section = raw.get("default")
+    if isinstance(default_section, dict):
+        for k, v in default_section.items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                entries[k.strip()] = v.strip()
+
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+            entries[k.strip()] = v.strip()
+
+    # 2) Secciones por idioma (`en`, `en-us`, `es`, etc.)
+    for candidate_lang in dict.fromkeys((base_lang, norm_lang)):
+        for section_key, section_val in raw.items():
+            if (
+                isinstance(section_key, str)
+                and section_key.strip().lower().replace("_", "-") == candidate_lang
+                and isinstance(section_val, dict)
+            ):
+                for k, v in section_val.items():
+                    if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                        entries[k.strip()] = v.strip()
+
+    return entries
+
+
+def load_pronunciation_lexicon(
+    language: str = "en",
+    *,
+    job_dir: str | Path | None = None,
+    lexicon_path: str | Path | None = None,
+    yaml_path: str | Path | None = None,
+    extra_overrides: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Combina el lexicón fonético pre-TTS por idioma y por job (sin tocar subtítulos ni `02_script.json`).
+
+    Precedencia (de menor a mayor):
+    1. `config/pronunciation_overrides.yaml`
+    2. `config/pronunciation_lexicon.json` (sección del idioma y/o entradas planas)
+    3. `config/pronunciation_lexicon.<lang>.json` (opcional por idioma)
+    4. `extra_overrides` (por ejemplo, `channel.tts.pronunciation_overrides`)
+    5. `<job_dir>/pronunciation_lexicon.json` (override específico del job)
+    """
+    merged: dict[str, str] = {}
+    merged.update(load_global_pronunciation_overrides(yaml_path))
+
+    base_lexicon = Path(lexicon_path) if lexicon_path is not None else DEFAULT_PRONUNCIATION_LEXICON_PATH
+    merged.update(_parse_pronunciation_lexicon_json_file(base_lexicon, language=language))
+
+    lang_base = (language or "en").strip().lower().replace("_", "-").split("-", 1)[0]
+    if lang_base:
+        lang_specific = base_lexicon.parent / f"{base_lexicon.stem}.{lang_base}{base_lexicon.suffix}"
+        merged.update(_parse_pronunciation_lexicon_json_file(lang_specific, language=language))
+
+    if extra_overrides:
+        for k, v in extra_overrides.items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                merged[k.strip()] = v.strip()
+
+    if job_dir is not None:
+        job_lexicon = Path(job_dir) / JOB_PRONUNCIATION_LEXICON_FILENAME
+        merged.update(_parse_pronunciation_lexicon_json_file(job_lexicon, language=language))
+
+    return merged
 
 
 def _match_case(source: str, replacement: str) -> str:

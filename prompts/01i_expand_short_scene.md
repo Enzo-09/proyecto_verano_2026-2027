@@ -3,8 +3,8 @@ You are expanding ONLY Scene {{scene_id}} of {{total_scenes}} ("{{chapter_title}
 GOAL — TARGETED EXPANSION WITHOUT PADDING OR REPETITION:
 - Expand ONLY this single scene from {{current_words}} words to approximately {{target_scene_words}} words (STRICT MINIMUM: {{min_scene_words}} words), written in {{language}}.
 - Keep the existing core content and chronological position of this scene intact, and deepen it with concrete, verifiable historical detail, geographical/archival context, physical evidence descriptions, or documented investigation steps drawn strictly from `FACT SHEET` and `LOCKED STORY BIBLE`.
-- NEVER pad with vague filler, rhetorical questions, melodrama, or AI clichés ("remains a mystery to this day", "shrouded in mystery", "etched in history", "that fateful day", "tapestry", "testament to", "delve").
-- If Scene {{scene_id}} is NOT the final scene ({{scene_id}} < {{total_scenes}}), STRICTLY FORBID wrap-up or conclusion clichés ("remains a mystery", "vanished without a trace", "lasting enigma", "in the annals of history", "enduring mystery", "unsolved to this day").
+- NEVER pad with vague filler, rhetorical questions, melodrama, awkward prop/tool/clothing list dumps (e.g., "built wooden planks and iron tools and wore European clothing"), or AI clichés ("riddle wrapped in a mystery", "haunting reminder", "continues to intrigue scholars and enthusiasts alike", "fraught with danger", "stood as a testament", "unexplained disappearance" repeated more than once, "remains a mystery to this day", "shrouded in mystery", "etched in history", "that fateful day", "tapestry", "testament to", "delve").
+- If Scene {{scene_id}} is NOT the final scene ({{scene_id}} < {{total_scenes}}), end with a subtle narrative bridge into the next beat, NOT a closing summary, and STRICTLY FORBID wrap-up or conclusion clichés ("remains a mystery", "vanished without a trace", "lasting enigma", "in the annals of history", "enduring mystery", "unsolved to this day"). If Scene 1, NEVER summarize the full story, reveal the ending, or write conclusion clichés.
 - Keep timeline chronology strictly consistent (never jump back to an earlier year already concluded unless explicitly framed as a flashback) and NEVER fabricate direct historical quotes or contradictory character fates.
 - NEVER repeat facts, introductions, dates, quotes, or phrasing already covered in other scenes listed below.
 - STRICT OPENING UNIQUENESS RULE: NEVER copy or paraphrase the opening sentence of any other scene listed in `OTHER SCENES ALREADY COVERED`. Keep this scene's own distinct opening sentence.
@@ -28,7 +28,7 @@ HISTORICAL CARD:
 OTHER SCENES ALREADY COVERED (DO NOT REPEAT THESE BEATS OR FACTS):
 {{already_covered_summary}}
 
-PREVIOUS SCENE TAIL (continue smoothly from here without repeating it):
+PREVIOUS SCENE COMPRESSED SUMMARY (1 sentence, max 15 words — zero raw text from previous scene):
 """
 {{prev_scene_tail}}
 """

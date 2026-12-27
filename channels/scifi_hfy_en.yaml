@@ -17,6 +17,25 @@ script:
   max_words: null
   min_scenes: null
   max_scenes: null
+  banned_cliches:
+  - the silence is comforting
+  - the silence was comforting
+  - riddle wrapped in a mystery
+  - balm to the soul
+  - a testament to nature's majesty
+  - a testament to nature's grandeur
+  - comforting cocoon
+  - gentle embrace
+  - snug embrace
+  banned_names:
+  - Elena Vasquez
+  - Marcus Vance
+  - Vance
+  - Vasquez
+  - Aria
+  - Kael
+  - Elias
+  max_same_starter_ratio: 0.45
 llm:
   provider: ollama
   model: null

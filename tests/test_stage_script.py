@@ -442,8 +442,9 @@ def test_continuity_handoff_passes_rolling_state_and_exact_120_words_and_resumes
     block2_system = str(fake_llm.calls[0]["system"])
     assert "Summary after block 1 with brass oil lamp." in block2_system
     assert "Wooden cabin, night, brass oil lamp, Sir John Franklin." in block2_system
-    assert expected_tail_120 in block2_system
-    assert "alpha20 " not in block2_system  # word #20 is outside the last 120 words
+    # Cero eco de contexto: nunca se inyectan las 120 palabras crudas de la escena anterior
+    assert expected_tail_120 not in block2_system
+    assert "alpha20 " not in block2_system
     assert "HMS Erebus" in block2_system
     assert "archive_documentary" in block2_system
     assert len(result.script.scenes) >= 2

@@ -180,3 +180,213 @@ def test_curated_edge_spanish_voices_listed_and_previewable(tmp_path: Path, monk
             audio_resp = client.get(data["url"])
             assert audio_resp.status_code == 200
             assert len(audio_resp.content) > 0
+
+
+# ---------------------------------------------------------------------------
+# Tests de estilo oral, QA gates y léxico TTS para canales en español
+# ---------------------------------------------------------------------------
+
+
+def test_spanish_channels_yaml_load_banned_cliches_names_and_thresholds() -> None:
+    """Valida carga de los 3 YAML en español (`misterio_es`, `relatos_nocturnos_es`, `confesiones_venganza_es`)."""
+    expected_thresholds = {
+        "misterio_es.yaml": 0.60,
+        "relatos_nocturnos_es.yaml": 0.45,
+        "confesiones_venganza_es.yaml": 0.60,
+    }
+    required_cliches = {
+        "en el corazón de",
+        "un escalofriante recordatorio",
+        "un testimonio silencioso",
+        "sumergirse en el tapiz de",
+        "el velo del misterio",
+        "bálsamo para el alma",
+        "abrazo acogedor",
+        "un enigma envuelto en un misterio",
+    }
+    required_names = {"Elena Vásquez", "Dr. Vance", "Mateo Vance", "Elías"}
+
+    for filename, expected_ratio in expected_thresholds.items():
+        cfg, _ = load_channel_config(REPO_ROOT / "channels" / filename)
+        assert cfg.language == "es"
+        assert cfg.script.max_same_starter_ratio == pytest.approx(expected_ratio)
+        cliches_lower = {c.lower() for c in cfg.script.banned_cliches}
+        assert required_cliches.issubset(cliches_lower), f"Faltan clichés ES en {filename}"
+        assert required_names.issubset(set(cfg.script.banned_names)), f"Faltan nombres ES en {filename}"
+
+
+def test_spanish_oral_style_directive_injected_only_when_language_is_es() -> None:
+    """Verifica que `_render_prompt` inyecte directivas de español oral y ritmo TTS cuando `language == 'es'`."""
+    es_prompt = stage_script._render_prompt(
+        PROMPTS_DIR,
+        stage_script.PROMPT_BLOCK_WRITER_ARCHIVE,
+        language="es",
+        channel_name="Archivos del Umbral",
+        channel_mode="archive_documentary",
+        block_index=1,
+        total_blocks=4,
+    )
+    assert "DIRECTIVA OBLIGATORIA DE ESPAÑOL ORAL NATURAL" in es_prompt
+    assert "en el corazón de" in es_prompt
+    assert "RITMO DE PUNTUACIÓN PARA TTS EN ESPAÑOL" in es_prompt
+
+    en_prompt = stage_script._render_prompt(
+        PROMPTS_DIR,
+        stage_script.PROMPT_BLOCK_WRITER_ARCHIVE,
+        language="en",
+        channel_name="Uncharted Archive",
+        channel_mode="archive_documentary",
+        block_index=1,
+        total_blocks=4,
+    )
+    assert "DIRECTIVA OBLIGATORIA DE ESPAÑOL ORAL NATURAL" not in en_prompt
+
+
+def test_spanish_qa_gates_detect_cliches_names_meta_leaks_and_starter_monotony() -> None:
+    """Valida `banned_cliche`, `banned_llm_name`, `meta_leak` y `starter_monotony` sobre textos en español."""
+    from src.models import Scene, ScriptDocument
+    from src.script_guards import (
+        detect_configurable_banned_cliches,
+        detect_configurable_banned_names,
+        detect_meta_leaks,
+        detect_same_starter_monotony,
+        run_script_console_qa_gate,
+    )
+
+    misterio_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "misterio_es.yaml")
+    relatos_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "relatos_nocturnos_es.yaml")
+
+    # 1) banned_cliche + banned_llm_name en español
+    cliche_text = (
+        "En el corazón de los Andes, Elena Vásquez y el Dr. Vance hallaron un testimonio silencioso "
+        "que parecía un enigma envuelto en un misterio. Mateo Vance y Elías describieron la niebla "
+        "como un bálsamo para el alma bajo el velo del misterio."
+    )
+    cliche_hits = [h.lower() for h in detect_configurable_banned_cliches(cliche_text, extra_cliches=misterio_cfg.script.banned_cliches)]
+    assert "en el corazón de" in cliche_hits
+    assert "un testimonio silencioso" in cliche_hits
+    assert "un enigma envuelto en un misterio" in cliche_hits
+    assert "bálsamo para el alma" in cliche_hits
+    assert "el velo del misterio" in cliche_hits
+
+    name_hits = detect_configurable_banned_names(cliche_text, extra_names=misterio_cfg.script.banned_names)
+    assert "Elena Vásquez" in name_hits
+    assert "Dr. Vance" in name_hits
+    assert "Mateo Vance" in name_hits
+    assert "Elías" in name_hits
+
+    # 2) meta_leak en español
+    meta_text = (
+        "El narrador está sentado junto a la ventana. La hora es medianoche y el clima es frío. "
+        "Escena 3 comienza cuando la cámara recorre el pasillo oscuro. Acotación: pausa larga."
+    )
+    meta_hits = [h.lower() for h in detect_meta_leaks(meta_text)]
+    assert any("el narrador está" in h for h in meta_hits)
+    assert any("la hora es" in h for h in meta_hits)
+    assert any("el clima es" in h for h in meta_hits)
+    assert any("escena 3" in h for h in meta_hits)
+    assert any("la cámara" in h for h in meta_hits)
+    assert any("acotación" in h for h in meta_hits)
+
+    # 3) starter_monotony en español (`Los ...`, `Un ...`, `En ...`) y calibración documental vs nocturno
+    es_50_pct = (
+        "Los vecinos escucharon un golpe seco en el portón. "
+        "Los relojes del pueblo marcaron las dos en punto. "
+        "Los perros dejaron de ladrar frente a la plaza. "
+        "Los faroles parpadearon bajo la llovizna fría. "
+        "Los cuadernos de guardia quedaron abiertos sobre la mesa. "
+        "Nadie encontró huellas frescas junto al muro de piedra. "
+        "Horas después, un guardia revisó las llaves del depósito. "
+        "Afuera, la neblina cubría el camino hacia el puente. "
+        "Dentro de la comisaría, el teléfono sonó sin respuesta. "
+        "Aquella madrugada cambió para siempre la rutina del valle."
+    )
+    assert detect_same_starter_monotony(es_50_pct, max_ratio=0.45, min_count=4)
+    assert detect_same_starter_monotony(
+        "En 1947 llegó el telegrama. En 1948 salió la nota. En 1950 cerraron el expediente. En 1952 publicaron el informe. Nadie respondió.",
+        max_ratio=0.45,
+        min_count=4,
+    )
+    assert detect_same_starter_monotony(
+        "Un ruido despertó a la casa. Un reflejo cruzó el vidrio. Un paso crujió en el pasillo. Un golpe cerró la puerta. Nadie habló.",
+        max_ratio=0.45,
+        min_count=4,
+    )
+
+    doc_report = run_script_console_qa_gate(
+        ScriptDocument(
+            job_id="es_doc_qa",
+            channel_id=misterio_cfg.channel_id,
+            title="El expediente del valle",
+            language="es",
+            target_duration_sec=120,
+            scenes=[Scene(scene_id=1, narration_text=es_50_pct, visual_prompt="Valle", mood="mysterious")],
+        ),
+        channel_cfg=misterio_cfg,
+    )
+    # 50% en documental ES es WARNING no bloqueante
+    assert [e for e in doc_report.errors if e.category == "starter_monotony"] == []
+    assert [w for w in doc_report.warnings if w.category == "starter_monotony"]
+
+    nocturno_report = run_script_console_qa_gate(
+        ScriptDocument(
+            job_id="es_nocturno_qa",
+            channel_id=relatos_cfg.channel_id,
+            title="La madrugada del valle",
+            language="es",
+            target_duration_sec=120,
+            scenes=[Scene(scene_id=1, narration_text=es_50_pct, visual_prompt="Valle", mood="calm")],
+        ),
+        channel_cfg=relatos_cfg,
+    )
+    # 50% en relatos_nocturnos_es es ERROR bloqueante (> 0.45)
+    assert [e for e in nocturno_report.errors if e.category == "starter_monotony"]
+
+
+def test_spanish_pronunciation_lexicon_applies_pre_tts_and_keeps_subtitles_clean(tmp_path: Path) -> None:
+    """Confirma soporte `es` en `pronunciation_lexicon.json` para Kokoro/TTS preservando ortografía en subtítulos."""
+    from src.models import Scene, ScriptDocument, TimestampsDocument, WordTimestamp
+    from src.providers.tts import KokoroTTSProvider
+    from src.subtitles import align_timestamps_with_script, compile_srt_captions
+    from src.tts_text_normalizer import load_pronunciation_lexicon, normalize_text_for_tts
+
+    es_lex = load_pronunciation_lexicon("es", lexicon_path=REPO_ROOT / "config" / "pronunciation_lexicon.json")
+    assert es_lex["FBI"] == "Efe Be I"
+    assert es_lex["Dyatlov"] == "Diát-lof"
+    assert es_lex["WiFi"] == "Guai-fai"
+
+    # Kokoro local con language="es" debe resolver la sección "es" del lexicón
+    kokoro_es = KokoroTTSProvider(language="es")
+    resolved = kokoro_es._resolve_pronunciation_overrides()
+    assert resolved.get("FBI") == "Efe Be I"
+    assert resolved.get("Dyatlov") == "Diát-lof"
+
+    original_text = "El FBI revisó el expediente Dyatlov sin señal WiFi."
+    tts_text = normalize_text_for_tts(original_text, language="es", phonetic_lexicon=resolved)
+    assert "efe be i" in tts_text.lower()
+    assert "Diát-lof" in tts_text
+    assert "Guai-fai" in tts_text
+
+    # Los subtítulos mantienen la ortografía original correcta del guion
+    script = ScriptDocument(
+        job_id="es_lex_sub",
+        channel_id="misterio_es",
+        title="Expediente Dyatlov",
+        language="es",
+        target_duration_sec=10,
+        scenes=[Scene(scene_id=1, narration_text=original_text, visual_prompt="Archivo", mood="mysterious")],
+    )
+    words = [
+        WordTimestamp(word=w, start_ms=i * 300, end_ms=(i + 1) * 300, probability=0.99)
+        for i, w in enumerate(original_text.split())
+    ]
+    ts = TimestampsDocument(language="es", words=words)
+    aligned = align_timestamps_with_script(ts, script)
+    srt_path = tmp_path / "es_subtitles.srt"
+    compile_srt_captions(aligned, srt_path)
+    srt = srt_path.read_text(encoding="utf-8")
+    assert "FBI" in srt
+    assert "Dyatlov" in srt
+    assert "WiFi" in srt
+    assert "Diát-lof" not in srt
+

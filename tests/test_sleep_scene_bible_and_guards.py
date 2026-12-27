@@ -357,11 +357,12 @@ def test_sleep_stage_persists_scene_bible_passes_last_paragraph_and_repairs_span
     assert saved_bible.time_of_day == "night"
     assert len(saved_bible.location_progression) == 3
 
-    # Verifica que el writer del bloque 2 recibió el sleep_scene_bible y el último párrafo del bloque 1
-    writer_prompts = [s for s in captured_systems if "CONTRATO FIJO DE ESCENA DEL EPISODIO" in s]
+    # Verifica que el writer del bloque 2 recibió el escenario compacto y el resumen 1 línea del bloque 1
+    writer_prompts = [s for s in captured_systems if "REGLAS COMPACTAS (`sleep_history`)" in s]
     assert len(writer_prompts) >= 2
     assert "Renaissance Florence, 1482" in writer_prompts[1]
-    assert "A single brass farol glows beside the stone arch" in writer_prompts[1]
+    assert "Walking calmly beside the Arno in Florence at night." in writer_prompts[1]
+    assert len(writer_prompts[1]) // 4 <= 2000
 
     # Verifica que el chequeo post-guion reparó 'farol' -> 'lantern' en el guion final
     full_narration = "\n".join(sc.narration_text for sc in result.script.scenes)

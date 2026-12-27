@@ -328,11 +328,12 @@ def test_enforce_per_scene_qa_regenerates_only_failed_scene_and_passes_reasons()
     assert "Georg Friedrich Daumer" in updated.scenes[1].narration_text
     assert "October 17, 1829" in updated.scenes[1].narration_text
 
-    # El prompt del reintento recibió el motivo exacto, story_bible y las últimas 2 oraciones de escena 1
+    # El prompt del reintento recibió el motivo exacto, story_bible particionado y resumen comprimido (0 texto crudo previo)
     retry_system = llm.calls[0]["system"]
     assert "1840" in retry_system
     assert "Paris" in retry_system
-    assert "Town watchmen led the exhausted youth to the police station." in retry_system
+    assert "Town watchmen led the exhausted youth to the police station." not in retry_system
+    assert "ALREADY_COVERED_DO_NOT_REPEAT" in retry_system
     assert "Kaspar Hauser" in retry_system
 
 
@@ -513,13 +514,13 @@ def test_stage_script_persists_story_bible_and_injects_memory_into_each_scene_pr
     assert persisted_sb.canonical_subject == "Kaspar Hauser"
     assert persisted_sb.canonical_timeframe == "1828-1833"
 
-    # 2. El prompt del bloque 2 recibió story_bible, el ítem 2 de scene_outline, las últimas 2 oraciones y reglas en inglés
+    # 2. El prompt compacto del bloque 2 recibió anclaje del caso, beat/entidades de esta escena y resumen 1 línea (sin volcado completo de story_bible JSON)
     block2_system_prompt = llm.calls[3]["system"]
-    assert "MANDATORY ENGLISH CONTINUITY & ANTI-DRIFT RULE" in block2_system_prompt
-    assert "ENGLISH TTS PRONUNCIATION RULE" in block2_system_prompt
-    assert '"canonical_subject": "Kaspar Hauser"' in block2_system_prompt
-    assert '"scene_title": "Custody and Cellar Attack"' in block2_system_prompt
-    assert "Watchmen escorted the bewildered teenager directly to the municipal guardhouse." in block2_system_prompt
+    assert "Kaspar Hauser" in block2_system_prompt
+    assert "Arrival in Nuremberg" in block2_system_prompt
+    assert "verified_timeline" not in block2_system_prompt
+    assert "Watchmen escorted the bewildered teenager directly to the municipal guardhouse." not in block2_system_prompt
+    assert len(block2_system_prompt) // 4 <= 2000
 
     # 3. Preflight corrupto fue rechazado y se conservó el guion válido
     assert "Paris" not in result.script.scenes[1].narration_text
@@ -813,3 +814,171 @@ def test_disjoint_scene_fact_plan_assigns_unique_events_per_scene() -> None:
     assert "Scene 2 opening" in openings_text
     assert "Scene 3 opening" in openings_text
     assert "In 1974, new radiographs exposed the gears." in openings_text
+
+
+def test_timeline_date_contradiction_deterministic_fallback_job_20261227_004(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Reproduce exactamente el log de Job 20261227_004:
+    Scene 5 menciona 'December 24, 1930' contradiciendo verified_timeline canonical milestone
+    1930-12-25 (December 25, 1930). Tras agotar los 3 reintentos del LLM, el fallback determinístico
+    reemplaza 'December 24, 1930' por 'December 25, 1930' (formato humano, NO ISO), loguea WARNING
+    y re-valida la escena sin abortar el job.
+    """
+    import logging
+
+    from src.script_guards import format_date_matching_style
+
+    # Verificar preservación de formato textual en todos los estilos soportados
+    assert format_date_matching_style("December 24, 1930", 1930, 12, 25) == "December 25, 1930"
+    assert format_date_matching_style("December 24th, 1930", 1930, 12, 25) == "December 25th, 1930"
+    assert format_date_matching_style("24 December 1930", 1930, 12, 25) == "25 December 1930"
+    assert format_date_matching_style("24 de diciembre de 1930", 1930, 12, 25) == "25 de diciembre de 1930"
+    assert format_date_matching_style("1930-12-24", 1930, 12, 25) == "1930-12-25"
+
+    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "horror_nosleep_en.yaml")
+    story_bible = StoryBible(
+        canonical_subject="SS Baychimo",
+        canonical_location="Beaufort Sea, Alaska",
+        canonical_timeframe="1930-1931",
+        verified_timeline=[
+            StoryBibleTimelineEntry(
+                date="1930-12-25",
+                event="Wireless stations logged the final winter anchorage sighting of the SS Baychimo.",
+            ),
+            StoryBibleTimelineEntry(
+                date="1931-10-01",
+                event="Pack ice trapped the SS Baychimo near Barrow, Alaska.",
+            ),
+        ],
+        canonical_entities=["SS Baychimo", "Beaufort Sea", "Alaska", "Barrow"],
+        scene_outline=[
+            StoryBibleSceneOutlineItem(
+                scene_index=i,
+                scene_title=f"Chapter {i}",
+                narrative_focus=f"Verified event {i} of SS Baychimo in Alaska.",
+                primary_milestone_date="1930-12-25" if i == 5 else None,
+                primary_milestone=(
+                    "Wireless stations logged the final winter anchorage sighting of the SS Baychimo."
+                    if i == 5
+                    else None
+                ),
+            )
+            for i in range(1, 6)
+        ],
+    )
+    story_bible_json = story_bible.model_dump_json(indent=2)
+
+    bad_scene_5_text = (
+        "Archival wireless logs from Alaska recorded that the SS Baychimo held its winter anchorage "
+        "on December 24, 1930 before drifting north across the Beaufort Sea."
+    )
+
+    # Verificar que el validador emite exactamente el mensaje del log de Job 20261227_004
+    initial_issues = validate_scene_against_story_bible(bad_scene_5_text, story_bible, scene_id=5)
+    assert len(initial_issues) == 1
+    assert initial_issues[0].kind == "timeline_date_contradiction"
+    assert initial_issues[0].quote == "December 24, 1930"
+    assert (
+        "Scene 5 mentions date 'December 24, 1930', which contradicts verified_timeline "
+        "canonical milestone 1930-12-25 (December 25, 1930)"
+    ) in initial_issues[0].reason
+
+    script = ScriptDocument(
+        job_id="20261227_004",
+        channel_id=channel_cfg.channel_id,
+        title="The Ghost Ship SS Baychimo",
+        language="en",
+        target_duration_sec=300,
+        scenes=[
+            Scene(
+                scene_id=1,
+                chapter_title="Frozen Hull",
+                narration_text=(
+                    "Steel rivets groaned across the Beaufort Sea as the SS Baychimo vanished into Arctic fog "
+                    "off the coast of Alaska, leaving coastal observers staring at empty pack ice."
+                ),
+                visual_prompt="Arctic freighter",
+                mood="mysterious",
+            ),
+            Scene(
+                scene_id=2,
+                chapter_title="Cargo Route",
+                narration_text=(
+                    "Built for harsh fur trading runs, the SS Baychimo carried pelts along remote settlements "
+                    "bordering the Beaufort Sea while crews tracked shifting autumn currents near Barrow."
+                ),
+                visual_prompt="Cargo ship",
+                mood="serious",
+            ),
+            Scene(
+                scene_id=3,
+                chapter_title="Trapped in Pack Ice",
+                narration_text=(
+                    "Heavy floes closed around the rudder near Barrow on October 1, 1931, forcing the crew "
+                    "of the SS Baychimo to haul supplies onto shore."
+                ),
+                visual_prompt="Pack ice",
+                mood="tense",
+            ),
+            Scene(
+                scene_id=4,
+                chapter_title="Vanished Overnight",
+                narration_text=(
+                    "Blizzard winds tore away the mooring lines in Alaska, and daylight revealed only broken "
+                    "pressure ridges where the SS Baychimo had rested hours earlier."
+                ),
+                visual_prompt="Snowstorm",
+                mood="eerie",
+            ),
+            Scene(
+                scene_id=5,
+                chapter_title="Winter Anchorage Log",
+                narration_text=bad_scene_5_text,
+                visual_prompt="Radio logbook",
+                mood="reflective",
+            ),
+        ],
+    )
+
+    # El LLM falla los 3 reintentos devolviendo exactamente la misma fecha contradictoria
+    llm = _SeqFakeLLM(
+        [
+            _resp(SceneRegenerationOutput(narration_text=bad_scene_5_text)),
+            _resp(SceneRegenerationOutput(narration_text=bad_scene_5_text)),
+            _resp(SceneRegenerationOutput(narration_text=bad_scene_5_text)),
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING):
+        updated = stage_script._enforce_per_scene_story_bible_qa(
+            resolved_job_id="20261227_004",
+            script=script,
+            story_bible=story_bible,
+            story_bible_json=story_bible_json,
+            channel_cfg=channel_cfg,
+            prompts_root=PROMPTS_DIR,
+            provider=llm,
+            track=lambda r: r,
+            temperature=0.3,
+            configured_max_tokens=512,
+        )
+
+    # Se agotaron exactamente los 3 reintentos y luego el fallback determinístico reparó la Escena 5
+    assert len(llm.calls) == stage_script.MAX_SCENE_QA_RETRIES
+    repaired_s5 = updated.scenes[4].narration_text
+    assert "December 25, 1930" in repaired_s5
+    assert "December 24, 1930" not in repaired_s5
+    assert "1930-12-25" not in repaired_s5  # Debe usar formato humano, no ISO
+
+    # Debe haber logueado un WARNING con el reemplazo aplicado
+    assert any(
+        rec.levelno == logging.WARNING
+        and "timeline_date_contradiction" in rec.getMessage()
+        and "December 24, 1930" in rec.getMessage()
+        and "December 25, 1930" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # La escena reparada pasa la re-validación sin errores
+    assert validate_scene_against_story_bible(repaired_s5, story_bible, scene_id=5) == []

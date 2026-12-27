@@ -11,7 +11,8 @@ TEMA BLINDADO: el plano trata EXCLUSIVAMENTE sobre "{{topic}}". Prohibido incorp
 
 REGLAS CRÍTICAS ANTI-LOOP, ESCENARIO ÚNICO CONTINUO Y BLOQUEO AMBIENTAL:
 1. ESCENARIO ÚNICO Y CONTINUO (`setting_bible` / `sleep_scene_bible`) Y ARCO EN 4 FASES SUAVES:
-   - Definí UN ÚNICO lugar físico coherente para todo el video (por defecto, mantené todo el episodio en el MISMO escenario físico; solo permití micro-desplazamientos continuos y explícitos dentro del mismo entorno, ej. entrada del muelle de madera -> pasarela junto al agua -> banco al final del muelle -> rincón resguardado del mismo muelle).
+   - Definí UN ÚNICO lugar físico coherente para todo el video (por defecto, mantené todo el episodio en el MISMO escenario físico, época exacta y tono — PROHIBIDO usar un marco narrativo o intro separada en otra época/lugar, por ejemplo un prólogo junto a una chimenea medieval si la historia transcurre en otro sitio, y PROHIBIDO saltar bruscamente a otro personaje o escenario; solo permití micro-desplazamientos continuos y explícitos dentro del mismo entorno, ej. entrada del muelle de madera -> pasarela junto al agua -> banco al final del muelle -> rincón resguardado del mismo muelle).
+   - La Escena 1 (`block_index: 1`) DEBE comenzar directamente dentro del mundo tranquilo del protagonista (sin introducción separada ni dispositivo de encuadre en otra época). Las escenas siguientes continúan exactamente el mismo momento de manera fluida.
    - PROHIBIDOS LOS SALTOS DE HABITACIÓN, POSTURA, PAISAJE O BIOMA (ej. nunca pasar de estar sentado frente a la chimenea con una vela a aparecer sentado en la cama con una lámpara de aceite, ni de un muelle junto al mar a una biblioteca oscura). Si el recorrido incluye un cambio de espacio o postura (por ejemplo, de la chimenea al dormitorio), planificá explícitamente 2 o 3 oraciones de transición física y sensorial (levantarse, caminar, dejar/llevar la luz, acostarse) y una fuente de luz coherente.
    - Estructurá obligatoriamente el arco del episodio en **4 fases suaves dentro del MISMO entorno**:
      1. **Llegada tranquila** (Bloques iniciales): asentarse en el lugar, percibir la luz crepuscular/nocturna y el sonido ambiente de fondo.
@@ -41,14 +42,15 @@ REGLAS ESTRICTAS DE SLEEP HISTORY (`sleep_history`):
    - `tone_profile` debe ser siempre `"calm_sleep"`.
    - Mantené estrictamente **SEGUNDA PERSONA PRESENTE** ("You step...", "You notice...", "You feel..." / "Das un paso...", "Notas...") desde el PRIMER beat del Bloque 1 hasta la última oración del episodio. PROHIBIDO cambiar a tiempo pasado.
    - ESTRICTAMENTE PROHIBIDO planificar una introducción enciclopédica en tercera persona que luego salte a segunda persona.
-2. CONSISTENCIA ESTRICTA DE NOMBRES DE PERSONAJES:
+2. CONSISTENCIA ESTRICTA Y REALISMO DE NOMBRES DE PERSONAJES:
+   - El protagonista y cada personaje secundario deben tener nombres sobrios, creíbles y fieles a la época; ESTRICTAMENTE PROHIBIDO usar nombres cliché de IA como `Elena Vasquez`, `Marcus Vance`, `Aria`, `Kael` o `Elias`.
    - Cada personaje secundario debe tener un nombre único y distinto. NUNCA asignes el mismo nombre al narrador/protagonista y a otro personaje de la escena.
    - Variá los beats por espacios, gestos cotidianos y sensaciones táctiles concretas sin repetir constantemente el mismo nombre propio.
 3. PROSA SIMPLE, CONCRETA, TÁCTIL Y TONO 100% CALMO:
    - Prohibido tono académico/enciclopédico ("historians debate", "some sources suggest", "remains unclear").
    - Prohibido suspenso, giros dramáticos, diálogos rápidos, peligro, trampas o palabras de alerta ("trap", "thick with anticipation", "ambush", "danger", "panic").
    - VOCABULARIO SLEEP-SAFE (LISTA NEGATIVA ESTRICTA): ESTRICTAMENTE PROHIBIDO planificar o usar vocabulario inquietante, lúgubre o perturbador (`eerily`, `eerie`, `decaying`, `decay`, `oppressive`, `ominous`, `creepy`, `haunting`, `haunted`, `dread`, `unsettling`, `foreboding`, `ghastly`, `macabre`, `suffocating`, `claustrophobic`, `rotting`, `nightmare`, `spooky`, `chilling`, `sinister`, `menacing`), INCLUSO NEGADO (nunca `"not oppressive"` ni `"nothing eerie"`). Usá siempre imaginería cálida, serena y reconfortante.
-   - Prohibido planificar clichés de IA o adjetivos repetitivos de sueño ("soothing", "comforting", "gentle", "lullaby for the mind", "balm to the soul", "symphony of sensory delights", "comforting cocoon", "exudes a homely atmosphere", "fills your nostrils", "gentle embrace", "snug embrace", "testament to", "tapestry"). Priorizá descripciones sensoriales concretas y variadas (sonidos, texturas, temperatura, olor).
+   - Prohibido planificar clichés de IA, frases recicladas ("the silence is comforting", "the silence was comforting", "a testament to nature's majesty") o adjetivos repetitivos de sueño ("soothing", "comforting", "gentle", "lullaby for the mind", "balm to the soul", "symphony of sensory delights", "comforting cocoon", "exudes a homely atmosphere", "fills your nostrils", "gentle embrace", "snug embrace", "testament to", "tapestry"). Priorizá descripciones sensoriales concretas y variadas (sonidos, texturas, temperatura, olor).
    - Usá exclusivamente `period_material_vocabulary` y evitá todo lo listado en `anachronisms_to_avoid`.
 
 ESQUEMA JSON:

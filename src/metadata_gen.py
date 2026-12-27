@@ -2273,6 +2273,9 @@ def generate_metadata(
     )
     provider = llm or OpenAICompatibleLLM(
         model=resolved_channel.llm.model,
+        structured_model=resolved_channel.llm.structured_model,
+        prose_model=resolved_channel.llm.prose_model,
+        default_task_type="structured",
         max_tokens=metadata_max_tokens,
         timeout=DEFAULT_METADATA_TIMEOUT_SEC,
     )

@@ -28,6 +28,7 @@ from src.tts_text_normalizer import (
     apply_tts_phonetic_lexicon,
     clean_single_newlines,
     load_global_pronunciation_overrides,
+    load_pronunciation_lexicon,
     normalize_english_roman_numerals,
     normalize_text_for_tts,
     normalize_tts_punctuation,
@@ -548,6 +549,7 @@ class EdgeTTSProvider(TTSProvider):
         fallback_to_kokoro: bool = True,
         kokoro_fallback: KokoroTTSProvider | None = None,
         pronunciation_overrides: dict[str, str] | None = None,
+        job_dir: str | Path | None = None,
     ) -> None:
         self.language = language
         self.max_chars = max_chars
@@ -557,13 +559,15 @@ class EdgeTTSProvider(TTSProvider):
         self.fallback_to_kokoro = fallback_to_kokoro
         self._kokoro_fallback = kokoro_fallback
         self.pronunciation_overrides = dict(pronunciation_overrides or {})
+        self.job_dir = Path(job_dir) if job_dir is not None else None
         self._logger = get_logger(__name__)
 
     def _resolve_pronunciation_overrides(self) -> dict[str, str]:
-        merged = load_global_pronunciation_overrides()
-        if self.pronunciation_overrides:
-            merged.update(self.pronunciation_overrides)
-        return merged
+        return load_pronunciation_lexicon(
+            self.language,
+            job_dir=self.job_dir,
+            extra_overrides=self.pronunciation_overrides or None,
+        )
 
     @staticmethod
     def _format_rate(speed: float) -> str:
@@ -576,6 +580,7 @@ class EdgeTTSProvider(TTSProvider):
                 language=self.language,
                 max_chars=self.max_chars,
                 pronunciation_overrides=self.pronunciation_overrides,
+                job_dir=self.job_dir,
             )
         return self._kokoro_fallback
 
@@ -688,6 +693,7 @@ class KokoroLocalProvider(TTSProvider):
         timeout: float = 120.0,
         max_chars: int = DEFAULT_MAX_CHARS,
         pronunciation_overrides: dict[str, str] | None = None,
+        job_dir: str | Path | None = None,
     ) -> None:
         load_dotenv()
         self.base_url = (base_url if base_url is not None else os.getenv("KOKORO_BASE_URL")) or None
@@ -697,13 +703,32 @@ class KokoroLocalProvider(TTSProvider):
         self.timeout = timeout
         self.max_chars = max_chars
         self.pronunciation_overrides = dict(pronunciation_overrides or {})
+        self.job_dir = Path(job_dir) if job_dir is not None else None
         self._logger = get_logger(__name__)
 
+    @staticmethod
+    def _lang_code_to_iso(lang_code: str) -> str:
+        mapping = {
+            "a": "en",
+            "b": "en",
+            "e": "es",
+            "f": "fr",
+            "h": "hi",
+            "i": "it",
+            "j": "ja",
+            "p": "pt",
+            "z": "zh",
+        }
+        key = (lang_code or "a").strip().lower()
+        return mapping.get(key, key)
+
     def _resolve_pronunciation_overrides(self) -> dict[str, str]:
-        merged = load_global_pronunciation_overrides()
-        if self.pronunciation_overrides:
-            merged.update(self.pronunciation_overrides)
-        return merged
+        lang_hint = self._lang_code_to_iso(self.lang_code)
+        return load_pronunciation_lexicon(
+            lang_hint,
+            job_dir=self.job_dir,
+            extra_overrides=self.pronunciation_overrides or None,
+        )
 
     def _synthesize_via_http(self, chunks: list[str], voice: str, speed: float, target_wav: Path) -> float:
         assert self.base_url is not None
@@ -775,7 +800,7 @@ class KokoroLocalProvider(TTSProvider):
         speed: float = 1.0,
     ) -> float:
         cleaned_text, cleaned_voice = _validate_synthesis_args(text, voice, speed)
-        lang_hint = "en" if self.lang_code in {"a", "b"} else self.lang_code
+        lang_hint = self._lang_code_to_iso(self.lang_code)
         normalized_text = normalize_text_for_tts(
             cleaned_text,
             language=lang_hint,
@@ -836,6 +861,7 @@ class KokoroTTSProvider(TTSProvider):
         model_url: str = KOKORO_MODEL_URL,
         voices_url: str = KOKORO_VOICES_URL,
         pronunciation_overrides: dict[str, str] | None = None,
+        job_dir: str | Path | None = None,
     ) -> None:
         self.language = language
         self.lang = resolve_kokoro_lang(language)
@@ -845,6 +871,7 @@ class KokoroTTSProvider(TTSProvider):
         self.model_url = model_url
         self.voices_url = voices_url
         self.pronunciation_overrides = dict(pronunciation_overrides or {})
+        self.job_dir = Path(job_dir) if job_dir is not None else None
         self._kokoro: Any = None
         self._blended_style_cache: dict[str, Any] = {}
         self._logger = get_logger(__name__)
@@ -852,10 +879,11 @@ class KokoroTTSProvider(TTSProvider):
         self.last_cost_usd: float = 0.0
 
     def _resolve_pronunciation_overrides(self) -> dict[str, str]:
-        merged = load_global_pronunciation_overrides()
-        if self.pronunciation_overrides:
-            merged.update(self.pronunciation_overrides)
-        return merged
+        return load_pronunciation_lexicon(
+            self.language,
+            job_dir=self.job_dir,
+            extra_overrides=self.pronunciation_overrides or None,
+        )
 
     @property
     def model_path(self) -> Path:
@@ -1052,6 +1080,7 @@ def build_tts_provider(
     *,
     language: str = "en",
     pronunciation_overrides: dict[str, str] | None = None,
+    job_dir: str | Path | None = None,
 ) -> TTSProvider:
     """Factory centralizada para instanciar el proveedor TTS configurado en un canal."""
     normalized = provider_name.strip().lower()
@@ -1060,14 +1089,19 @@ def build_tts_provider(
             language=language,
             fallback_to_kokoro=True,
             pronunciation_overrides=pronunciation_overrides,
+            job_dir=job_dir,
         )
     if normalized == "kokoro":
         return KokoroTTSProvider(
             language=language,
             pronunciation_overrides=pronunciation_overrides,
+            job_dir=job_dir,
         )
     if normalized in {"kokoro_local", "kokoro-local"}:
-        return KokoroLocalProvider(pronunciation_overrides=pronunciation_overrides)
+        return KokoroLocalProvider(
+            pronunciation_overrides=pronunciation_overrides,
+            job_dir=job_dir,
+        )
     if normalized == "elevenlabs":
         return ElevenLabsProvider()
     raise ValueError(

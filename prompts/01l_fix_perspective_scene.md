@@ -12,7 +12,7 @@ RULES (NON-NEGOTIABLE):
 - DO NOT introduce meta-commentary, headings, markdown, or bracketed cues.
 - Continue smoothly from `PREVIOUS SCENE ENDING` without repeating it.
 
-PREVIOUS SCENE ENDING:
+PREVIOUS SCENE COMPRESSED SUMMARY (1 sentence, max 15 words — zero raw text from previous scene):
 """
 {{prev_scene_tail}}
 """

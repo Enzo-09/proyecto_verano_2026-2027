@@ -614,19 +614,24 @@ class LLMConfig(StrictModel):
 
     provider: NonBlankStr
     model: NonBlankStr | None = None
+    structured_model: NonBlankStr | None = None
+    prose_model: NonBlankStr | None = None
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     max_tokens: int | None = Field(default=None, ge=1)
     num_ctx: int | None = Field(default=None, ge=1024)
 
 
 class ScriptConfig(StrictModel):
-    """Configuración opcional de duración, extensión y segmentación del guion."""
+    """Configuración opcional de duración, extensión, segmentación y filtros QA del guion."""
 
     target_duration_sec: int | None = Field(default=None, gt=0)
     min_words: int | None = Field(default=None, ge=1)
     max_words: int | None = Field(default=None, ge=1)
     min_scenes: int | None = Field(default=None, ge=1)
     max_scenes: int | None = Field(default=None, ge=1)
+    banned_cliches: list[str] = Field(default_factory=list)
+    banned_names: list[str] = Field(default_factory=list)
+    max_same_starter_ratio: float = Field(default=0.4, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
     def _validate_ranges(self) -> ScriptConfig:
