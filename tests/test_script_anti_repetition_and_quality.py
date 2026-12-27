@@ -85,7 +85,7 @@ def _channel(mode: str) -> ChannelConfig:
 def test_prompts_contain_anti_repetition_placeholders_and_mode_rules() -> None:
     for filename in ("01b_block_writer_archive.md", "01b_block_writer_sleep.md", "01b_block_writer.md"):
         content = (PROMPTS_DIR / filename).read_text(encoding="utf-8")
-        assert "{{covered_facts}}" in content, filename
+        assert ("{{covered_facts}}" in content or "{{covered_facts_summary}}" in content), filename
         assert "{{used_imagery}}" in content, filename
         assert "{{assigned_exclusive_facts}}" in content, filename
         assert "NINGUNA sección puede re-introducir la premisa principal" in content, filename

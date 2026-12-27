@@ -26,54 +26,39 @@ CURRENT SCENE OUTLINE ITEM (STAY STRICTLY ON THIS SCENE'S FOCUS AND MILESTONE):
 OBJETIVO ESPECÍFICO DE ESTA SECCIÓN (Arco: Hook -> Contexto -> Descubrimiento -> Evidencia -> Teorías -> Legado):
 {{section_arc_objective}}
 
-RESUMEN DE 2 LÍNEAS DE LA SECCIÓN ANTERIOR (continuá desde acá sin repetirlo):
-{{previous_section_summary}}
-
 OUTLINE NUMERADO DEL EPISODIO (escribí SOLO el objetivo del bloque marcado como actual):
 {{numbered_outline}}
 
-YA CUBIERTO — NO REPETIR (no lo vuelvas a contar, ni lo resumas, ni lo parafrasees):
-{{already_covered}}
-
-BEATS Y AÑOS YA CUBIERTOS EN ESCENAS ANTERIORES (`already_covered_beats` — PROHIBIDO re-narrarlos o re-introducirlos):
-{{already_covered_beats}}
-
-MEMORIA ANTI-REPETICIÓN — `covered_facts_summary` (lo ya narrado en escenas anteriores 1..N-1 — ESTRICTAMENTE PROHIBIDO repetirlo o parafrasearlo):
+RESUMEN BREVE (1–2 LÍNEAS) DE LO YA CONTADO EN ESCENAS ANTERIORES (`1..i-1`) — YA CUBIERTO — NO REPETIR:
 {{covered_facts_summary}}
 
-MEMORIA ANTI-REPETICIÓN — `covered_facts` (hechos, fechas, ubicaciones y citas ya cubiertos en bloques anteriores — ESTRICTAMENTE PROHIBIDO repetirlos ni re-introducirlos):
-{{covered_facts}}
+IMÁGENES YA USADAS (NO REPETIR):
+{{used_imagery}}
 
 APERTURAS DE TODAS LAS ESCENAS ANTERIORES 1..N-1 (`previous_openings` — ESTRICTAMENTE PROHIBIDO abrir con una oración o estructura parecida a CUALQUIERA de estas):
 {{previous_openings}}
 
-AÑOS VÁLIDOS PERMITIDOS DEL EPISODIO (`allowed_years` — PROHIBIDO introducir años fuera de esta lista verificada):
-{{allowed_years}}
+INSTRUCCIÓN DE VARIEDAD DE APERTURA PARA ESTA ESCENA:
+{{opening_variety_instruction}}
 
-MEMORIA ANTI-REPETICIÓN — `used_imagery` (escenas, objetos y descripciones sensoriales ya usadas — ESTRICTAMENTE PROHIBIDO repetirlas):
-{{used_imagery}}
+SEPARACIÓN TEMPORAL OBLIGATORIA (ESCENA 1 — NO MEZCLAR FECHA DE ORIGEN CON FECHA DE HALLAZGO):
+{{scene1_temporal_separation}}
 
-HECHOS CONCRETOS EXCLUSIVOS ASIGNADOS SOLO A ESTA ESCENA (`assigned_facts` — los ÚNICOS hechos nuevos y años que debe desarrollar ESTA escena; años asignados: {{assigned_years}}):
+HECHOS, AÑOS Y ENTIDADES EXCLUSIVOS ASIGNADOS SOLO A ESTA ESCENA (HARD FACT PARTITIONING — PROHIBIDO ADELANTAR AÑOS O HECHOS DE ESCENAS POSTERIORES):
+- `assigned_years` (ÚNICOS años permitidos para desarrollar en esta escena): {{assigned_years}}
+- `assigned_entities` (entidades verificadas para esta escena): {{assigned_entities}}
+- `assigned_facts`:
 {{assigned_exclusive_facts}}
 
-PUNTO DE ENLACE — últimas 2–3 oraciones reales de la escena anterior (continuá el hilo narrativo directamente desde ahí sin reiniciar el tema ni repetirlas):
+PUNTO DE ENLACE — ÚLTIMA ORACIÓN AISLADA de la escena anterior (únicamente como contexto de transición; PROHIBIDO copiarla, parafrasearla o reiniciar desde la escena anterior):
 """
-{{last_three_sentences}}
+{{last_one_sentence}}
 """
 
-ESTADO DE CONTINUIDAD ESTRICTO:
-- Resumen acumulado hasta ahora: {{rolling_summary}}
+ESTADO DE CONTINUIDAD Y PAQUETE ACOTADO DE ESTA ESCENA (SIN RESUMEN GLOBAL NI HECHOS DE ESCENAS FUTURAS):
 - Escenario y hechos activos: {{active_props_and_setting}}
-- Últimas 120 palabras exactas del bloque anterior:
-"""
-{{last_120_words}}
-"""
-- Hechos, citas y frases de cierre ya utilizados (PROHIBIDO repetirlos ni parafrasearlos):
-{{used_facts_and_quotes}}
 - Plan del bloque actual: {{current_block_json}}
-- Ficha histórica y cultura material (FUENTE DE VERDAD): {{historical_card_json}}
-- FACT SHEET VERIFICADA (ÚNICA FUENTE DE HECHOS): {{fact_sheet_json}}
-- GROUNDING EXTERNO VERIFICADO (`FACT PACK` — LISTA CERRADA DE ENTIDADES, FECHAS Y HECHOS):
+- PAQUETE DE HECHOS ACOTADO DE ESTA ESCENA (`scoped_fact_pack`):
 {{fact_pack_json}}
 
 REGLAS ABSOLUTAS DEL MODO DOCUMENTAL (`archive_documentary`):
@@ -83,14 +68,16 @@ REGLAS ABSOLUTAS DEL MODO DOCUMENTAL (`archive_documentary`):
    - REGLA ESTRICTA ANTI-REPETICIÓN ENTRE SECCIONES (DOCUMENTO CONTINUO): tratá el guion como un único documento continuo. NINGUNA sección puede re-introducir la premisa principal, reiniciar el tema desde cero, repetir la introducción ni reciclar frases descriptivas (ej. "network of tunnels", "intricate patterns"), fechas, ubicaciones, personas, instituciones o descripciones sensoriales ya mencionadas en bloques anteriores (`covered_facts` / `used_imagery`).
    - Cada sección y cada párrafo DEBE avanzar cronológica o temáticamente introduciendo evidencia nueva. Tampoco repitas ideas, frases ni estructuras entre párrafos consecutivos dentro de este mismo bloque.
    - Si el número de bloque es mayor que 1, continuá directamente desde `PUNTO DE ENLACE` (últimas 2–3 oraciones reales de la escena anterior) y respetá `covered_facts`. NO vuelvas a presentar al protagonista ni a ningún personaje, lugar o institución como nuevo, no recapitules lo anterior ni adelantes elementos de `do_not_reveal_yet`.
-2. HOOK DE RETENCIÓN DE 15–25 SEGUNDOS EN LA ESCENA 1 (Bloque 1 / `hook_paradox`) Y PROHIBICIÓN DE APERTURA TIPO WIKIPEDIA:
-   - En el Bloque 1, arrancá desde los primeros 10 segundos y abrí obligatoriamente con un **hook concreto de 15 a 25 segundos** (~35–65 palabras): un misterio específico, una paradoja histórica o una imagen física vívida situada en el punto más intrigante del caso real ANTES de dar contexto cronológico.
-   - ESTRICTAMENTE PROHIBIDO abrir como un ensayo de Wikipedia o libro de texto seco (ej. `"The Khmer Empire, centered in Angkor, experienced a significant period of rule..."`, `"[Subject], located in [Place], was a major..."`), prohibido empezar párrafos de forma repetitiva con `"In [YEAR],"` / `"In [MONTH] [YEAR],"` / `"En [AÑO],"`, y prohibido empezar con frases genéricas tipo `"In the heart of X, beneath the bustling streets..."`, `"Nestled in..."`, `"Deep in the heart of..."`.
+2. HOOK DE RETENCIÓN DE 15–25 SEGUNDOS EN LA ESCENA 1 (Bloque 1 / `hook_paradox`) Y LÍMITE DE APERTURAS `"In <año/siglo>,"`:
+   - En el Bloque 1, arrancá desde los primeros 10 segundos y abrí obligatoriamente con un **hook concreto de intriga de 15 a 25 segundos** (~35–65 palabras): un misterio específico, una paradoja histórica o una imagen física vívida situada en el punto más intrigante del caso real ANTES de dar contexto cronológico.
+   - ESTRICTAMENTE PROHIBIDO que la Escena 1 empiece con `"In <año/siglo>..."` (`^In (the )?\d`), con frases genéricas tipo `"In the heart of X, beneath the bustling streets..."` o con una definición enciclopédica estilo Wikipedia (ej. `"The Antikythera Mechanism is an ancient Greek..."`, `"The Khmer Empire, centered in Angkor, experienced a significant period of rule..."`), prohibido mezclar fecha de origen (`origin_period`) con fecha de hallazgo (`discovery_date`) en la misma frase, y prohibido adelantar años o hitos asignados a escenas posteriores (`scope_leak`).
+   - En todo el documental, como máximo DOS escenas (excluyendo Escena 1) pueden empezar con el patrón `"In <año/early/late>..."` (`^In (the )?(\d{1,4}|early|late)`). Variá siempre el arranque de cada escena (un hallazgo concreto, una persona verificada, un detalle físico, una pregunta investigativa).
    - PROHIBIDO spoilear la resolución, el desenlace final o la causa definitiva en los primeros 30 segundos (~75–90 palabras).
-3. PROGRESIÓN CRONOLÓGICA ESTRICTA Y PROHIBICIÓN DE CIERRES PREMATUROS (Bloques 1..N-1):
-   - Cada sección posterior al Hook debe avanzar estrictamente en orden cronológico (o abrir una capa nueva) introduciendo evidencia física confirmada, testigos reales, investigación y registros oficiales de `assigned_exclusive_facts`.
-   - CRONOLOGÍA CONSISTENTE: NO saltes hacia atrás a un año anterior después de haber concluido un año posterior (ej. volver a 1587 tras haber cerrado 1590), salvo que lo enmarques explícitamente como un flashback ("years earlier", "looking back to...").
-   - PROHIBICIÓN ESTRICTA DE FRASES DE CIERRE EN ESCENAS NO FINALES: si `block_index < total_blocks` (cualquier escena excepto la última), está ESTRICTAMENTE PROHIBIDO usar frases de conclusión o clichés de cierre como `"remains a mystery"`, `"vanished without a trace"`, `"lasting enigma"`, `"in the annals of history"`, `"enduring mystery"`, `"unsolved to this day"`, `"forever lost to history"`. Reservá cualquier reflexión de cierre exclusivamente para el último bloque.
+3. PROGRESIÓN CRONOLÓGICA ESTRICTA Y PROHIBICIÓN DE CIERRES DE CONCLUSIÓN EN ESCENAS INTERMEDIAS (Bloques 1..N-1):
+   - Cada sección posterior al Hook debe avanzar estrictamente en orden cronológico (o abrir una capa nueva) desarrollando EXCLUSIVAMENTE su subtema, `assigned_facts`, `assigned_years` y `assigned_entities`.
+   - CRONOLOGÍA CONSISTENTE Y CERO FUGA DE ALCANCE (`scope_leak`): NO menciones años exclusivos de escenas posteriores ni saltes hacia atrás a un año anterior después de haber concluido un año posterior.
+   - PROHIBICIÓN ESTRICTA DE CIERRES DE CONCLUSIÓN EN ESCENAS INTERMEDIAS: si `block_index < total_blocks` (escenas `1..N-1`), está ESTRICTAMENTE PROHIBIDO cerrar como si fuera el final del documental o usar clichés de cierre/relleno (`"remains a mystery"`, `"vanished without a trace"`, `"lasting enigma"`, `"in the annals of history"`, `"enduring mystery"`, `"unsolved to this day"`, `"forever lost to history"`, `"for generations to come"`, `"testament to the ingenuity"`, `"captivate the imagination"`, `"pushed to new heights"`). Cada escena intermedia DEBE cerrar abriendo la transición o incógnita concreta que da pie a la siguiente escena. Solo la última escena (`N`) puede concluir.
+   - CERO ORACIONES DUPLICADAS: nunca repitas ni parafrasees una oración (>= 10 palabras) ya usada antes en esta misma escena o en cualquier escena anterior.
    - CERO CITAS FABRICADAS NI DESTINOS CONTRADICTORIOS: NUNCA fabriques citas textuales históricas entre comillas ni inventes destinos contradictorios para personas reales. Si `verified_quotes` está vacío, narrá en prosa documental objetiva sin comillas de cita directa.
 4. PROHIBIDO CONTRADICCIONES RETÓRICAS:
    - NUNCA afirmes una causa o explicación como definitiva/probada y luego digas "todavía se debate", "remains debated" o "nadie sabe qué pasó" sobre esa misma causa.
@@ -116,10 +103,10 @@ REGLAS ABSOLUTAS DEL MODO DOCUMENTAL (`archive_documentary`):
    - Escribí prosa hablada pura y continua. PROHIBIDO incluir encabezados Markdown (`#`, `##`), numeración de capítulos o escenas (`1.`, `2.`, `Chapter 2:`, `Scene 1:`), viñetas, acotaciones entre corchetes (`[pause]`, `[music]`), comillas mal cerradas ni falsos cortes/tartamudeos de palabras (ej. `"The record... The records"`).
    - Escribí fechas, medidas y cifras técnicas en forma natural para ser leídas en voz alta.
 
-LISTA NEGRA DE CLICHÉS DE IA (prohibidos en inglés y español):
-- "drawing us closer to the truth", "that fateful day", "leaving historians and scholars to wonder", "remains a mystery to this day", "only time will tell", "shrouded in mystery", "etched in history", "the silence was deafening", "unbeknownst to", "tapestry", "tapestry of", "testament to", "delve".
+LISTA NEGRA DE CLICHÉS DE IA Y RELLENO (prohibidos en inglés y español):
+- "testament to the ingenuity", "for generations to come", "captivate the imagination", "pushed to new heights", "drawing us closer to the truth", "that fateful day", "leaving historians and scholars to wonder", "remains a mystery to this day", "only time will tell", "shrouded in mystery", "etched in history", "the silence was deafening", "unbeknownst to", "tapestry", "tapestry of", "testament to", "delve".
 
-Extensión objetivo OBLIGATORIA: {{target_words}} palabras (+/- 10%, mínimo estricto 85% de {{target_words}} palabras). Escribí 2 a 3 párrafos sustanciosos con detalle histórico concreto, contexto de archivo y pasos verificables de la investigación; NUNCA entregues un resumen breve de 1 solo párrafo ni te detengas antes de alcanzar el objetivo de palabras.
+Extensión objetivo OBLIGATORIA: {{target_words}} palabras (rango compacto ideal ~180–260 palabras, +/- 10%, sin relleno repetitivo). Escribí 2 párrafos concretos y enfocados EXCLUSIVAMENTE en `assigned_facts` y `assigned_years` de esta escena.
 
 Devolvé ÚNICAMENTE JSON válido:
 {

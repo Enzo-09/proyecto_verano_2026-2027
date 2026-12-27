@@ -1108,6 +1108,16 @@ def detect_sleep_fast_dialogue(text: str) -> list[str]:
     return matches
 
 
+def infer_sleep_narrative_perspective(first_scene_text: str) -> Literal["second_person", "third_person"]:
+    """Infiere la perspectiva narrativa fijada por Escena 1 en `sleep_history`."""
+    cleaned = (first_scene_text or "").strip()
+    if not cleaned:
+        return "second_person"
+    first_paragraphs = [p.strip() for p in _PARAGRAPH_SPLIT_RE.split(cleaned) if p.strip()]
+    opening_unit = first_paragraphs[0] if first_paragraphs else cleaned
+    return "second_person" if detect_second_person_perspective(opening_unit) else "third_person"
+
+
 def detect_sleep_perspective_shift(texts: Sequence[str]) -> list[tuple[int, str]]:
     """Detecta saltos de perspectiva en `sleep_history` (ej. intro 3.ª persona -> escena 2.ª persona).
 
@@ -2218,6 +2228,29 @@ def run_script_console_qa_gate(
                     ),
                 )
             )
+        for rep_open in detect_repeated_scene_openings(scene_texts, threshold=0.70):
+            curr_sid = (
+                scene_ids[rep_open.scene_index - 1]
+                if 1 <= rep_open.scene_index <= len(scene_ids)
+                else rep_open.scene_index
+            )
+            prev_sid = (
+                scene_ids[rep_open.prev_scene_index - 1]
+                if 1 <= rep_open.prev_scene_index <= len(scene_ids)
+                else rep_open.prev_scene_index
+            )
+            report.findings.append(
+                ScriptQAFinding(
+                    severity="error",
+                    category="repeated_scene_opening",
+                    scene_id=curr_sid,
+                    samples=(rep_open.curr_opening,),
+                    message=(
+                        f"Escena {curr_sid}: apertura repetida ({int(round(rep_open.similarity_ratio * 100))}% "
+                        f"similitud con la Escena {prev_sid}): {rep_open.curr_opening!r}."
+                    ),
+                )
+            )
 
     if test_mode:
         if total_words > 260:
@@ -2291,6 +2324,47 @@ def run_script_console_qa_gate(
                     severity="error",
                     category="topic_mismatch",
                     message=f"Guion fuera de tema: {'; '.join(topic_result.problems)}",
+                )
+            )
+
+    effective_mode = (
+        normalize_channel_mode(getattr(channel_cfg, "channel_mode", None))
+        if channel_cfg is not None
+        else "archive_documentary"
+    )
+    if effective_mode == "archive_documentary" and scenes:
+        scene_texts_all = [str(getattr(sc, "narration_text", "") or "") for sc in scenes]
+        for dup in detect_duplicate_sentences_across_scenes(scene_texts_all):
+            report.findings.append(
+                ScriptQAFinding(
+                    severity="error",
+                    category="duplicate_sentence",
+                    scene_id=dup.scene_index,
+                    message=(
+                        f"Oración duplicada (similitud={dup.similarity:.2f}, origen Escena {dup.origin_scene_index}): "
+                        f"{dup.sentence[:140]!r}"
+                    ),
+                )
+            )
+        for weak_msg in detect_scene1_weak_opening(scene_texts_all[0]):
+            report.findings.append(
+                ScriptQAFinding(
+                    severity="warning",
+                    category="scene1_weak_opening",
+                    scene_id=int(getattr(scenes[0], "scene_id", 1)),
+                    message=weak_msg,
+                )
+            )
+        for bad_idx, snippet in detect_excessive_in_period_scene_openings(scene_texts_all, max_allowed=2):
+            report.findings.append(
+                ScriptQAFinding(
+                    severity="warning",
+                    category="excessive_in_period_opening",
+                    scene_id=bad_idx,
+                    message=(
+                        f"Escena {bad_idx} abre con '{snippet}' superando el máximo de 2 escenas con "
+                        "apertura 'In <año/early/late>' en el guion."
+                    ),
                 )
             )
 
@@ -3229,6 +3303,11 @@ _PREMATURE_WRAPUP_CLICHE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"\bunsolved\s+to\s+this\s+day\b",
         r"\bforever\s+lost\s+to\s+history\b",
         r"\bto\s+this\s+day,?\s+no\s+one\s+knows\b",
+        r"\bfor\s+generations\s+to\s+come\b",
+        r"\btestament\s+to\s+the\s+ingenuity\b",
+        r"\bcaptivate(?:s|d|ing)?\s+the\s+imagination\b",
+        r"\bpushed\s+to\s+new\s+heights\b",
+        r"\bcontinue(?:s|d)?\s+to\s+(?:fascinate|captivate|inspire)\b",
         r"\bsigue\s+siendo\s+un\s+misterio\b",
         r"\bdesapareci[oó]\s+sin\s+dejar\s+rastro\b",
     )
@@ -3341,7 +3420,7 @@ def strip_script_meta_sentences(text: str) -> tuple[str, list[str]]:
 
 _ENTITY_MASK_SENTINEL = "\u241e"
 CONSECUTIVE_OVERLAP_WARNING_THRESHOLD = 0.15
-CONSECUTIVE_OVERLAP_BLOCKING_THRESHOLD = 0.22
+CONSECUTIVE_OVERLAP_BLOCKING_THRESHOLD = 0.30
 
 
 @dataclass(frozen=True, slots=True)
@@ -3610,16 +3689,29 @@ def _token_sequence_similarity(tokens_a: Sequence[str], tokens_b: Sequence[str])
     return max(seq_ratio, bag_ratio)
 
 
+def scene_text_similarity(text_a: str, text_b: str) -> float:
+    """Calcula similitud global normalizada (0.0–1.0) entre dos escenas para detectar clonado literal."""
+    if not text_a or not text_b:
+        return 0.0
+    norm_a = " ".join(_opening_tokens(text_a))
+    norm_b = " ".join(_opening_tokens(text_b))
+    if not norm_a or not norm_b:
+        return 0.0
+    if norm_a == norm_b:
+        return 1.0
+    return round(SequenceMatcher(None, norm_a, norm_b).ratio(), 4)
+
+
 def detect_repeated_scene_opening(
     prev_text: str,
     curr_text: str,
     *,
     prev_scene_index: int = 1,
     scene_index: int = 2,
-    threshold: float = 0.60,
+    threshold: float = 0.70,
     prefix_tokens: int = 10,
 ) -> RepeatedSceneOpening | None:
-    """Bloquea si la 1.ª oración o los primeros 8-10 tokens normalizados coinciden en >60%."""
+    """Bloquea si la 1.ª oración o los primeros 8-10 tokens normalizados coinciden en >= threshold (0.70)."""
     if not prev_text or not curr_text:
         return None
 
@@ -3643,7 +3735,7 @@ def detect_repeated_scene_opening(
         else 0.0
     )
 
-    if sent_ratio <= threshold and prefix_ratio <= threshold:
+    if sent_ratio < threshold and prefix_ratio < threshold:
         return None
 
     if sent_ratio >= prefix_ratio:
@@ -3668,7 +3760,7 @@ def detect_repeated_scene_opening(
 def detect_repeated_scene_openings(
     scene_texts: Sequence[str],
     *,
-    threshold: float = 0.60,
+    threshold: float = 0.70,
     prefix_tokens: int = 10,
 ) -> list[RepeatedSceneOpening]:
     """Compara la apertura de cada escena i contra TODAS las escenas anteriores j < i."""
@@ -3781,15 +3873,24 @@ _CHAPTER_TITLE_COMMON_DOC_WORDS = frozenset(
     }
 )
 
+_PERSON_HONORIFICS = frozenset(
+    {
+        "sir", "dr", "prof", "professor", "king", "queen", "emperor",
+        "lord", "lady", "saint", "st", "mr", "mrs", "ms",
+    }
+)
+
 _PERSON_LEADING_ROLE_WORDS = frozenset(
     {
         "archaeologist", "historian", "curator", "researcher", "scholar",
         "professor", "doctor", "scientist", "diver", "captain", "physicist",
         "astronomer", "mathematician", "engineer", "investigator", "detective",
         "inspector", "director", "author", "writer", "king", "queen", "emperor",
-        "dr", "prof", "mr", "mrs", "ms", "sir",
+        "lord", "lady", "saint", "st", "dr", "prof", "mr", "mrs", "ms", "sir",
     }
 )
+
+_POSSESSIVE_SUFFIX_RE = re.compile(r"(?:['’]s\b|(?<=s)['’](?!\w))", re.IGNORECASE)
 
 _CHAPTER_TITLE_PERSON_PREFIX_RE = re.compile(
     r"(?:\bby|\bdr\.?|\bprof\.?|\bmr\.?|\bmrs\.?|\bms\.?|\bsir|"
@@ -3820,28 +3921,59 @@ _NARRATION_PERSON_ACTION_SUFFIX_RE = re.compile(
 _NAME_PARTICLES = frozenset({"de", "da", "di", "del", "della", "van", "von", "der", "den", "la", "le", "of", "the"})
 
 
+def normalize_person_entity_name(raw: str) -> str:
+    """Normaliza un nombre propio eliminando posesivos ('s, ’s, s'), puntuación y títulos/honoríficos."""
+    norm = _normalize_ascii_lower(str(raw or ""))
+    norm = _POSSESSIVE_SUFFIX_RE.sub("", norm)
+    norm = re.sub(r"[^\w\s-]", " ", norm)
+    tokens = [tok for tok in norm.split() if tok]
+    while tokens and tokens[0].rstrip(".") in _PERSON_HONORIFICS:
+        tokens.pop(0)
+    return " ".join(tokens).strip()
+
+
 def _normalize_entity_tokens(entity: str) -> list[str]:
-    norm = _normalize_ascii_lower(entity)
-    return [tok for tok in _WORD_TOKEN_RE.findall(norm) if tok and tok not in _NAME_PARTICLES]
+    norm = normalize_person_entity_name(entity)
+    return [
+        tok
+        for tok in _WORD_TOKEN_RE.findall(norm)
+        if tok and tok not in _NAME_PARTICLES and tok not in _PERSON_HONORIFICS
+    ]
 
 
-def _is_entity_verified(candidate: str, verified_entities_norm: Sequence[tuple[str, set[str]]]) -> bool:
-    cand_norm = _normalize_ascii_lower(candidate).strip()
+def _is_entity_verified(
+    candidate: str,
+    verified_entities_norm: Sequence[tuple[str, set[str]]],
+    *,
+    fact_pack_corpus_norm: str = "",
+) -> bool:
+    cand_norm = normalize_person_entity_name(candidate)
     cand_tokens = set(_normalize_entity_tokens(candidate))
-    if not cand_tokens:
+    if not cand_norm or not cand_tokens:
         return True
     for ver_norm, ver_tokens in verified_entities_norm:
-        if cand_norm == ver_norm or cand_norm in ver_norm:
+        if not ver_norm:
+            continue
+        if cand_norm == ver_norm:
+            return True
+        if re.search(rf"\b{re.escape(cand_norm)}\b", ver_norm):
+            return True
+        if len(ver_tokens) >= 2 and re.search(rf"\b{re.escape(ver_norm)}\b", cand_norm):
             return True
         # Todos los tokens significativos del candidato aparecen en la MISMA entidad verificada
         # (ej. "Derek Price" coincide con "Derek de Solla Price", pero "Marie Thymara Rãe" no coincide con "Marie Curie")
         if ver_tokens and cand_tokens.issubset(ver_tokens):
             return True
+        if len(ver_tokens) >= 2 and ver_tokens.issubset(cand_tokens):
+            return True
+    if fact_pack_corpus_norm and re.search(rf"\b{re.escape(cand_norm)}\b", fact_pack_corpus_norm):
+        return True
     return False
 
 
 def _clean_person_candidate(raw: str) -> tuple[str | None, bool]:
-    words = raw.strip(" ,.;:()[]\"'’").split()
+    stripped = _POSSESSIVE_SUFFIX_RE.sub("", raw.strip(" ,.;:()[]\"'’")).strip(" ,.;:()[]\"'’")
+    words = stripped.split()
     had_leading_role = False
     while words:
         first_norm = _normalize_ascii_lower(words[0]).rstrip(".")
@@ -3864,83 +3996,118 @@ def _clean_person_candidate(raw: str) -> tuple[str | None, bool]:
     return " ".join(words), had_leading_role
 
 
+_CHAPTER_TITLE_BY_AUTHOR_RE = re.compile(
+    r"\bby\s+([A-ZÀ-Ý][a-zà-ÿ-]+(?:\s+(?:(?:de|da|di|del|della|van|von|der|den|la|le)\s+)?[A-ZÀ-Ý][a-zà-ÿ-]+)+)(?:['’]s)?\b"
+)
+
+_CHAPTER_TITLE_EXPLICIT_PERSON_TITLE_RE = re.compile(
+    r"\b(?:Dr\.?|Prof\.?|Professor|Archaeologist|Historian|Curator|King|Emperor|Pharaoh)\s+"
+    r"([A-ZÀ-Ý][a-zà-ÿ-]+(?:\s+(?:(?:de|da|di|del|della|van|von|der|den|la|le)\s+)?[A-ZÀ-Ý][a-zà-ÿ-]+)*)(?:['’]s)?\b"
+)
+
+
 def detect_unverified_person_entities(
     text: str,
     verified_entities: Sequence[str],
     *,
     chapter_title: str | None = None,
     extra_allowed: Sequence[str] = (),
+    fact_pack: Any = None,
+    fact_pack_text: str | None = None,
 ) -> list[UnverifiedEntityFinding]:
     """Detecta nombres propios de personas ausentes de `fact_pack.verified_entities`.
 
-    - En `chapter_title`: respeta Title Case; solo evalúa candidatos tras marcadores
-      claros de autoría/persona (`by <Name>`, `<Name>'s`, títulos como `Dr./Prof./Archaeologist/King/Emperor`)
-      o cuando el par NO contiene sustantivos/adjetivos documentales comunes.
+    - Normaliza ambos lados eliminando sufijos posesivos (`'s`, `’s`, `s'`), puntuación y
+      títulos/honoríficos (`Sir`, `Dr.`, `Prof.`, `Professor`, `King`, `Queen`, `Emperor`,
+      `Lord`, `Lady`, `Saint`, `St.`), con comparación case-insensitive y coincidencia parcial válida.
+    - Verifica además si el nombre normalizado aparece literalmente en el texto fuente crudo
+      de `fact_pack` antes de declararlo inventado.
+    - En `chapter_title`: SIN heurísticas de Title Case ni `<Word>'s` sobre sustantivos inanimados.
+      Solo dispara si aparece un patrón inequívoco de autoría (`by <Nombre Apellido>`) o un título
+      explícito de persona (`Dr.`, `Prof.`, `Professor`, `Archaeologist`, `Historian`, `Curator`,
+      `King`, `Emperor`, `Pharaoh`) seguido de nombre propio.
     - En `narration_text`: restringe la detección a contextos reales de persona
       (precedidos por rol/título o seguidos de posesivo/verbo de atribución o acción humana).
     """
     all_verified = [e for e in (*verified_entities, *extra_allowed) if e and str(e).strip()]
-    if not all_verified:
+    corpus_parts: list[str] = []
+    if fact_pack is not None:
+        corpus_parts.append(_collect_fact_pack_corpus(fact_pack))
+    if fact_pack_text:
+        corpus_parts.append(str(fact_pack_text))
+    raw_corpus = " ".join(p for p in corpus_parts if p)
+    fact_pack_corpus_norm = (
+        re.sub(
+            r"\s+",
+            " ",
+            re.sub(r"[^\w\s-]", " ", _POSSESSIVE_SUFFIX_RE.sub("", _normalize_ascii_lower(raw_corpus))),
+        ).strip()
+        if raw_corpus
+        else ""
+    )
+
+    if not all_verified and not fact_pack_corpus_norm:
         return []
 
     verified_norm: list[tuple[str, set[str]]] = [
-        (_normalize_ascii_lower(str(e)).strip(), set(_normalize_entity_tokens(str(e))))
+        (normalize_person_entity_name(str(e)), set(_normalize_entity_tokens(str(e))))
         for e in all_verified
     ]
 
     findings: list[UnverifiedEntityFinding] = []
     seen_keys: set[tuple[str, str]] = set()
 
-    # 1) Revisión de chapter_title (tolerante a Title Case documental)
+    # 1) Revisión estricta de chapter_title (solo patrones inequívocos de autoría o título de persona)
     if chapter_title and chapter_title.strip():
-        for match in _PERSON_CANDIDATE_RE.finditer(chapter_title):
-            prefix_short = chapter_title[max(0, match.start() - 6) : match.start()].lower()
-            if re.search(r"\b(?:the|a|an)\s+$", prefix_short):
-                continue
-            cleaned, had_leading_role = _clean_person_candidate(match.group(1))
-            if not cleaned:
-                continue
-            prefix_wide = chapter_title[max(0, match.start() - 30) : match.start()]
-            after_tail = chapter_title[match.end() : match.end() + 4]
-            has_person_marker = (
-                had_leading_role
-                or bool(_CHAPTER_TITLE_PERSON_PREFIX_RE.search(prefix_wide))
-                or after_tail.startswith(("'s", "’s"))
-            )
-            cleaned_tokens = [_normalize_ascii_lower(w) for w in cleaned.split()]
-            if not has_person_marker and any(tok in _CHAPTER_TITLE_COMMON_DOC_WORDS for tok in cleaned_tokens):
-                continue
-            if _is_entity_verified(cleaned, verified_norm):
-                continue
-            key = ("chapter_title", _normalize_ascii_lower(cleaned))
-            if key not in seen_keys:
-                seen_keys.add(key)
-                findings.append(
-                    UnverifiedEntityFinding(
-                        entity=cleaned,
-                        location="chapter_title",
-                        context=chapter_title.strip()[:120],
+        for pattern in (_CHAPTER_TITLE_BY_AUTHOR_RE, _CHAPTER_TITLE_EXPLICIT_PERSON_TITLE_RE):
+            for match in pattern.finditer(chapter_title):
+                raw_name = _POSSESSIVE_SUFFIX_RE.sub(
+                    "", match.group(1).strip(" ,.;:()[]\"'’")
+                ).strip(" ,.;:()[]\"'’")
+                if not raw_name:
+                    continue
+                if _is_entity_verified(
+                    raw_name,
+                    verified_norm,
+                    fact_pack_corpus_norm=fact_pack_corpus_norm,
+                ):
+                    continue
+                key = ("chapter_title", normalize_person_entity_name(raw_name))
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    findings.append(
+                        UnverifiedEntityFinding(
+                            entity=raw_name,
+                            location="chapter_title",
+                            context=chapter_title.strip()[:120],
+                        )
                     )
-                )
 
     # 2) Revisión en narration_text restringida a contextos reales de persona
     if text and text.strip():
         for match in _PERSON_CANDIDATE_RE.finditer(text):
-            cleaned, had_leading_role = _clean_person_candidate(match.group(1))
+            raw_match = match.group(1)
+            had_possessive = bool(_POSSESSIVE_SUFFIX_RE.search(raw_match))
+            cleaned, had_leading_role = _clean_person_candidate(raw_match)
             if not cleaned:
                 continue
-            if _is_entity_verified(cleaned, verified_norm):
+            if _is_entity_verified(
+                cleaned,
+                verified_norm,
+                fact_pack_corpus_norm=fact_pack_corpus_norm,
+            ):
                 continue
             prefix_before = text[max(0, match.start() - 40) : match.start()]
             suffix_after = text[match.end() : min(len(text), match.end() + 45)]
             has_person_context = (
                 had_leading_role
+                or had_possessive
                 or bool(_NARRATION_PERSON_ROLE_PREFIX_RE.search(prefix_before))
                 or bool(_NARRATION_PERSON_ACTION_SUFFIX_RE.match(suffix_after))
             )
             if not has_person_context:
                 continue
-            norm_key = _normalize_ascii_lower(cleaned)
+            norm_key = normalize_person_entity_name(cleaned)
             key = ("narration_text", norm_key)
             if key not in seen_keys:
                 seen_keys.add(key)
@@ -4099,3 +4266,282 @@ def detect_pulp_fictionalization(text: str) -> list[str]:
                 seen.add(key)
                 hits.append(val)
     return hits
+
+
+# ---------------------------------------------------------------------------
+# Hard Fact Partitioning (`scope_leak`), `duplicate_sentence` y aperturas
+# ---------------------------------------------------------------------------
+
+DUPLICATE_SENTENCE_MIN_WORDS = 10
+DUPLICATE_SENTENCE_SIMILARITY_THRESHOLD = 0.70
+
+_SCENE1_IN_DIGIT_OPENING_RE = re.compile(r"^\s*In\s+(?:the\s+)?\d", re.IGNORECASE)
+_SCENE1_ENCYCLOPEDIC_DEF_RE = re.compile(
+    r"^\s*(?:The\s+)?[A-ZÀ-Ý][^.,!?]{2,55}\s+(?:is|was)\s+(?:an?|the)\s+"
+    r"(?:ancient|historical|famous|well-known|greek|roman|mechanical|archaeological|"
+    r"medieval|mysterious|remarkable|notable|prominent|major|significant)\b",
+    re.IGNORECASE,
+)
+_SCENE_IN_PERIOD_OPENING_RE = re.compile(
+    r"^\s*In\s+(?:the\s+)?(?:\d{1,4}|early|late|"
+    r"(?:spring|summer|autumn|fall|winter)\s+of\s+\d{1,4}|"
+    r"(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+(?:of\s+)?\d{1,4})\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ScopeLeakIssue:
+    """Fuga de alcance: Escena `i` menciona un año exclusivo asignado a una escena posterior `j > i`."""
+
+    scene_index: int
+    leaked_year: str
+    owner_scene_index: int
+    reason: str
+
+
+def _format_signed_year_label(year: int) -> str:
+    return f"{abs(year)} BC" if year < 0 else str(year)
+
+
+def detect_scene_scope_leak(
+    scene_text: str,
+    *,
+    scene_index: int,
+    scene_assigned_years: dict[int, Sequence[str]],
+) -> list[ScopeLeakIssue]:
+    """Bloquea si la Escena `i` menciona años exclusivos asignados a escenas posteriores (`j > i`)."""
+    if not scene_text or not scene_text.strip() or not scene_assigned_years:
+        return []
+
+    own_and_prior_years: set[int] = set()
+    for idx, year_labels in scene_assigned_years.items():
+        if idx <= scene_index:
+            for lbl in year_labels:
+                own_and_prior_years.update(extract_signed_years(str(lbl)))
+
+    future_year_owner: dict[int, int] = {}
+    for idx in sorted(scene_assigned_years):
+        if idx <= scene_index:
+            continue
+        for lbl in scene_assigned_years[idx]:
+            for yr in extract_signed_years(str(lbl)):
+                if yr not in own_and_prior_years and yr not in future_year_owner:
+                    future_year_owner[yr] = idx
+
+    if not future_year_owner:
+        return []
+
+    issues: list[ScopeLeakIssue] = []
+    seen_years: set[int] = set()
+    for yr in extract_signed_years(scene_text):
+        if yr in future_year_owner and yr not in seen_years:
+            seen_years.add(yr)
+            owner_idx = future_year_owner[yr]
+            yr_label = _format_signed_year_label(yr)
+            issues.append(
+                ScopeLeakIssue(
+                    scene_index=scene_index,
+                    leaked_year=yr_label,
+                    owner_scene_index=owner_idx,
+                    reason=(
+                        f"Scene {scene_index} mentions year '{yr_label}', which is exclusively assigned "
+                        f"to later Scene {owner_idx} (scope_leak). Remove '{yr_label}' and all events "
+                        f"reserved for Scene {owner_idx}."
+                    ),
+                )
+            )
+    return issues
+
+
+@dataclass(frozen=True, slots=True)
+class DuplicateSentenceIssue:
+    """Oración (>= 10 palabras) duplicada dentro de la misma escena o respecto de una escena previa."""
+
+    scene_index: int
+    origin_scene_index: int
+    sentence: str
+    origin_sentence: str
+    similarity: float
+    within_same_scene: bool
+
+
+def _split_scene_sentences_for_dup(text: str) -> list[str]:
+    sentences: list[str] = []
+    for para in _PARAGRAPH_SPLIT_RE.split(text.strip()):
+        cleaned_para = para.strip()
+        if not cleaned_para:
+            continue
+        for sent in _SENTENCE_SPLIT_RE.split(cleaned_para):
+            s = " ".join(sent.split()).strip()
+            if s:
+                sentences.append(s)
+    return sentences
+
+
+def _normalized_sentence_tokens(sentence: str) -> list[str]:
+    return _WORD_TOKEN_RE.findall(_normalize_ascii_lower(sentence))
+
+
+def sentence_duplicate_similarity(tokens_a: Sequence[str], tokens_b: Sequence[str]) -> float:
+    """Devuelve `max(Jaccard(tokens), SequenceMatcher ratio)` sobre oraciones normalizadas sin puntuación."""
+    if not tokens_a or not tokens_b:
+        return 0.0
+    set_a = set(tokens_a)
+    set_b = set(tokens_b)
+    union_len = len(set_a | set_b)
+    jaccard = (len(set_a & set_b) / union_len) if union_len else 0.0
+    seq_ratio = SequenceMatcher(None, " ".join(tokens_a), " ".join(tokens_b)).ratio()
+    return max(jaccard, seq_ratio)
+
+
+def detect_duplicate_sentences_in_scene(
+    scene_text: str,
+    *,
+    scene_index: int,
+    previous_scenes: Sequence[tuple[int, str]] = (),
+    min_words: int = DUPLICATE_SENTENCE_MIN_WORDS,
+    similarity_threshold: float = DUPLICATE_SENTENCE_SIMILARITY_THRESHOLD,
+) -> list[DuplicateSentenceIssue]:
+    """Detecta oraciones (>= `min_words`) con similitud >= `similarity_threshold` (Jaccard o difflib).
+
+    Compara cada oración de `scene_text` contra todas las oraciones previas de la MISMA
+    escena y de TODAS las escenas anteriores (`previous_scenes`).
+    """
+    if not scene_text or not scene_text.strip():
+        return []
+
+    prior_entries: list[tuple[int, str, list[str]]] = []
+    for prev_idx, prev_text in previous_scenes:
+        if not prev_text:
+            continue
+        for prev_sent in _split_scene_sentences_for_dup(prev_text):
+            prev_tokens = _normalized_sentence_tokens(prev_sent)
+            if len(prev_tokens) >= min_words:
+                prior_entries.append((prev_idx, prev_sent, prev_tokens))
+
+    seen_in_same_scene: list[tuple[str, list[str]]] = []
+    issues: list[DuplicateSentenceIssue] = []
+    reported_norm: set[str] = set()
+
+    for sent in _split_scene_sentences_for_dup(scene_text):
+        tokens = _normalized_sentence_tokens(sent)
+        if len(tokens) < min_words:
+            continue
+
+        norm_key = " ".join(tokens)
+        best_match: tuple[float, int, str, bool] | None = None
+
+        for prev_idx, prev_sent, prev_tokens in prior_entries:
+            sim = sentence_duplicate_similarity(tokens, prev_tokens)
+            if sim >= similarity_threshold and (best_match is None or sim > best_match[0]):
+                best_match = (sim, prev_idx, prev_sent, False)
+
+        for same_sent, same_tokens in seen_in_same_scene:
+            sim = sentence_duplicate_similarity(tokens, same_tokens)
+            if sim >= similarity_threshold and (best_match is None or sim > best_match[0]):
+                best_match = (sim, scene_index, same_sent, True)
+
+        if best_match is not None and norm_key not in reported_norm:
+            reported_norm.add(norm_key)
+            sim, origin_idx, origin_sent, within_same = best_match
+            issues.append(
+                DuplicateSentenceIssue(
+                    scene_index=scene_index,
+                    origin_scene_index=origin_idx,
+                    sentence=sent,
+                    origin_sentence=origin_sent,
+                    similarity=round(sim, 4),
+                    within_same_scene=within_same,
+                )
+            )
+        seen_in_same_scene.append((sent, tokens))
+
+    return issues
+
+
+def detect_duplicate_sentences_across_scenes(
+    scene_texts: Sequence[str],
+    *,
+    min_words: int = DUPLICATE_SENTENCE_MIN_WORDS,
+    similarity_threshold: float = DUPLICATE_SENTENCE_SIMILARITY_THRESHOLD,
+) -> list[DuplicateSentenceIssue]:
+    """Audita todas las escenas `1..N` buscando oraciones duplicadas intra-escena o entre escenas."""
+    all_issues: list[DuplicateSentenceIssue] = []
+    previous: list[tuple[int, str]] = []
+    for idx, text in enumerate(scene_texts, start=1):
+        hits = detect_duplicate_sentences_in_scene(
+            text,
+            scene_index=idx,
+            previous_scenes=previous,
+            min_words=min_words,
+            similarity_threshold=similarity_threshold,
+        )
+        all_issues.extend(hits)
+        previous.append((idx, text))
+    return all_issues
+
+
+def scene_starts_with_in_period(scene_text: str) -> str | None:
+    """Devuelve el fragmento inicial si la escena arranca con `^In\\s+(the\\s+)?(\\d{1,4}|early|late)`."""
+    if not scene_text or not scene_text.strip():
+        return None
+    first_sent = _first_sentence_text(scene_text)
+    if not first_sent:
+        return None
+    match = _SCENE_IN_PERIOD_OPENING_RE.match(first_sent)
+    if match:
+        return first_sent[:80].strip()
+    return None
+
+
+def detect_scene1_weak_opening(scene_text: str) -> list[str]:
+    """Valida que Escena 1 abra con un hook concreto de intriga (no `^In\\s+(the\\s+)?\\d` ni definición enciclopédica)."""
+    if not scene_text or not scene_text.strip():
+        return []
+    first_sent = _first_sentence_text(scene_text)
+    if not first_sent:
+        return []
+
+    violations: list[str] = []
+    if _SCENE1_IN_DIGIT_OPENING_RE.match(first_sent):
+        violations.append(
+            f"Scene 1 starts with a dry date/century formula ({first_sent[:80]!r}). "
+            "Scene 1 MUST open with a concrete intrigue hook (a paradox, mystery, or vivid physical detail), "
+            "never with 'In <year/century>...'."
+        )
+    elif _SCENE1_ENCYCLOPEDIC_DEF_RE.match(first_sent):
+        violations.append(
+            f"Scene 1 starts with an encyclopedic definition ({first_sent[:90]!r}). "
+            "Scene 1 MUST open with a concrete intrigue hook instead of a textbook definition."
+        )
+    generic_hits = detect_generic_documentary_opening(first_sent)
+    for hit in generic_hits:
+        violations.append(
+            f"Scene 1 uses a generic/Wikipedia-style opening ({hit!r}). "
+            "Open with a sharp, specific intrigue hook instead."
+        )
+    return violations
+
+
+def detect_excessive_in_period_scene_openings(
+    scene_texts: Sequence[str],
+    *,
+    max_allowed: int = 2,
+    exclude_scene1: bool = True,
+) -> list[tuple[int, str]]:
+    """Detecta si más de `max_allowed` (2 por defecto) escenas arrancan con `^In\\s+(the\\s+)?(\\d{1,4}|early|late)`.
+
+    Por defecto excluye Escena 1 (`exclude_scene1=True`), que se valida por separado con `detect_scene1_weak_opening`.
+    Devuelve lista de `(scene_index_1based, opening_snippet)` para cada escena excedente.
+    """
+    matched: list[tuple[int, str]] = []
+    for idx, text in enumerate(scene_texts, start=1):
+        if exclude_scene1 and idx == 1:
+            continue
+        snippet = scene_starts_with_in_period(text)
+        if snippet is not None:
+            matched.append((idx, snippet))
+    if len(matched) <= max_allowed:
+        return []
+    return matched[max_allowed:]

@@ -1,0 +1,3 @@
+- Perspectiva fijada (`third_person`): este episodio fue establecido en **TERCERA PERSONA** desde la Escena 1. Mantené estrictamente **TERCERA PERSONA** en TODA la escena (ej. usando el sujeto/protagonista del relato y descripciones ambientales serenas).
+- ESTRICTAMENTE PROHIBIDO introducir pronombres de segunda persona ("you", "your", "yourself", "you're", "you've", "you'll", "you'd", "tú", "tu", "te", "contigo", "vos") en NINGUNA oración, incluso durante transiciones físicas de `current_location` o `current_posture`.
+- En las transiciones espaciales (`current_location` / `current_posture`), narrá el movimiento físico lento del protagonista en tercera persona (nunca "You step..." ni "You feel...").

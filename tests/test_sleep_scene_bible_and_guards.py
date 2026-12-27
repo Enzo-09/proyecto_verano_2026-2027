@@ -321,6 +321,17 @@ def test_sleep_stage_persists_scene_bible_passes_last_paragraph_and_repairs_span
                 )
             if json_schema is ScriptQAReport:
                 return _resp(ScriptQAReport(passed=True, severity="none"))
+            if getattr(json_schema, "__name__", "") == "SceneRegenerationOutput":
+                from src.models import SceneRegenerationOutput
+
+                return _resp(
+                    SceneRegenerationOutput(
+                        narration_text=(
+                            "Beneath the vaulted limestone portico, the heavy wooden door opens quietly into the study.\n\n"
+                            "Inside the study, warm amber oil light rests quietly across the terracotta tiles."
+                        )
+                    )
+                )
             if "PÁRRAFO A CORREGIR" in system:
                 return _resp(
                     "A single brass lantern glows beside the stone arch as cool air settles over the river."

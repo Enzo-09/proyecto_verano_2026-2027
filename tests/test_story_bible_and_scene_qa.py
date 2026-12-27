@@ -628,7 +628,7 @@ def test_retry_prompt_includes_forbidden_ngrams_correction_required_and_increase
                 scene_id=1,
                 chapter_title="Sunken Bronze",
                 narration_text=(
-                    "In 1901, divers recovered the Antikythera Mechanism whose interlocking bronze gears and dials "
+                    "Off the coast of Antikythera in 1901, divers recovered the Antikythera Mechanism whose interlocking bronze gears and dials "
                     "provided eclipse tables reflecting the engineering precision and intellectual achievements of antiquity."
                 ),
                 visual_prompt="Antikythera bronze fragment",

@@ -145,6 +145,7 @@ class LLMProvider(ABC):
         max_tokens: int | None = None,
         frequency_penalty: float | None = None,
         repeat_penalty: float | None = None,
+        seed: int | None = None,
     ) -> LLMResponse:
         """Genera una respuesta de texto plano o validada contra `json_schema`."""
 
@@ -304,6 +305,7 @@ class OpenAICompatibleLLM(LLMProvider):
         response_format: dict[str, Any] | None,
         frequency_penalty: float | None = None,
         repeat_penalty: float | None = None,
+        seed: int | None = None,
     ) -> Any:
         kwargs: dict[str, Any] = {
             "model": self.model,
@@ -314,6 +316,8 @@ class OpenAICompatibleLLM(LLMProvider):
             kwargs["max_tokens"] = max_tokens
         if frequency_penalty is not None:
             kwargs["frequency_penalty"] = frequency_penalty
+        if seed is not None:
+            kwargs["seed"] = seed
         if _is_local_base_url(self.base_url):
             local_options: dict[str, Any] = {}
             local_num_ctx = _resolve_local_num_ctx(messages, max_tokens, self.num_ctx)
@@ -321,6 +325,8 @@ class OpenAICompatibleLLM(LLMProvider):
                 local_options["num_ctx"] = local_num_ctx
             if repeat_penalty is not None:
                 local_options["repeat_penalty"] = repeat_penalty
+            if seed is not None:
+                local_options["seed"] = seed
             if local_options:
                 kwargs["extra_body"] = {"options": local_options}
         if response_format is not None:
@@ -336,6 +342,7 @@ class OpenAICompatibleLLM(LLMProvider):
         json_schema: type[BaseModel] | None,
         frequency_penalty: float | None = None,
         repeat_penalty: float | None = None,
+        seed: int | None = None,
     ) -> Any:
         if json_schema is None:
             try:
@@ -346,11 +353,12 @@ class OpenAICompatibleLLM(LLMProvider):
                     response_format=None,
                     frequency_penalty=frequency_penalty,
                     repeat_penalty=repeat_penalty,
+                    seed=seed,
                 )
             except BadRequestError:
-                if frequency_penalty is None and repeat_penalty is None:
+                if frequency_penalty is None and repeat_penalty is None and seed is None:
                     raise
-                self._logger.debug("Endpoint rechazó frequency_penalty/repeat_penalty; reintentando sin penalties.")
+                self._logger.debug("Endpoint rechazó frequency_penalty/repeat_penalty/seed; reintentando sin ellos.")
                 return self._call_completion(
                     messages,
                     temperature=temperature,
@@ -382,13 +390,14 @@ class OpenAICompatibleLLM(LLMProvider):
                     response_format=fmt,
                     frequency_penalty=frequency_penalty,
                     repeat_penalty=repeat_penalty,
+                    seed=seed,
                 )
             except BadRequestError as exc:
                 last_bad_request = exc
                 if idx == len(formats) - 1:
-                    if frequency_penalty is not None or repeat_penalty is not None:
+                    if frequency_penalty is not None or repeat_penalty is not None or seed is not None:
                         self._logger.debug(
-                            "Endpoint rechazó frequency_penalty/repeat_penalty; reintentando sin penalties."
+                            "Endpoint rechazó frequency_penalty/repeat_penalty/seed; reintentando sin ellos."
                         )
                         return self._call_completion(
                             messages,
@@ -414,6 +423,7 @@ class OpenAICompatibleLLM(LLMProvider):
         max_tokens: int | None = None,
         frequency_penalty: float | None = None,
         repeat_penalty: float | None = None,
+        seed: int | None = None,
     ) -> LLMResponse:
         system_content = system
         if json_schema is not None:
@@ -443,6 +453,7 @@ class OpenAICompatibleLLM(LLMProvider):
                 json_schema=json_schema,
                 frequency_penalty=frequency_penalty,
                 repeat_penalty=repeat_penalty,
+                seed=seed,
             )
 
             first_choice = completion.choices[0] if completion.choices else None

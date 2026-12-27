@@ -7,6 +7,7 @@ GOAL — TARGETED EXPANSION WITHOUT PADDING OR REPETITION:
 - If Scene {{scene_id}} is NOT the final scene ({{scene_id}} < {{total_scenes}}), STRICTLY FORBID wrap-up or conclusion clichés ("remains a mystery", "vanished without a trace", "lasting enigma", "in the annals of history", "enduring mystery", "unsolved to this day").
 - Keep timeline chronology strictly consistent (never jump back to an earlier year already concluded unless explicitly framed as a flashback) and NEVER fabricate direct historical quotes or contradictory character fates.
 - NEVER repeat facts, introductions, dates, quotes, or phrasing already covered in other scenes listed below.
+- STRICT OPENING UNIQUENESS RULE: NEVER copy or paraphrase the opening sentence of any other scene listed in `OTHER SCENES ALREADY COVERED`. Keep this scene's own distinct opening sentence.
 - Maintain strict continuity with `PREVIOUS SCENE TAIL` and do not contradict or preempt `NEXT SCENE OPENING`.
 - STRICT NO-META-TEXT RULE: NEVER include meta-commentary or scene summaries inside `narration_text` ("This scene...", "In this chapter...", "Setting the stage...", "In this section...", "introduces the...").
 - STRICT HISTORICAL PRECISION RULE: If uncertain about an exact year or ruler name, use verifiable general references (e.g., "early 12th century", "a successor ruler") instead of inventing names or dates.

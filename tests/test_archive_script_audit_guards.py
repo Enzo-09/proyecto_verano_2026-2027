@@ -227,9 +227,9 @@ def test_archive_prompts_include_meta_ban_hook_continuity_and_historical_precisi
         assert "This scene" in text
         assert "Setting the stage" in text
 
-    assert "{{last_three_sentences}}" in writer
-    assert "{{covered_facts}}" in writer
-    assert "{{last_three_sentences}}" in regen
+    assert "{{last_one_sentence}}" in writer
+    assert "{{covered_facts_summary}}" in writer
+    assert "{{last_one_sentence}}" in regen
     assert "{{covered_facts}}" in regen
 
     assert "15 a 25 segundos" in writer

@@ -347,7 +347,9 @@ def test_block_writer_prompt_contains_outline_already_covered_and_last_two_sente
     assert "1. Chapter 1" in system and "2. Chapter 2" in system and "<== BLOQUE ACTUAL" in system
     assert "YA CUBIERTO — NO REPETIR" in system
     assert "Unique beat 1A" in system  # ya cubierto por el bloque 1
-    assert "Third sentence with the lamp. Fourth sentence, the keepers went silent." in system
+    # En modo archive_documentary solo se pasa la última oración aislada (nunca el narration_text completo)
+    assert "Fourth sentence, the keepers went silent." in system
+    assert "Second sentence about the tower." not in system
     assert "NO vuelvas a presentar al protagonista" in system
 
 
@@ -457,7 +459,7 @@ def test_stale_cached_script_from_other_topic_is_invalidated_even_without_lock(t
 
     on_topic_block = BlockWriterOutput(
         narration_text=(
-            "In 1901 Keeper Angus Reid climbed the spiral stairs of Cape Wren Lighthouse "
+            "At Cape Wren Lighthouse in 1901, Keeper Angus Reid climbed the spiral stairs "
             "and logged the extinguished lamp for the Northern Lighthouse Board."
         ),
         updated_rolling_summary="Angus Reid logs the extinguished lamp at Cape Wren.",
@@ -626,7 +628,7 @@ def test_historical_card_failure_falls_back_cleanly_in_script_stage(tmp_path: Pa
 
     on_topic_block = BlockWriterOutput(
         narration_text=(
-            "In 1901 Keeper Angus Reid climbed the stairs of Cape Wren Lighthouse "
+            "At Cape Wren Lighthouse in 1901, Keeper Angus Reid climbed the stairs "
             "and logged the extinguished lamp for the Northern Lighthouse Board."
         ),
         updated_rolling_summary="Angus Reid logs the extinguished lamp at Cape Wren.",
