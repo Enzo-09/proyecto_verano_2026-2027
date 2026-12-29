@@ -35,6 +35,8 @@ TTSPacingProfile = Literal["auto", "sleep_history", "archive_documentary", "unif
 VoicePostProcessProfile = Literal["auto", "sleep_warm", "documentary_clear", "edge_broadcast", "none"]
 FactSheetEntityType = Literal["person", "ship", "place", "institution", "event"]
 ToneProfile = Literal["calm_sleep", "investigative_documentary"]
+NarrativeTense = Literal["past", "present"]
+SleepPOVMode = Literal["second_person_pure", "third_person_intimate"]
 TimeOfDayLock = Literal["dusk", "night", "pre-dawn"]
 BlockPurpose = Literal[
     "hook_paradox",
@@ -45,6 +47,9 @@ BlockPurpose = Literal[
     "reflection_outro",
 ]
 QASeverity = Literal["none", "minor", "blocker"]
+VisualQAStatus = Literal["PASS", "WARN", "FAIL"]
+StageName = Literal["script", "tts", "subtitles", "video"]
+StageCheckpointStatus = Literal["pending", "running", "completed", "failed", "skipped"]
 QAIssueType = Literal[
     "continuity_reset",
     "prop_contradiction",
@@ -660,7 +665,12 @@ class ScriptConfig(StrictModel):
     max_scenes: int | None = Field(default=None, ge=1)
     banned_cliches: list[str] = Field(default_factory=list)
     banned_names: list[str] = Field(default_factory=list)
+    forbidden_patterns: list[str] = Field(default_factory=list)
+    forbidden_topics: list[str] = Field(default_factory=list)
     max_same_starter_ratio: float = Field(default=0.4, ge=0.0, le=1.0)
+    narrative_tense: NarrativeTense | None = None
+    pov_mode: SleepPOVMode | None = None
+    disable_historical_anchors: bool = False
 
     @model_validator(mode="after")
     def _validate_ranges(self) -> ScriptConfig:
@@ -735,6 +745,60 @@ class AudioConfig(StrictModel):
         return self.music_gain_db_under_voice if self.music_gain_db_under_voice is not None else self.ambient_db
 
 
+class VideoQAConfig(StrictModel):
+    """Umbrales configurables por canal para la verificación visual y técnica post-render."""
+
+    enabled: bool = True
+    min_mean_luma: float = Field(default=6.0, ge=0.0, le=255.0)
+    min_std_luma: float = Field(default=4.5, ge=0.0, le=128.0)
+    min_entropy: float = Field(default=2.2, ge=0.0, le=8.0)
+    expect_intro_card: bool | None = None
+    intro_min_mean_diff: float = Field(default=3.0, ge=0.0, le=255.0)
+    intro_max_psnr: float = Field(default=34.0, ge=0.0, le=100.0)
+    intro_center_min_std: float = Field(default=6.0, ge=0.0, le=128.0)
+    intro_center_min_bright_ratio: float = Field(default=0.004, ge=0.0, le=1.0)
+    motion_min_mean_diff: float = Field(default=1.2, ge=0.0, le=255.0)
+    motion_max_psnr: float = Field(default=42.0, ge=0.0, le=100.0)
+    subtitle_band_top_ratio: float = Field(default=0.72, ge=0.0, le=0.95)
+    subtitle_band_bottom_ratio: float = Field(default=0.98, ge=0.05, le=1.0)
+    subtitle_min_contrast_std: float = Field(default=12.0, ge=0.0, le=128.0)
+    subtitle_min_bright_ratio: float = Field(default=0.003, ge=0.0, le=1.0)
+    expected_video_codec: NonBlankStr = "h264"
+    expected_lufs: float | None = Field(default=None, ge=-36.0, le=0.0)
+    lufs_tolerance: float = Field(default=2.0, gt=0.0, le=12.0)
+    fps_tolerance: float = Field(default=1.0, ge=0.0, le=10.0)
+
+    @model_validator(mode="after")
+    def _validate_subtitle_band(self) -> VideoQAConfig:
+        if self.subtitle_band_bottom_ratio <= self.subtitle_band_top_ratio:
+            raise ValueError("`subtitle_band_bottom_ratio` debe ser > `subtitle_band_top_ratio`.")
+        return self
+
+
+class VideoVisualQACheck(StrictModel):
+    """Resultado individual de un check visual o técnico sobre un video renderizado."""
+
+    name: NonBlankStr
+    status: VisualQAStatus
+    summary: NonBlankStr
+    metrics: dict[str, Any] = Field(default_factory=dict)
+
+
+class VideoVisualQAReport(StrictModel):
+    """Contrato de `runs/{job_id}/05_visual_qa.json` generado tras renderizar o auditar un `.mp4`."""
+
+    video_path: NonBlankStr
+    channel_id: NonBlankStr | None = None
+    channel_mode: ChannelMode | None = None
+    status: VisualQAStatus
+    duration_sec: float = Field(ge=0.0)
+    elapsed_sec: float = Field(ge=0.0)
+    sampled_timestamps_sec: list[float] = Field(default_factory=list)
+    contact_sheet_path: NonBlankStr | None = None
+    checks: list[VideoVisualQACheck] = Field(default_factory=list)
+    checked_at: NonBlankStr = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+
 class VisualConfig(StrictModel):
     """Configuración visual y de subtítulos de un canal."""
 
@@ -756,6 +820,7 @@ class VisualConfig(StrictModel):
     sleep_dim_start_sec: float = Field(default=300.0, ge=0.0)
     sleep_dim_end_sec: float = Field(default=600.0, ge=0.0)
     sleep_dim_max_opacity: float = Field(default=0.55, ge=0.0, le=0.9)
+    qa: VideoQAConfig = Field(default_factory=VideoQAConfig)
 
     @property
     def should_burn_subtitles(self) -> bool:
@@ -867,6 +932,53 @@ class JobRunConfig(StrictModel):
             self.resolved_channel_config.tts.provider = self.tts_provider
             self.resolved_channel_config.tts_provider = self.tts_provider
         return self
+
+
+# ---------------------------------------------------------------------------
+# stage_status.json — Checkpointing verificable por etapa
+# ---------------------------------------------------------------------------
+
+
+class StageCheckpointEntry(StrictModel):
+    """Estado verificable de una etapa individual dentro de `stage_status.json`."""
+
+    stage: StageName
+    status: StageCheckpointStatus
+    input_hash: NonBlankStr
+    output_files: list[NonBlankStr] = Field(default_factory=list)
+    updated_at: NonBlankStr = Field(default_factory=_utc_now_iso_str)
+    error: str | None = None
+
+    @field_validator("updated_at")
+    @classmethod
+    def _validate_updated_at_iso(cls, value: str) -> str:
+        raw = value.strip()
+        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        try:
+            datetime.fromisoformat(normalized)
+        except ValueError as exc:
+            raise ValueError("`updated_at` debe ser una fecha/hora válida en formato ISO-8601.") from exc
+        return raw
+
+
+class StageStatusDocument(StrictModel):
+    """Contrato de `runs/{job_id}/stage_status.json` con hashes de inputs por etapa."""
+
+    job_id: NonBlankStr
+    channel_id: NonBlankStr
+    stages: dict[StageName, StageCheckpointEntry] = Field(default_factory=dict)
+    updated_at: NonBlankStr = Field(default_factory=_utc_now_iso_str)
+
+    @field_validator("updated_at")
+    @classmethod
+    def _validate_doc_updated_at_iso(cls, value: str) -> str:
+        raw = value.strip()
+        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        try:
+            datetime.fromisoformat(normalized)
+        except ValueError as exc:
+            raise ValueError("`updated_at` debe ser una fecha/hora válida en formato ISO-8601.") from exc
+        return raw
 
 
 # ---------------------------------------------------------------------------

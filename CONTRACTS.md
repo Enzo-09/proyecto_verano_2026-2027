@@ -503,7 +503,12 @@ Empaquetado final para publicación en YouTube.
 | `max_scenes` | `integer \| null` | No (`null`) | Si está presente, `>= 1` y `>= min_scenes` cuando ambos se definen. |
 | `banned_cliches` | `list[string]` | No (`[]`) | Lista configurable por canal de frases cliché prohibidas (matching case-insensitive). |
 | `banned_names` | `list[string]` | No (`[]`) | Lista configurable por canal de nombres cliché/LLM prohibidos (ej. `"Elena Vasquez"`, `"Vance"`). |
+| `forbidden_patterns` | `list[string]` | No (`[]`) | Lista configurable por canal de patrones regex prohibidos (Cross-Genre Guard, ej. efemérides `< 1990` o lenguaje enciclopédico en confesiones). |
+| `forbidden_topics` | `list[string]` | No (`[]`) | Lista configurable por canal de temas/términos prohibidos (matching case-insensitive con límite de palabra, ej. `"Titanic"`, `"Tlatelolco"`, `"Tratado de"`, `"paperbacks"`). |
 | `max_same_starter_ratio` | `float` | No (`0.4`) | `0.0 <= max_same_starter_ratio <= 1.0`. Proporción máxima permitida de oraciones en una escena que arrancan con el mismo patrón inicial (`en`: palabra/artículo inicial; `es`: bigrama/trigrama cuando abre con artículo/preposición). |
+| `narrative_tense` | `"past" \| "present" \| null` | No (`null`) | Tiempo verbal único obligatorio por escena (ej. `"past"` en `relatos_nocturnos_es`) validado por el QA determinista. |
+| `pov_mode` | `"second_person_pure" \| "third_person_intimate" \| null` | No (`null`) | Modo estricto de perspectiva para `sleep_history`: `"second_person_pure"` prohíbe un protagonista paralelo en 3.ª persona; `"third_person_intimate"` prohíbe `you/your` y limita el nombre completo del protagonista a máx. 1 vez cada 3 escenas. |
+| `disable_historical_anchors` | `bool` | No (`false`) | Si es `true` (o en canales `confesiones_venganza`), desactiva por completo `historical_card`/anclas históricas, fechas históricas y reglas enciclopédicas. |
 
 ### `LLMConfig`
 
@@ -571,6 +576,31 @@ Empaquetado final para publicación en YouTube.
 | `sleep_dim_start_sec` | `float` | No (`300.0`) | `>= 0.0`. Segundo en que inicia el oscurecimiento gradual (`sleep dim`) en `sleep_history` (minuto 5 por defecto). |
 | `sleep_dim_end_sec` | `float` | No (`600.0`) | `>= sleep_dim_start_sec`. Segundo en que concluye el oscurecimiento gradual en `sleep_history` (minuto 10 por defecto). |
 | `sleep_dim_max_opacity` | `float` | No (`0.55`) | `0.0 <= sleep_dim_max_opacity <= 0.9`. Opacidad máxima del velo oscuro gradual en `sleep_history`. |
+| `qa` | `VideoQAConfig` | No (`VideoQAConfig()`) | Umbrales configurables por canal para la verificación visual y técnica post-render (`05_visual_qa.json` + `contact_sheet.jpg`). |
+
+#### `VideoQAConfig`
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `enabled` | `bool` | No (`true`) | Habilita la verificación visual automática al final de `03_video.py`. |
+| `min_mean_luma` | `float` | No (`6.0`) | `0.0 <= min_mean_luma <= 255.0`. Luminancia media mínima en frames de contenido (`t=15s`, `50%`, `85%`). |
+| `min_std_luma` | `float` | No (`4.5`) | `0.0 <= min_std_luma <= 128.0`. Desviación estándar mínima de luminancia en frames de contenido. |
+| `min_entropy` | `float` | No (`2.2`) | `0.0 <= min_entropy <= 8.0`. Entropía de Shannon mínima en frames de contenido. |
+| `expect_intro_card` | `bool \| null` | No (`null`) | Si es `null`, se infiere del `channel_mode` (`true` para `sleep_history`, `relatos_nocturnos` y `confesiones_venganza`; `false` para `archive_documentary`). |
+| `intro_min_mean_diff` | `float` | No (`3.0`) | `0.0 <= intro_min_mean_diff <= 255.0`. Diferencia media mínima de píxeles entre `t=2s` y `t=15s`. |
+| `intro_max_psnr` | `float` | No (`34.0`) | `0.0 <= intro_max_psnr <= 100.0`. PSNR máximo permitido entre `t=2s` y `t=15s`. |
+| `intro_center_min_std` | `float` | No (`6.0`) | `0.0 <= intro_center_min_std <= 128.0`. Desviación estándar mínima en la zona central de la placa inicial (`t=2s`). |
+| `intro_center_min_bright_ratio` | `float` | No (`0.004`) | `0.0 <= intro_center_min_bright_ratio <= 1.0`. Proporción mínima de píxeles legibles de texto en la zona central de `t=2s`. |
+| `motion_min_mean_diff` | `float` | No (`1.2`) | `0.0 <= motion_min_mean_diff <= 255.0`. Diferencia media mínima entre `t=15s` y `t=50%` (o `t=85%` si el video dura ~30s). |
+| `motion_max_psnr` | `float` | No (`42.0`) | `0.0 <= motion_max_psnr <= 100.0`. PSNR máximo permitido para descartar frames congelados. |
+| `subtitle_band_top_ratio` | `float` | No (`0.72`) | `0.0 <= subtitle_band_top_ratio <= 0.95`. Límite superior normalizado de la banda inferior de subtítulos. |
+| `subtitle_band_bottom_ratio` | `float` | No (`0.98`) | `0.05 <= subtitle_band_bottom_ratio <= 1.0` y `> subtitle_band_top_ratio`. Límite inferior normalizado de la banda de subtítulos. |
+| `subtitle_min_contrast_std` | `float` | No (`12.0`) | `0.0 <= subtitle_min_contrast_std <= 128.0`. Contraste mínimo (std) en la banda inferior durante subtítulos activos. |
+| `subtitle_min_bright_ratio` | `float` | No (`0.003`) | `0.0 <= subtitle_min_bright_ratio <= 1.0`. Proporción mínima de píxeles brillantes de texto en la banda inferior. |
+| `expected_video_codec` | `string` | No (`"h264"`) | No vacía. Codec esperado en `ffprobe` (ej. `"h264"`). |
+| `expected_lufs` | `float \| null` | No (`null`) | Si está presente, `-36.0 <= expected_lufs <= 0.0`. Si es `null`, usa `-18.0` en `sleep_history` y `-16.0` en canales estándar. |
+| `lufs_tolerance` | `float` | No (`2.0`) | `0.0 < lufs_tolerance <= 12.0`. Tolerancia `± LUFS` respecto a `expected_lufs`. |
+| `fps_tolerance` | `float` | No (`1.0`) | `0.0 <= fps_tolerance <= 10.0`. Tolerancia `± FPS` respecto a `visual.fps`. |
 
 ### `PackagingConfig`
 
@@ -579,3 +609,46 @@ Empaquetado final para publicación en YouTube.
 | `thumbnail_template` | `string` | Sí | No vacía. |
 | `brand_colors` | `list[string]` | Sí | `min_length = 1`; cada color con patrón hexadecimal `^#[0-9A-Fa-f]{6}$`. |
 | `default_tags` | `list[string]` | No (`[]`) | Cada string no vacía. |
+
+---
+
+## 8. `stage_status.json` — `StageStatusDocument`
+
+Estado verificable y persistido atómicamente por etapa dentro de `runs/{job_id}/stage_status.json` para habilitar checkpointing y reanudación selectiva (`--resume-from <script|tts|subtitles|video>`).
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `job_id` | `string` | Sí | No vacía. |
+| `channel_id` | `string` | Sí | No vacía. |
+| `stages` | `dict[StageName, StageCheckpointEntry]` | No (`{}`) | Mapa indexado por `"script" \| "tts" \| "subtitles" \| "video"`. |
+| `updated_at` | `string (ISO-8601 UTC)` | No (UTC actual) | Cadena no vacía validada con `datetime.fromisoformat`. |
+
+### `StageCheckpointEntry`
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `stage` | `"script" \| "tts" \| "subtitles" \| "video"` | Sí | Literal exacto. |
+| `status` | `"pending" \| "running" \| "completed" \| "failed" \| "skipped"` | Sí | Literal exacto. |
+| `input_hash` | `string` | Sí | Hash SHA-256 hex de los inputs efectivos (configuración relevante + artefactos upstream) de la etapa. |
+| `output_files` | `list[string]` | No (`[]`) | Rutas relativas dentro de `runs/{job_id}/` de los artefactos producidos por la etapa; cada elemento no vacío. |
+| `updated_at` | `string (ISO-8601 UTC)` | No (UTC actual) | Cadena no vacía validada con `datetime.fromisoformat`. |
+| `error` | `string \| null` | No (`null`) | Mensaje de error si `status == "failed"`. |
+
+---
+
+## 9. `05_visual_qa.json` — `VideoVisualQAReport`
+
+Resultado de la verificación visual y técnica automática ejecutada al final de `03_video.py` (o vía `python -m src.cli verify-video <mp4>`), acompañada por la grilla 2×2 `runs/{job_id}/contact_sheet.jpg`.
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `video_path` | `string` | Sí | No vacía; ruta del `.mp4` auditado. |
+| `channel_id` | `string \| null` | No (`null`) | Si está presente, no vacía. |
+| `channel_mode` | `ChannelMode \| null` | No (`null`) | Modo editorial del canal si se conoce. |
+| `status` | `"PASS" \| "WARN" \| "FAIL"` | Sí | Estado global agregado de la verificación. |
+| `duration_sec` | `float` | Sí | `>= 0.0`. Duración medida vía `ffprobe`. |
+| `elapsed_sec` | `float` | Sí | `>= 0.0`. Tiempo total de ejecución de la auditoría (objetivo `< 3.0s`). |
+| `sampled_timestamps_sec` | `list[float]` | No (`[]`) | Instantes muestreados para `contact_sheet.jpg` (`t=2s`, `t=15s`, `50%`, `85%`). |
+| `contact_sheet_path` | `string \| null` | No (`null`) | Si está presente, no vacía; ruta a `contact_sheet.jpg`. |
+| `checks` | `list[VideoVisualQACheck]` | No (`[]`) | Lista de checks (`black_or_empty_frames`, `intro_card`, `motion`, `subtitles`, `technical_integrity`), cada uno con `name`, `status` (`PASS \| WARN \| FAIL`), `summary` y `metrics` (`dict`). |
+| `checked_at` | `string (ISO-8601 UTC)` | No (UTC actual) | Fecha/hora de ejecución. |

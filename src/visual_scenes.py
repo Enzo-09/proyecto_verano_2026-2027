@@ -8477,6 +8477,492 @@ def render_sleep_intro_title_plate(
     return out_path
 
 
+def _draw_sleep_thematic_texture_layer(
+    canvas: Image.Image,
+    *,
+    resolved_mode: SleepThematicMode,
+    theme: str,
+    scene_index: int,
+    rng: random.Random,
+) -> None:
+    """Dibuja una capa temática ultra-tenue (opacidad 12–18%, alpha 32–46) detrás del bokeh en Bedtime Stories."""
+    width, height = canvas.size
+    scale = height / 1080.0
+    layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    # Opacidad estricta 12–18% (alpha 32..46 sobre 255)
+    base_alpha = 38
+
+    if resolved_mode == "rain_cabin" or resolved_mode == "night_window":
+        # Retícula sutil de ventanal de madera + gotas muy tenues
+        pad_x = int(width * 0.12)
+        pad_y = int(height * 0.10)
+        draw.rectangle(
+            [pad_x, pad_y, width - pad_x, height - pad_y],
+            outline=(150, 140, 126, base_alpha),
+            width=max(2, int(4 * scale)),
+        )
+        draw.line([(width // 2, pad_y), (width // 2, height - pad_y)], fill=(140, 132, 120, base_alpha - 4), width=max(2, int(3 * scale)))
+        draw.line([(pad_x, int(height * 0.52)), (width - pad_x, int(height * 0.52))], fill=(140, 132, 120, base_alpha - 4), width=max(2, int(3 * scale)))
+        for _ in range(28):
+            rx = rng.randint(pad_x + 12, width - pad_x - 12)
+            ry = rng.randint(pad_y + 12, height - pad_y - 40)
+            rlen = rng.randint(int(18 * scale), int(48 * scale))
+            draw.line([(rx, ry), (rx - int(3 * scale), ry + rlen)], fill=(156, 174, 198, base_alpha - 6), width=max(1, int(1.5 * scale)))
+    elif resolved_mode == "ocean_night":
+        # Arcos suaves de oleaje nocturno y silueta lejana de promontorio
+        horizon_y = int(height * 0.68)
+        for wave_i in range(7):
+            wy = horizon_y + int((18 + wave_i * 34) * scale)
+            amp = int((6 + wave_i * 2) * scale)
+            pts = [
+                (x, wy + int(math.sin((x / max(1, width)) * math.pi * (4 + wave_i % 3) + scene_index) * amp))
+                for x in range(0, width + 40, 40)
+            ]
+            draw.line(pts, fill=(120, 152, 188, max(28, base_alpha - wave_i * 2)), width=max(1, int(2 * scale)))
+    elif resolved_mode == "space_station":
+        # Costillas curvas sutiles de mirador orbital + arco planetario tenue
+        draw.arc(
+            [-int(width * 0.25), int(height * 0.64), int(width * 1.25), int(height * 1.48)],
+            start=190,
+            end=350,
+            fill=(128, 160, 196, base_alpha),
+            width=max(2, int(4 * scale)),
+        )
+        for rx_ratio in (0.18, 0.82):
+            rx = int(width * rx_ratio)
+            draw.line([(rx, 0), (rx, height)], fill=(104, 130, 164, base_alpha - 6), width=max(2, int(3 * scale)))
+    else:
+        # Silueta arquitectónica o paisajística ultra-tenue diferenciada por tema
+        if theme in {"renaissance_city", "ancient_city", "medieval_town", "interior_apothecary"}:
+            # Arcos clásicos / bóveda nocturna suave
+            arch_count = 4
+            arch_w = width // arch_count
+            for ai in range(arch_count):
+                x0 = ai * arch_w + int(24 * scale)
+                x1 = (ai + 1) * arch_w - int(24 * scale)
+                draw.arc(
+                    [x0, int(height * 0.24), x1, int(height * 0.78)],
+                    start=180,
+                    end=360,
+                    fill=(152, 136, 114, base_alpha),
+                    width=max(2, int(4 * scale)),
+                )
+        else:
+            # Capas suaves de colinas/pinos distantes
+            hill_y = int(height * (0.66 + (scene_index % 3) * 0.03))
+            hill_pts = [(0, height), (0, hill_y)]
+            for step in range(1, 9):
+                hx = int(width * step / 8)
+                hy = hill_y + int(math.sin(step * 1.1 + scene_index * 0.8) * 34 * scale)
+                hill_pts.append((hx, hy))
+            hill_pts.append((width, height))
+            draw.polygon(hill_pts, fill=(96, 112, 134, base_alpha))
+
+    # Textura sutil de grano fino (papel/lienzo) para diferenciar orgánicamente cada cuadro
+    for _ in range(90):
+        gx = rng.randint(0, width - 1)
+        gy = rng.randint(0, height - 1)
+        gr = rng.randint(max(1, int(1 * scale)), max(2, int(3 * scale)))
+        draw.ellipse([gx - gr, gy - gr, gx + gr, gy + gr], fill=(170, 162, 148, 32))
+
+    layer = layer.filter(ImageFilter.GaussianBlur(radius=max(2.0, 3.2 * scale)))
+    canvas.alpha_composite(layer)
+
+
+# ---------------------------------------------------------------------------
+# Placas visuales para canales narrativos en español:
+# - Relatos Nocturnos (`relatos_nocturnos`)
+# - Confesiones de Venganza (`confesiones_venganza`)
+# ---------------------------------------------------------------------------
+
+RELATOS_INTRO_CARD_DURATION_SEC = 5.0
+RELATOS_INTRO_CROSSFADE_SEC = 1.5
+CONFESIONES_INTRO_CARD_DURATION_SEC = 6.0
+CONFESIONES_INTRO_CROSSFADE_SEC = 1.0
+
+_CONFESSION_CHAT_TRIGGER_RE = re.compile(
+    r"\b(?:mensaje|mensajes|whatsapp|chat|chats|correo|correos|email|texto|pantalla|notificaci[oó]n)\b",
+    re.IGNORECASE,
+)
+
+
+def render_relatos_intro_title_plate(
+    output_path: str | Path,
+    *,
+    episode_title: str,
+    location_subtitle: str | None = None,
+    width: int = 1920,
+    height: int = 1080,
+) -> Path:
+    """Renderiza placa de título inicial atmosférica (00:00–00:05) para Relatos Nocturnos (ES)."""
+    scale = height / 1080.0
+    canvas = _vertical_gradient(width, height, (5, 9, 17), (12, 20, 33))
+    _draw_radial_glow(canvas, width * 0.50, height * 0.34, width * 0.42, (56, 108, 152), 42)
+    _draw_radial_glow(canvas, width * 0.50, height * 0.78, width * 0.48, (34, 62, 92), 36)
+
+    # Silueta nocturna con niebla fría en el tercio inferior
+    sil_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    sil_draw = ImageDraw.Draw(sil_layer)
+    horizon_y = int(height * 0.78)
+    hill_pts = [
+        (0, height),
+        (0, horizon_y),
+        (int(width * 0.22), horizon_y - int(28 * scale)),
+        (int(width * 0.50), horizon_y + int(8 * scale)),
+        (int(width * 0.78), horizon_y - int(32 * scale)),
+        (width, horizon_y - int(10 * scale)),
+        (width, height),
+    ]
+    sil_draw.polygon(hill_pts, fill=(6, 10, 18, 240))
+    for tx_ratio, h_ratio in ((0.08, 0.16), (0.14, 0.12), (0.20, 0.10), (0.80, 0.11), (0.86, 0.15), (0.93, 0.12)):
+        tx = int(width * tx_ratio)
+        tree_h = int(height * h_ratio)
+        half_w = int(tree_h * 0.28)
+        sil_draw.polygon(
+            [(tx, horizon_y - tree_h), (tx - half_w, horizon_y + 10), (tx + half_w, horizon_y + 10)],
+            fill=(5, 8, 15, 235),
+        )
+    sil_layer = sil_layer.filter(ImageFilter.GaussianBlur(radius=max(1.5, 2.5 * scale)))
+    canvas.alpha_composite(sil_layer)
+    _draw_mist_bands(canvas, y_ratios=(0.72, 0.80, 0.88), color=(96, 134, 168), alpha=34)
+
+    text_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(text_layer)
+
+    display_title = sanitize_display_text(episode_title, language="es", drop_heading_lines=False).strip() or "Relato Nocturno"
+    display_sub = sanitize_display_text(location_subtitle or "", language="es", drop_heading_lines=False).strip()[:58]
+
+    cx = width // 2
+    rule_half_w = int(width * 0.16)
+    top_rule_y = int(height * 0.34)
+    draw.line([(cx - rule_half_w, top_rule_y), (cx + rule_half_w, top_rule_y)], fill=(104, 152, 192, 115), width=max(1, int(scale)))
+
+    # Eyebrow sutil
+    eye_font = _load_ttf(_FONT_CANDIDATES_MONO, max(12, int(round(17 * scale))))
+    eyebrow = "RELATOS NOCTURNOS"
+    ebbox = draw.textbbox((0, 0), eyebrow, font=eye_font)
+    ew = ebbox[2] - ebbox[0]
+    draw.text((cx - ew // 2, top_rule_y - int(34 * scale)), eyebrow, fill=(130, 174, 212, 175), font=eye_font)
+
+    # Título en tipografía serif oscura/fría
+    title_lines, title_font, title_step = _fit_wrapped_text(
+        draw,
+        display_title,
+        _FONT_CANDIDATES_SERIF,
+        start_size=max(24, int(round(48 * scale))),
+        min_size=max(18, int(round(28 * scale))),
+        max_width_px=int(width * 0.70),
+        max_height_px=int(height * 0.24),
+    )
+    ty = top_rule_y + int(30 * scale)
+    for line in title_lines:
+        bbox = draw.textbbox((0, 0), line, font=title_font)
+        lw = bbox[2] - bbox[0]
+        draw.text((cx - lw // 2, ty), line, fill=(214, 224, 236, 228), font=title_font)
+        ty += title_step
+
+    bottom_rule_y = ty + int(22 * scale)
+    draw.line([(cx - rule_half_w, bottom_rule_y), (cx + rule_half_w, bottom_rule_y)], fill=(104, 152, 192, 115), width=max(1, int(scale)))
+
+    if display_sub and display_sub.casefold() != display_title.casefold():
+        sub_font = _load_ttf(_FONT_CANDIDATES_SERIF, max(14, int(round(22 * scale))))
+        sbbox = draw.textbbox((0, 0), display_sub, font=sub_font)
+        sw = sbbox[2] - sbbox[0]
+        draw.text((cx - sw // 2, bottom_rule_y + int(20 * scale)), display_sub, fill=(154, 184, 212, 190), font=sub_font)
+
+    canvas.alpha_composite(text_layer)
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(out_path, format="PNG")
+    return out_path
+
+
+def render_relatos_atmosphere_plate(
+    output_path: str | Path,
+    *,
+    scene_index: int,
+    theme: str = "forest",
+    scene_text: str = "",
+    width: int = 1920,
+    height: int = 1080,
+) -> Path:
+    """Fondo atmosférico nocturno con niebla fría, partículas, iluminación variable y silueta oscura (20–30%)."""
+    scale = height / 1080.0
+    rng = random.Random(scene_index * 7919 + hash(theme) % 997)
+
+    # Variación sutil de iluminación fría entre escenas para evitar pantalla negra plana
+    palettes = (
+        ((6, 11, 20), (16, 26, 42), (76, 132, 178), (44, 78, 118)),
+        ((7, 13, 22), (18, 28, 40), (92, 146, 184), (52, 88, 124)),
+        ((5, 10, 19), (14, 22, 36), (68, 118, 168), (58, 92, 132)),
+        ((8, 12, 22), (20, 27, 42), (104, 142, 176), (48, 76, 114)),
+    )
+    top_rgb, bot_rgb, glow_rgb, cool_rgb = palettes[scene_index % len(palettes)]
+    canvas = _vertical_gradient(width, height, top_rgb, bot_rgb)
+
+    gx = 0.25 + ((scene_index * 0.23) % 0.55)
+    gy = 0.30 + ((scene_index * 0.17) % 0.30)
+    _draw_radial_glow(canvas, width * gx, height * gy, width * 0.42, glow_rgb, 66)
+    _draw_radial_glow(canvas, width * (1.0 - gx), height * 0.72, width * 0.36, cool_rgb, 52)
+
+    # Capa de silueta oscura temática (opacidad ~25%, alpha ~64)
+    sil_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    sil_draw = ImageDraw.Draw(sil_layer)
+    txt_low = scene_text.lower()
+    horizon_y = int(height * 0.74)
+
+    if any(k in txt_low for k in ("tren", "estación", "andén", "vía", "vagón")):
+        # Silueta sutil de estación ferroviaria / postes y cables nocturnos
+        sil_draw.rectangle([0, horizon_y, width, height], fill=(10, 16, 26, 72))
+        for px_ratio in (0.15, 0.38, 0.62, 0.85):
+            px = int(width * px_ratio)
+            sil_draw.rectangle([px - int(5 * scale), int(height * 0.36), px + int(5 * scale), horizon_y], fill=(18, 28, 44, 70))
+            sil_draw.ellipse([px - int(14 * scale), int(height * 0.34), px + int(14 * scale), int(height * 0.38)], fill=(120, 168, 206, 62))
+        sil_draw.line([(0, int(height * 0.42)), (width, int(height * 0.46))], fill=(80, 112, 146, 56), width=max(1, int(2 * scale)))
+    else:
+        # Silueta de bosque con niebla / colinas oscuras
+        hill_pts = [(0, height), (0, horizon_y)]
+        for step in range(1, 9):
+            hx = int(width * step / 8)
+            hy = horizon_y + int(math.sin(step * 0.95 + scene_index) * 32 * scale)
+            hill_pts.append((hx, hy))
+        hill_pts.append((width, height))
+        sil_draw.polygon(hill_pts, fill=(10, 15, 25, 74))
+        for _ in range(14):
+            tx = rng.randint(int(width * 0.04), int(width * 0.96))
+            th = rng.randint(int(height * 0.12), int(height * 0.26))
+            tw = int(th * 0.26)
+            sil_draw.polygon([(tx, horizon_y - th), (tx - tw, horizon_y + 20), (tx + tw, horizon_y + 20)], fill=(12, 18, 30, 68))
+
+    sil_layer = sil_layer.filter(ImageFilter.GaussianBlur(radius=max(1.8, 2.8 * scale)))
+    canvas.alpha_composite(sil_layer)
+
+    # Niebla fría y partículas atmosféricas discretas
+    _draw_mist_bands(canvas, y_ratios=(0.56, 0.70, 0.84), color=(112, 154, 192), alpha=38)
+    _draw_stars_and_particles(
+        canvas,
+        rng=rng,
+        count=48,
+        color=(180, 214, 242),
+        max_alpha=88,
+        y_max_ratio=0.90,
+    )
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(out_path, format="PNG")
+    return out_path
+
+
+def render_confesiones_intro_card(
+    output_path: str | Path,
+    *,
+    episode_title: str,
+    category_badge: str = "CONFESIÓN REAL · KARMA",
+    width: int = 1920,
+    height: int = 1080,
+) -> Path:
+    """Renderiza tarjeta visual inicial estilo post/confesión (00:00–00:06) para Confesiones de Venganza (ES)."""
+    scale = height / 1080.0
+    canvas = _vertical_gradient(width, height, (13, 8, 12), (24, 13, 19))
+    _draw_radial_glow(canvas, width * 0.24, height * 0.28, width * 0.40, (186, 36, 52), 46)
+    _draw_radial_glow(canvas, width * 0.78, height * 0.72, width * 0.36, (198, 156, 56), 34)
+
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    # Tarjeta estilo post/confesión centrada
+    card_w = int(width * 0.72)
+    card_h = int(height * 0.50)
+    card_x0 = (width - card_w) // 2
+    card_y0 = int(height * 0.23)
+    card_x1 = card_x0 + card_w
+    card_y1 = card_y0 + card_h
+    radius = max(12, int(20 * scale))
+
+    draw.rounded_rectangle(
+        [card_x0, card_y0, card_x1, card_y1],
+        radius=radius,
+        fill=(18, 13, 18, 232),
+        outline=(212, 175, 55, 110),
+        width=max(2, int(2.5 * scale)),
+    )
+    # Barra superior acento carmesí
+    draw.rectangle(
+        [card_x0 + radius, card_y0, card_x1 - radius, card_y0 + max(4, int(5 * scale))],
+        fill=(220, 38, 38, 220),
+    )
+
+    pad_x = int(52 * scale)
+    cursor_y = card_y0 + int(46 * scale)
+
+    # Badge de categoría
+    badge_font = _load_ttf(_FONT_CANDIDATES_BOLD, max(13, int(round(19 * scale))))
+    badge_txt = sanitize_display_text(category_badge, language="es", drop_heading_lines=False).strip().upper()
+    bb = draw.textbbox((0, 0), badge_txt, font=badge_font)
+    bw = (bb[2] - bb[0]) + int(34 * scale)
+    bh = (bb[3] - bb[1]) + int(18 * scale)
+    draw.rounded_rectangle(
+        [card_x0 + pad_x, cursor_y, card_x0 + pad_x + bw, cursor_y + bh],
+        radius=max(6, int(8 * scale)),
+        fill=(185, 28, 28, 220),
+    )
+    draw.text(
+        (card_x0 + pad_x + int(17 * scale), cursor_y + int(7 * scale)),
+        badge_txt,
+        fill=(252, 244, 244, 245),
+        font=badge_font,
+    )
+
+    cursor_y += bh + int(34 * scale)
+    display_title = sanitize_display_text(episode_title, language="es", drop_heading_lines=False).strip() or "Confesión de Venganza"
+    title_lines, title_font, title_step = _fit_wrapped_text(
+        draw,
+        display_title,
+        _FONT_CANDIDATES_BOLD,
+        start_size=max(24, int(round(46 * scale))),
+        min_size=max(18, int(round(26 * scale))),
+        max_width_px=card_w - pad_x * 2,
+        max_height_px=int(card_h * 0.54),
+    )
+    for line in title_lines:
+        draw.text((card_x0 + pad_x, cursor_y), line, fill=(246, 242, 238, 242), font=title_font)
+        cursor_y += title_step
+
+    footer_font = _load_ttf(_FONT_CANDIDATES_MONO, max(12, int(round(17 * scale))))
+    footer_txt = "r/ConfesionesDeVenganza  ·  Historia real en primera persona"
+    draw.text(
+        (card_x0 + pad_x, card_y1 - int(52 * scale)),
+        footer_txt,
+        fill=(196, 178, 148, 185),
+        font=footer_font,
+    )
+
+    canvas.alpha_composite(overlay)
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(out_path, format="PNG")
+    return out_path
+
+
+def _extract_confession_context_snippet(scene_text: str, *, max_chars: int = 96) -> str:
+    """Extrae una frase corta/mensaje clave de la escena para la tarjeta de contexto superior."""
+    cleaned = sanitize_display_text(" ".join((scene_text or "").split()), language="es", drop_heading_lines=False)
+    if not cleaned:
+        return ""
+    # Priorizar cita entre comillas si existe
+    m_quote = re.search(r'["“«]([^"”»]{12,110})["”»]', cleaned)
+    if m_quote:
+        snippet = m_quote.group(1).strip()
+        return f"«{snippet[:max_chars]}»"
+    # Fallback: primera oración acotada
+    first_sent = re.split(r"(?<=[.!?])\s+", cleaned, maxsplit=1)[0].strip()
+    if len(first_sent) <= max_chars:
+        return first_sent
+    return first_sent[: max_chars - 1].rstrip() + "…"
+
+
+def render_confesiones_scene_plate(
+    output_path: str | Path,
+    *,
+    scene_index: int,
+    scene_text: str = "",
+    chapter_title: str | None = None,
+    width: int = 1920,
+    height: int = 1080,
+) -> Path:
+    """Fondo dark minimalista con gradiente dinámico, grano/partículas discretas y card de contexto/chat superior."""
+    scale = height / 1080.0
+    rng = random.Random(scene_index * 6133 + 17)
+
+    # Gradiente dinámico noir carmesí/grafito que varía sutilmente entre escenas
+    palettes = (
+        ((13, 9, 13), (24, 14, 20), (176, 36, 52), (188, 148, 58)),
+        ((12, 10, 15), (22, 15, 24), (156, 42, 62), (178, 138, 64)),
+        ((15, 9, 12), (26, 14, 18), (188, 44, 48), (196, 156, 62)),
+        ((11, 10, 14), (20, 16, 22), (164, 38, 56), (172, 142, 68)),
+    )
+    top_rgb, bot_rgb, accent_rgb, gold_rgb = palettes[scene_index % len(palettes)]
+    canvas = _vertical_gradient(width, height, top_rgb, bot_rgb)
+
+    gx = 0.22 + ((scene_index * 0.21) % 0.56)
+    _draw_radial_glow(canvas, width * gx, height * 0.30, width * 0.44, accent_rgb, 44)
+    _draw_radial_glow(canvas, width * (1.0 - gx), height * 0.66, width * 0.34, gold_rgb, 28)
+
+    # Partículas/grano fino discreto
+    _draw_stars_and_particles(
+        canvas,
+        rng=rng,
+        count=42,
+        color=(224, 206, 186),
+        max_alpha=54,
+        y_max_ratio=0.92,
+    )
+
+    # Card de contexto en tercio superior (deja totalmente libre la zona inferior para subtítulos)
+    is_chat_scene = bool(_CONFESSION_CHAT_TRIGGER_RE.search(scene_text or ""))
+    snippet = _extract_confession_context_snippet(scene_text, max_chars=92)
+    clean_chapter = sanitize_display_text(chapter_title or "", language="es", drop_heading_lines=False).strip()[:44]
+
+    if snippet or clean_chapter:
+        overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        card_w = int(width * 0.62)
+        card_h = int(height * 0.22)
+        card_x0 = (width - card_w) // 2
+        card_y0 = int(height * 0.14)
+        card_x1 = card_x0 + card_w
+        card_y1 = card_y0 + card_h
+        radius = max(12, int(18 * scale))
+
+        border_col = (56, 189, 248, 120) if is_chat_scene else (212, 175, 55, 105)
+        badge_bg = (22, 101, 52, 220) if is_chat_scene else (153, 27, 27, 215)
+        badge_label = "MENSAJE RECIBIDO" if is_chat_scene else (clean_chapter.upper() if clean_chapter else f"PARTE {scene_index + 1}")
+
+        draw.rounded_rectangle(
+            [card_x0, card_y0, card_x1, card_y1],
+            radius=radius,
+            fill=(18, 14, 19, 208),
+            outline=border_col,
+            width=max(2, int(2 * scale)),
+        )
+        pad_x = int(34 * scale)
+        badge_font = _load_ttf(_FONT_CANDIDATES_BOLD, max(12, int(round(16 * scale))))
+        bb = draw.textbbox((0, 0), badge_label, font=badge_font)
+        bw = (bb[2] - bb[0]) + int(26 * scale)
+        bh = (bb[3] - bb[1]) + int(14 * scale)
+        by = card_y0 + int(24 * scale)
+        draw.rounded_rectangle(
+            [card_x0 + pad_x, by, card_x0 + pad_x + bw, by + bh],
+            radius=max(6, int(7 * scale)),
+            fill=badge_bg,
+        )
+        draw.text((card_x0 + pad_x + int(13 * scale), by + int(5 * scale)), badge_label, fill=(248, 248, 248, 240), font=badge_font)
+
+        if snippet:
+            body_lines, body_font, body_step = _fit_wrapped_text(
+                draw,
+                snippet,
+                _FONT_CANDIDATES_BOLD,
+                start_size=max(16, int(round(26 * scale))),
+                min_size=max(14, int(round(19 * scale))),
+                max_width_px=card_w - pad_x * 2,
+                max_height_px=int(card_h * 0.56),
+            )
+            ty = by + bh + int(20 * scale)
+            for line in body_lines[:2]:
+                draw.text((card_x0 + pad_x, ty), line, fill=(236, 232, 228, 228), font=body_font)
+                ty += body_step
+
+        canvas.alpha_composite(overlay)
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(out_path, format="PNG")
+    return out_path
+
+
 def render_sleep_atmosphere_plate(
     output_path: str | Path,
     *,
@@ -8602,6 +9088,16 @@ def render_sleep_atmosphere_plate(
         )
 
     _draw_mist_bands(canvas, y_ratios=mist_ratios, color=mist_rgb, alpha=26 if scene_visual_type == "dim_bedroom" else 34)
+
+    # Polish Bedtime Stories: capa de textura/ilustración temática ultra-tenue (opacidad 12–18%)
+    # detrás del bokeh para diferenciar visualmente cada episodio sin romper la baja estimulación.
+    _draw_sleep_thematic_texture_layer(
+        canvas,
+        resolved_mode=resolved_mode,
+        theme=theme,
+        scene_index=scene_index,
+        rng=rng,
+    )
 
     # Capas específicas sutiles por tipo de escena (manteniendo siempre lenguaje minimalista de bajo contraste)
     if scene_visual_type == "warm_hearth_interior":

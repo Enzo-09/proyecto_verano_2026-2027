@@ -10,9 +10,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, TypeVar
 from urllib.parse import urlparse
@@ -30,9 +33,22 @@ DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_MAX_JSON_RETRIES = 2
 DEFAULT_MAX_EMPTY_RETRIES = 2
 DEFAULT_LOCAL_MIN_NUM_CTX = 8192
-DEFAULT_LOCAL_NUM_CTX_STEP = 2048
-DEFAULT_LOCAL_CTX_SAFETY_MARGIN = 1024
-DEFAULT_LOCAL_FALLBACK_OUTPUT_TOKENS = 4096
+DEFAULT_OLLAMA_MAX_CTX = 16384
+DEFAULT_OLLAMA_CTX_TIERS: tuple[int, ...] = (8192, 12288, 16384)
+DEFAULT_OLLAMA_SAFETY_MARGIN = 512
+DEFAULT_OLLAMA_PRESSURE_WARN_RATIO = 0.70
+DEFAULT_OLLAMA_REQUEST_TIMEOUT_SEC = 180.0
+DEFAULT_REMOTE_REQUEST_TIMEOUT_SEC = 120.0
+DEFAULT_OLLAMA_VRAM_RELEASE_TIMEOUT_SEC = 10.0
+DEFAULT_LOCAL_NUM_CTX_STEP = 4096
+DEFAULT_LOCAL_CTX_SAFETY_MARGIN = 512
+DEFAULT_LOCAL_FALLBACK_OUTPUT_TOKENS = 2048
+
+# Presupuesto acotado para regeneración de una sola escena (`SceneRegenerationOutput`).
+SCENE_REGEN_SCHEMA_NAME = "SceneRegenerationOutput"
+SCENE_REGEN_INITIAL_MAX_TOKENS = 2048
+SCENE_REGEN_RETRY_MAX_TOKENS = 3072
+SCENE_REGEN_MAX_TOKENS_CAP = 4096
 
 # Tarifas orientativas en USD por 1M de tokens: (input, output).
 # Los modelos locales o desconocidos se estiman en 0.0 USD salvo override por env/constructor.
@@ -44,6 +60,8 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
 }
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+_OPEN_FENCE_PREFIX_RE = re.compile(r"^\s*```(?:json)?\s*", re.IGNORECASE)
+_CLOSE_FENCE_SUFFIX_RE = re.compile(r"\s*```\s*$")
 _THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>[\s\S]*?</think>", re.IGNORECASE)
 _THINK_UNCLOSED_RE = re.compile(r"<think\b[^>]*>[\s\S]*$", re.IGNORECASE)
 _THINK_STRAY_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
@@ -84,7 +102,7 @@ DECODING_PRESETS: dict[LLMTaskPreset, DecodingPreset] = {
         repeat_penalty=1.08,
         frequency_penalty=None,
         presence_penalty=None,
-        num_ctx=6144,
+        num_ctx=8192,
     ),
     "prose": DecodingPreset(
         name="prose",
@@ -200,17 +218,104 @@ def unload_ollama_model(
         return False
 
 
+def get_ollama_loaded_models(
+    *,
+    base_url: str | None = None,
+    timeout: float = 2.0,
+) -> list[str] | None:
+    """Consulta `/api/ps` en Ollama local y devuelve los modelos actualmente cargados en VRAM.
+
+    Devuelve `None` si el endpoint no es local o si Ollama no responde.
+    """
+    load_dotenv()
+    resolved_base = (base_url if base_url is not None else os.getenv("LLM_BASE_URL")) or ""
+    if not _is_local_base_url(resolved_base):
+        return None
+
+    parsed = urlparse(resolved_base)
+    endpoint = f"{parsed.scheme}://{parsed.netloc}/api/ps"
+    try:
+        resp = httpx.get(endpoint, timeout=timeout)
+        if not (200 <= resp.status_code < 300):
+            return None
+        data = resp.json()
+        models = data.get("models") or []
+        names: list[str] = []
+        for entry in models:
+            if isinstance(entry, dict):
+                name = str(entry.get("name") or entry.get("model") or "").strip()
+                if name:
+                    names.append(name)
+        return names
+    except Exception:
+        return None
+
+
+def wait_for_ollama_vram_release(
+    models: Sequence[str] | None = None,
+    *,
+    base_url: str | None = None,
+    max_wait_sec: float | None = None,
+    poll_interval_sec: float = 0.3,
+    request_timeout: float = 2.0,
+) -> bool:
+    """Espera activamente consultando `/api/ps` hasta confirmar que Ollama liberó la VRAM.
+
+    Si Ollama no es local o no está accesible, retorna de inmediato sin bloquear.
+    """
+    load_dotenv()
+    resolved_base = (base_url if base_url is not None else os.getenv("LLM_BASE_URL")) or ""
+    if not _is_local_base_url(resolved_base):
+        return True
+
+    env_wait = _env_float("OLLAMA_VRAM_RELEASE_TIMEOUT_SEC")
+    limit_sec = (
+        max(0.0, float(max_wait_sec))
+        if max_wait_sec is not None
+        else (max(0.0, env_wait) if env_wait is not None else DEFAULT_OLLAMA_VRAM_RELEASE_TIMEOUT_SEC)
+    )
+    target_set = {m.strip().lower() for m in (models or []) if m and m.strip()}
+    logger = get_logger(__name__)
+    deadline = time.monotonic() + limit_sec
+
+    while True:
+        loaded = get_ollama_loaded_models(base_url=resolved_base, timeout=request_timeout)
+        if loaded is None:
+            # Ollama no está corriendo o no expone /api/ps: no bloquear.
+            return True
+        if not target_set:
+            still_loaded = loaded
+        else:
+            still_loaded = [
+                m for m in loaded
+                if m.lower() in target_set or m.split(":")[0].lower() in {t.split(":")[0] for t in target_set}
+            ]
+        if not still_loaded:
+            logger.info("Ollama VRAM verificada libre vía `/api/ps` (0 modelos residentes).")
+            return True
+        if time.monotonic() >= deadline:
+            logger.warning(
+                "Timeout (%.1fs) esperando liberación de VRAM en Ollama; aún residentes: %s",
+                limit_sec,
+                ", ".join(still_loaded),
+            )
+            return False
+        time.sleep(max(0.05, poll_interval_sec))
+
+
 def unload_ollama_models_for_vram_hygiene(
     models: Sequence[str | None] | None = None,
     *,
     include_env_defaults: bool = False,
     base_url: str | None = None,
     timeout: float = 2.0,
+    verify_release: bool = True,
+    max_wait_sec: float | None = None,
 ) -> list[str]:
-    """Envía `keep_alive: 0` a Ollama para todos los modelos configurados (o indicados) para liberar VRAM.
+    """Envía `keep_alive: 0` a Ollama para todos los modelos configurados/residentes y verifica liberación de VRAM.
 
     Se ejecuta entre cambios de modelo (`structured` <-> `prose`), al finalizar la etapa `script`
-    y antes de cargar modelos GPU de `audio` (Kokoro/faster-whisper) o `video` (imágenes/NVENC).
+    (tanto en éxito como en error) y antes de cargar Whisper o lanzar `h264_nvenc`.
     """
     load_dotenv()
     resolved_base = (base_url if base_url is not None else os.getenv("LLM_BASE_URL")) or ""
@@ -218,6 +323,10 @@ def unload_ollama_models_for_vram_hygiene(
         return []
 
     raw_candidates: list[str | None] = []
+    # Incluir también cualquier modelo actualmente residente en `/api/ps`
+    currently_loaded = get_ollama_loaded_models(base_url=resolved_base, timeout=timeout)
+    if currently_loaded:
+        raw_candidates.extend(currently_loaded)
     if models is not None:
         raw_candidates.extend(models)
     if models is None or include_env_defaults:
@@ -241,7 +350,19 @@ def unload_ollama_models_for_vram_hygiene(
     for m in unique_models:
         if unload_ollama_model(model=m, base_url=resolved_base, timeout=timeout):
             unloaded.append(m)
+
+    if verify_release and (unloaded or currently_loaded):
+        wait_for_ollama_vram_release(
+            unloaded or unique_models,
+            base_url=resolved_base,
+            max_wait_sec=max_wait_sec,
+            request_timeout=timeout,
+        )
     return unloaded
+
+
+class LLMTimeoutError(TimeoutError):
+    """Error lanzado cuando una llamada al proveedor LLM excede el timeout configurado."""
 
 
 class LLMJSONError(ValueError):
@@ -316,17 +437,74 @@ def _estimate_prompt_tokens(messages: list[dict[str, str]]) -> tuple[int, int]:
     return prompt_chars, prompt_chars // 4
 
 
+def _resolve_ollama_max_ctx(configured_num_ctx: int | None = None) -> int:
+    """Resuelve el techo máximo permitido para `num_ctx` en Ollama (`OLLAMA_MAX_CTX`, default 16384)."""
+    env_max = _env_int("OLLAMA_MAX_CTX")
+    if env_max is not None and env_max >= 1024:
+        return max(DEFAULT_LOCAL_MIN_NUM_CTX, env_max)
+    if configured_num_ctx is not None and configured_num_ctx > DEFAULT_OLLAMA_MAX_CTX:
+        return configured_num_ctx
+    return DEFAULT_OLLAMA_MAX_CTX
+
+
+def resolve_ollama_num_ctx_and_max_tokens(
+    est_tokens: int,
+    max_tokens: int | None,
+    *,
+    configured_num_ctx: int | None = None,
+    ollama_max_ctx: int | None = None,
+    safety_margin: int = DEFAULT_OLLAMA_SAFETY_MARGIN,
+) -> tuple[int, int | None]:
+    """Calcula `num_ctx` dinámicamente para Ollama (mínimo 8192, escalando a 12288/16384 hasta `OLLAMA_MAX_CTX`)
+    y garantiza que `max_tokens` nunca exceda el espacio libre real dentro de `num_ctx`.
+    """
+    max_ctx_cap = (
+        max(DEFAULT_LOCAL_MIN_NUM_CTX, ollama_max_ctx)
+        if ollama_max_ctx is not None
+        else _resolve_ollama_max_ctx(configured_num_ctx)
+    )
+    output_budget = max_tokens if max_tokens is not None else DEFAULT_LOCAL_FALLBACK_OUTPUT_TOKENS
+    needed_ctx = est_tokens + output_budget + safety_margin
+
+    chosen_ctx = max_ctx_cap
+    for tier in DEFAULT_OLLAMA_CTX_TIERS:
+        if tier > max_ctx_cap:
+            break
+        if tier >= needed_ctx:
+            chosen_ctx = tier
+            break
+    else:
+        if needed_ctx <= max_ctx_cap:
+            rounded = ((needed_ctx + DEFAULT_LOCAL_NUM_CTX_STEP - 1) // DEFAULT_LOCAL_NUM_CTX_STEP) * DEFAULT_LOCAL_NUM_CTX_STEP
+            chosen_ctx = min(max_ctx_cap, max(DEFAULT_LOCAL_MIN_NUM_CTX, rounded))
+
+    chosen_ctx = max(DEFAULT_LOCAL_MIN_NUM_CTX, min(chosen_ctx, max_ctx_cap))
+
+    if max_tokens is None:
+        return chosen_ctx, None
+
+    free_space = max(0, chosen_ctx - est_tokens)
+    safe_free_space = max(0, chosen_ctx - est_tokens - safety_margin)
+    if max_tokens > free_space:
+        clamped = safe_free_space if safe_free_space >= 256 else free_space
+        return chosen_ctx, max(1, clamped) if free_space > 0 else 0
+    if est_tokens + max_tokens + safety_margin > chosen_ctx and safe_free_space >= 256:
+        return chosen_ctx, min(max_tokens, safe_free_space)
+    return chosen_ctx, max_tokens
+
+
 def _resolve_prose_num_ctx(
     estimated_prompt_tokens: int,
     max_output_tokens: int | None,
     configured_num_ctx: int | None,
 ) -> int:
-    """Escala `num_ctx` dinámicamente para `prose`: `min(8192, max(4096, est_prompt + max_out + 512))`."""
-    prose_cap = DECODING_PRESETS["prose"].num_ctx
-    cap = min(configured_num_ctx, prose_cap) if configured_num_ctx is not None else prose_cap
-    floor = min(4096, cap)
-    out_budget = max_output_tokens if max_output_tokens is not None else 1024
-    return min(cap, max(floor, estimated_prompt_tokens + out_budget + 512))
+    """Escala `num_ctx` dinámicamente para `prose` respetando `num_ctx >= est_tokens + max_tokens + 512`."""
+    chosen_ctx, _ = resolve_ollama_num_ctx_and_max_tokens(
+        estimated_prompt_tokens,
+        max_output_tokens,
+        configured_num_ctx=configured_num_ctx,
+    )
+    return chosen_ctx
 
 
 def _is_context_length_error(exc: Exception) -> bool:
@@ -339,12 +517,13 @@ def _resolve_local_num_ctx(
     max_tokens: int | None,
     configured_num_ctx: int | None,
 ) -> int:
-    prompt_tokens_est = max(256, sum(len(msg["content"]) for msg in messages) // 3)
-    output_budget = max_tokens if max_tokens is not None else DEFAULT_LOCAL_FALLBACK_OUTPUT_TOKENS
-    needed = prompt_tokens_est + output_budget + DEFAULT_LOCAL_CTX_SAFETY_MARGIN
-    rounded = ((needed + DEFAULT_LOCAL_NUM_CTX_STEP - 1) // DEFAULT_LOCAL_NUM_CTX_STEP) * DEFAULT_LOCAL_NUM_CTX_STEP
-    floor_ctx = configured_num_ctx if configured_num_ctx is not None else DEFAULT_LOCAL_MIN_NUM_CTX
-    return max(floor_ctx, rounded)
+    _, est_tokens = _estimate_prompt_tokens(messages)
+    chosen_ctx, _ = resolve_ollama_num_ctx_and_max_tokens(
+        est_tokens,
+        max_tokens,
+        configured_num_ctx=configured_num_ctx,
+    )
+    return chosen_ctx
 
 
 def strip_think_blocks(text: str) -> str:
@@ -362,7 +541,27 @@ def _strip_think_blocks(text: str) -> str:
 
 
 def _strip_trailing_commas(text: str) -> str:
-    return _TRAILING_COMMA_RE.sub(r"\1", text)
+    cleaned = text
+    while True:
+        updated = _TRAILING_COMMA_RE.sub(r"\1", cleaned)
+        if updated == cleaned:
+            return updated
+        cleaned = updated
+
+
+def _slice_outer_json_bounds(text: str) -> list[str]:
+    """Extrae subcadenas desde el primer `{` al último `}` (y `[` a `]`) descartando texto previo/posterior."""
+    candidates: list[str] = []
+    first_obj = text.find("{")
+    last_obj = text.rfind("}")
+    if first_obj != -1 and last_obj > first_obj:
+        candidates.append(text[first_obj : last_obj + 1])
+
+    first_arr = text.find("[")
+    last_arr = text.rfind("]")
+    if first_arr != -1 and last_arr > first_arr:
+        candidates.append(text[first_arr : last_arr + 1])
+    return candidates
 
 
 def _try_parse_json(candidate: str) -> Any | None:
@@ -370,27 +569,44 @@ def _try_parse_json(candidate: str) -> Any | None:
     if not cleaned:
         return None
     for variant in (cleaned, _strip_trailing_commas(cleaned)):
-        try:
-            return json.loads(variant)
-        except json.JSONDecodeError:
-            continue
+        for strict_flag in (True, False):
+            try:
+                return json.loads(variant, strict=strict_flag)
+            except json.JSONDecodeError:
+                continue
     return None
 
 
 def extract_json_payload(raw_text: str) -> Any:
-    """Extrae y parsea el primer payload JSON válido desde texto plano o fences markdown."""
+    """Extrae y parsea el primer payload JSON válido tolerando fences markdown, texto extra y comas sobrantes."""
     sanitized_text = strip_think_blocks(raw_text)
+
     direct = _try_parse_json(sanitized_text)
     if direct is not None:
         return direct
 
+    # 1. Bloques ```json ... ``` completos
     for match in _FENCE_RE.finditer(sanitized_text):
         parsed = _try_parse_json(match.group(1))
         if parsed is not None:
             return parsed
 
+    # 2. Fence markdown sin cierre o con ruido alrededor
+    unwrapped = _CLOSE_FENCE_SUFFIX_RE.sub("", _OPEN_FENCE_PREFIX_RE.sub("", sanitized_text)).strip()
+    if unwrapped != sanitized_text:
+        parsed = _try_parse_json(unwrapped)
+        if parsed is not None:
+            return parsed
+
+    # 3. Recorte tolerante desde el primer `{` al último `}` (o `[` a `]`) + limpieza de comas finales
+    for sliced in _slice_outer_json_bounds(unwrapped):
+        parsed = _try_parse_json(sliced)
+        if parsed is not None:
+            return parsed
+
+    # 4. Escaneo incremental con JSONDecoder.raw_decode
     decoder = json.JSONDecoder()
-    for variant in (sanitized_text, _strip_trailing_commas(sanitized_text)):
+    for variant in (unwrapped, _strip_trailing_commas(unwrapped)):
         for idx, ch in enumerate(variant):
             if ch not in "{[":
                 continue
@@ -401,6 +617,91 @@ def extract_json_payload(raw_text: str) -> Any:
                 continue
 
     raise json.JSONDecodeError("No se encontró un bloque JSON válido en la respuesta.", sanitized_text, 0)
+
+
+def compute_retry_temperature(base_temperature: float, attempt: int) -> float:
+    """Reduce progresivamente la temperatura en reintentos de schemas estructurados (ej. 0.7 -> 0.4 -> 0.2)."""
+    base = max(0.0, min(2.0, float(base_temperature)))
+    if attempt <= 1:
+        return round(base, 3)
+    if base >= 0.5:
+        schedule = (0.4, 0.2, 0.1)
+        idx = min(attempt - 2, len(schedule) - 1)
+        return min(round(base, 3), schedule[idx])
+    factors = (0.6, 0.3, 0.15)
+    idx = min(attempt - 2, len(factors) - 1)
+    return max(0.05, round(base * factors[idx], 3))
+
+
+def _truncate_prompt_for_debug(prompt_text: str, *, head_chars: int = 1600, tail_chars: int = 800) -> str:
+    if len(prompt_text) <= head_chars + tail_chars + 64:
+        return prompt_text
+    omitted = len(prompt_text) - head_chars - tail_chars
+    return (
+        f"{prompt_text[:head_chars]}\n\n"
+        f"... [TRUNCATED {omitted} chars] ...\n\n"
+        f"{prompt_text[-tail_chars:]}"
+    )
+
+
+def save_llm_debug_dump(
+    debug_dir: str | Path,
+    *,
+    stage: str,
+    attempt: int,
+    model: str,
+    prompt_text: str,
+    raw_response: str,
+    error: str,
+    prompt_chars: int,
+    est_tokens: int,
+    num_ctx: int | None,
+    max_tokens: int | None,
+    temperature: float | None = None,
+    schema_name: str | None = None,
+    finish_reason: str | None = None,
+) -> Path:
+    """Guarda en `<debug_dir>/<stage>_attempt_<n>.txt` metadata del prompt truncado y la respuesta cruda completa."""
+    dst_dir = Path(debug_dir)
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    safe_stage = re.sub(r"[^a-zA-Z0-9_.-]+", "_", (stage or "llm").strip()) or "llm"
+    dst = dst_dir / f"{safe_stage}_attempt_{attempt}.txt"
+
+    header_lines = [
+        f"stage: {stage}",
+        f"attempt: {attempt}",
+        f"model: {model}",
+        f"schema: {schema_name or 'text'}",
+        f"temperature: {temperature}",
+        f"prompt_chars: {prompt_chars}",
+        f"est_tokens: {est_tokens}",
+        f"num_ctx: {num_ctx}",
+        f"max_tokens: {max_tokens}",
+        f"finish_reason: {finish_reason or 'unknown'}",
+        f"error: {error}",
+    ]
+    body = (
+        "=== METADATA ===\n"
+        + "\n".join(header_lines)
+        + "\n\n=== PROMPT (truncated) ===\n"
+        + _truncate_prompt_for_debug(prompt_text)
+        + "\n\n=== RAW_RESPONSE (full) ===\n"
+        + (raw_response or "")
+        + "\n"
+    )
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=dst_dir)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dst)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return dst
 
 
 def _estimate_cost(
@@ -443,14 +744,30 @@ class OpenAICompatibleLLM(LLMProvider):
         num_ctx: int | None = None,
         max_json_retries: int = DEFAULT_MAX_JSON_RETRIES,
         max_empty_retries: int = DEFAULT_MAX_EMPTY_RETRIES,
-        timeout: float = 120.0,
+        timeout: float | None = None,
         keep_alive: str | int | None = None,
         input_cost_per_1m: float | None = None,
         output_cost_per_1m: float | None = None,
+        debug_dir: str | Path | None = None,
+        debug_stage: str = "llm",
         client: Any | None = None,
     ) -> None:
         load_dotenv()
         self.base_url = (base_url if base_url is not None else os.getenv("LLM_BASE_URL")) or None
+        is_local_host = _is_local_base_url(self.base_url)
+        if timeout is not None:
+            resolved_timeout = float(timeout)
+        else:
+            ollama_env_to = _env_float("OLLAMA_REQUEST_TIMEOUT_SEC") if is_local_host else None
+            generic_env_to = _env_float("LLM_REQUEST_TIMEOUT_SEC")
+            if ollama_env_to is not None and ollama_env_to > 0:
+                resolved_timeout = ollama_env_to
+            elif generic_env_to is not None and generic_env_to > 0:
+                resolved_timeout = generic_env_to
+            else:
+                resolved_timeout = (
+                    DEFAULT_OLLAMA_REQUEST_TIMEOUT_SEC if is_local_host else DEFAULT_REMOTE_REQUEST_TIMEOUT_SEC
+                )
         self.model = resolve_model_for_task(None, explicit_model=model)
         self.structured_model = resolve_model_for_task(
             "structured",
@@ -472,12 +789,14 @@ class OpenAICompatibleLLM(LLMProvider):
         self.num_ctx = num_ctx if num_ctx is not None else _env_int("LLM_NUM_CTX")
         self.max_json_retries = max(0, max_json_retries)
         self.max_empty_retries = max(0, max_empty_retries)
-        self.timeout = timeout
+        self.timeout = resolved_timeout
         self.keep_alive: str | int | None = (
             keep_alive if keep_alive is not None else (os.getenv("OLLAMA_KEEP_ALIVE") or None)
         )
         self.input_cost_per_1m = input_cost_per_1m if input_cost_per_1m is not None else _env_float("LLM_INPUT_COST_PER_1M")
         self.output_cost_per_1m = output_cost_per_1m if output_cost_per_1m is not None else _env_float("LLM_OUTPUT_COST_PER_1M")
+        self.debug_dir: Path | None = Path(debug_dir) if debug_dir is not None else None
+        self.debug_stage: str = debug_stage
         self._logger = get_logger(__name__)
         self._use_custom_client = client is not None
 
@@ -486,15 +805,27 @@ class OpenAICompatibleLLM(LLMProvider):
         else:
             resolved_key = api_key if api_key is not None else os.getenv("LLM_API_KEY")
             if not resolved_key:
-                if _is_local_base_url(self.base_url):
+                if is_local_host:
                     resolved_key = "ollama"
                 else:
                     raise ValueError("Falta configurar `LLM_API_KEY` para el endpoint remoto.")
             self._client = OpenAI(
                 api_key=resolved_key,
                 base_url=self.base_url,
-                timeout=timeout,
+                timeout=resolved_timeout,
             )
+
+    def set_debug_context(
+        self,
+        *,
+        debug_dir: str | Path | None = None,
+        stage: str | None = None,
+    ) -> None:
+        """Configura el directorio `job_dir/debug/` y etiqueta de etapa para volcados automáticos ante error."""
+        if debug_dir is not None:
+            self.debug_dir = Path(debug_dir)
+        if stage is not None:
+            self.debug_stage = stage
 
     def _use_native_ollama_chat(self) -> bool:
         """Usa el endpoint nativo `/api/chat` de Ollama para hosts locales cuando no hay cliente mock inyectado."""
@@ -513,8 +844,8 @@ class OpenAICompatibleLLM(LLMProvider):
             return self.prose_model
         return self.model
 
-    def unload_active_models(self, *, timeout: float = 2.0) -> list[str]:
-        """Descarga de VRAM (`keep_alive: 0`) el modelo Ollama activo o los modelos duales usados."""
+    def unload_active_models(self, *, timeout: float = 2.0, verify_release: bool = True) -> list[str]:
+        """Descarga de VRAM (`keep_alive: 0`) el modelo Ollama activo o los modelos duales usados y verifica `/api/ps`."""
         if not _is_local_base_url(self.base_url):
             return []
         targets: list[str] = []
@@ -526,6 +857,7 @@ class OpenAICompatibleLLM(LLMProvider):
             targets,
             base_url=self.base_url,
             timeout=timeout,
+            verify_release=verify_release,
         )
         self._active_ollama_model = None
         return unloaded
@@ -579,7 +911,28 @@ class OpenAICompatibleLLM(LLMProvider):
             elif fmt_type == "json_object":
                 payload["format"] = "json"
 
-        resp = httpx.post(endpoint, json=payload, timeout=self.timeout)
+        http_timeout = httpx.Timeout(
+            connect=min(10.0, self.timeout),
+            read=self.timeout,
+            write=min(30.0, self.timeout),
+            pool=min(10.0, self.timeout),
+        )
+        try:
+            resp = httpx.post(endpoint, json=payload, timeout=http_timeout)
+        except httpx.TimeoutException as exc:
+            self._logger.error(
+                "Ollama /api/chat TIMEOUT (%.1fs): model=%s prompt_chars=%d est_tokens=%d num_ctx=%s max_tokens=%s",
+                self.timeout,
+                model_name,
+                prompt_chars,
+                est_tokens,
+                local_num_ctx,
+                max_tokens,
+            )
+            raise LLMTimeoutError(
+                f"Ollama /api/chat excedió el timeout de {self.timeout:.1f}s para `{model_name}` "
+                f"(prompt_chars={prompt_chars}, est_tokens={est_tokens}, num_ctx={local_num_ctx})."
+            ) from exc
         if resp.status_code == 400:
             err_body: Any = None
             try:
@@ -647,12 +1000,43 @@ class OpenAICompatibleLLM(LLMProvider):
         prompt_chars, est_tokens = _estimate_prompt_tokens(messages)
         is_local = _is_local_base_url(self.base_url)
         local_num_ctx: int | None = None
+        effective_max_tokens = max_tokens
         if is_local:
-            local_num_ctx = (
-                num_ctx_override
-                if num_ctx_override is not None
-                else _resolve_local_num_ctx(messages, max_tokens, self.num_ctx)
+            resolved_ctx, clamped_max_tokens = resolve_ollama_num_ctx_and_max_tokens(
+                est_tokens,
+                max_tokens,
+                configured_num_ctx=self.num_ctx,
             )
+            if num_ctx_override is not None:
+                local_num_ctx = max(resolved_ctx, num_ctx_override)
+                if effective_max_tokens is not None:
+                    free_space = max(0, local_num_ctx - est_tokens)
+                    if effective_max_tokens > free_space:
+                        safe_free = max(0, local_num_ctx - est_tokens - DEFAULT_OLLAMA_SAFETY_MARGIN)
+                        effective_max_tokens = (
+                            safe_free if safe_free >= 256 else (max(1, free_space) if free_space > 0 else 0)
+                        )
+            else:
+                local_num_ctx = resolved_ctx
+                effective_max_tokens = clamped_max_tokens
+
+            if max_tokens is not None and effective_max_tokens != max_tokens:
+                self._logger.warning(
+                    "Ollama max_tokens ajustado de %d a %s para respetar espacio libre en num_ctx=%d (est_tokens=%d).",
+                    max_tokens,
+                    effective_max_tokens,
+                    local_num_ctx,
+                    est_tokens,
+                )
+            if local_num_ctx > 0 and est_tokens > int(local_num_ctx * DEFAULT_OLLAMA_PRESSURE_WARN_RATIO):
+                self._logger.warning(
+                    "Ollama context pressure alto: est_tokens=%d excede el 70%% de num_ctx=%d (%.1f%%, prompt_chars=%d, max_tokens=%s).",
+                    est_tokens,
+                    local_num_ctx,
+                    (est_tokens / local_num_ctx) * 100.0,
+                    prompt_chars,
+                    effective_max_tokens,
+                )
 
         use_native_ollama = self._use_native_ollama_chat()
         self._logger.info(
@@ -661,7 +1045,7 @@ class OpenAICompatibleLLM(LLMProvider):
             "ollama:/api/chat" if use_native_ollama else "openai:/chat/completions",
             prompt_chars,
             est_tokens,
-            max_tokens,
+            effective_max_tokens,
             local_num_ctx,
         )
 
@@ -670,7 +1054,7 @@ class OpenAICompatibleLLM(LLMProvider):
                 messages,
                 model_name=model_name,
                 temperature=temperature,
-                max_tokens=max_tokens,
+                max_tokens=effective_max_tokens,
                 response_format=response_format,
                 top_p=top_p,
                 min_p=min_p,
@@ -687,8 +1071,8 @@ class OpenAICompatibleLLM(LLMProvider):
             "messages": messages,
             "temperature": temperature,
         }
-        if max_tokens is not None:
-            kwargs["max_tokens"] = max_tokens
+        if effective_max_tokens is not None:
+            kwargs["max_tokens"] = effective_max_tokens
         if top_p is not None:
             kwargs["top_p"] = top_p
         if frequency_penalty is not None:
@@ -920,37 +1304,81 @@ class OpenAICompatibleLLM(LLMProvider):
 
         max_attempts = (self.max_empty_retries + 1) if json_schema is None else (self.max_json_retries + 1)
         effective_max_tokens = max_tokens if max_tokens is not None else self.max_tokens
+        is_scene_regen_schema = (
+            json_schema is not None and json_schema.__name__ == SCENE_REGEN_SCHEMA_NAME
+        )
+        if is_scene_regen_schema:
+            if effective_max_tokens is None or effective_max_tokens > SCENE_REGEN_INITIAL_MAX_TOKENS:
+                effective_max_tokens = SCENE_REGEN_INITIAL_MAX_TOKENS
 
         eff_num_ctx_override: int | None = None
-        if preset is not None and is_local:
+        if is_local:
             _, est_prompt_tokens = _estimate_prompt_tokens(messages)
-            if preset.name == "prose":
-                eff_num_ctx_override = _resolve_prose_num_ctx(
-                    est_prompt_tokens,
-                    effective_max_tokens,
-                    self.num_ctx,
-                )
-            else:
-                eff_num_ctx_override = max(
-                    preset.num_ctx,
-                    est_prompt_tokens + (effective_max_tokens or 1024) + 512,
-                )
+            eff_num_ctx_override, effective_max_tokens = resolve_ollama_num_ctx_and_max_tokens(
+                est_prompt_tokens,
+                effective_max_tokens,
+                configured_num_ctx=self.num_ctx,
+            )
 
         for attempt in range(1, max_attempts + 1):
-            completion = self._call_with_format_fallback(
-                messages,
-                model_name=target_model,
-                temperature=eff_temperature,
-                max_tokens=effective_max_tokens,
-                json_schema=json_schema,
-                top_p=eff_top_p,
-                min_p=eff_min_p,
-                frequency_penalty=eff_frequency_penalty,
-                presence_penalty=eff_presence_penalty,
-                repeat_penalty=eff_repeat_penalty,
-                num_ctx_override=eff_num_ctx_override,
-                seed=seed,
+            attempt_temperature = (
+                compute_retry_temperature(eff_temperature, attempt)
+                if json_schema is not None
+                else eff_temperature
             )
+            if json_schema is not None and attempt > 1:
+                self._logger.info(
+                    "Reintento estructurado %d/%d para %s con temperature backoff: %.2f -> %.2f",
+                    attempt,
+                    max_attempts,
+                    json_schema.__name__,
+                    eff_temperature,
+                    attempt_temperature,
+                )
+
+            cur_prompt_chars, cur_est_tokens = _estimate_prompt_tokens(messages)
+            combined_prompt_for_debug = "\n\n".join(
+                f"[{m.get('role', 'msg').upper()}]\n{m.get('content', '')}" for m in messages
+            )
+
+            try:
+                completion = self._call_with_format_fallback(
+                    messages,
+                    model_name=target_model,
+                    temperature=attempt_temperature,
+                    max_tokens=effective_max_tokens,
+                    json_schema=json_schema,
+                    top_p=eff_top_p,
+                    min_p=eff_min_p,
+                    frequency_penalty=eff_frequency_penalty,
+                    presence_penalty=eff_presence_penalty,
+                    repeat_penalty=eff_repeat_penalty,
+                    num_ctx_override=eff_num_ctx_override,
+                    seed=seed,
+                )
+            except Exception as call_exc:
+                if self.debug_dir is not None:
+                    stage_tag = (
+                        f"{self.debug_stage}_{json_schema.__name__}"
+                        if json_schema is not None
+                        else self.debug_stage
+                    )
+                    save_llm_debug_dump(
+                        self.debug_dir,
+                        stage=stage_tag,
+                        attempt=attempt,
+                        model=target_model,
+                        prompt_text=combined_prompt_for_debug,
+                        raw_response="",
+                        error=f"{type(call_exc).__name__}: {call_exc}",
+                        prompt_chars=cur_prompt_chars,
+                        est_tokens=cur_est_tokens,
+                        num_ctx=eff_num_ctx_override,
+                        max_tokens=effective_max_tokens,
+                        temperature=attempt_temperature,
+                        schema_name=json_schema.__name__ if json_schema is not None else None,
+                    )
+                raise
 
             first_choice = completion.choices[0] if completion.choices else None
             raw_content = (first_choice.message.content or "") if first_choice is not None else ""
@@ -989,6 +1417,22 @@ class OpenAICompatibleLLM(LLMProvider):
                         model=used_model,
                         estimated_cost_usd=cost,
                     )
+                if self.debug_dir is not None:
+                    save_llm_debug_dump(
+                        self.debug_dir,
+                        stage=self.debug_stage,
+                        attempt=attempt,
+                        model=used_model,
+                        prompt_text=combined_prompt_for_debug,
+                        raw_response=raw_content,
+                        error=f"Empty response (finish_reason={finish_reason or 'unknown'})",
+                        prompt_chars=cur_prompt_chars,
+                        est_tokens=cur_est_tokens,
+                        num_ctx=eff_num_ctx_override,
+                        max_tokens=effective_max_tokens,
+                        temperature=attempt_temperature,
+                        finish_reason=finish_reason,
+                    )
                 if attempt >= max_attempts:
                     break
                 self._logger.warning(
@@ -1020,21 +1464,53 @@ class OpenAICompatibleLLM(LLMProvider):
                 )
             except (json.JSONDecodeError, ValidationError, ValueError) as exc:
                 last_error = exc
+                if self.debug_dir is not None:
+                    save_llm_debug_dump(
+                        self.debug_dir,
+                        stage=f"{self.debug_stage}_{json_schema.__name__}",
+                        attempt=attempt,
+                        model=used_model,
+                        prompt_text=combined_prompt_for_debug,
+                        raw_response=raw_content,
+                        error=f"{type(exc).__name__}: {exc}",
+                        prompt_chars=cur_prompt_chars,
+                        est_tokens=cur_est_tokens,
+                        num_ctx=eff_num_ctx_override,
+                        max_tokens=effective_max_tokens,
+                        temperature=attempt_temperature,
+                        schema_name=json_schema.__name__,
+                        finish_reason=finish_reason,
+                    )
                 if attempt >= max_attempts:
                     break
                 if finish_reason == "length":
-                    next_max_tokens = (
-                        round(effective_max_tokens * 1.5)
-                        if effective_max_tokens is not None
-                        else None
-                    )
+                    if is_scene_regen_schema:
+                        next_max_tokens: int | None = (
+                            SCENE_REGEN_RETRY_MAX_TOKENS
+                            if attempt == 1
+                            else SCENE_REGEN_MAX_TOKENS_CAP
+                        )
+                    else:
+                        next_max_tokens = (
+                            round(effective_max_tokens * 1.5)
+                            if effective_max_tokens is not None
+                            else None
+                        )
+                    if is_local:
+                        _, cur_est_tokens = _estimate_prompt_tokens(messages)
+                        eff_num_ctx_override, next_max_tokens = resolve_ollama_num_ctx_and_max_tokens(
+                            cur_est_tokens,
+                            next_max_tokens,
+                            configured_num_ctx=self.num_ctx,
+                        )
                     self._logger.warning(
-                        "JSON truncado (finish_reason=length) en intento %d/%d para %s (max_tokens=%s -> %s); reintentando.",
+                        "JSON truncado (finish_reason=length) en intento %d/%d para %s (max_tokens=%s -> %s, num_ctx=%s); reintentando.",
                         attempt,
                         max_attempts,
                         json_schema.__name__,
                         effective_max_tokens,
                         next_max_tokens,
+                        eff_num_ctx_override,
                     )
                     effective_max_tokens = next_max_tokens
                     continue

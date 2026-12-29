@@ -26,6 +26,13 @@ TestModeOption = Annotated[
     bool,
     typer.Option("--test-mode", help="Genera salidas reducidas de 30-45 segundos para pruebas rápidas."),
 ]
+SmokeOption = Annotated[
+    bool,
+    typer.Option(
+        "--smoke",
+        help="Modo smoke end-to-end: 2 escenas cortas (~20-25s) ejecutando script -> tts -> subtitles -> video con fade-out 1.5s.",
+    ),
+]
 ForceOption = Annotated[
     bool,
     typer.Option("--force", help="Regenera artefactos aunque ya existan y pasen validación Pydantic."),
@@ -42,9 +49,17 @@ JobIdOption = Annotated[
 REQUIRED_DIRS = ("channels", "prompts", "assets", "runs")
 
 
-def _resolve_flags(ctx: typer.Context, test_mode: bool, force: bool) -> tuple[bool, bool]:
+def _resolve_flags(
+    ctx: typer.Context,
+    test_mode: bool,
+    force: bool,
+    smoke: bool = False,
+) -> tuple[bool, bool, bool]:
     state = ctx.obj if isinstance(ctx.obj, dict) else {}
-    return bool(state.get("test_mode") or test_mode), bool(state.get("force") or force)
+    eff_smoke = bool(state.get("smoke") or smoke)
+    eff_test = bool(state.get("test_mode") or test_mode or eff_smoke)
+    eff_force = bool(state.get("force") or force)
+    return eff_test, eff_force, eff_smoke
 
 
 def _format_status(ok: bool, *, warn: bool = False) -> str:
@@ -59,11 +74,40 @@ def _format_status(ok: bool, *, warn: bool = False) -> str:
 def main_callback(
     ctx: typer.Context,
     test_mode: TestModeOption = False,
+    smoke: SmokeOption = False,
     force: ForceOption = False,
 ) -> None:
     """Carga variables de entorno y configura opciones globales de ejecución."""
     load_dotenv()
-    ctx.obj = {"test_mode": test_mode, "force": force}
+    ctx.obj = {"test_mode": test_mode or smoke, "smoke": smoke, "force": force}
+
+
+@app.command()
+def preflight(
+    channels_dir: Annotated[
+        Path | None,
+        typer.Option("--channels-dir", help="Carpeta de perfiles YAML (por defecto `configs/channels` si existe, o `channels/`)."),
+    ] = None,
+    channel: Annotated[
+        list[str] | None,
+        typer.Option("--channel", "-c", help="Filtra por uno o más canales específicos (puede repetirse)."),
+    ] = None,
+    active_only: Annotated[
+        bool,
+        typer.Option("--active-only", help="Valida únicamente los 4 canales activos principales."),
+    ] = False,
+) -> None:
+    """Validación rápida (< 5s, sin LLM ni render) de canales YAML, assets, TTS, FFmpeg NVENC y Ollama."""
+    from src.preflight import print_preflight_report, run_preflight
+
+    report = run_preflight(
+        channels_dir=channels_dir,
+        channel_filter=channel,
+        active_only=active_only,
+    )
+    print_preflight_report(report, target_console=console)
+    if not report.passed:
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -162,10 +206,11 @@ def script(
     channel: ChannelOption = "demo_en",
     job_id: JobIdOption = None,
     test_mode: TestModeOption = False,
+    smoke: SmokeOption = False,
     force: ForceOption = False,
 ) -> None:
     """Etapa 01: obtiene o genera la historia y produce `02_script.json`."""
-    eff_test, eff_force = _resolve_flags(ctx, test_mode, force)
+    eff_test, eff_force, eff_smoke = _resolve_flags(ctx, test_mode, force, smoke)
     try:
         run_dir = Path("runs") / job_id if job_id else None
         channel_cfg, job_run_cfg = load_effective_channel_config(run_dir, channel)
@@ -176,6 +221,7 @@ def script(
             channel_cfg,
             job_id=job_id,
             test_mode=eff_test,
+            smoke=eff_smoke,
             force=eff_force,
         )
     except Exception as exc:
@@ -205,10 +251,15 @@ def audio(
         typer.Option("--channel", "-c", help="ID del canal (por defecto se lee de `02_script.json`)."),
     ] = None,
     test_mode: TestModeOption = False,
+    smoke: SmokeOption = False,
     force: ForceOption = False,
+    subtitles_only: Annotated[
+        bool,
+        typer.Option("--subtitles-only", help="Regenera únicamente timestamps y subtítulos ASS/SRT sin repetir TTS."),
+    ] = False,
 ) -> None:
     """Etapa 02: sintetiza narración, masteriza audio y genera `04_timestamps.json` y `04_subtitles.ass`."""
-    eff_test, eff_force = _resolve_flags(ctx, test_mode, force)
+    eff_test, eff_force, eff_smoke = _resolve_flags(ctx, test_mode, force, smoke)
     if not job_id:
         console.print("[bold red]Error en etapa `audio`:[/bold red] debés indicar `--job <job_id>`.")
         raise typer.Exit(code=1)
@@ -223,7 +274,9 @@ def audio(
             job_id,
             channel_cfg=channel_cfg,
             test_mode=eff_test,
+            smoke=eff_smoke,
             force=eff_force,
+            subtitles_only=subtitles_only,
         )
     except Exception as exc:
         console.print(f"[bold red]Error en etapa `audio`:[/bold red] {escape(str(exc))}")
@@ -251,6 +304,7 @@ def video(
         typer.Option("--channel", "-c", help="ID del canal (por defecto se lee de `02_script.json`)."),
     ] = None,
     test_mode: TestModeOption = False,
+    smoke: SmokeOption = False,
     force: ForceOption = False,
     clean_tmp: Annotated[
         bool,
@@ -258,7 +312,7 @@ def video(
     ] = False,
 ) -> None:
     """Etapa 03: renderiza el video, une audio/subtítulos y genera `05_video_manifest.json`."""
-    eff_test, eff_force = _resolve_flags(ctx, test_mode, force)
+    eff_test, eff_force, eff_smoke = _resolve_flags(ctx, test_mode, force, smoke)
     if not job_id:
         console.print("[bold red]Error en etapa `video`:[/bold red] debés indicar `--job <job_id>`.")
         raise typer.Exit(code=1)
@@ -273,6 +327,7 @@ def video(
             job_id,
             channel_cfg=channel_cfg,
             test_mode=eff_test,
+            smoke=eff_smoke,
             force=eff_force,
             clean_tmp=clean_tmp,
         )
@@ -322,7 +377,7 @@ def package(
     ] = False,
 ) -> None:
     """Etapa 04: genera `06_metadata.json` y `06_thumbnail.png`."""
-    eff_test, eff_force = _resolve_flags(ctx, test_mode, force)
+    eff_test, eff_force, _eff_smoke = _resolve_flags(ctx, test_mode, force)
     if not job_id:
         console.print("[bold red]Error en etapa `package`:[/bold red] debés indicar `--job <job_id>`.")
         raise typer.Exit(code=1)
@@ -473,7 +528,12 @@ def run(
     channel: ChannelOption = "demo_en",
     job_id: JobIdOption = None,
     test_mode: TestModeOption = False,
+    smoke: SmokeOption = False,
     force: ForceOption = False,
+    scripts_only: Annotated[
+        bool,
+        typer.Option("--scripts-only", help="Ejecuta únicamente la etapa `script` y se detiene."),
+    ] = False,
     stop_after: Annotated[
         Literal["script", "audio", "video", "package"] | None,
         typer.Option("--stop-after", help="Detiene el pipeline al completar la etapa indicada (ej. `script`)."),
@@ -492,6 +552,13 @@ def run(
             help="Retoma desde una etapa específica (`audio`, `video`, `package`) sobre un `--job-id` existente.",
         ),
     ] = None,
+    resume_from: Annotated[
+        Literal["script", "tts", "subtitles", "video"] | None,
+        typer.Option(
+            "--resume-from",
+            help="Reanuda desde `script|tts|subtitles|video` sobre un `--job-id` existente reutilizando etapas previas.",
+        ),
+    ] = None,
     do_upload: Annotated[
         bool,
         typer.Option("--upload", help="Sube el video final como PRIVADO a YouTube al terminar el empaquetado."),
@@ -506,10 +573,15 @@ def run(
     ] = False,
 ) -> None:
     """Ejecuta el pipeline completo (`01_script -> 02_audio -> 03_video -> 04_package`)."""
-    eff_test, eff_force = _resolve_flags(ctx, test_mode, force)
-    if from_stage in {"audio", "video", "package"} and not job_id:
+    eff_test, eff_force, eff_smoke = _resolve_flags(ctx, test_mode, force, smoke)
+    if from_stage is not None and resume_from is not None:
         console.print(
-            "[bold red]Error en `run`:[/bold red] debés indicar `--job-id <job_id>` al usar `--from-stage`."
+            "[bold red]Error en `run`:[/bold red] indicá `--from-stage` o `--resume-from`, no ambos a la vez."
+        )
+        raise typer.Exit(code=1)
+    if (from_stage in {"audio", "video", "package"} or resume_from in {"tts", "subtitles", "video"}) and not job_id:
+        console.print(
+            "[bold red]Error en `run`:[/bold red] debés indicar `--job-id <job_id>` al usar `--from-stage` o `--resume-from`."
         )
         raise typer.Exit(code=1)
 
@@ -520,16 +592,34 @@ def run(
             eff_test = bool(eff_test or job_run_cfg.test_mode)
 
         effective_stop_after = stop_after
-        if pause_after_script or (
+        if scripts_only:
+            effective_stop_after = "script"
+        elif eff_smoke and effective_stop_after is None:
+            effective_stop_after = "video"
+        elif pause_after_script or (
             job_run_cfg is not None
             and job_run_cfg.pause_after_script
             and from_stage is None
+            and resume_from is None
             and effective_stop_after is None
         ):
             effective_stop_after = "script"
 
+        # Mapear `--resume-from` a etapas ejecutables sin regenerar etapas anteriores
+        resume_subtitles_only = resume_from == "subtitles"
+        effective_from_stage = from_stage
+        if resume_from == "script":
+            effective_from_stage = "script"
+        elif resume_from in {"tts", "subtitles"}:
+            effective_from_stage = "audio"
+        elif resume_from == "video":
+            effective_from_stage = "video"
+
+        # Cuando el usuario pide explícitamente `--resume-from`, forzar regeneración desde esa etapa en adelante
+        resumed_force = bool(eff_force or resume_from is not None)
+
         stage_order = ("script", "audio", "video", "package")
-        start_idx = stage_order.index(from_stage) if from_stage else 0
+        start_idx = stage_order.index(effective_from_stage) if effective_from_stage else 0
 
         script_mod = importlib.import_module("src.stages.01_script")
         audio_mod = importlib.import_module("src.stages.02_audio")
@@ -539,36 +629,43 @@ def run(
         active_job_id = job_id
 
         if start_idx <= 0:
-            console.print(f"[bold]1/4 Etapa script[/bold] (canal={channel_cfg.channel_id}, test_mode={eff_test})")
+            console.print(
+                f"[bold]1/4 Etapa script[/bold] (canal={channel_cfg.channel_id}, test_mode={eff_test}, smoke={eff_smoke})"
+            )
             script_res = script_mod.run_script_stage(
                 channel_cfg,
                 job_id=job_id,
                 test_mode=eff_test,
-                force=eff_force,
+                smoke=eff_smoke,
+                force=resumed_force if resume_from == "script" else eff_force,
             )
             active_job_id = script_res.job_id
             if effective_stop_after == "script":
-                update_job_stage(
-                    active_job_id,
-                    status="paused_after_script",
-                    current_stage="01_script",
-                    clear_error=True,
-                )
+                if not scripts_only:
+                    update_job_stage(
+                        active_job_id,
+                        status="paused_after_script",
+                        current_stage="01_script",
+                        clear_error=True,
+                    )
                 console.print(
-                    f"[bold yellow]Pipeline pausado tras etapa script:[/bold yellow] "
-                    f"job={active_job_id}, estado=paused_after_script, guion={script_res.script_path}"
+                    f"[bold yellow]Pipeline detenido tras etapa script:[/bold yellow] "
+                    f"job={active_job_id}, guion={script_res.script_path}"
                 )
                 return
 
         assert active_job_id is not None
 
         if start_idx <= 1:
-            console.print(f"[bold]2/4 Etapa audio[/bold] (job={active_job_id})")
+            step_label = "2/4 Etapa subtitles" if resume_subtitles_only else "2/4 Etapa audio (tts + subtitles)"
+            console.print(f"[bold]{step_label}[/bold] (job={active_job_id})")
             audio_mod.run_audio_stage(
                 active_job_id,
                 channel_cfg=channel_cfg,
                 test_mode=eff_test,
-                force=eff_force,
+                smoke=eff_smoke,
+                force=resumed_force,
+                subtitles_only=resume_subtitles_only,
             )
             if effective_stop_after == "audio":
                 console.print(f"[bold yellow]Pipeline detenido tras etapa audio:[/bold yellow] job={active_job_id}")
@@ -580,7 +677,8 @@ def run(
                 active_job_id,
                 channel_cfg=channel_cfg,
                 test_mode=eff_test,
-                force=eff_force,
+                smoke=eff_smoke,
+                force=resumed_force,
             )
             if effective_stop_after == "video":
                 console.print(f"[bold yellow]Pipeline detenido tras etapa video:[/bold yellow] job={active_job_id}")
@@ -591,7 +689,7 @@ def run(
             active_job_id,
             channel_cfg=channel_cfg,
             test_mode=eff_test,
-            force=eff_force,
+            force=resumed_force,
         )
 
         if do_upload:
@@ -640,6 +738,21 @@ def batch(
         typer.Option("--max-cost-usd", min=0.0, help="Presupuesto máximo acumulado en USD para detener nuevos jobs."),
     ] = None,
     test_mode: TestModeOption = False,
+    smoke: SmokeOption = False,
+    scripts_only: Annotated[
+        bool,
+        typer.Option(
+            "--scripts-only",
+            help="Corre únicamente la etapa `script` en todos los canales y genera `batch_scripts_review.md`.",
+        ),
+    ] = False,
+    review_output: Annotated[
+        Path | None,
+        typer.Option(
+            "--review-output",
+            help="Ruta de salida para `batch_scripts_review.md` cuando se usa `--scripts-only`.",
+        ),
+    ] = None,
     force: ForceOption = False,
     clean_tmp: Annotated[
         bool,
@@ -647,7 +760,7 @@ def batch(
     ] = False,
 ) -> None:
     """Ejecuta una cola secuencial de videos con aislamiento de fallos y control de presupuesto."""
-    eff_test, eff_force = _resolve_flags(ctx, test_mode, force)
+    eff_test, eff_force, eff_smoke = _resolve_flags(ctx, test_mode, force, smoke)
     try:
         from src.batch import print_batch_summary, run_batch
 
@@ -656,6 +769,9 @@ def batch(
             channel=channel,
             count=count,
             test_mode=eff_test,
+            smoke=eff_smoke,
+            scripts_only=scripts_only,
+            review_output=review_output,
             force=eff_force,
             clean_tmp=clean_tmp,
             max_cost_usd=max_cost_usd,
@@ -665,6 +781,10 @@ def batch(
         raise typer.Exit(code=1) from exc
 
     print_batch_summary(result, target_console=console)
+    if result.review_report_path is not None:
+        console.print(
+            f"[bold cyan]Resumen de revisión de guiones:[/bold cyan] {result.review_report_path}"
+        )
     if result.failed_count > 0:
         raise typer.Exit(code=1)
 
@@ -693,6 +813,91 @@ def ui(
             "para servir el frontend integrado.[/dim]"
         )
     run_server(port=port, reload=reload)
+
+
+@app.command(name="verify-video")
+def verify_video_cmd(
+    ctx: typer.Context,
+    video_path: Annotated[
+        Path,
+        typer.Argument(help="Ruta al archivo `.mp4` a verificar visual y técnicamente."),
+    ],
+    channel: Annotated[
+        str | None,
+        typer.Option("--channel", "-c", help="ID o ruta YAML del canal para aplicar sus umbrales `visual.qa`."),
+    ] = None,
+    srt: Annotated[
+        Path | None,
+        typer.Option("--srt", help="Ruta explícita al `.srt` o `.ass` para muestrear subtítulos activos."),
+    ] = None,
+    contact_sheet: Annotated[
+        Path | None,
+        typer.Option("--contact-sheet", help="Ruta de salida para `contact_sheet.jpg` (default: junto al `.mp4`)."),
+    ] = None,
+    json_out: Annotated[
+        Path | None,
+        typer.Option("--json-out", help="Ruta opcional para guardar el reporte `05_visual_qa.json`."),
+    ] = None,
+    expect_intro: Annotated[
+        bool | None,
+        typer.Option("--expect-intro/--no-expect-intro", help="Fuerza exigir u omitir el check de placa inicial."),
+    ] = None,
+    expect_subtitles: Annotated[
+        bool | None,
+        typer.Option("--expect-subtitles/--no-expect-subtitles", help="Fuerza exigir u omitir el check de subtítulos burn-in."),
+    ] = None,
+    test_mode: TestModeOption = False,
+) -> None:
+    """Verifica un `.mp4` (frames clave, placa inicial, movimiento, subtítulos, ffprobe/LUFS y `contact_sheet.jpg`)."""
+    eff_test, _, _ = _resolve_flags(ctx, test_mode, False)
+    try:
+        from src.video_qa import verify_video_visual_qa
+
+        ch_cfg = None
+        if channel is not None:
+            ch_cfg, _ = load_channel_config(channel)
+
+        report = verify_video_visual_qa(
+            video_path,
+            channel_cfg=ch_cfg,
+            srt_path=srt,
+            contact_sheet_path=contact_sheet,
+            report_path=json_out,
+            expect_intro_card=expect_intro,
+            expect_subtitles=expect_subtitles,
+            test_mode=eff_test,
+        )
+    except Exception as exc:
+        console.print(f"[bold red]Error en `verify-video`:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    status_style = {
+        "PASS": "bold green",
+        "WARN": "bold yellow",
+        "FAIL": "bold red",
+    }.get(report.status, "bold")
+
+    table = Table(
+        title=(
+            f"Visual QA: {Path(report.video_path).name} "
+            f"[{status_style}]{report.status}[/{status_style}] "
+            f"({report.elapsed_sec:.2f}s)"
+        ),
+        show_lines=False,
+    )
+    table.add_column("Check", style="bold")
+    table.add_column("Estado", justify="center")
+    table.add_column("Detalle")
+
+    for chk in report.checks:
+        c_style = {"PASS": "bold green", "WARN": "bold yellow", "FAIL": "bold red"}.get(chk.status, "")
+        table.add_row(chk.name, f"[{c_style}]{chk.status}[/{c_style}]", chk.summary)
+
+    console.print(table)
+    if report.contact_sheet_path:
+        console.print(f"[bold cyan]Contact sheet:[/bold cyan] {report.contact_sheet_path}")
+    if report.status == "FAIL":
+        raise typer.Exit(code=1)
 
 
 @app.command(name="sync-metrics")

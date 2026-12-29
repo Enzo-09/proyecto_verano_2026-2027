@@ -42,6 +42,10 @@ script:
     - envuelto en misterio
     - aquel fatídico día
     - solo el tiempo lo dirá
+    - como ojos vacíos
+    - espectros silenciosos
+    - silencio casi palpable
+    - cala los huesos
   banned_names:
     - Elena Vásquez
     - Elena Vasquez
@@ -54,6 +58,14 @@ script:
     - Kael
     - Aria
   max_same_starter_ratio: 0.45
+  narrative_tense: past
+  forbidden_topics:
+    - Tratado de
+    - guerra mundial
+    - según los historiadores
+    - registro arqueológico
+  forbidden_patterns:
+    - '\b(?:en\s+los\s+archivos\s+hist[oó]ricos|fuentes\s+enciclop[eé]dicas)\b'
 
 llm:
   provider: openai
@@ -110,6 +122,14 @@ visual:
   doc_segment_min_sec: 12.0
   doc_segment_max_sec: 18.0
   enable_doc_overlays: false
+  qa:
+    enabled: true
+    min_mean_luma: 6.0
+    min_std_luma: 4.5
+    min_entropy: 2.2
+    expect_intro_card: true
+    expected_lufs: -16.0
+    lufs_tolerance: 2.0
 
 packaging:
   thumbnail_template: templates/thumbnails/relatos_nocturnos.html

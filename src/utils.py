@@ -61,29 +61,67 @@ def generate_job_id(runs_dir: str | Path = "runs", today: date | None = None) ->
     return f"{prefix}_{max_seq + 1:03d}"
 
 
+DEFAULT_FFMPEG_TIMEOUT_SEC = 600.0
+DEFAULT_FFPROBE_TIMEOUT_SEC = 60.0
+
+
+def _resolve_cmd_timeout(cmd: list[str], explicit_timeout: float | None) -> float | None:
+    if explicit_timeout is not None:
+        return explicit_timeout if explicit_timeout > 0 else None
+    if not cmd:
+        return None
+    binary = Path(cmd[0]).name.lower()
+    if binary in {"ffprobe", "ffprobe.exe"}:
+        raw = os.getenv("FFPROBE_TIMEOUT_SEC")
+        if raw and raw.strip():
+            val = float(raw)
+            return val if val > 0 else None
+        return DEFAULT_FFPROBE_TIMEOUT_SEC
+    if binary in {"ffmpeg", "ffmpeg.exe"}:
+        raw = os.getenv("FFMPEG_TIMEOUT_SEC")
+        if raw and raw.strip():
+            val = float(raw)
+            return val if val > 0 else None
+        return DEFAULT_FFMPEG_TIMEOUT_SEC
+    raw_generic = os.getenv("SUBPROCESS_TIMEOUT_SEC")
+    if raw_generic and raw_generic.strip():
+        val = float(raw_generic)
+        return val if val > 0 else None
+    return None
+
+
 def run_cmd(
     cmd: list[str],
     *,
     check: bool = True,
     cwd: str | Path | None = None,
+    timeout: float | None = None,
     logger: logging.Logger | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Ejecuta un comando externo logueando primero su invocación literal y exacta.
 
+    Aplica timeout explícito configurable para `ffmpeg` (`FFMPEG_TIMEOUT_SEC`, default 600s)
+    y `ffprobe` (`FFPROBE_TIMEOUT_SEC`, default 60s) para evitar cuelgues silenciosos.
     Captura stdout y stderr; si `check=True` y el código de salida es distinto de 0,
     loguea stderr y relanza `subprocess.CalledProcessError`.
     """
     log = logger or get_logger()
     literal = shlex.join(cmd)
+    eff_timeout = _resolve_cmd_timeout(cmd, timeout)
     log.info("CMD: %s", literal)
 
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=cwd,
-    )
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=cwd,
+            timeout=eff_timeout,
+        )
+    except subprocess.TimeoutExpired:
+        log.error("TIMEOUT (%.1fs) ejecutando comando: %s", eff_timeout or 0.0, literal)
+        raise
 
     if check and result.returncode != 0:
         if result.stderr.strip():

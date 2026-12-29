@@ -640,6 +640,10 @@ BANNED_CLICHES_ES: tuple[str, ...] = (
     "envuelto en misterio",
     "aquel fatídico día",
     "solo el tiempo lo dirá",
+    "como ojos vacíos",
+    "espectros silenciosos",
+    "silencio casi palpable",
+    "cala los huesos",
 )
 
 BANNED_CLICHES_BY_LANG: dict[str, tuple[str, ...]] = {
@@ -1632,6 +1636,785 @@ def detect_sleep_perspective_shift(texts: Sequence[str]) -> list[tuple[int, str]
                 violations.append((idx, text[:160]))
 
     return violations
+
+
+# ---------------------------------------------------------------------------
+# Guardas estrictas separadas por perfil de canal:
+# 1) confesiones_venganza (ES)
+# 2) relatos_nocturnos (ES)
+# 3) sleep_history / Bedtime Stories (EN)
+# ---------------------------------------------------------------------------
+
+_CONFESSION_HISTORICAL_INTRUSION_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"\btitanic\b",
+        r"\btratado\s+de\s+[a-záéíóúñ]{3,}\b",
+        r"\b(?:primera|segunda)\s+guerra\s+mundial\b",
+        r"\bguerra\s+fr[ií]a\b",
+        r"\bimperio\s+(?:romano|otomano|austroh[uú]ngaro|bizantino|espa[ñn]ol|brit[aá]nico)\b",
+        r"\brevoluci[oó]n\s+(?:francesa|industrial|rusa|mexicana)\b",
+        r"\bedad\s+(?:media|de\s+bronce|antigua)\b",
+        r"\bsiglo\s+(?:[ivx]{1,5}|\d{1,2})\b",
+        r"\b\d{1,4}\s*(?:a\.\s*c\.|d\.\s*c\.|bc|bce|ad)\b",
+        r"\b(?:1[0-8]\d{2}|19[0-5]\d)\b",
+        r"\b(?:historiadores|arque[oó]logos|cr[oó]nicas\s+antiguas|documentos\s+hist[oó]ricos)\b",
+    )
+)
+
+_CONFESSION_REMOTE_MEDIUM_RE = re.compile(
+    r"\b(?:mensaje|mensajes|whatsapp|chat|chats|correo|correos|email|llamada|tel[eé]fono|celular|pantalla|texto)\b",
+    re.IGNORECASE,
+)
+_CONFESSION_FACE_TO_FACE_JUMP_RE = re.compile(
+    r"\b(?:l[ao]\s+mir[eé]\s+a\s+los\s+ojos|me\s+mir[oó]\s+a\s+los\s+ojos|cara\s+a\s+cara|frente\s+a\s+frente)\b",
+    re.IGNORECASE,
+)
+_CONFESSION_PHYSICAL_TRANSITION_RE = re.compile(
+    r"\b(?:fui|llegu[eé]|entr[eé]|entr[oó]|nos\s+vimos|nos\s+encontramos|cit[oó]|reuni[oó]n|oficina|puerta|al\s+d[ií]a\s+siguiente|horas\s+despu[eé]s|cuando\s+lleg|fui\s+hasta|me\s+present[eé]|cruzamos)\b",
+    re.IGNORECASE,
+)
+
+_SPANISH_PAST_VERB_RE = re.compile(
+    r"\b(?:estaba|estaban|ten[ií]a|ten[ií]an|hab[ií]a|hab[ií]an|era|eran|avanzaba|avanz[oó]|"
+    r"lleg[oó]|llegaba|llegu[eé]|caminaba|camin[eé]|miraba|mir[eé]|escuchaba|escuch[eé]|"
+    r"sent[ií]a|sent[ií]|vi|ve[ií]a|abri[oó]|abr[ií]a|cerr[oó]|cerraba|decid[ií]|sab[ií]a|"
+    r"qued[oó]|quedaba|apareci[oó]|aparec[ií]a|subi[oó]|sub[ií]|baj[oó]|baj[eé]|corri[oó]|corr[ií]a|"
+    r"detuvo|deten[ií]a|son[oó]|sonaba|temblaba|iluminaba|ilumin[oó]|manejaba|conduc[ií]a|"
+    r"entr[oó]|entraba|sali[oó]|sal[ií]a|fren[oó]|frenaba|cruj[ií]a|soplaba|flotaba|ca[ií]a)\b",
+    re.IGNORECASE,
+)
+_SPANISH_PRESENT_VERB_RE = re.compile(
+    r"\b(?:est[aá]|est[aá]n|tiene|tienen|hay|avanza|avanzan|llega|llegan|llego|camina|camino|"
+    r"mira|miro|escucha|escucho|siente|siento|veo|abre|abro|cierra|cierro|decide|decido|"
+    r"queda|aparece|sube|subo|baja|bajo|corre|corro|detiene|suena|tiembla|ilumina|"
+    r"manejo|conduzco|entra|entro|sale|salgo|frena|cruje|sopla|flota|cae)\b",
+    re.IGNORECASE,
+)
+
+_CLOCK_TIME_RE = re.compile(
+    r"\b(\d{1,2}):(\d{2})(?:\s*(?:a\.?\s*m\.?|p\.?\s*m\.?|de\s+la\s+madrugada|de\s+la\s+noche))?\b",
+    re.IGNORECASE,
+)
+_TIME_PROGRESSION_RE = re.compile(
+    r"\b(?:minutos?\s+(?:despu[eé]s|m[aá]s\s+tarde)|horas?\s+(?:despu[eé]s|m[aá]s\s+tarde)|"
+    r"pasaron|hab[ií]an\s+pasado|avanz[oó]\s+el\s+reloj|marc[oó]\s+ahora|se\s+adelant[oó])\b",
+    re.IGNORECASE,
+)
+_SLOW_MOTION_RE = re.compile(
+    r"\b(?:avanza(?:ba)?\s+lentamente|se\s+mov[ií]a\s+despacio|marcha\s+lenta|a\s+paso\s+lento|casi\s+detenido)\b",
+    re.IGNORECASE,
+)
+_FAST_MOTION_RE = re.compile(
+    r"\b(?:a\s+toda\s+velocidad|velocidad\s+vertiginosa|cruz[oó]\s+disparado|lanzado\s+a\s+toda\s+m[aá]quina)\b",
+    re.IGNORECASE,
+)
+_SPEED_TRANSITION_RE = re.compile(
+    r"\b(?:aceler[oó]|empez[oó]\s+a\s+acelerar|gan[oó]\s+velocidad|fren[oó]|redujo\s+la\s+velocidad|aument[oó]\s+la\s+velocidad)\b",
+    re.IGNORECASE,
+)
+_TRAIN_ANCHOR_RE = re.compile(r"\bel\s+tren\b", re.IGNORECASE)
+_DOG_ANCHOR_RE = re.compile(r"\b(?:perro|sabueso|lobo|mast[ií]n|perra)\b", re.IGNORECASE)
+_HALLUCINATED_CAN_RE = re.compile(r"\bel\s+can\b", re.IGNORECASE)
+
+_FULL_PROPER_NAME_RE = re.compile(r"\b([A-Z][a-z]{2,}\s+[A-Z][a-z]{2,})\b")
+_NON_PERSON_BIGRAM_PREFIXES: frozenset[str] = frozenset(
+    {
+        "New", "Old", "North", "South", "East", "West", "Upper", "Lower", "Great", "Little",
+        "Saint", "Mount", "Lake", "River", "Cape", "Port", "Fort", "King", "Queen", "Lord",
+        "Lady", "Sir", "Captain", "Doctor", "Professor", "Father", "Brother", "Sister",
+        "January", "February", "March", "April", "May", "June", "July", "August",
+        "September", "October", "November", "December", "Monday", "Tuesday", "Wednesday",
+        "Thursday", "Friday", "Saturday", "Sunday", "United", "British", "Roman", "Greek",
+        "Victorian", "Medieval", "Ancient", "Appalachian", "Atlantic", "Pacific", "London",
+        "Paris", "Vienna", "Florence", "Venice", "Rome", "Athens", "Boston", "York", "Street",
+    }
+)
+_NON_PERSON_BIGRAM_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "Street", "Road", "Lane", "Avenue", "Square", "Bridge", "Harbor", "Harbour", "Bay",
+        "Sea", "Ocean", "River", "Valley", "Mountains", "Mountain", "Forest", "Woods",
+        "Hill", "Island", "Church", "Abbey", "Cathedral", "Station", "Hall", "House",
+        "Inn", "Tavern", "Library", "Museum", "Palace", "Castle", "Tower", "Market",
+        "Gate", "Wall", "Park", "Garden", "Century", "Empire", "Kingdom",
+    }
+)
+
+_SENSORY_OF_MOTIF_RE = re.compile(
+    r"\b((?:scent|smell|aroma|fragrance|glow|flicker|dance|hum|whisper|warmth|chill|sound|"
+    r"creak|rustle|softness|weight|rhythm|cadence|murmur|shimmer)\s+of\s+"
+    r"(?:the\s+|a\s+|an\s+)?[a-z]{3,})\b",
+    re.IGNORECASE,
+)
+
+_PRE_1900_ANACHRONISM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (label, re.compile(rf"\b{pattern}\b", re.IGNORECASE))
+    for label, pattern in (
+        ("paperbacks", r"paperbacks?"),
+        ("plastic", r"plastics?"),
+        ("fluorescent", r"fluorescent"),
+        ("zipper", r"zippers?"),
+        ("flashlight", r"flashlights?"),
+        ("neon", r"neon"),
+        ("nylon", r"nylon"),
+        ("polyester", r"polyester"),
+        ("velcro", r"velcro"),
+        ("cellophane", r"cellophane"),
+        ("smartphone", r"smartphones?"),
+        ("headphones", r"headphones?"),
+        ("wristwatch", r"wristwatches?"),
+        ("asphalt", r"asphalt"),
+    )
+)
+_PRE_1880_ANACHRONISM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (label, re.compile(rf"\b{pattern}\b", re.IGNORECASE))
+    for label, pattern in (
+        ("phone", r"(?:tele)?phones?"),
+        ("electricity", r"electric(?:ity|al)?\s+(?:lights?|bulbs?|wires?|power|lamps?)|\belectricity\b"),
+    )
+)
+_PRE_1900_ERA_RE = re.compile(
+    r"\b(?:1[0-8]\d{2}s?|\d{1,3}\s*(?:bc|bce)|(?:1st|2nd|3rd|[4-9]th|1[0-9]th)\s+century|"
+    r"victorian|medieval|ancient|renaissance|colonial|georgian|edwardian|antiquity|18\d0s)\b",
+    re.IGNORECASE,
+)
+_PRE_1880_ERA_RE = re.compile(
+    r"\b(?:1[0-7]\d{2}s?|18[0-7]\d s?|\d{1,3}\s*(?:bc|bce)|(?:1st|2nd|3rd|[4-9]th|1[0-8]th)\s+century|"
+    r"medieval|ancient|renaissance|colonial|georgian|antiquity)\b",
+    re.IGNORECASE,
+)
+
+
+def is_historical_anchors_disabled(channel_cfg: Any | None) -> bool:
+    """Devuelve True si el canal desactiva anclas históricas, fechas históricas y reglas enciclopédicas."""
+    if channel_cfg is None:
+        return False
+    mode = normalize_channel_mode(getattr(channel_cfg, "channel_mode", None))
+    if mode == "confesiones_venganza":
+        return True
+    script_cfg = getattr(channel_cfg, "script", None)
+    return bool(getattr(script_cfg, "disable_historical_anchors", False))
+
+
+def detect_confession_historical_intrusion(text: str) -> list[str]:
+    """Detecta datos históricos, geopolíticos o enciclopédicos inyectados en una confesión personal."""
+    if not text:
+        return []
+    hits: list[str] = []
+    seen: set[str] = set()
+    for pat in _CONFESSION_HISTORICAL_INTRUSION_PATTERNS:
+        for m in pat.finditer(text):
+            val = m.group(0).strip()
+            key = val.casefold()
+            if key and key not in seen:
+                seen.add(key)
+                hits.append(val)
+    return hits
+
+
+def detect_confession_spatial_transition_jump(text: str) -> list[str]:
+    """Detecta saltos espaciales bruscos (ej. arranca por chat/mensaje y salta a 'la miré a los ojos' sin transición)."""
+    if not text:
+        return []
+    if (
+        _CONFESSION_REMOTE_MEDIUM_RE.search(text)
+        and _CONFESSION_FACE_TO_FACE_JUMP_RE.search(text)
+        and not _CONFESSION_PHYSICAL_TRANSITION_RE.search(text)
+    ):
+        m = _CONFESSION_FACE_TO_FACE_JUMP_RE.search(text)
+        return [m.group(0).strip()] if m else ["salto presencial sin transición"]
+    return []
+
+
+def detect_spanish_tense_drift(
+    text: str,
+    *,
+    expected_tense: Literal["past", "present"],
+) -> list[str]:
+    """Valida que una escena en español mantenga un único tiempo verbal (`past` o `present`), ignorando citas directas."""
+    if not text or not text.strip():
+        return []
+    unquoted = _QUOTED_SPAN_RE.sub(" ", text)
+    past_hits = [m.group(0).lower() for m in _SPANISH_PAST_VERB_RE.finditer(unquoted)]
+    present_hits = [m.group(0).lower() for m in _SPANISH_PRESENT_VERB_RE.finditer(unquoted)]
+    total = len(past_hits) + len(present_hits)
+    if total < 3:
+        return []
+    if expected_tense == "past":
+        if len(present_hits) >= 3 and (len(present_hits) > len(past_hits) or (len(present_hits) / total) >= 0.45):
+            return list(dict.fromkeys(present_hits))[:6]
+    elif expected_tense == "present":
+        if len(past_hits) >= 3 and (len(past_hits) > len(present_hits) or (len(past_hits) / total) >= 0.45):
+            return list(dict.fromkeys(past_hits))[:6]
+    return []
+
+
+def detect_internal_story_anchor_contradictions(scenes: Sequence[Any]) -> list[tuple[int, str]]:
+    """Detecta contradicciones de anclas internas en `relatos_nocturnos`:
+    - Horas exactas contradictorias dentro de la misma hora sin transición temporal (`3:00 AM` vs `3:17 AM`).
+    - Contradicciones de velocidad/movimiento (`avanza lentamente` vs `a toda velocidad` sin transición).
+    - Sustantivos alucinados respecto al sujeto de Escena 1 (ej. `el can` en vez de `el tren`).
+    """
+    if not scenes:
+        return []
+
+    def _scene_text(sc: Any) -> str:
+        return str(getattr(sc, "narration_text", sc) or "")
+
+    def _scene_id(sc: Any, fallback: int) -> int:
+        return int(getattr(sc, "scene_id", fallback) or fallback)
+
+    issues: list[tuple[int, str]] = []
+    first_text = _scene_text(scenes[0])
+    anchor_times_by_hour: dict[int, tuple[int, str]] = {}
+    for m in _CLOCK_TIME_RE.finditer(first_text):
+        hr, mn = int(m.group(1)), int(m.group(2))
+        anchor_times_by_hour.setdefault(hr, (mn, m.group(0).strip()))
+
+    first_has_train = bool(_TRAIN_ANCHOR_RE.search(first_text))
+    any_dog_established = bool(_DOG_ANCHOR_RE.search(first_text))
+    prev_motion_state: str | None = None
+
+    for idx, sc in enumerate(scenes, start=1):
+        sid = _scene_id(sc, idx)
+        txt = _scene_text(sc)
+        if _DOG_ANCHOR_RE.search(txt):
+            any_dog_established = True
+
+        # 1) Sustantivo alucinado ("el can" en lugar de "el tren")
+        if first_has_train and not any_dog_established and _HALLUCINATED_CAN_RE.search(txt):
+            issues.append(
+                (
+                    sid,
+                    "Sustantivo alucinado 'el can' cuando Escena 1 fijó 'el tren' (sin ningún perro establecido).",
+                )
+            )
+
+        # 2) Horas exactas contradictorias respecto a Escena 1 (ej. 3:00 AM vs 3:17 AM sin paso de tiempo)
+        if idx > 1 and anchor_times_by_hour and not _TIME_PROGRESSION_RE.search(txt):
+            for m in _CLOCK_TIME_RE.finditer(txt):
+                hr, mn = int(m.group(1)), int(m.group(2))
+                if hr in anchor_times_by_hour:
+                    anchor_mn, anchor_raw = anchor_times_by_hour[hr]
+                    if mn != anchor_mn:
+                        issues.append(
+                            (
+                                sid,
+                                f"Contradicción horaria: Escena 1 fijó '{anchor_raw}' pero Escena {sid} usa '{m.group(0).strip()}' sin transición temporal.",
+                            )
+                        )
+                        break
+
+        # 3) Contradicción de velocidad/movimiento (intra-escena o consecutiva sin transición)
+        has_slow = bool(_SLOW_MOTION_RE.search(txt))
+        has_fast = bool(_FAST_MOTION_RE.search(txt))
+        has_speed_change = bool(_SPEED_TRANSITION_RE.search(txt))
+        if has_slow and has_fast and not has_speed_change:
+            issues.append(
+                (
+                    sid,
+                    "Contradicción de movimiento en la misma escena ('avanza lentamente' vs 'a toda velocidad' sin transición).",
+                )
+            )
+        elif not has_speed_change:
+            if prev_motion_state == "slow" and has_fast:
+                issues.append(
+                    (
+                        sid,
+                        "Contradicción de velocidad respecto a la escena anterior (lento -> 'a toda velocidad' sin transición).",
+                    )
+                )
+            elif prev_motion_state == "fast" and has_slow:
+                issues.append(
+                    (
+                        sid,
+                        "Contradicción de velocidad respecto a la escena anterior (rápido -> 'avanza lentamente' sin transición).",
+                    )
+                )
+        if has_fast and not has_slow:
+            prev_motion_state = "fast"
+        elif has_slow and not has_fast:
+            prev_motion_state = "slow"
+
+    return issues
+
+
+def _extract_candidate_full_person_names(text: str) -> list[str]:
+    """Extrae posibles nombres completos (`Nombre Apellido`) descartando lugares, fechas y títulos."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in _FULL_PROPER_NAME_RE.finditer(text):
+        cand = m.group(1).strip()
+        parts = cand.split()
+        if len(parts) != 2:
+            continue
+        first, last = parts
+        if first in _NON_PERSON_BIGRAM_PREFIXES or last in _NON_PERSON_BIGRAM_SUFFIXES:
+            continue
+        key = cand.casefold()
+        if key not in seen:
+            seen.add(key)
+            found.append(cand)
+    return found
+
+
+def detect_sleep_pov_violations(
+    scenes: Sequence[Any],
+    *,
+    pov_mode: Literal["second_person_pure", "third_person_intimate"] | None,
+) -> list[tuple[int, str]]:
+    """Valida el modo estricto de POV en `sleep_history`:
+    - `second_person_pure`: prohíbe nombrar un protagonista paralelo en 3.ª persona junto a `you/your`.
+    - `third_person_intimate`: prohíbe `you/your` y limita el nombre completo del protagonista a máx. 1 vez cada 3 escenas.
+    """
+    if not scenes or not pov_mode:
+        return []
+
+    def _scene_text(sc: Any) -> str:
+        return str(getattr(sc, "narration_text", sc) or "")
+
+    def _scene_id(sc: Any, fallback: int) -> int:
+        return int(getattr(sc, "scene_id", fallback) or fallback)
+
+    issues: list[tuple[int, str]] = []
+
+    if pov_mode == "third_person_intimate":
+        last_full_name_pos: dict[str, int] = {}
+        for idx, sc in enumerate(scenes, start=1):
+            sid = _scene_id(sc, idx)
+            txt = _scene_text(sc)
+            sp_hits = detect_second_person_perspective(txt)
+            if sp_hits:
+                issues.append(
+                    (
+                        sid,
+                        f"POV 'third_person_intimate' prohíbe pronombres de 2.ª persona ({', '.join(sp_hits[:4])}).",
+                    )
+                )
+            for full_name in _extract_candidate_full_person_names(txt):
+                key = full_name.casefold()
+                prev_pos = last_full_name_pos.get(key)
+                if prev_pos is not None and (idx - prev_pos) < 3:
+                    issues.append(
+                        (
+                            sid,
+                            f"Nombre completo '{full_name}' repetido en Escena {sid} (ya apareció en Escena {prev_pos}; máx. 1 vez cada 3 escenas).",
+                        )
+                    )
+                else:
+                    last_full_name_pos[key] = idx
+        return issues
+
+    if pov_mode == "second_person_pure":
+        name_scene_occurrences: dict[str, list[tuple[int, str]]] = {}
+        for idx, sc in enumerate(scenes, start=1):
+            sid = _scene_id(sc, idx)
+            txt = _scene_text(sc)
+            has_2p = bool(detect_second_person_perspective(txt))
+            for full_name in _extract_candidate_full_person_names(txt):
+                key = full_name.casefold()
+                subj_re = re.compile(
+                    rf"\b{re.escape(full_name)}\s+(?:[a-z]{{2,}}s|[a-z]{{2,}}ed|is|was|has|had)\b",
+                    re.IGNORECASE,
+                )
+                if subj_re.search(txt):
+                    name_scene_occurrences.setdefault(key, []).append((sid, full_name))
+                    if has_2p:
+                        issues.append(
+                            (
+                                sid,
+                                f"POV 'second_person_pure' mezcla 'you' con protagonista paralelo en 3.ª persona ('{full_name}').",
+                            )
+                        )
+        already_flagged = {(sid, msg) for sid, msg in issues}
+        for occs in name_scene_occurrences.values():
+            if len(occs) >= 2:
+                for sid, display_name in occs[1:]:
+                    msg = f"POV 'second_person_pure' repite protagonista paralelo en 3.ª persona ('{display_name}')."
+                    if (sid, msg) not in already_flagged and not any(s == sid and display_name in m for s, m in already_flagged):
+                        issues.append((sid, msg))
+                        already_flagged.add((sid, msg))
+
+    return issues
+
+
+def detect_consecutive_sensory_motif_repetition(scenes: Sequence[Any]) -> list[tuple[int, str]]:
+    """Detecta motivos sensoriales idénticos repetidos en escenas consecutivas (ej. 'scent of leather', 'dance of candlelight')."""
+    if len(scenes) < 2:
+        return []
+
+    def _scene_motifs(text: str) -> set[str]:
+        motifs: set[str] = set()
+        for m in _SENSORY_OF_MOTIF_RE.finditer(text):
+            norm = re.sub(r"\s+", " ", m.group(1).strip().lower())
+            norm = re.sub(r"\bof\s+(?:the|a|an)\s+", "of ", norm)
+            motifs.add(norm)
+        for existing in extract_sleep_sensory_motifs(text):
+            cleaned = re.sub(r"\s+", " ", existing.strip().lower())
+            if len(cleaned.split()) >= 2:
+                motifs.add(cleaned)
+        return motifs
+
+    issues: list[tuple[int, str]] = []
+    prev_motifs = _scene_motifs(str(getattr(scenes[0], "narration_text", scenes[0]) or ""))
+    for idx in range(1, len(scenes)):
+        sc = scenes[idx]
+        sid = int(getattr(sc, "scene_id", idx + 1) or (idx + 1))
+        curr_motifs = _scene_motifs(str(getattr(sc, "narration_text", sc) or ""))
+        overlap = sorted(prev_motifs & curr_motifs)
+        if overlap:
+            issues.append((sid, overlap[0]))
+        prev_motifs = curr_motifs
+    return issues
+
+
+def detect_sleep_period_anachronisms(
+    text: str,
+    *,
+    historical_card: Any | None = None,
+    era_and_setting: str | None = None,
+) -> list[str]:
+    """Detecta anacronismos de período en `sleep_history` (ej. 'paperbacks' en 1850 o ítems de `anachronisms_to_avoid`)."""
+    if not text:
+        return []
+    hits: list[str] = []
+    seen: set[str] = set()
+
+    if historical_card is not None:
+        for raw_item in getattr(historical_card, "anachronisms_to_avoid", ()) or ():
+            term = str(raw_item or "").strip()
+            if len(term) < 3:
+                continue
+            if re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text, re.IGNORECASE):
+                key = term.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    hits.append(term)
+
+    era_blob = " ".join(
+        str(x or "")
+        for x in (
+            era_and_setting,
+            getattr(historical_card, "exact_period", None) if historical_card is not None else None,
+            getattr(historical_card, "specific_location", None) if historical_card is not None else None,
+        )
+    )
+    if _PRE_1900_ERA_RE.search(era_blob):
+        for label, pat in _PRE_1900_ANACHRONISM_PATTERNS:
+            m = pat.search(text)
+            if m:
+                val = m.group(0).strip()
+                key = label.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    hits.append(val)
+    if _PRE_1880_ERA_RE.search(era_blob):
+        for label, pat in _PRE_1880_ANACHRONISM_PATTERNS:
+            m = pat.search(text)
+            if m:
+                val = m.group(0).strip()
+                key = label.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    hits.append(val)
+    return hits
+
+
+_CROSS_GENRE_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+|\n+")
+_LEXICAL_FATIGUE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "a", "an", "and", "or", "but", "of", "in", "on", "at", "to", "for", "from",
+        "with", "by", "as", "into", "over", "under", "that", "this", "these", "those", "it",
+        "its", "is", "was", "were", "are", "be", "been", "had", "has", "have", "he", "she",
+        "they", "we", "you", "your", "his", "her", "their", "our", "not", "no", "so", "if",
+        "el", "la", "los", "las", "un", "una", "unos", "unas", "y", "e", "o", "u", "pero",
+        "de", "del", "en", "con", "por", "para", "sin", "sobre", "entre", "hacia", "desde",
+        "que", "como", "cuando", "donde", "se", "su", "sus", "mi", "mis", "tu", "tus", "es",
+        "era", "fue", "eran", "fueron", "al", "lo", "le", "les", "me", "te", "nos",
+    }
+)
+_FULL_PERSON_NAME_RE = re.compile(
+    r"\b([A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]{2,}\s+[A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]{2,})\b"
+)
+_NON_PERSON_NAME_PREFIXES: frozenset[str] = frozenset(
+    {
+        "the", "new", "old", "san", "santa", "saint", "mount", "lake", "river", "port",
+        "fort", "cape", "bay", "sea", "ocean", "island", "street", "avenue", "road",
+        "north", "south", "east", "west", "united", "great", "royal", "bronze", "iron",
+        "la", "el", "los", "las", "san", "santa", "río", "mar", "monte", "calle",
+        "avenida", "plaza", "puerto", "estación", "tratado", "guerra", "imperio",
+    }
+)
+
+
+def detect_cross_genre_violations(
+    text: str,
+    *,
+    forbidden_patterns: Sequence[str] = (),
+    forbidden_topics: Sequence[str] = (),
+) -> list[tuple[str, str]]:
+    """Detecta fugas de reglas entre canales (`forbidden_topics` / `forbidden_patterns`).
+
+    Devuelve pares `(regla_o_termino, frase_ofensora)` para regenerar puntualmente la escena culpable.
+    """
+    if not text or (not forbidden_patterns and not forbidden_topics):
+        return []
+    sentences = [s.strip() for s in _CROSS_GENRE_SENTENCE_SPLIT_RE.split(text) if s.strip()]
+    if not sentences:
+        sentences = [text.strip()]
+
+    hits: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    for raw_topic in forbidden_topics:
+        topic = str(raw_topic or "").strip()
+        if not topic:
+            continue
+        pat = re.compile(rf"(?<!\w){re.escape(topic)}(?!\w)", re.IGNORECASE)
+        for sent in sentences:
+            m = pat.search(sent)
+            if m:
+                key = (topic.casefold(), sent[:80].casefold())
+                if key not in seen:
+                    seen.add(key)
+                    hits.append((m.group(0).strip(), sent[:180]))
+                break
+
+    for raw_pattern in forbidden_patterns:
+        pat_str = str(raw_pattern or "").strip()
+        if not pat_str:
+            continue
+        try:
+            compiled = re.compile(pat_str, re.IGNORECASE)
+        except re.error:
+            compiled = re.compile(re.escape(pat_str), re.IGNORECASE)
+        for sent in sentences:
+            m = compiled.search(sent)
+            if m:
+                matched = m.group(0).strip() or pat_str
+                key = (matched.casefold(), sent[:80].casefold())
+                if key not in seen:
+                    seen.add(key)
+                    hits.append((matched, sent[:180]))
+                break
+
+    return hits
+
+
+def collect_story_bible_allowed_proper_nouns(
+    *,
+    blueprint: Any | None = None,
+    historical_card: Any | None = None,
+    fact_pack: Any | None = None,
+    script: Any | None = None,
+) -> list[str]:
+    """Recolecta nombres propios, títulos y lugares declarados en Story Bible / FactPack para evitar falsos positivos en `mixed_language`."""
+    allowed: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: Any) -> None:
+        if not val:
+            return
+        cleaned = str(val).strip()
+        if cleaned and cleaned.casefold() not in seen:
+            seen.add(cleaned.casefold())
+            allowed.append(cleaned)
+
+    if script is not None:
+        _add(getattr(script, "title", None))
+
+    if blueprint is not None:
+        _add(getattr(blueprint, "working_topic", None))
+        _add(getattr(blueprint, "era_and_setting", None))
+        sb = getattr(blueprint, "story_bible", None)
+        if sb is not None:
+            _add(getattr(sb, "canonical_subject", None))
+            _add(getattr(sb, "canonical_location", None))
+            for ent in getattr(sb, "canonical_entities", ()) or ():
+                _add(ent)
+            for grp in getattr(sb, "verified_facts", ()) or ():
+                for p in getattr(grp, "people", ()) or ():
+                    _add(p)
+                for pl in getattr(grp, "places_and_ships", ()) or ():
+                    _add(pl)
+        fs = getattr(blueprint, "fact_sheet", None)
+        if fs is not None:
+            _add(getattr(fs, "canonical_subject", None))
+            _add(getattr(fs, "real_location", None))
+            for p in getattr(fs, "key_people", ()) or ():
+                _add(p)
+            for ent in getattr(fs, "entities", ()) or ():
+                _add(getattr(ent, "name", None))
+            for q in getattr(fs, "verified_quotes", ()) or ():
+                _add(q)
+
+    if historical_card is not None:
+        _add(getattr(historical_card, "canonical_subject", None))
+        _add(getattr(historical_card, "specific_location", None))
+        _add(getattr(historical_card, "real_location", None))
+        for p in getattr(historical_card, "key_people", ()) or ():
+            _add(p)
+        for ent in getattr(historical_card, "real_entities", ()) or ():
+            _add(getattr(ent, "name", None))
+        for q in getattr(historical_card, "verified_quotes", ()) or ():
+            _add(q)
+
+    if fact_pack is not None:
+        _add(getattr(fact_pack, "source_title", None))
+        for ent in getattr(fact_pack, "verified_entities", ()) or ():
+            _add(ent)
+        for q in getattr(fact_pack, "verified_quotes", ()) or ():
+            _add(q)
+
+    return allowed
+
+
+def detect_cross_scene_lexical_fatigue(
+    scenes: Sequence[Any],
+    *,
+    min_ngram: int = 4,
+    excluded_entities: Sequence[str] = (),
+) -> list[tuple[int, str]]:
+    """Detecta n-gramas descriptivos/sensoriales repetidos (4+ palabras) entre escenas consecutivas."""
+    if len(scenes) < 2 or min_ngram < 3:
+        return []
+
+    excluded_norms = {
+        " ".join(_WORD_TOKEN_RE.findall(str(e).lower()))
+        for e in excluded_entities
+        if e and str(e).strip()
+    }
+
+    def _extract_content_ngrams(text: str) -> set[str]:
+        tokens = _WORD_TOKEN_RE.findall(text.lower())
+        if len(tokens) < min_ngram:
+            return set()
+        grams: set[str] = set()
+        for i in range(0, len(tokens) - min_ngram + 1):
+            window = tokens[i : i + min_ngram]
+            content_words = [w for w in window if w not in _LEXICAL_FATIGUE_STOPWORDS and len(w) >= 3]
+            if len(content_words) < 2:
+                continue
+            phrase = " ".join(window)
+            if any(ent and ent in phrase for ent in excluded_norms):
+                continue
+            grams.add(phrase)
+        return grams
+
+    issues: list[tuple[int, str]] = []
+    prev_grams = _extract_content_ngrams(str(getattr(scenes[0], "narration_text", "") or ""))
+    for idx in range(1, len(scenes)):
+        sc = scenes[idx]
+        sid = int(getattr(sc, "scene_id", idx + 1) or (idx + 1))
+        curr_grams = _extract_content_ngrams(str(getattr(sc, "narration_text", "") or ""))
+        repeated = sorted(prev_grams & curr_grams)
+        if repeated:
+            issues.append((sid, repeated[0]))
+        prev_grams = curr_grams
+    return issues
+
+
+def detect_protagonist_name_overuse(
+    scenes: Sequence[Any],
+    *,
+    excluded_entities: Sequence[str] = (),
+) -> list[tuple[int, str]]:
+    """Detecta repetición excesiva del nombre completo de un protagonista (> 1 vez cada 2 escenas)."""
+    if len(scenes) < 3:
+        return []
+
+    excluded_lower = {str(e).strip().lower() for e in excluded_entities if e and str(e).strip()}
+    occurrences: dict[str, list[int]] = {}
+
+    for idx, sc in enumerate(scenes, start=1):
+        sid = int(getattr(sc, "scene_id", idx) or idx)
+        text = str(getattr(sc, "narration_text", "") or "")
+        seen_in_scene: set[str] = set()
+        for match in _FULL_PERSON_NAME_RE.finditer(text):
+            full_name = match.group(1).strip()
+            parts = full_name.split()
+            if len(parts) != 2:
+                continue
+            if parts[0].lower() in _NON_PERSON_NAME_PREFIXES or parts[1].lower() in _NON_PERSON_NAME_PREFIXES:
+                continue
+            key = full_name.lower()
+            if key in excluded_lower or key in seen_in_scene:
+                continue
+            seen_in_scene.add(key)
+            occurrences.setdefault(full_name, []).append(sid)
+
+    max_allowed_scenes = max(1, (len(scenes) + 1) // 2)
+    issues: list[tuple[int, str]] = []
+    for full_name, sids in occurrences.items():
+        if len(sids) > max_allowed_scenes:
+            issues.append(
+                (
+                    sids[-1],
+                    f"repetición excesiva del nombre completo '{full_name}' "
+                    f"({len(sids)}/{len(scenes)} escenas; máximo 1 vez cada 2 escenas).",
+                )
+            )
+    return issues
+
+
+def detect_internal_fact_consistency_issues(
+    scenes: Sequence[Any],
+    *,
+    story_bible: Any | None = None,
+    channel_mode: str = "relatos_nocturnos",
+) -> list[tuple[int, str, str]]:
+    """Verifica consistencia interna de horas, anclas y personajes no declarados entre escenas.
+
+    Devuelve tuplas `(scene_id, severity, message)`.
+    """
+    if len(scenes) < 2:
+        return []
+
+    findings: list[tuple[int, str, str]] = []
+
+    # 1. Contradicciones de horas (ej. 3:00 vs 3:17), velocidad o entidad central alucinada (ej. 'el can' vs 'el tren')
+    if channel_mode in {"relatos_nocturnos", "confesiones_venganza", "sleep_history"}:
+        for sid, msg in detect_internal_story_anchor_contradictions(scenes):
+            findings.append((sid, "error", msg))
+
+    # 2. Personajes completos no declarados en Story Bible que aparecen abruptamente en escenas tardías (>= 3)
+    if story_bible is not None and len(scenes) >= 3:
+        declared_blob = " ".join(
+            str(x)
+            for x in (
+                getattr(story_bible, "canonical_subject", "") or "",
+                getattr(story_bible, "canonical_location", "") or "",
+                *(getattr(story_bible, "canonical_entities", ()) or ()),
+            )
+        ).lower()
+        introduced_early: set[str] = set()
+        for idx, sc in enumerate(scenes, start=1):
+            sid = int(getattr(sc, "scene_id", idx) or idx)
+            text = str(getattr(sc, "narration_text", "") or "")
+            found_names = []
+            for m in _FULL_PERSON_NAME_RE.finditer(text):
+                cand = m.group(1).strip()
+                parts = cand.split()
+                if parts[0].lower() in _NON_PERSON_NAME_PREFIXES or parts[1].lower() in _NON_PERSON_NAME_PREFIXES:
+                    continue
+                found_names.append(cand)
+            if idx <= 2:
+                for nm in found_names:
+                    introduced_early.add(nm.lower())
+            else:
+                for nm in dict.fromkeys(found_names):
+                    nm_l = nm.lower()
+                    if nm_l not in introduced_early and nm_l not in declared_blob:
+                        findings.append(
+                            (
+                                sid,
+                                "warning",
+                                f"Posible personaje/entidad no introducida ni declarada en Story Bible: '{nm}'.",
+                            )
+                        )
+                        introduced_early.add(nm_l)
+
+    return findings
 
 
 def detect_character_name_collision(text: str) -> list[str]:
@@ -2762,9 +3545,18 @@ def detect_story_bible_english_leakage(
     return findings
 
 
-def detect_mixed_language(text: str, *, expected_language: str) -> list[str]:
+def detect_mixed_language(
+    text: str,
+    *,
+    expected_language: str,
+    allowed_proper_nouns: Sequence[str] = (),
+) -> list[str]:
     """Detecta mezcla de idioma (ej. palabras en español/portugués en guion EN o viceversa)."""
-    return detect_foreign_language_and_charset(text, expected_language=expected_language)
+    return detect_foreign_language_and_charset(
+        text,
+        expected_language=expected_language,
+        allowed_proper_nouns=allowed_proper_nouns,
+    )
 
 
 def run_script_console_qa_gate(
@@ -2814,6 +3606,13 @@ def run_script_console_qa_gate(
                 ),
             )
         )
+
+    allowed_proper_nouns_from_bible = collect_story_bible_allowed_proper_nouns(
+        blueprint=blueprint,
+        historical_card=historical_card,
+        fact_pack=fact_pack,
+        script=script,
+    )
 
     for scene in scenes:
         scene_id = getattr(scene, "scene_id", None)
@@ -2888,7 +3687,11 @@ def run_script_console_qa_gate(
                 )
             )
 
-        mixed = detect_mixed_language(text, expected_language=language)
+        mixed = detect_mixed_language(
+            text,
+            expected_language=language,
+            allowed_proper_nouns=allowed_proper_nouns_from_bible,
+        )
         if mixed:
             report.findings.append(
                 ScriptQAFinding(
@@ -2934,6 +3737,35 @@ def run_script_console_qa_gate(
             if channel_cfg is not None
             else ()
         )
+        forbidden_patterns = (
+            getattr(getattr(channel_cfg, "script", None), "forbidden_patterns", ())
+            if channel_cfg is not None
+            else ()
+        )
+        forbidden_topics = (
+            getattr(getattr(channel_cfg, "script", None), "forbidden_topics", ())
+            if channel_cfg is not None
+            else ()
+        )
+        if forbidden_patterns or forbidden_topics:
+            cross_genre_hits = detect_cross_genre_violations(
+                text,
+                forbidden_patterns=forbidden_patterns,
+                forbidden_topics=forbidden_topics,
+            )
+            if cross_genre_hits:
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error",
+                        category="cross_genre_leak",
+                        scene_id=scene_id,
+                        samples=tuple(f"{term}: {sent}" for term, sent in cross_genre_hits[:4]),
+                        message=(
+                            f"Escena {scene_id}: CROSS_GENRE_LEAK — fuga de contenido prohibido para este canal "
+                            f"({'; '.join(f'{term!r} en {sent[:90]!r}' for term, sent in cross_genre_hits[:3])})."
+                        ),
+                    )
+                )
         max_starter_ratio = (
             float(getattr(getattr(channel_cfg, "script", None), "max_same_starter_ratio", 0.40))
             if channel_cfg is not None
@@ -3068,6 +3900,83 @@ def run_script_console_qa_gate(
                     message=f"Escena {scene_id}: sección excesivamente larga ({word_count} palabras).",
                 )
             )
+
+        if effective_mode == "confesiones_venganza":
+            hist_intrusions = detect_confession_historical_intrusion(text)
+            if hist_intrusions:
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error",
+                        category="confession_historical_intrusion",
+                        scene_id=scene_id,
+                        samples=tuple(hist_intrusions[:5]),
+                        message=(
+                            f"Escena {scene_id}: dato histórico/geopolítico prohibido en confesión personal "
+                            f"({', '.join(hist_intrusions[:4])})."
+                        ),
+                    )
+                )
+            spatial_jumps = detect_confession_spatial_transition_jump(text)
+            if spatial_jumps:
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="warning",
+                        category="spatial_continuity",
+                        scene_id=scene_id,
+                        samples=tuple(spatial_jumps[:2]),
+                        message=(
+                            f"Escena {scene_id}: salto de interacción por mensaje/chat a presencial "
+                            f"({', '.join(spatial_jumps[:2])}) sin narrar la transición física."
+                        ),
+                    )
+                )
+
+        if effective_mode == "relatos_nocturnos":
+            configured_tense = (
+                getattr(getattr(channel_cfg, "script", None), "narrative_tense", None)
+                if channel_cfg is not None
+                else None
+            )
+            if configured_tense in {"past", "present"}:
+                tense_drift = detect_spanish_tense_drift(text, expected_tense=configured_tense)
+                if tense_drift:
+                    report.findings.append(
+                        ScriptQAFinding(
+                            severity="error",
+                            category="tense_consistency",
+                            scene_id=scene_id,
+                            samples=tuple(tense_drift[:5]),
+                            message=(
+                                f"Escena {scene_id}: cambio de tiempo verbal respecto a narrative_tense='{configured_tense}' "
+                                f"(verbos: {', '.join(tense_drift[:5])})."
+                            ),
+                        )
+                    )
+
+        if effective_mode == "sleep_history":
+            era_ctx = (
+                getattr(blueprint, "era_and_setting", None)
+                if blueprint is not None
+                else None
+            )
+            anach_hits = detect_sleep_period_anachronisms(
+                text,
+                historical_card=historical_card,
+                era_and_setting=era_ctx,
+            )
+            if anach_hits:
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error",
+                        category="period_anachronism",
+                        scene_id=scene_id,
+                        samples=tuple(anach_hits[:5]),
+                        message=(
+                            f"Escena {scene_id}: anacronismo incompatible con el período histórico "
+                            f"({', '.join(anach_hits[:4])})."
+                        ),
+                    )
+                )
 
         if effective_mode == "archive_documentary":
             filler_hits = detect_encyclopedic_filler(text)
@@ -3435,6 +4344,84 @@ def run_script_console_qa_gate(
         if channel_cfg is not None
         else "archive_documentary"
     )
+    if scenes:
+        sb_for_consistency = getattr(blueprint, "story_bible", None) if blueprint is not None else None
+        for anchor_sid, sev, anchor_msg in detect_internal_fact_consistency_issues(
+            scenes,
+            story_bible=sb_for_consistency,
+            channel_mode=effective_mode,
+        ):
+            report.findings.append(
+                ScriptQAFinding(
+                    severity=sev,  # type: ignore[arg-type]
+                    category="internal_anchor_contradiction",
+                    scene_id=anchor_sid,
+                    message=f"Escena {anchor_sid}: {anchor_msg}",
+                )
+            )
+
+        for fat_sid, fat_ngram in detect_cross_scene_lexical_fatigue(
+            scenes,
+            min_ngram=4,
+            excluded_entities=allowed_proper_nouns_from_bible,
+        ):
+            report.findings.append(
+                ScriptQAFinding(
+                    severity="warning",
+                    category="lexical_fatigue",
+                    scene_id=fat_sid,
+                    samples=(fat_ngram,),
+                    message=(
+                        f"Escena {fat_sid}: fatiga léxica — frase descriptiva de 4+ palabras repetida "
+                        f"respecto a la escena anterior ({fat_ngram!r})."
+                    ),
+                )
+            )
+
+        if effective_mode != "archive_documentary":
+            for ov_sid, ov_msg in detect_protagonist_name_overuse(
+                scenes,
+                excluded_entities=allowed_proper_nouns_from_bible,
+            ):
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="warning",
+                        category="lexical_fatigue",
+                        scene_id=ov_sid,
+                        message=f"Escena {ov_sid}: {ov_msg}",
+                    )
+                )
+
+    if effective_mode == "sleep_history" and scenes:
+        configured_pov = (
+            getattr(getattr(channel_cfg, "script", None), "pov_mode", None)
+            if channel_cfg is not None
+            else None
+        )
+        if configured_pov in {"second_person_pure", "third_person_intimate"}:
+            for pov_sid, pov_msg in detect_sleep_pov_violations(scenes, pov_mode=configured_pov):
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error",
+                        category="pov_violation",
+                        scene_id=pov_sid,
+                        message=f"Escena {pov_sid}: {pov_msg}",
+                    )
+                )
+        for rep_sid, rep_motif in detect_consecutive_sensory_motif_repetition(scenes):
+            report.findings.append(
+                ScriptQAFinding(
+                    severity="error",
+                    category="consecutive_sensory_repetition",
+                    scene_id=rep_sid,
+                    samples=(rep_motif,),
+                    message=(
+                        f"Escena {rep_sid}: motivo sensorial repetido en escenas consecutivas "
+                        f"({rep_motif!r})."
+                    ),
+                )
+            )
+
     if effective_mode == "archive_documentary" and scenes:
         scene_texts_all = [str(getattr(sc, "narration_text", "") or "") for sc in scenes]
         scene_ids_all = [int(getattr(sc, "scene_id", idx)) for idx, sc in enumerate(scenes, start=1)]
@@ -3635,8 +4622,37 @@ _BLOCKING_QA_GATE_CATEGORIES: frozenset[str] = frozenset(
         "duplicate_sentence",
         "section_length",
         "chronological_discipline",
+        "confession_historical_intrusion",
+        "cross_genre_leak",
+        "tense_consistency",
+        "internal_anchor_contradiction",
+        "pov_violation",
+        "consecutive_sensory_repetition",
+        "period_anachronism",
     }
 )
+
+
+def run_post_assembly_coherence_check(
+    script: Any,
+    *,
+    channel_cfg: Any | None = None,
+    blueprint: Any | None = None,
+    historical_card: Any | None = None,
+    fact_pack: Any | None = None,
+    requested_topic: str | None = None,
+    test_mode: bool = False,
+) -> ScriptConsoleQAReport:
+    """Pasada ligera determinística + chequeo de coherencia post-ensamblado sobre `02_script.json`."""
+    return run_script_console_qa_gate(
+        script,
+        channel_cfg=channel_cfg,
+        blueprint=blueprint,
+        historical_card=historical_card,
+        fact_pack=fact_pack,
+        requested_topic=requested_topic,
+        test_mode=test_mode,
+    )
 
 
 def enforce_no_markdown_in_text(text: str, *, context: str = "output") -> None:

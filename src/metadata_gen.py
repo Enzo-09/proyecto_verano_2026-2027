@@ -3317,7 +3317,11 @@ def generate_metadata(
         default_task_type="structured",
         max_tokens=metadata_max_tokens,
         timeout=DEFAULT_METADATA_TIMEOUT_SEC,
+        debug_dir=run_dir / "debug",
+        debug_stage="package",
     )
+    if isinstance(provider, OpenAICompatibleLLM) and provider.debug_dir is None:
+        provider.set_debug_context(debug_dir=run_dir / "debug", stage="package")
 
     total_input_tokens = 0
     total_output_tokens = 0

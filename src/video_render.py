@@ -29,7 +29,11 @@ from src.providers.image import parse_resolution, scene_image_path
 from src.utils import get_logger, run_cmd
 from src.visual_scenes import (
     BROLL_PROCEDURAL_SHOT_TYPES,
+    CONFESIONES_INTRO_CARD_DURATION_SEC,
+    CONFESIONES_INTRO_CROSSFADE_SEC,
     MAX_BROLL_SCENE_SHARE,
+    RELATOS_INTRO_CARD_DURATION_SEC,
+    RELATOS_INTRO_CROSSFADE_SEC,
     SLEEP_INTRO_CARD_DURATION_SEC,
     SLEEP_INTRO_CROSSFADE_SEC,
     SLEEP_VARIANT_COUNT,
@@ -51,8 +55,12 @@ from src.visual_scenes import (
     infer_theme_category,
     infer_visual_theme,
     normalize_environment,
+    render_confesiones_intro_card,
+    render_confesiones_scene_plate,
     render_documentary_overlay_png,
     render_documentary_plate,
+    render_relatos_atmosphere_plate,
+    render_relatos_intro_title_plate,
     render_sleep_atmosphere_plate,
     render_sleep_intro_title_plate,
     resolve_active_timeline_index,
@@ -2553,6 +2561,276 @@ def render_atmosphere_video(
                 include_audio=include_audio,
                 enable_waveform=enable_waveform,
                 sleep_dim_params=(sleep_dim_start_sec, sleep_dim_end_sec, sleep_dim_max_opacity),
+                logger=log,
+            )
+
+        actual_duration = get_media_duration_sec(dst, logger=log)
+        return RenderResult(
+            output_path=dst,
+            duration_sec=actual_duration,
+            encoder_used=selected_encoder,
+            resolution=f"{width}x{height}",
+            fps=fps,
+            visual_mode="atmosphere",
+            clips_rendered=len(segment_paths),
+            clips_skipped=0,
+        )
+
+    # ------------------------------------------------------------------
+    # Rama 2b: `relatos_nocturnos` — Placa título 00:00–00:05 + fondo atmosférico en movimiento lento
+    # ------------------------------------------------------------------
+    use_relatos_scenes = (
+        channel_mode == "relatos_nocturnos"
+        and audio_duration >= 8.0
+        and (loop_asset is None or only_synthetic_available)
+    )
+    if use_relatos_scenes:
+        intro_title = (
+            (script.title.strip() if script is not None and script.title.strip() else "")
+            or (blueprint.working_topic.strip() if blueprint is not None and blueprint.working_topic.strip() else "")
+            or "Relato Nocturno"
+        )
+        location_sub = (
+            (
+                f"{historical_card.specific_location} · {historical_card.exact_period}"
+                if historical_card is not None and historical_card.specific_location and historical_card.exact_period
+                else None
+            )
+            or (blueprint.era_and_setting.strip() if blueprint is not None and blueprint.era_and_setting else None)
+            or ""
+        )
+        intro_dur = min(RELATOS_INTRO_CARD_DURATION_SEC, max(3.0, audio_duration * 0.35))
+        intro_fade = min(RELATOS_INTRO_CROSSFADE_SEC, intro_dur * 0.35)
+        body_target_duration = max(4.0, audio_duration - (intro_dur - intro_fade))
+
+        seg_target = max(10.0, min(18.0, (doc_segment_min_sec + doc_segment_max_sec) * 0.5))
+        body_fade = max(0.6, min(2.0, crossfade_sec if crossfade_sec > 0 else 1.5))
+        segment_count = max(1, min(24, math.ceil(body_target_duration / max(6.0, seg_target - body_fade))))
+        body_seg_dur = (
+            body_target_duration
+            if segment_count == 1
+            else (body_target_duration + body_fade * (segment_count - 1)) / segment_count
+        )
+        log.info(
+            "Modo relatos_nocturnos: placa apertura %.1fs (xfade %.1fs) + %d escenas atmosféricas (%.2fs c/u, xfade=%.2fs).",
+            intro_dur,
+            intro_fade,
+            segment_count,
+            body_seg_dur,
+            body_fade,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="relatos_scenes_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            segment_paths = []
+            segment_durations_list = []
+
+            intro_plate_path = render_relatos_intro_title_plate(
+                tmp_dir / "relatos_intro_title.png",
+                episode_title=intro_title,
+                location_subtitle=location_sub,
+                width=width,
+                height=height,
+            )
+            segment_paths.append(
+                _render_segment_for_rotation(
+                    intro_plate_path,
+                    tmp_dir / "relatos_intro_seg.mp4",
+                    segment_index=0,
+                    duration_sec=intro_dur,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    encoder=selected_encoder,
+                    zoom_max=1.025,
+                    overlay_png=None,
+                    allow_hflip=False,
+                    logger=log,
+                )
+            )
+            segment_durations_list.append(intro_dur)
+
+            step_sec = max(1.0, body_seg_dur - body_fade)
+            for idx in range(segment_count):
+                mid_sec = (intro_dur - intro_fade) + idx * step_sec + body_seg_dur * 0.5
+                active_scene = _scene_for_time_window(
+                    script,
+                    audio_manifest,
+                    mid_sec=mid_sec,
+                    segment_index=idx,
+                    total_segments=segment_count,
+                )
+                plate_path = render_relatos_atmosphere_plate(
+                    tmp_dir / f"relatos_plate_{idx:03d}.png",
+                    scene_index=idx,
+                    theme=episode_theme,
+                    scene_text=active_scene.narration_text if active_scene is not None else "",
+                    width=width,
+                    height=height,
+                )
+                segment_paths.append(
+                    _render_segment_for_rotation(
+                        plate_path,
+                        tmp_dir / f"relatos_seg_{idx:03d}.mp4",
+                        segment_index=idx + 1,
+                        duration_sec=body_seg_dur,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                        encoder=selected_encoder,
+                        zoom_max=1.045,
+                        overlay_png=None,
+                        allow_hflip=False,
+                        logger=log,
+                    )
+                )
+                segment_durations_list.append(body_seg_dur)
+
+            _compose_crossfaded_segments(
+                segment_paths,
+                audio,
+                dst,
+                audio_duration=audio_duration,
+                segment_duration=body_seg_dur,
+                segment_durations=segment_durations_list,
+                crossfade_sec=body_fade,
+                first_crossfade_sec=intro_fade,
+                width=width,
+                height=height,
+                fps=fps,
+                encoder=selected_encoder,
+                include_audio=include_audio,
+                enable_waveform=enable_waveform,
+                logger=log,
+            )
+
+        actual_duration = get_media_duration_sec(dst, logger=log)
+        return RenderResult(
+            output_path=dst,
+            duration_sec=actual_duration,
+            encoder_used=selected_encoder,
+            resolution=f"{width}x{height}",
+            fps=fps,
+            visual_mode="atmosphere",
+            clips_rendered=len(segment_paths),
+            clips_skipped=0,
+        )
+
+    # ------------------------------------------------------------------
+    # Rama 2c: `confesiones_venganza` — Tarjeta post 00:00–00:06 + fondo dark minimalista + cards de contexto/chat
+    # ------------------------------------------------------------------
+    use_confesiones_scenes = (
+        channel_mode == "confesiones_venganza"
+        and audio_duration >= 8.0
+        and (loop_asset is None or only_synthetic_available)
+    )
+    if use_confesiones_scenes:
+        intro_title = (
+            (script.title.strip() if script is not None and script.title.strip() else "")
+            or (blueprint.working_topic.strip() if blueprint is not None and blueprint.working_topic.strip() else "")
+            or "Confesión de Venganza"
+        )
+        intro_dur = min(CONFESIONES_INTRO_CARD_DURATION_SEC, max(3.5, audio_duration * 0.38))
+        intro_fade = min(CONFESIONES_INTRO_CROSSFADE_SEC, intro_dur * 0.30)
+        body_target_duration = max(4.0, audio_duration - (intro_dur - intro_fade))
+
+        seg_target = max(9.0, min(16.0, (doc_segment_min_sec + doc_segment_max_sec) * 0.5))
+        body_fade = max(0.5, min(1.2, crossfade_sec if crossfade_sec > 0 else 0.8))
+        segment_count = max(1, min(28, math.ceil(body_target_duration / max(5.0, seg_target - body_fade))))
+        body_seg_dur = (
+            body_target_duration
+            if segment_count == 1
+            else (body_target_duration + body_fade * (segment_count - 1)) / segment_count
+        )
+        log.info(
+            "Modo confesiones_venganza: tarjeta post %.1fs (xfade %.1fs) + %d escenas dark minimalistas (%.2fs c/u, xfade=%.2fs).",
+            intro_dur,
+            intro_fade,
+            segment_count,
+            body_seg_dur,
+            body_fade,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="confesiones_scenes_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            segment_paths = []
+            segment_durations_list = []
+
+            intro_card_path = render_confesiones_intro_card(
+                tmp_dir / "confesiones_intro_card.png",
+                episode_title=intro_title,
+                width=width,
+                height=height,
+            )
+            segment_paths.append(
+                _render_segment_for_rotation(
+                    intro_card_path,
+                    tmp_dir / "confesiones_intro_seg.mp4",
+                    segment_index=0,
+                    duration_sec=intro_dur,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    encoder=selected_encoder,
+                    zoom_max=1.02,
+                    overlay_png=None,
+                    allow_hflip=False,
+                    logger=log,
+                )
+            )
+            segment_durations_list.append(intro_dur)
+
+            step_sec = max(1.0, body_seg_dur - body_fade)
+            for idx in range(segment_count):
+                mid_sec = (intro_dur - intro_fade) + idx * step_sec + body_seg_dur * 0.5
+                active_scene = _scene_for_time_window(
+                    script,
+                    audio_manifest,
+                    mid_sec=mid_sec,
+                    segment_index=idx,
+                    total_segments=segment_count,
+                )
+                plate_path = render_confesiones_scene_plate(
+                    tmp_dir / f"confesiones_plate_{idx:03d}.png",
+                    scene_index=idx,
+                    scene_text=active_scene.narration_text if active_scene is not None else "",
+                    chapter_title=active_scene.chapter_title if active_scene is not None else None,
+                    width=width,
+                    height=height,
+                )
+                segment_paths.append(
+                    _render_segment_for_rotation(
+                        plate_path,
+                        tmp_dir / f"confesiones_seg_{idx:03d}.mp4",
+                        segment_index=idx + 1,
+                        duration_sec=body_seg_dur,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                        encoder=selected_encoder,
+                        zoom_max=1.035,
+                        overlay_png=None,
+                        allow_hflip=False,
+                        logger=log,
+                    )
+                )
+                segment_durations_list.append(body_seg_dur)
+
+            _compose_crossfaded_segments(
+                segment_paths,
+                audio,
+                dst,
+                audio_duration=audio_duration,
+                segment_duration=body_seg_dur,
+                segment_durations=segment_durations_list,
+                crossfade_sec=body_fade,
+                first_crossfade_sec=intro_fade,
+                width=width,
+                height=height,
+                fps=fps,
+                encoder=selected_encoder,
+                include_audio=include_audio,
+                enable_waveform=enable_waveform,
                 logger=log,
             )
 

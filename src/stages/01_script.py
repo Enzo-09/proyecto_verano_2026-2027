@@ -32,6 +32,7 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
+from src.checkpoints import compute_stage_input_hash, record_stage_status
 from src.db import create_job, get_job, init_db, mark_source_processed, update_job_stage
 from src.fact_pack import FACT_PACK_FILENAME, fetch_wikipedia_fact_pack
 from src.i18n import (
@@ -67,7 +68,13 @@ from src.models import (
     load_json_model,
     save_json_model,
 )
-from src.providers.llm import LLMProvider, LLMResponse, OpenAICompatibleLLM, extract_json_payload
+from src.providers.llm import (
+    LLMProvider,
+    LLMResponse,
+    OpenAICompatibleLLM,
+    SCENE_REGEN_INITIAL_MAX_TOKENS,
+    extract_json_payload,
+)
 from src.script_guards import (
     DeterministicQAGateError,
     DuplicateSentenceIssue,
@@ -77,6 +84,8 @@ from src.script_guards import (
     SceneStoryBibleError,
     SceneStoryBibleIssue,
     ScopeLeakIssue,
+    log_script_console_qa_report,
+    run_post_assembly_coherence_check,
     build_forbidden_repeated_facts_block,
     check_historical_temporal_consistency,
     collect_overlap_excluded_entities,
@@ -146,6 +155,7 @@ from src.script_guards import (
     detect_structural_markers,
     detect_truncated_block_ending,
     enforce_script_qa_gate,
+    is_historical_anchors_disabled,
     extract_chronological_years,
     extract_concrete_object_phrases,
     extract_forbidden_entities_and_years_from_continuity_issues,
@@ -281,6 +291,9 @@ _MODE_PROMPT_MAP: dict[tuple[str, str], str] = {
 WORDS_PER_SECOND = 2.5
 TEST_MODE_TARGET_WORDS = 105
 TEST_MODE_TARGET_DURATION_SEC = 40
+SMOKE_MODE_SCENES = 2
+SMOKE_MODE_TARGET_DURATION_SEC = 22
+SMOKE_MODE_TARGET_WORDS = 58
 NORMAL_ORIGINAL_MIN_WORDS = 3000
 TARGET_WORDS_PER_BLOCK = 300
 TARGET_WORDS_PER_CHAPTER = 225
@@ -809,14 +822,101 @@ def _resolve_channel_words_per_second(channel_cfg: ChannelConfig) -> float:
     )
 
 
+def trim_text_to_sentence_budget(
+    text: str,
+    *,
+    max_words: int | None = None,
+    min_words: int = 8,
+) -> str:
+    """Recorta `text` únicamente en el último cierre de oración completo (nunca a mitad de frase)."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return cleaned
+
+    # 1. Eliminar cualquier fragmento truncado al final del texto
+    cleaned = trim_to_last_complete_sentence(cleaned, min_remaining_words=min(min_words, max(1, len(cleaned.split()) // 2)))
+
+    # 2. Extraer oraciones completas con su puntuación de cierre
+    sentence_spans = list(re.finditer(r'[.!?…](?:["”’\'\)\»]+)?(?=\s+|$)', cleaned))
+    if not sentence_spans:
+        # Sin puntuación final: cerrar limpiamente con punto para evitar truncamiento abierto
+        return cleaned.rstrip(",;:-—– ") + "."
+
+    last_end = sentence_spans[-1].end()
+    if last_end < len(cleaned):
+        candidate = cleaned[:last_end].strip()
+        if candidate:
+            cleaned = candidate
+
+    if max_words is None or len(cleaned.split()) <= max_words:
+        return cleaned
+
+    # 3. Ajustar al presupuesto de palabras manteniendo siempre el último cierre de oración completo
+    best = ""
+    for span in sentence_spans:
+        candidate = cleaned[: span.end()].strip()
+        word_count = len(candidate.split())
+        if word_count <= max_words:
+            best = candidate
+        else:
+            break
+
+    if best and len(best.split()) >= min_words:
+        return best
+
+    # Si incluso la primera oración supera max_words, conservar la primera oración completa (nunca cortar a mitad de frase)
+    first_sentence = cleaned[: sentence_spans[0].end()].strip()
+    return first_sentence or cleaned
+
+
+def trim_script_to_sentence_boundary(
+    script: ScriptDocument,
+    *,
+    max_total_words: int | None = None,
+    max_scenes: int | None = None,
+) -> ScriptDocument:
+    """Asegura que todas las escenas del guion cierren en oración completa y respeten el presupuesto en `--test-mode`/`--smoke`."""
+    scenes = list(script.scenes)
+    if max_scenes is not None and max_scenes >= 1 and len(scenes) > max_scenes:
+        scenes = scenes[:max_scenes]
+
+    per_scene_budget: int | None = None
+    if max_total_words is not None and max_total_words > 0 and scenes:
+        total_words = sum(len((sc.narration_text or "").split()) for sc in scenes)
+        if total_words > max_total_words:
+            per_scene_budget = max(15, round(max_total_words / len(scenes)))
+
+    updated_scenes: list[Scene] = []
+    for idx, sc in enumerate(scenes, start=1):
+        trimmed_text = trim_text_to_sentence_budget(
+            sc.narration_text,
+            max_words=per_scene_budget,
+            min_words=8,
+        )
+        updated_scenes.append(
+            sc.model_copy(
+                update={
+                    "scene_id": idx,
+                    "narration_text": trimmed_text,
+                }
+            )
+        )
+
+    return script.model_copy(update={"scenes": updated_scenes})
+
+
 def _compute_original_targets(
     channel_cfg: ChannelConfig,
     test_mode: bool,
     *,
+    smoke: bool = False,
     job_run_cfg: JobRunConfig | None = None,
 ) -> tuple[int, int, int]:
     """Devuelve `(target_words, num_blocks, target_duration_sec)` calibrado por WPM real del idioma/voz."""
     wps = _resolve_channel_words_per_second(channel_cfg)
+    if smoke:
+        smoke_words = max(45, round(SMOKE_MODE_TARGET_DURATION_SEC * wps))
+        return smoke_words, SMOKE_MODE_SCENES, SMOKE_MODE_TARGET_DURATION_SEC
     if test_mode:
         test_words = (
             max(70, round(TEST_MODE_TARGET_DURATION_SEC * wps))
@@ -947,6 +1047,210 @@ def _estimate_max_tokens(target_words: int, *, is_json: bool = False, configured
     if configured is not None:
         return max(configured, estimated)
     return estimated
+
+
+SCENE_REGEN_MAX_PROMPT_CHARS = 11000
+
+
+def _scene_regen_max_tokens(target_words: int) -> int:
+    """Presupuesto inicial acotado para `SceneRegenerationOutput` (<= 2048 tokens; 1 sola escena)."""
+    estimated = max(768, round(max(40, target_words) * 3.6))
+    return min(SCENE_REGEN_INITIAL_MAX_TOKENS, estimated)
+
+
+def _summarize_adjacent_scene_compact(
+    scene: Scene | None,
+    *,
+    role_label: str,
+    max_lines: int = 3,
+    max_chars: int = 280,
+) -> str:
+    """Devuelve un resumen compacto (máx. 2–3 líneas) de la escena `i-1` o `i+1` sin volcar texto crudo."""
+    if scene is None:
+        return f"(none — {role_label})"
+    compressed = compress_previous_scene_summary(
+        scene.narration_text,
+        chapter_title=scene.chapter_title,
+        max_words=18,
+    )
+    title_part = f" ({scene.chapter_title.strip()})" if scene.chapter_title and scene.chapter_title.strip() else ""
+    line = f"Scene {scene.scene_id}{title_part}: {compressed}"
+    return _compact_multiline_text(line, max_lines=max_lines, max_chars=max_chars)
+
+
+def _build_compact_story_bible_for_scene_regen(
+    story_bible: StoryBible | None,
+    *,
+    scene_index: int,
+    scene_plan_entry: dict[str, list[str]],
+    fact_pack: FactPack | None = None,
+    max_chars: int = 1600,
+) -> str:
+    """Serializa únicamente los hechos/fechas/entidades de la Story Bible asignados a la escena `i`."""
+    if story_bible is None:
+        return "(no explicit story_bible)"
+
+    current_outline_item = next(
+        (item for item in (story_bible.scene_outline or ()) if item.scene_index == scene_index),
+        None,
+    )
+    tw_str = (
+        str(getattr(current_outline_item, "time_window", None) or "").strip()
+        if current_outline_item is not None
+        else ""
+    )
+    is_open_or_epilogue = bool(getattr(current_outline_item, "is_epilogue", False)) or bool(
+        getattr(current_outline_item, "open_end", False)
+    )
+    tw_era = infer_default_era(tw_str, story_bible.canonical_timeframe)
+    tw_bounds = parse_time_window(tw_str, default_era=tw_era) if tw_str else None
+
+    def _fits_window(text_val: str) -> bool:
+        if tw_bounds is None or is_open_or_epilogue:
+            return True
+        yrs = parse_year_mentions(text_val, default_era=tw_era, exclude_contextual_mentions=True)
+        if not yrs:
+            return True
+        return all(tw_bounds[0] <= y <= tw_bounds[1] for y in yrs)
+
+    assigned_years = [
+        y for y in list(scene_plan_entry.get("assigned_years", ())) if _fits_window(str(y))
+    ][:5]
+    if not assigned_years and tw_str:
+        assigned_years = [tw_str]
+
+    assigned_entities = list(scene_plan_entry.get("assigned_entities", ()))[:10]
+    if not assigned_entities:
+        assigned_entities = [story_bible.canonical_subject, *story_bible.canonical_entities[:8]]
+
+    assigned_facts = [
+        _compact_prompt_text(f, 160)
+        for f in list(scene_plan_entry.get("assigned_facts", ()))
+        if str(f).strip() and _fits_window(str(f))
+    ][:6]
+    if not assigned_facts and current_outline_item is not None:
+        for cand in (
+            *(getattr(current_outline_item, "events_covered", ()) or ()),
+            getattr(current_outline_item, "primary_milestone", None),
+            getattr(current_outline_item, "narrative_focus", None),
+        ):
+            if cand and str(cand).strip() and _fits_window(str(cand)):
+                assigned_facts.append(_compact_prompt_text(str(cand), 160))
+        assigned_facts = list(dict.fromkeys(assigned_facts))[:6]
+
+    assigned_years_signed = {y for lbl in assigned_years for y in extract_signed_years(lbl)}
+    scoped_timeline: list[dict[str, str]] = []
+    if assigned_years_signed:
+        for entry in story_bible.verified_timeline:
+            blob = f"{entry.date} {entry.event}"
+            if (set(extract_signed_years(blob)) & assigned_years_signed) and _fits_window(blob):
+                scoped_timeline.append(
+                    {"date": entry.date, "event": _compact_prompt_text(entry.event, 110)}
+                )
+            if len(scoped_timeline) >= 4:
+                break
+
+    scoped_quotes: list[str] = []
+    if fact_pack is not None and fact_pack.verified_quotes:
+        scene_blob = " ".join((*assigned_facts, *assigned_entities)).casefold()
+        for q in fact_pack.verified_quotes:
+            if not _fits_window(q):
+                continue
+            q_tokens = [
+                t for t in _WORD_TOKEN_RE.findall(q.lower()) if len(t) >= 4 and t not in _DEDUP_STOPWORDS
+            ]
+            if any(tok in scene_blob for tok in q_tokens[:6]):
+                scoped_quotes.append(_compact_prompt_text(q, 120))
+            if len(scoped_quotes) >= 2:
+                break
+
+    do_not_cover = [
+        _compact_prompt_text(str(x), 95)
+        for x in (getattr(current_outline_item, "do_not_cover_yet", ()) or ())
+        if str(x).strip()
+    ][:4]
+
+    payload: dict[str, Any] = {
+        "canonical_subject": _compact_prompt_text(story_bible.canonical_subject, 100),
+        "canonical_location": _compact_prompt_text(story_bible.canonical_location, 100),
+        "scene_index": scene_index,
+        "scene_title": _compact_prompt_text(
+            getattr(current_outline_item, "scene_title", "") or f"Scene {scene_index}", 80
+        ),
+        "time_window": tw_str or (", ".join(assigned_years) if assigned_years else story_bible.canonical_timeframe),
+        "assigned_years": assigned_years,
+        "assigned_entities": assigned_entities,
+        "assigned_facts": assigned_facts,
+    }
+    if scoped_timeline:
+        payload["timeline"] = scoped_timeline
+    if do_not_cover:
+        payload["do_not_cover_yet"] = do_not_cover
+    if scoped_quotes:
+        payload["verified_quotes"] = scoped_quotes
+
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if len(serialized) <= max_chars:
+        return serialized
+    payload.pop("verified_quotes", None)
+    payload["assigned_facts"] = [f[:110] for f in assigned_facts[:4]]
+    payload["assigned_entities"] = assigned_entities[:6]
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return serialized[:max_chars]
+
+
+def _dedupe_last_attempt_errors(
+    reasons: Sequence[str],
+    corrections: Sequence[str],
+    *,
+    max_items: int = 10,
+    max_chars: int = 1600,
+) -> str:
+    """Consolida únicamente los errores del último intento fallido sin duplicados ni historial previo."""
+    priority_corrections = [c for c in corrections if "CRITICAL" in str(c or "").upper()]
+    other_corrections = [c for c in corrections if "CRITICAL" not in str(c or "").upper()]
+    merged: list[str] = []
+    seen: set[str] = set()
+    for raw in (*priority_corrections, *reasons, *other_corrections):
+        cleaned = " ".join(str(raw or "").split()).strip()
+        if not cleaned:
+            continue
+        key = cleaned.lstrip("- ").casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        if len(cleaned) > 340:
+            cleaned = cleaned[:339].rstrip() + "…"
+        merged.append(cleaned if cleaned.startswith("-") else f"- {cleaned}")
+        if len(merged) >= max_items:
+            break
+    body = _compact_multiline_text("\n".join(merged), max_lines=max_items, max_chars=max_chars)
+    return f"CORRECTION_REQUIRED (FIX EVERY ITEM BELOW):\n{body}"
+
+
+def _compact_scene_regen_prompt_pair(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    max_total_chars: int = SCENE_REGEN_MAX_PROMPT_CHARS,
+) -> tuple[str, str]:
+    """Garantiza que el prompt combinado de `SceneRegenerationOutput` quede estrictamente bajo `max_total_chars` (< 12k chars con JSON_SCHEMA)."""
+    sys_clean = system_prompt.strip()
+    usr_clean = user_prompt.strip()
+    if len(sys_clean) + len(usr_clean) <= max_total_chars:
+        return sys_clean, usr_clean
+    if len(usr_clean) > 600:
+        usr_clean = usr_clean[:599].rstrip() + "…"
+    sys_budget = max(1000, max_total_chars - len(usr_clean))
+    if len(sys_clean) > sys_budget:
+        head_budget = int(sys_budget * 0.65)
+        tail_budget = max(200, sys_budget - head_budget - 40)
+        sys_clean = (
+            sys_clean[:head_budget].rstrip()
+            + "\n...[context compacted]...\n"
+            + sys_clean[-tail_budget:].lstrip()
+        )
+    return sys_clean, usr_clean
 
 
 def _format_target_minutes(target_duration_sec: int) -> str:
@@ -6299,10 +6603,14 @@ def _enforce_per_scene_story_bible_qa(
                     *active_corrections,
                 ]
 
-            reasons_text = "\n".join(active_reasons)
-            correction_required_text = (
-                "CORRECTION_REQUIRED (FIX EVERY ITEM BELOW):\n"
-                + "\n".join(active_corrections)
+            correction_required_text = _dedupe_last_attempt_errors(
+                active_reasons,
+                active_corrections,
+            )
+            reasons_text = _compact_multiline_text(
+                "\n".join(active_reasons),
+                max_lines=6,
+                max_chars=700,
             )
             curr_ol_for_retry = next(
                 (item for item in (story_bible.scene_outline or ()) if item.scene_index == current_scene.scene_id),
@@ -6366,100 +6674,109 @@ def _enforce_per_scene_story_bible_qa(
                     offending_sentences=offending_sentences_str,
                     current_draft=current_scene.narration_text,
                 )
+                surgical_user_prompt = (
+                    f"Rewrite or remove ONLY the sentences mentioning [{offending_years_str}] "
+                    f"to keep Scene {current_scene.scene_id} strictly within "
+                    f"[{retry_tw_str or story_bible.canonical_timeframe}]. Return ONLY valid JSON."
+                )
+                surgical_system_prompt, surgical_user_prompt = _compact_scene_regen_prompt_pair(
+                    surgical_system_prompt,
+                    surgical_user_prompt,
+                )
                 gen_kwargs: dict[str, Any] = {
                     "system": surgical_system_prompt,
-                    "prompt": (
-                        f"Rewrite or remove ONLY the sentences mentioning [{offending_years_str}] "
-                        f"to keep Scene {current_scene.scene_id} strictly within "
-                        f"[{retry_tw_str or story_bible.canonical_timeframe}]. Return ONLY valid JSON."
-                    ),
+                    "prompt": surgical_user_prompt,
                     "json_schema": SceneRegenerationOutput,
                     "temperature": min(0.45, retry_temperature),
-                    "max_tokens": _estimate_max_tokens(
-                        approx_words + 80,
-                        is_json=True,
-                        configured=configured_max_tokens,
-                    ),
+                    "max_tokens": _scene_regen_max_tokens(approx_words + 80),
                 }
             else:
-                # NUNCA pasar párrafos crudos de la Escena i-1:
-                # solo resumen comprimido de 1 oración (máx. 15 palabras) + lista breve ALREADY_COVERED_DO_NOT_REPEAT.
-                prev_one_sentence = (
-                    compress_previous_scene_summary(
-                        scenes[pos - 1].narration_text,
-                        chapter_title=scenes[pos - 1].chapter_title,
-                        max_words=15,
-                    )
-                    if pos > 0
-                    else "(none — this is the opening scene)"
+                # Compactación agresiva para `SceneRegenerationOutput` (< 12k chars):
+                # - Solo resumen compacto (máx. 2–3 líneas) de escena i-1 y escena i+1
+                # - Solo hechos/fechas/entidades de Story Bible asignados a escena i + lista breve de hechos ya usados
+                # - Solo errores del último intento fallido (sin acumular intentos previos)
+                prev_one_sentence = _summarize_adjacent_scene_compact(
+                    scenes[pos - 1] if pos > 0 else None,
+                    role_label="this is the opening scene",
+                    max_lines=3,
+                    max_chars=280,
                 )
-                covered_facts_text = build_already_covered_all_scenes_block(
-                    [
-                        (
-                            prior.scene_id,
-                            prior.chapter_title or f"Scene {prior.scene_id}",
-                            " ".join(_split_sentences(prior.narration_text)[:1])[:140],
-                        )
-                        for prior in scenes[:pos]
-                    ]
+                covered_facts_text = _compact_multiline_text(
+                    build_already_covered_all_scenes_block(
+                        [
+                            (
+                                prior.scene_id,
+                                prior.chapter_title or f"Scene {prior.scene_id}",
+                                " ".join(_split_sentences(prior.narration_text)[:1])[:110],
+                            )
+                            for prior in scenes[:pos]
+                        ]
+                    ),
+                    max_lines=6,
+                    max_chars=600,
                 )
-                this_scene_only_text = build_this_scene_only_block(
-                    scene_index=current_scene.scene_id,
-                    assigned_years=scene_plan_entry.get("assigned_years", ()),
-                    assigned_facts=assigned_facts_for_scene,
+                this_scene_only_text = _compact_multiline_text(
+                    build_this_scene_only_block(
+                        scene_index=current_scene.scene_id,
+                        assigned_years=scene_plan_entry.get("assigned_years", ()),
+                        assigned_facts=assigned_facts_for_scene,
+                    ),
+                    max_lines=5,
+                    max_chars=450,
                 )
-                previous_openings_text = build_previous_openings_memory(
-                    [(prior.scene_id, prior.narration_text) for prior in scenes[:pos]]
+                previous_openings_text = _compact_multiline_text(
+                    build_previous_openings_memory(
+                        [(prior.scene_id, prior.narration_text) for prior in scenes[:pos]]
+                    ),
+                    max_lines=6,
+                    max_chars=450,
                 )
-                assigned_facts_text = (
-                    "\n".join(f"- {f}" for f in assigned_facts_for_scene)
-                    if assigned_facts_for_scene
-                    else "(follow CURRENT SCENE OUTLINE ITEM strictly without repeating earlier scenes)"
+                assigned_facts_text = _compact_multiline_text(
+                    (
+                        "\n".join(f"- {f}" for f in assigned_facts_for_scene)
+                        if assigned_facts_for_scene
+                        else "(follow CURRENT SCENE OUTLINE ITEM strictly without repeating earlier scenes)"
+                    ),
+                    max_lines=6,
+                    max_chars=550,
                 )
                 assigned_years_for_scene = (
-                    ", ".join(scene_plan_entry.get("assigned_years", []))
+                    ", ".join(scene_plan_entry.get("assigned_years", [])[:5])
                     if scene_plan_entry.get("assigned_years")
                     else "(stay strictly within this scene's assigned facts)"
                 )
                 assigned_entities_for_scene = (
-                    ", ".join(scene_plan_entry.get("assigned_entities", []))
+                    ", ".join(scene_plan_entry.get("assigned_entities", [])[:10])
                     if scene_plan_entry.get("assigned_entities")
                     else story_bible.canonical_subject
                 )
-                scoped_fp_json = (
+                scoped_sb_json = _build_compact_story_bible_for_scene_regen(
+                    story_bible,
+                    scene_index=current_scene.scene_id,
+                    scene_plan_entry=scene_plan_entry,
+                    fact_pack=fact_pack,
+                    max_chars=1600,
+                )
+                scoped_fp_json = _compact_prompt_text(
                     build_scoped_scene_fact_pack_json(
                         scene_index=current_scene.scene_id,
                         scene_plan_entry=scene_plan_entry,
                         story_bible=story_bible,
                         fact_pack=fact_pack,
-                    )
-                    if scene_fact_plan is not None
-                    else fact_pack_json
+                    ),
+                    850,
                 )
-                scoped_sb_json = (
-                    build_scoped_story_bible_json(
-                        story_bible,
-                        scene_index=current_scene.scene_id,
-                        scene_plan_entry=scene_plan_entry,
-                        scene_fact_plan=scene_fact_plan,
-                    )
-                    if scene_fact_plan is not None
-                    else build_scoped_story_bible_json(
-                        story_bible,
-                        scene_index=current_scene.scene_id,
-                        scene_plan_entry=scene_plan_entry,
-                    )
-                )
-                next_opening = (
-                    " ".join(_split_sentences(scenes[pos + 1].narration_text)[:1])
-                    if pos + 1 < total_scenes
-                    else "(none — this is the closing scene)"
+                next_opening = _summarize_adjacent_scene_compact(
+                    scenes[pos + 1] if pos + 1 < total_scenes else None,
+                    role_label="this is the closing scene",
+                    max_lines=3,
+                    max_chars=260,
                 )
                 failed_text_for_prompt = (
                     "(omitted because the previous attempt cloned the prior scene — write Scene "
                     f"{current_scene.scene_id} completely from scratch starting from its first assigned fact)"
                     if is_near_clone
-                    else current_scene.narration_text
+                    else _compact_prompt_text(current_scene.narration_text, 2200)
                 )
                 regen_opening_variety = _resolve_opening_variety_instruction(
                     prompts_root,
@@ -6474,10 +6791,14 @@ def _enforce_per_scene_story_bible_qa(
                     )
                     if ci.scene_index == (pos + 1)
                 ]
-                forbidden_repeated_facts_text = build_forbidden_repeated_facts_block(
-                    curr_continuity_issues,
-                    scene_index=pos + 1,
-                    default_era=infer_default_era(story_bible.canonical_timeframe),
+                forbidden_repeated_facts_text = _compact_multiline_text(
+                    build_forbidden_repeated_facts_block(
+                        curr_continuity_issues,
+                        scene_index=pos + 1,
+                        default_era=infer_default_era(story_bible.canonical_timeframe),
+                    ),
+                    max_lines=6,
+                    max_chars=500,
                 )
                 regen_prompt_file = _resolve_mode_prompt(
                     prompts_root,
@@ -6485,10 +6806,14 @@ def _enforce_per_scene_story_bible_qa(
                     channel_cfg.channel_mode,
                     language=channel_cfg.language,
                 )
-                reserved_later_text = build_reserved_for_later_scenes_block(
-                    current_scene_index=current_scene.scene_id,
-                    scene_fact_plan=scene_fact_plan,
-                    story_bible=story_bible,
+                reserved_later_text = _compact_multiline_text(
+                    build_reserved_for_later_scenes_block(
+                        current_scene_index=current_scene.scene_id,
+                        scene_fact_plan=scene_fact_plan,
+                        story_bible=story_bible,
+                    ),
+                    max_lines=5,
+                    max_chars=450,
                 )
                 regen_prompt = _render_prompt(
                     prompts_root,
@@ -6499,8 +6824,9 @@ def _enforce_per_scene_story_bible_qa(
                     language=channel_cfg.language,
                     story_bible_json=scoped_sb_json,
                     fact_pack_json=scoped_fp_json,
-                    current_scene_outline_json=_resolve_scene_outline_item_json(
-                        story_bible, current_scene.scene_id
+                    current_scene_outline_json=_compact_prompt_text(
+                        _resolve_scene_outline_item_json(story_bible, current_scene.scene_id),
+                        450,
                     ),
                     assigned_facts=assigned_facts_text,
                     this_scene_only_block=this_scene_only_text,
@@ -6522,20 +6848,21 @@ def _enforce_per_scene_story_bible_qa(
                     correction_required=correction_required_text,
                     target_words=approx_words,
                 )
+                regen_user_prompt = (
+                    f"{correction_required_text}\n\n"
+                    f"Rewrite ONLY scene {current_scene.scene_id} fixing EVERY item above. "
+                    "Return ONLY valid JSON."
+                )
+                regen_prompt, regen_user_prompt = _compact_scene_regen_prompt_pair(
+                    regen_prompt,
+                    regen_user_prompt,
+                )
                 gen_kwargs = {
                     "system": regen_prompt,
-                    "prompt": (
-                        f"{correction_required_text}\n\n"
-                        f"Rewrite ONLY scene {current_scene.scene_id} fixing EVERY item above. "
-                        "Return ONLY valid JSON."
-                    ),
+                    "prompt": regen_user_prompt,
                     "json_schema": SceneRegenerationOutput,
                     "temperature": retry_temperature,
-                    "max_tokens": _estimate_max_tokens(
-                        approx_words + 80,
-                        is_json=True,
-                        configured=configured_max_tokens,
-                    ),
+                    "max_tokens": _scene_regen_max_tokens(approx_words + 80),
                 }
             if supports_freq_penalty:
                 gen_kwargs["frequency_penalty"] = SCENE_QA_FREQUENCY_PENALTY
@@ -6914,7 +7241,7 @@ def _rewrite_scene_opening_only(
                 ),
                 json_schema=SceneRegenerationOutput,
                 temperature=round(min(0.85, temperature + 0.25), 2),
-                max_tokens=_estimate_max_tokens(70, is_json=True, configured=configured_max_tokens),
+                max_tokens=_scene_regen_max_tokens(70),
                 **_with_task_type(provider, "prose"),
             )
         )
@@ -6980,7 +7307,7 @@ def _rewrite_scene1_weak_opening_only(
                 ),
                 json_schema=SceneRegenerationOutput,
                 temperature=round(min(0.85, temperature + 0.15), 2),
-                max_tokens=_estimate_max_tokens(90, is_json=True, configured=configured_max_tokens),
+                max_tokens=_scene_regen_max_tokens(90),
                 **_with_task_type(provider, "prose"),
             )
         )
@@ -7127,11 +7454,7 @@ def enforce_script_perspective_gate(
                     ),
                     json_schema=SceneRegenerationOutput,
                     temperature=round(min(0.85, temperature + 0.1 * attempt), 2),
-                    max_tokens=_estimate_max_tokens(
-                        approx_words + 80,
-                        is_json=True,
-                        configured=configured_max_tokens,
-                    ),
+                    max_tokens=_scene_regen_max_tokens(approx_words + 80),
                     **_with_task_type(provider, "prose"),
                 )
             )
@@ -7279,11 +7602,7 @@ def _repair_offending_sentence_surgically(
             ),
             json_schema=SceneRegenerationOutput,
             temperature=round(min(0.85, temperature + 0.1), 2),
-            max_tokens=_estimate_max_tokens(
-                max(40, _word_count(offending_sentence) + 40),
-                is_json=True,
-                configured=configured_max_tokens,
-            ),
+            max_tokens=_scene_regen_max_tokens(max(40, _word_count(offending_sentence) + 40)),
             **_with_task_type(provider, "prose"),
         )
     )
@@ -7620,17 +7939,17 @@ def enforce_script_deterministic_qa_gate(
                         "Return ONLY valid JSON."
                     )
                     repair_temp = round(min(0.85, temperature + 0.1 * attempt), 2)
+                repair_prompt, repair_user_prompt = _compact_scene_regen_prompt_pair(
+                    repair_prompt,
+                    repair_user_prompt,
+                )
                 resp = track(
                     provider.generate(
                         system=repair_prompt,
                         prompt=repair_user_prompt,
                         json_schema=SceneRegenerationOutput,
                         temperature=repair_temp,
-                        max_tokens=_estimate_max_tokens(
-                            approx_words + 100,
-                            is_json=True,
-                            configured=configured_max_tokens,
-                        ),
+                        max_tokens=_scene_regen_max_tokens(approx_words + 100),
                         **_with_task_type(provider, "prose"),
                     )
                 )
@@ -8201,17 +8520,17 @@ def enforce_script_visual_payload_gate(
                     )
                     repair_temp = round(min(0.85, temperature + 0.1 * attempt), 2)
 
+                repair_prompt, user_prompt_text = _compact_scene_regen_prompt_pair(
+                    repair_prompt,
+                    user_prompt_text,
+                )
                 resp = track(
                     provider.generate(
                         system=repair_prompt,
                         prompt=user_prompt_text,
                         json_schema=SceneRegenerationOutput,
                         temperature=repair_temp,
-                        max_tokens=_estimate_max_tokens(
-                            approx_words + 160,
-                            is_json=True,
-                            configured=configured_max_tokens,
-                        ),
+                        max_tokens=_scene_regen_max_tokens(approx_words + 160),
                         **_with_task_type(provider, "prose"),
                     )
                 )
@@ -8614,66 +8933,80 @@ def _enforce_script_word_count_gate(
                 continue
 
             current_words = _word_count(scene.narration_text)
-            prev_tail = (
-                compress_previous_scene_summary(
-                    scenes[pos - 1].narration_text,
-                    chapter_title=scenes[pos - 1].chapter_title,
-                    max_words=15,
-                )
-                if pos > 0
-                else "(none — this is the opening scene)"
+            prev_tail = _summarize_adjacent_scene_compact(
+                scenes[pos - 1] if pos > 0 else None,
+                role_label="this is the opening scene",
+                max_lines=3,
+                max_chars=280,
             )
-            next_opening = (
-                " ".join(_split_sentences(scenes[pos + 1].narration_text)[:1])
-                if pos + 1 < total_scenes
-                else "(none — this is the closing scene)"
+            next_opening = _summarize_adjacent_scene_compact(
+                scenes[pos + 1] if pos + 1 < total_scenes else None,
+                role_label="this is the closing scene",
+                max_lines=3,
+                max_chars=260,
             )
-            other_scenes_summary = build_already_covered_all_scenes_block(
-                [
-                    (
-                        other.scene_id,
-                        other.chapter_title or f"Scene {other.scene_id}",
-                        " ".join(_split_sentences(other.narration_text)[:1])[:140],
-                    )
-                    for other in scenes
-                    if other.scene_id != scene.scene_id
-                ]
+            other_scenes_summary = _compact_multiline_text(
+                build_already_covered_all_scenes_block(
+                    [
+                        (
+                            other.scene_id,
+                            other.chapter_title or f"Scene {other.scene_id}",
+                            " ".join(_split_sentences(other.narration_text)[:1])[:110],
+                        )
+                        for other in scenes
+                        if other.scene_id != scene.scene_id
+                    ]
+                ),
+                max_lines=6,
+                max_chars=600,
             )
-            scene_scoped_sb_json = story_bible_json
-            scene_scoped_fs_json = fact_sheet_json
+            compact_historical_card_json = _build_compact_historical_card_for_block(historical_card)
+            plan_entry_expand: dict[str, list[str]] = {
+                "assigned_years": [],
+                "assigned_facts": [],
+                "assigned_entities": (
+                    list(story_bible.canonical_entities[:8])
+                    if story_bible is not None
+                    else [
+                        (blueprint.fact_sheet.canonical_subject if blueprint is not None else None)
+                        or current_script.title
+                    ]
+                ),
+            }
             this_scene_only_expand = f"Primary focus for Scene {scene.scene_id}: {scene.chapter_title or f'Scene {scene.scene_id}'}"
-            if is_archive and blueprint is not None and pos < len(blueprint.blocks):
+            if blueprint is not None and pos < len(blueprint.blocks):
                 bp_blk = blueprint.blocks[pos]
                 blk_years = [
                     _format_signed_year(y)
                     for y in extract_signed_years(" ".join([bp_blk.title, *bp_blk.beats, *bp_blk.exclusive_facts]))
                 ]
-                plan_entry_expand = {
-                    "assigned_years": list(dict.fromkeys(blk_years))[:4],
-                    "assigned_facts": list(bp_blk.exclusive_facts) or list(bp_blk.beats),
-                    "assigned_entities": (
-                        list(story_bible.canonical_entities[:8])
-                        if story_bible is not None
-                        else [blueprint.fact_sheet.canonical_subject or current_script.title]
-                    ),
-                }
-                this_scene_only_expand = build_this_scene_only_block(
-                    scene_index=scene.scene_id,
-                    assigned_years=plan_entry_expand["assigned_years"],
-                    assigned_facts=bp_blk.exclusive_facts,
-                    fallback_beats=bp_blk.beats,
-                )
-                if story_bible is not None:
-                    scene_scoped_sb_json = build_scoped_story_bible_json(
-                        story_bible,
+                plan_entry_expand["assigned_years"] = list(dict.fromkeys(blk_years))[:4]
+                plan_entry_expand["assigned_facts"] = list(bp_blk.exclusive_facts) or list(bp_blk.beats)
+                this_scene_only_expand = _compact_multiline_text(
+                    build_this_scene_only_block(
                         scene_index=scene.scene_id,
-                        scene_plan_entry=plan_entry_expand,
-                    )
-                scene_scoped_fs_json = _build_compact_fact_sheet_for_block(
+                        assigned_years=plan_entry_expand["assigned_years"],
+                        assigned_facts=bp_blk.exclusive_facts,
+                        fallback_beats=bp_blk.beats,
+                    ),
+                    max_lines=5,
+                    max_chars=450,
+                )
+            scene_scoped_sb_json = _build_compact_story_bible_for_scene_regen(
+                story_bible,
+                scene_index=scene.scene_id,
+                scene_plan_entry=plan_entry_expand,
+                max_chars=1400,
+            )
+            scene_scoped_fs_json = (
+                _build_compact_fact_sheet_for_block(
                     blueprint.fact_sheet,
                     plan_entry_expand,
                     blueprint.fact_sheet.canonical_subject or current_script.title,
                 )
+                if blueprint is not None
+                else "(no explicit fact_sheet)"
+            )
 
             expand_prompt = _render_prompt(
                 prompts_root,
@@ -8690,30 +9023,31 @@ def _enforce_script_word_count_gate(
                 min_scene_words=gate.per_scene_min,
                 story_bible_json=scene_scoped_sb_json,
                 fact_sheet_json=scene_scoped_fs_json,
-                historical_card_json=historical_card_json,
+                historical_card_json=compact_historical_card_json,
                 this_scene_only_block=this_scene_only_expand,
                 already_covered_summary=other_scenes_summary,
                 prev_scene_tail=prev_tail,
                 next_scene_opening=next_opening,
-                current_scene_text=scene.narration_text,
+                current_scene_text=_compact_prompt_text(scene.narration_text, 2200),
+            )
+            expand_user_prompt = (
+                f"Expand ONLY scene {scene.scene_id} to at least {gate.per_scene_min} words "
+                f"(target ~{gate.per_scene_target} words) with concrete historical detail. "
+                "Return ONLY valid JSON."
+            )
+            expand_prompt, expand_user_prompt = _compact_scene_regen_prompt_pair(
+                expand_prompt,
+                expand_user_prompt,
             )
 
             try:
                 resp = track(
                     provider.generate(
                         system=expand_prompt,
-                        prompt=(
-                            f"Expand ONLY scene {scene.scene_id} to at least {gate.per_scene_min} words "
-                            f"(target ~{gate.per_scene_target} words) with concrete historical detail. "
-                            "Return ONLY valid JSON."
-                        ),
+                        prompt=expand_user_prompt,
                         json_schema=SceneRegenerationOutput,
                         temperature=min(temperature, 0.5),
-                        max_tokens=_estimate_max_tokens(
-                            gate.per_scene_target + 150,
-                            is_json=True,
-                            configured=configured_max_tokens,
-                        ),
+                        max_tokens=_scene_regen_max_tokens(gate.per_scene_target + 150),
                         **_with_task_type(provider, "prose"),
                     )
                 )
@@ -8906,6 +9240,7 @@ def run_script_stage(
     *,
     job_id: str | None = None,
     test_mode: bool = False,
+    smoke: bool = False,
     force: bool = False,
     runs_dir: str | Path = "runs",
     prompts_dir: str | Path = "prompts",
@@ -8931,8 +9266,15 @@ def run_script_stage(
 
     effective_channel, job_run_cfg = load_effective_channel_config(run_dir, channel_cfg)
     channel_cfg = effective_channel
-    effective_test_mode = bool(test_mode or (job_run_cfg.test_mode if job_run_cfg is not None else False))
+    effective_test_mode = bool(smoke or test_mode or (job_run_cfg.test_mode if job_run_cfg is not None else False))
     test_mode = effective_test_mode
+    script_input_hash = compute_stage_input_hash(
+        "script",
+        run_dir,
+        channel_cfg,
+        test_mode=test_mode,
+        smoke=smoke,
+    )
 
     if job_run_cfg is not None and job_run_cfg.source_mode in {"original", "reddit"}:
         effective_source_type = job_run_cfg.source_mode
@@ -9057,7 +9399,11 @@ def run_script_stage(
         prose_model=channel_cfg.llm.prose_model,
         max_tokens=configured_max_tokens,
         num_ctx=resolved_num_ctx,
+        debug_dir=run_dir / "debug",
+        debug_stage="script",
     )
+    if isinstance(provider, OpenAICompatibleLLM) and provider.debug_dir is None:
+        provider.set_debug_context(debug_dir=run_dir / "debug", stage="script")
 
     def _track(response: LLMResponse) -> LLMResponse:
         nonlocal total_input_tokens, total_output_tokens, total_cost_usd
@@ -9092,6 +9438,7 @@ def run_script_stage(
                 channel_cfg=channel_cfg,
                 job_run_cfg=job_run_cfg,
                 test_mode=test_mode,
+                smoke=smoke,
                 force=force,
                 source_path=source_path,
                 historical_card_path=historical_card_path,
@@ -9439,6 +9786,25 @@ def run_script_stage(
                 script = sanitize_script_document(repaired_after_expand)
                 save_json_model(script, script_path)
 
+        if test_mode or smoke:
+            wps = _resolve_channel_words_per_second(channel_cfg)
+            if smoke:
+                budget_words = max(50, round(SMOKE_MODE_TARGET_DURATION_SEC * wps * 1.2))
+                trimmed_script = trim_script_to_sentence_boundary(
+                    script,
+                    max_total_words=budget_words,
+                    max_scenes=SMOKE_MODE_SCENES,
+                )
+            else:
+                budget_words = max(90, round(TEST_MODE_TARGET_DURATION_SEC * wps * 1.25))
+                trimmed_script = trim_script_to_sentence_boundary(
+                    script,
+                    max_total_words=budget_words,
+                )
+            if trimmed_script != script:
+                script = sanitize_script_document(trimmed_script)
+                save_json_model(script, script_path)
+
         if effective_source_type != "reddit":
             write_topic_lock(run_dir / TOPIC_LOCK_FILENAME, topic=lock_topic, fingerprint=lock_fingerprint)
 
@@ -9447,6 +9813,32 @@ def run_script_stage(
             source.source_id,
             channel_cfg.channel_id,
             db_path=db_path,
+        )
+
+        post_assembly_report = run_post_assembly_coherence_check(
+            script,
+            channel_cfg=channel_cfg,
+            blueprint=loaded_bp,
+            historical_card=loaded_card,
+            fact_pack=loaded_fact_pack,
+            requested_topic=job_run_cfg.custom_topic if job_run_cfg is not None else None,
+            test_mode=test_mode,
+        )
+        log_script_console_qa_report(
+            resolved_job_id,
+            post_assembly_report,
+            stage_label="POST-ASSEMBLY",
+            logger=logger,
+        )
+
+        record_stage_status(
+            run_dir,
+            job_id=resolved_job_id,
+            channel_id=channel_cfg.channel_id,
+            stage="script",
+            status="completed",
+            input_hash=script_input_hash,
+            output_files=[SCRIPT_FILENAME],
         )
 
         accumulated_cost = round(previous_cost + total_cost_usd, 8)
@@ -9499,6 +9891,16 @@ def run_script_stage(
             ),
         )
     except Exception as exc:
+        record_stage_status(
+            run_dir,
+            job_id=resolved_job_id,
+            channel_id=channel_cfg.channel_id,
+            stage="script",
+            status="failed",
+            input_hash=script_input_hash,
+            output_files=[],
+            error=str(exc)[:1000],
+        )
         update_job_stage(
             resolved_job_id,
             status="failed",
@@ -9510,7 +9912,7 @@ def run_script_stage(
         raise
     finally:
         if isinstance(provider, OpenAICompatibleLLM):
-            provider.unload_active_models()
+            provider.unload_active_models(verify_release=True)
 
 
 def _run_original_three_step_pipeline(
@@ -9519,6 +9921,7 @@ def _run_original_three_step_pipeline(
     channel_cfg: ChannelConfig,
     job_run_cfg: JobRunConfig | None,
     test_mode: bool,
+    smoke: bool = False,
     force: bool,
     source_path: Path,
     historical_card_path: Path,
@@ -9538,6 +9941,7 @@ def _run_original_three_step_pipeline(
     target_words, num_blocks, target_duration_sec = _compute_original_targets(
         channel_cfg,
         test_mode,
+        smoke=smoke,
         job_run_cfg=job_run_cfg,
     )
     target_minutes_str = _format_target_minutes(target_duration_sec)
@@ -9679,7 +10083,14 @@ def _run_original_three_step_pipeline(
         assert isinstance(card, HistoricalCard)
         return card
 
-    if historical_card is not None:
+    if is_historical_anchors_disabled(channel_cfg):
+        historical_card = None
+        logger.info(
+            "Job %s: Paso 0 omitido (anclas históricas desactivadas para modo=%s).",
+            resolved_job_id,
+            channel_cfg.channel_mode,
+        )
+    elif historical_card is not None:
         logger.info("Job %s: reutilizando ficha histórica existente en %s.", resolved_job_id, historical_card_path)
     elif blueprint is None:
         logger.info(
@@ -9721,9 +10132,13 @@ def _run_original_three_step_pipeline(
             historical_card = None
 
     historical_card_json = (
-        json.dumps(historical_card.model_dump(), ensure_ascii=False, indent=2)
-        if historical_card is not None
-        else "(sin ficha histórica previa; usar fact_sheet y evitar anacronismos)"
+        "(no aplica — historia personal contemporánea sin anclas históricas)"
+        if is_historical_anchors_disabled(channel_cfg)
+        else (
+            json.dumps(historical_card.model_dump(), ensure_ascii=False, indent=2)
+            if historical_card is not None
+            else "(sin ficha histórica previa; usar fact_sheet y evitar anacronismos)"
+        )
     )
 
     # ------------------------------------------------------------------
@@ -9829,6 +10244,8 @@ def _run_original_three_step_pipeline(
             target_wpm=round(effective_wpm),
             topic=topic_for_prompt,
             language=channel_cfg.language,
+            narrative_tense=channel_cfg.script.narrative_tense or "past",
+            pov_mode=channel_cfg.script.pov_mode or "second_person_pure",
             historical_card_json=historical_card_json,
             fact_pack_json=fact_pack_json,
             pre_partitioned_blocks_json=pre_partitioned_blocks_json,
@@ -9986,7 +10403,27 @@ def _run_original_three_step_pipeline(
                 )
                 blueprint = _generate_blueprint(outline_chrono_fix)
 
-        if test_mode and len(blueprint.blocks) > 1:
+        if smoke:
+            per_smoke_words = max(22, round(target_words / SMOKE_MODE_SCENES))
+            smoke_blocks = list(blueprint.blocks[:SMOKE_MODE_SCENES])
+            if len(smoke_blocks) == 1:
+                base_blk = smoke_blocks[0]
+                smoke_blocks.append(
+                    base_blk.model_copy(
+                        update={
+                            "block_index": 2,
+                            "title": f"{base_blk.title} (Part 2)",
+                            "purpose": "reflection_outro",
+                            "target_words": per_smoke_words,
+                        }
+                    )
+                )
+            smoke_blocks = [
+                blk.model_copy(update={"block_index": i, "target_words": per_smoke_words})
+                for i, blk in enumerate(smoke_blocks, start=1)
+            ]
+            blueprint = blueprint.model_copy(update={"blocks": smoke_blocks})
+        elif test_mode and len(blueprint.blocks) > 1:
             first_block = blueprint.blocks[0].model_copy(
                 update={"block_index": 1, "target_words": min(blueprint.blocks[0].target_words, TEST_MODE_TARGET_WORDS)}
             )
@@ -10068,7 +10505,11 @@ def _run_original_three_step_pipeline(
             len(story_bible.canonical_entities),
         )
 
-    blocks = blueprint.blocks[:1] if test_mode else blueprint.blocks
+    blocks = (
+        blueprint.blocks[:SMOKE_MODE_SCENES]
+        if smoke
+        else (blueprint.blocks[:1] if test_mode else blueprint.blocks)
+    )
     total_blocks = len(blocks)
     fact_sheet_json = json.dumps(blueprint.fact_sheet.model_dump(), ensure_ascii=False, indent=2)
     story_bible_json = (
@@ -10101,7 +10542,11 @@ def _run_original_three_step_pipeline(
         if aligned_bp is not blueprint:
             blueprint = aligned_bp
             story_bible = blueprint.story_bible or story_bible
-            blocks = blueprint.blocks[:1] if test_mode else blueprint.blocks
+            blocks = (
+                blueprint.blocks[:SMOKE_MODE_SCENES]
+                if smoke
+                else (blueprint.blocks[:1] if test_mode else blueprint.blocks)
+            )
             save_json_model(blueprint, blueprint_path)
             if story_bible is not None:
                 save_json_model(story_bible, story_bible_path)
@@ -10282,7 +10727,11 @@ def _run_original_three_step_pipeline(
         last_two_sentences = prev_compressed_summary
         last_three_sentences = prev_compressed_summary
         prev_last_paragraph = prev_compressed_summary
-        block_target_words = TEST_MODE_TARGET_WORDS if test_mode else block_plan.target_words
+        block_target_words = (
+            block_plan.target_words
+            if smoke
+            else (TEST_MODE_TARGET_WORDS if test_mode else block_plan.target_words)
+        )
         covered_beats_norm = {
             _normalize_sentence(beat)
             for plan in blocks
@@ -10350,15 +10799,20 @@ def _run_original_three_step_pipeline(
             max_lines=3,
             max_chars=180,
         )
-        sleep_narrative_perspective = (
-            (
-                infer_sleep_narrative_perspective(prev_records[0].narration_text)
-                if prev_records
-                else "second_person"
-            )
-            if normalize_channel_mode(channel_cfg.channel_mode) == "sleep_history"
-            else "third_person"
-        )
+        configured_sleep_pov = channel_cfg.script.pov_mode
+        if normalize_channel_mode(channel_cfg.channel_mode) == "sleep_history":
+            if configured_sleep_pov == "third_person_intimate":
+                sleep_narrative_perspective = "third_person"
+            elif configured_sleep_pov == "second_person_pure":
+                sleep_narrative_perspective = "second_person"
+            else:
+                sleep_narrative_perspective = (
+                    infer_sleep_narrative_perspective(prev_records[0].narration_text)
+                    if prev_records
+                    else "second_person"
+                )
+        else:
+            sleep_narrative_perspective = "third_person"
         sleep_perspective_instruction = (
             _resolve_sleep_perspective_instruction(prompts_root, sleep_narrative_perspective)
             if normalize_channel_mode(channel_cfg.channel_mode) == "sleep_history"
@@ -10382,6 +10836,8 @@ def _run_original_three_step_pipeline(
             channel_name=channel_cfg.name,
             channel_mode=channel_cfg.channel_mode,
             language=channel_cfg.language,
+            narrative_tense=channel_cfg.script.narrative_tense or "past",
+            pov_mode=channel_cfg.script.pov_mode or "second_person_pure",
             narrative_perspective=sleep_narrative_perspective,
             narrative_perspective_instruction=sleep_perspective_instruction,
             protagonist_entity=protagonist_entity,
@@ -10485,7 +10941,9 @@ def _run_original_three_step_pipeline(
             block_plan.block_index,
             total_blocks,
             block_plan.title,
-            TEST_MODE_TARGET_WORDS if test_mode else block_plan.target_words,
+            block_plan.target_words
+            if smoke
+            else (TEST_MODE_TARGET_WORDS if test_mode else block_plan.target_words),
         )
         record = _generate_single_block(block_plan, prev_records=list(generated_blocks))
         if normalize_channel_mode(channel_cfg.channel_mode) == "archive_documentary":

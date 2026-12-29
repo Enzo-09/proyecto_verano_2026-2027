@@ -214,7 +214,10 @@ def test_local_endpoint_sets_ollama_num_ctx_and_uses_default_max_tokens() -> Non
     assert call_kwargs["extra_body"]["options"]["num_ctx"] >= 8192
 
 
-def test_local_endpoint_expands_num_ctx_for_long_scripts_without_truncating() -> None:
+def test_local_endpoint_expands_num_ctx_for_long_scripts_without_truncating(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OLLAMA_MAX_CTX", "32768")
     llm, client = _make_llm(
         _fake_completion('{"title": "OK", "count": 1}'),
         base_url="http://localhost:11434/v1",
@@ -222,7 +225,7 @@ def test_local_endpoint_expands_num_ctx_for_long_scripts_without_truncating() ->
         max_tokens=4096,
         num_ctx=16384,
     )
-    long_prompt = " ".join(["history"] * 12000)  # ~96k chars -> ~32k tokens
+    long_prompt = " ".join(["history"] * 12000)  # ~96k chars -> ~24k est tokens
 
     llm.generate(system="Audit long script.", prompt=long_prompt, json_schema=SampleOutput)
 
@@ -363,25 +366,25 @@ def test_decoding_presets_structured_vs_prose_local_ollama(monkeypatch: pytest.M
     prose_short_kwargs = client.chat.completions.create.call_args_list[1].kwargs
     prose_med_kwargs = client.chat.completions.create.call_args_list[2].kwargs
 
-    # Preset structured: temp=0.25, top_p=0.9, repeat_penalty=1.08, num_ctx=6144
+    # Preset structured: temp=0.25, top_p=0.9, repeat_penalty=1.08, num_ctx mínimo 8192
     assert structured_kwargs["temperature"] == 0.25
     assert structured_kwargs["top_p"] == 0.9
     assert structured_kwargs["extra_body"]["options"]["top_p"] == 0.9
     assert structured_kwargs["extra_body"]["options"]["repeat_penalty"] == 1.08
-    assert structured_kwargs["extra_body"]["options"]["num_ctx"] == 6144
+    assert structured_kwargs["extra_body"]["options"]["num_ctx"] == 8192
     assert "min_p" not in structured_kwargs["extra_body"]["options"]
     assert "think" not in structured_kwargs["extra_body"]  # qwen2.5 no es modelo razonador
 
-    # Preset prose corto: piso 4096
+    # Preset prose corto: mínimo 8192
     assert prose_short_kwargs["temperature"] == 0.72
     assert prose_short_kwargs["top_p"] == 0.92
     assert prose_short_kwargs["extra_body"]["options"]["top_p"] == 0.92
     assert prose_short_kwargs["extra_body"]["options"]["min_p"] == 0.05
     assert prose_short_kwargs["extra_body"]["options"]["repeat_penalty"] == 1.18
-    assert prose_short_kwargs["extra_body"]["options"]["num_ctx"] == 4096
+    assert prose_short_kwargs["extra_body"]["options"]["num_ctx"] == 8192
 
-    # Preset prose mediano: escala dinámicamente por encima de 4096 y hasta 8192
-    assert 4096 < prose_med_kwargs["extra_body"]["options"]["num_ctx"] <= 8192
+    # Preset prose mediano (~3000 est + 1500 + 512 <= 8192): se mantiene en 8192
+    assert prose_med_kwargs["extra_body"]["options"]["num_ctx"] == 8192
 
 
 def test_decoding_preset_prose_remote_openai_uses_frequency_and_presence_penalty() -> None:
@@ -558,7 +561,7 @@ def test_local_ollama_native_api_chat_sends_think_false_for_reasoning_model(
 
     assert resp.content == "Calm narration."
     assert captured[0]["think"] is False
-    assert captured[0]["options"]["num_ctx"] == 4096
+    assert captured[0]["options"]["num_ctx"] == 8192
 
 
 def test_local_ollama_logs_prompt_diagnostics_and_fails_fast_on_400_context_length(
@@ -603,3 +606,112 @@ def test_local_ollama_logs_prompt_diagnostics_and_fails_fast_on_400_context_leng
     assert "est_tokens=" in err_msg
     assert "num_ctx=" in err_msg
     assert any("prompt_chars=" in rec.message and "num_ctx=" in rec.message for rec in caplog.records)
+
+
+def test_ollama_dynamic_num_ctx_scales_and_never_exceeds_free_space(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    from src.providers import llm as llm_mod
+
+    monkeypatch.setattr(llm_mod, "load_dotenv", lambda *a, **kw: False)
+    monkeypatch.delenv("LLM_PROSE_MODEL", raising=False)
+    monkeypatch.delenv("LLM_STRUCTURED_MODEL", raising=False)
+    monkeypatch.setenv("OLLAMA_MAX_CTX", "16384")
+
+    llm, client = _make_llm(
+        [
+            _fake_completion('{"title": "T1", "count": 1}', model="gemma3:12b"),
+            _fake_completion('{"title": "T2", "count": 2}', model="gemma3:12b"),
+            _fake_completion('{"title": "T3", "count": 3}', model="gemma3:12b"),
+        ],
+        base_url="http://localhost:11434/v1",
+        model="gemma3:12b",
+    )
+
+    # 1) ~7000 est_tokens + 2048 max_tokens + 512 = 9560 > 8192 -> escala a 12288
+    llm.generate(system="Sys", prompt="a" * 28000, json_schema=SampleOutput, max_tokens=2048, task_type="prose")
+    kw1 = client.chat.completions.create.call_args_list[0].kwargs
+    ctx1 = kw1["extra_body"]["options"]["num_ctx"]
+    assert ctx1 == 12288
+    assert kw1["max_tokens"] <= ctx1 - (28000 // 4)
+
+    # 2) ~11000 est_tokens + 2048 max_tokens + 512 = 13560 > 12288 -> escala a 16384
+    llm.generate(system="Sys", prompt="b" * 44000, json_schema=SampleOutput, max_tokens=2048, task_type="prose")
+    kw2 = client.chat.completions.create.call_args_list[1].kwargs
+    ctx2 = kw2["extra_body"]["options"]["num_ctx"]
+    assert ctx2 == 16384
+    assert kw2["max_tokens"] <= ctx2 - (44000 // 4)
+
+    # 3) Con OLLAMA_MAX_CTX=8192 y ~6500 est_tokens (>70% de 8192):
+    #    loguea warning explícito y clampa max_tokens <= num_ctx - est_tokens
+    monkeypatch.setenv("OLLAMA_MAX_CTX", "8192")
+    with caplog.at_level(logging.WARNING):
+        llm.generate(system="Sys", prompt="c" * 26000, json_schema=SampleOutput, max_tokens=4096, task_type="prose")
+    kw3 = client.chat.completions.create.call_args_list[2].kwargs
+    ctx3 = kw3["extra_body"]["options"]["num_ctx"]
+    est3 = sum(len(m["content"]) for m in kw3["messages"]) // 4
+    assert ctx3 == 8192
+    assert kw3["max_tokens"] <= ctx3 - est3
+    assert any("70%" in rec.message and "num_ctx=8192" in rec.message for rec in caplog.records)
+
+
+def test_ollama_scene_regeneration_budget_and_length_retry_respect_free_ctx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.models import SceneRegenerationOutput
+    from src.providers import llm as llm_mod
+
+    monkeypatch.setattr(llm_mod, "load_dotenv", lambda *a, **kw: False)
+    monkeypatch.delenv("LLM_PROSE_MODEL", raising=False)
+    monkeypatch.delenv("LLM_STRUCTURED_MODEL", raising=False)
+    monkeypatch.setenv("OLLAMA_MAX_CTX", "16384")
+
+    # 1) Presupuesto inicial 2048 -> retry 1: 3072 -> retry 2: 4096 (incluso si caller pidió 4096)
+    llm, client = _make_llm(
+        [
+            _fake_completion('{"narration_text": "cut', model="gemma3:12b", finish_reason="length"),
+            _fake_completion('{"narration_text": "cut again', model="gemma3:12b", finish_reason="length"),
+            _fake_completion('{"narration_text": "Complete scene."}', model="gemma3:12b", finish_reason="stop"),
+        ],
+        base_url="http://localhost:11434/v1",
+        model="gemma3:12b",
+        max_json_retries=2,
+    )
+    resp = llm.generate(
+        system="Regen scene.",
+        prompt="x" * 8000,
+        json_schema=SceneRegenerationOutput,
+        max_tokens=4096,
+        task_type="prose",
+    )
+    assert isinstance(resp.content, SceneRegenerationOutput)
+    sent_max = [c.kwargs["max_tokens"] for c in client.chat.completions.create.call_args_list]
+    assert sent_max == [2048, 3072, 4096]
+
+    # 2) Con OLLAMA_MAX_CTX=8192 y ~6000 est_tokens, el retry por length JAMÁS supera num_ctx - est_tokens
+    monkeypatch.setenv("OLLAMA_MAX_CTX", "8192")
+    llm_tight, client_tight = _make_llm(
+        [
+            _fake_completion("", model="gemma3:12b", finish_reason="length"),
+            _fake_completion('{"narration_text": "Recovered scene."}', model="gemma3:12b", finish_reason="stop"),
+        ],
+        base_url="http://localhost:11434/v1",
+        model="gemma3:12b",
+        max_json_retries=2,
+    )
+    resp_tight = llm_tight.generate(
+        system="Regen scene.",
+        prompt="y" * 24000,  # ~6000 est_tokens
+        json_schema=SceneRegenerationOutput,
+        max_tokens=4096,
+        task_type="prose",
+    )
+    assert isinstance(resp_tight.content, SceneRegenerationOutput)
+    for call in client_tight.chat.completions.create.call_args_list:
+        kw = call.kwargs
+        est = sum(len(m["content"]) for m in kw["messages"]) // 4
+        ctx = kw["extra_body"]["options"]["num_ctx"]
+        assert ctx == 8192
+        assert kw["max_tokens"] <= ctx - est

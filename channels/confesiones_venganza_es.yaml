@@ -54,6 +54,21 @@ script:
     - Kael
     - Aria
   max_same_starter_ratio: 0.60
+  disable_historical_anchors: true
+  forbidden_topics:
+    - Titanic
+    - Tlatelolco
+    - Tratado de
+    - guerra mundial
+    - primera guerra
+    - segunda guerra
+    - imperio romano
+    - edad media
+  forbidden_patterns:
+    - '\b(?:en|hacia|durante|desde)\s+(?:el\s+a[ñn]o\s+)?1[0-8]\d{2}\b'
+    - '\b(?:en|hacia|durante)\s+19[0-8]\d\b'
+    - '\bsiglo\s+(?:[ivxlcdm]+|\d+)\b'
+    - '\b(?:seg[uú]n\s+los\s+historiadores|fuentes\s+enciclop[eé]dicas|registro\s+arqueol[oó]gico)\b'
 
 llm:
   provider: openai
@@ -75,11 +90,11 @@ tts:
     - 300
     - 480
   paragraph_pause_ms_range:
-    - 680
-    - 1000
+    - 420
+    - 620
   scene_pause_ms_range:
-    - 500
-    - 780
+    - 450
+    - 650
 
 audio:
   ambient_track: assets/music/demo_ambient.wav
@@ -109,6 +124,14 @@ visual:
   doc_segment_min_sec: 10.0
   doc_segment_max_sec: 16.0
   enable_doc_overlays: false
+  qa:
+    enabled: true
+    min_mean_luma: 6.0
+    min_std_luma: 4.5
+    min_entropy: 2.2
+    expect_intro_card: true
+    expected_lufs: -16.0
+    lufs_tolerance: 2.0
 
 packaging:
   thumbnail_template: templates/thumbnails/confesiones_venganza.html

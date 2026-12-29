@@ -1066,3 +1066,151 @@ def test_story_bible_closed_time_window_verified_facts_and_arithmetic_guard() ->
     assert scoped["do_not_cover_yet"] == ["Sinking of Endurance in 1915", "Rescue from Elephant Island in 1916"]
     assert len(scoped["verified_facts"]) == 1
     assert scoped["verified_facts"][0]["event_or_expedition"] == "Merchant Marine Career (1898–1900)"
+
+
+def test_scene_regeneration_prompt_stays_compact_under_12k_chars_with_large_story_bible() -> None:
+    """`SceneRegenerationOutput` debe mantener `prompt_chars < 12000` y `max_tokens <= 2048` incluso con
+    guiones largos (10 escenas), Story Bible extensa y FactPack crudo gigante, sin acumular errores previos."""
+    import json
+    from src.models import StoryBibleVerifiedFactGroup
+
+    channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "horror_nosleep_en.yaml")
+
+    scenes: list[Scene] = []
+    outline_items: list[StoryBibleSceneOutlineItem] = []
+    timeline_items: list[StoryBibleTimelineEntry] = []
+    verified_fact_groups: list[StoryBibleVerifiedFactGroup] = []
+    scene_bodies = {
+        1: "Sailing south in 1901, Ernest Shackleton inspected the timber hull of Endurance near South Georgia while fog rolled across the anchorage.",
+        2: "During 1902, Frank Wild organized coal bunkers and dog rations along the rocky whaling docks of South Georgia.",
+        3: "By 1903, Frank Worsley calibrated magnetic compasses on deck as Endurance departed into the frigid Weddell Sea.",
+        4: "Throughout 1904, heavy pack floes compressed the rudder of Endurance across the eastern Weddell Sea shelf. Carpenters braced oak ribs below decks.",
+        5: "An anonymous traveler walked through Paris in 1999 examining a mysterious brass compass without any connection to the polar archive.",
+        6: "Across 1906, Ernest Shackleton directed sledging teams over ridged pressure ice in the Weddell Sea. Cartographers sketched drifting leads.",
+        7: "Throughout 1907, Frank Wild supervised canvas tents pitched atop thick floes drifting northward through the Weddell Sea.",
+        8: "During 1908, Frank Worsley plotted sextant altitudes under pale twilight to guide Endurance lifeboats toward South Georgia.",
+        9: "By 1909, frostbitten sailors hauled wooden boats across slush channels bordering the outer Weddell Sea.",
+        10: "In 1910, Ernest Shackleton reached the mountain ridge above South Georgia whaling stations and arranged relief vessels for his crew.",
+    }
+    for idx in range(1, 11):
+        yr = 1900 + idx
+        narration = scene_bodies[idx]
+        scenes.append(
+            Scene(
+                scene_id=idx,
+                chapter_title=f"Polar Beat {idx}",
+                narration_text=narration,
+                visual_prompt=f"Archival polar photograph for beat {idx} in {yr}",
+                mood="investigative",
+            )
+        )
+        outline_items.append(
+            StoryBibleSceneOutlineItem(
+                scene_index=idx,
+                scene_title=f"Polar Beat {idx}",
+                narrative_focus=f"Document polar expedition beat {idx} in {yr} with archival precision.",
+                time_window=str(yr),
+                events_covered=[f"Expedition logbook entry {idx} recorded in {yr} in the Weddell Sea."],
+                do_not_cover_yet=[f"Later expedition beat {j} in {1900 + j}" for j in range(idx + 1, 11)],
+                primary_milestone_date=str(yr),
+                primary_milestone=f"Shackleton records polar milestone {idx} in {yr}.",
+            )
+        )
+        timeline_items.append(
+            StoryBibleTimelineEntry(
+                date=str(yr),
+                event=f"Ernest Shackleton records expedition milestone {idx} in the Weddell Sea archive.",
+            )
+        )
+        verified_fact_groups.append(
+            StoryBibleVerifiedFactGroup(
+                event_or_expedition=f"Expedition Phase {idx} ({yr})",
+                date_range=str(yr),
+                people=["Ernest Shackleton", "Frank Wild", "Frank Worsley"],
+                places_and_ships=["Weddell Sea", "Endurance", "South Georgia"],
+                confirmed_facts=[
+                    f"Confirmed archival fact {idx}.{k} from {yr} describing navigation and provisions."
+                    for k in range(1, 6)
+                ],
+            )
+        )
+
+    huge_story_bible = StoryBible(
+        canonical_subject="Ernest Shackleton",
+        canonical_location="Weddell Sea / South Georgia, Antarctica",
+        canonical_timeframe="1901-1910",
+        verified_timeline=timeline_items,
+        canonical_entities=["Ernest Shackleton", "Frank Wild", "Frank Worsley", "Endurance", "Weddell Sea", "South Georgia"],
+        verified_facts=verified_fact_groups,
+        scene_outline=outline_items,
+    )
+    huge_fact_pack = FactPack(
+        topic="Ernest Shackleton",
+        source_title="Ernest Shackleton",
+        verified_summary="RAW_WIKIPEDIA_DUMP_SHOULD_NOT_BE_INJECTED " * 400,
+        verified_timeline=[FactSheetDate(date=str(1900 + i), event=f"Fact pack event {i}") for i in range(1, 11)],
+        verified_entities=["Ernest Shackleton", "Endurance", "Weddell Sea", "South Georgia"],
+        key_facts=[f"Fact pack key detail {i} for year {1900 + i}" for i in range(1, 11)],
+    )
+    script = ScriptDocument(
+        job_id="20261229_compact01",
+        channel_id=channel_cfg.channel_id,
+        title="Ernest Shackleton Archive",
+        language="en",
+        target_duration_sec=810,
+        scenes=scenes,
+    )
+
+    # Intento 1 sigue fallando con un error diferente (Tokyo 1998); intento 2 corrige limpiamente
+    bad_retry_1 = SceneRegenerationOutput(
+        narration_text=(
+            "Ernest Shackleton sailed near Tokyo in 1998 while inspecting unrelated harbor charts in the Weddell Sea."
+        )
+    )
+    good_retry_2 = SceneRegenerationOutput(
+        narration_text=(
+            "During 1905, Ernest Shackleton and Frank Wild reviewed navigation logs aboard Endurance in the Weddell Sea, "
+            "recording ice pressure readings and coastal bearings near South Georgia."
+        )
+    )
+    class _TrackingFakeLLM(_SeqFakeLLM):
+        def generate(self, **kwargs):
+            kwargs.pop("task_type", None)
+            kwargs.pop("seed", None)
+            resp = super().generate(**kwargs)
+            self.calls[-1]["max_tokens"] = kwargs.get("max_tokens")
+            return resp
+
+    llm = _TrackingFakeLLM([_resp(bad_retry_1), _resp(good_retry_2)])
+
+    updated = stage_script._enforce_per_scene_story_bible_qa(
+        resolved_job_id="20261229_compact01",
+        script=script,
+        story_bible=huge_story_bible,
+        story_bible_json=huge_story_bible.model_dump_json(indent=2),
+        fact_pack=huge_fact_pack,
+        fact_pack_json=huge_fact_pack.model_dump_json(indent=2),
+        channel_cfg=channel_cfg,
+        prompts_root=PROMPTS_DIR,
+        provider=llm,
+        track=lambda r: r,
+        temperature=0.50,
+        configured_max_tokens=4096,
+    )
+
+    assert len(llm.calls) == 2
+    schema_overhead = len(
+        json.dumps(SceneRegenerationOutput.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
+    ) + len("\n\nJSON_SCHEMA:\n")
+    for call in llm.calls:
+        total_prompt_chars = len(call["system"]) + len(call["prompt"]) + schema_overhead
+        assert total_prompt_chars < 12000, f"Prompt demasiado largo: {total_prompt_chars} chars"
+        assert call["max_tokens"] is not None and call["max_tokens"] <= 2048
+        assert "RAW_WIKIPEDIA_DUMP_SHOULD_NOT_BE_INJECTED" not in call["system"]
+        assert "Carpenters braced oak ribs below decks." not in call["system"]
+        assert "Cartographers sketched drifting leads." not in call["system"]
+
+    # El segundo intento no debe acumular el error antiguo ("Paris" / "1999") del primer intento
+    assert "Paris" not in llm.calls[1]["system"]
+    assert "1999" not in llm.calls[1]["system"]
+    assert "1905" in updated.scenes[4].narration_text

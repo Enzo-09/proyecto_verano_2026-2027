@@ -41,7 +41,7 @@ DEFAULT_DOC_MAX_CHARS_PER_LINE = 36
 DEFAULT_DOC_MAX_LINES = 2
 DEFAULT_PAUSE_BREAK_MS = 400
 DEFAULT_SRT_MAX_WORDS = 10
-DEFAULT_SRT_MAX_CHARS = 44
+DEFAULT_SRT_MAX_CHARS = 42
 DEFAULT_SRT_PAUSE_BREAK_MS = 500
 DEFAULT_MAX_CUE_DURATION_MS = 4500
 DEFAULT_LEXICAL_MIN_SIMILARITY = 0.72
@@ -600,14 +600,21 @@ def group_words_for_documentary_ass(
     return _rebalance_orphan_cue_endings(groups)
 
 
+CONFESIONES_SUBTITLE_END_PADDING_MS = 150
+
+
 def _build_clean_dialogue_line(
     group: list[WordTimestamp],
     *,
     max_chars_per_line: int = DEFAULT_DOC_MAX_CHARS_PER_LINE,
+    end_padding_ms: int = 0,
+    next_start_ms: int | None = None,
 ) -> tuple[str, str, str]:
     """Construye `(start_ts, end_ts, clean_text)` en 1-2 líneas cortas sin flash karaoke."""
     start_ms = max(0, group[0].start_ms)
-    end_ms = max(start_ms + 100, group[-1].end_ms)
+    end_ms = max(start_ms + 100, group[-1].end_ms + max(0, end_padding_ms))
+    if next_start_ms is not None and next_start_ms > start_ms + 100:
+        end_ms = min(end_ms, next_start_ms)
     raw_text = " ".join(w.word.strip() for w in group if w.word.strip())
     raw_text = strip_markdown_formatting(raw_text, drop_heading_lines=False)
     escaped = _escape_ass_text(raw_text)
@@ -615,12 +622,80 @@ def _build_clean_dialogue_line(
     return format_ass_timestamp(start_ms), format_ass_timestamp(end_ms), wrapped
 
 
+def normalize_conversational_subtitle_punctuation(text: str) -> str:
+    """Reemplaza `;` y `—`/`–` por pausas conversacionales naturales (`,` o `.`) para canales de confesión."""
+    if not text:
+        return ""
+    cleaned = text
+    # `;` seguido de mayúscula -> `. `; en otro caso -> `, `
+    cleaned = re.sub(r"\s*;\s*(?=[A-ZÁÉÍÓÚÑ¿¡])", ". ", cleaned)
+    cleaned = re.sub(r"\s*;\s*", ", ", cleaned)
+    # Rayas literarias `—` o `–` -> `, ` (o `. ` si abre oración en mayúscula)
+    cleaned = re.sub(r"\s*[—–]+\s*(?=[A-ZÁÉÍÓÚÑ¿¡])", ". ", cleaned)
+    cleaned = re.sub(r"\s*[—–]+\s*", ", ", cleaned)
+    # Limpiar duplicados de puntuación y espacios sobrantes
+    cleaned = re.sub(r",\s*,+", ",", cleaned)
+    cleaned = re.sub(r",\s*\.", ".", cleaned)
+    cleaned = re.sub(r"\s+([,.!?])", r"\1", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned.strip()
+
+
+def apply_conversational_subtitle_punctuation(timestamps: TimestampsDocument) -> TimestampsDocument:
+    """Normaliza puntuación literaria (`;`, `—`) a pausas conversacionales (`,`, `.`) en `TimestampsDocument`."""
+    updated_words: list[WordTimestamp] = []
+    for idx, wt in enumerate(timestamps.words):
+        raw = wt.word.strip()
+        if not raw:
+            continue
+        if re.fullmatch(r"[;—–]+", raw):
+            if updated_words:
+                prev = updated_words[-1]
+                prev_word = prev.word.rstrip(",;.!?")
+                sep = "." if (idx + 1 < len(timestamps.words) and timestamps.words[idx + 1].word[:1].isupper()) else ","
+                updated_words[-1] = prev.model_copy(update={"word": f"{prev_word}{sep}"})
+            continue
+        norm = normalize_conversational_subtitle_punctuation(raw)
+        if not norm:
+            continue
+        updated_words.append(wt.model_copy(update={"word": norm}))
+    if not updated_words:
+        return timestamps
+    return timestamps.model_copy(update={"words": updated_words})
+
+
+_SUBTITLE_NOISE_TOKEN_RE = re.compile(
+    r"\[(?:music|m[uú]sica|applause|aplausos|laughter|risas|silence|silencio|inaudible|blank_audio|sound|sfx)[^\]]*\]"
+    r"|\((?:music|m[uú]sica|applause|laughter|silence)\)"
+    r"|<unk>|\ufffd",
+    re.IGNORECASE,
+)
+
+
+def sanitize_subtitle_timestamps(timestamps: TimestampsDocument) -> TimestampsDocument:
+    """Limpia tokens sucios (`[Music]`, `<unk>`), `;` y `—` antes de compilar `.ass`/`.srt`."""
+    cleaned = apply_conversational_subtitle_punctuation(timestamps)
+    kept: list[WordTimestamp] = []
+    for wt in cleaned.words:
+        txt = _SUBTITLE_NOISE_TOKEN_RE.sub("", wt.word).strip()
+        txt = strip_markdown_formatting(txt, drop_heading_lines=False).strip()
+        if not txt:
+            continue
+        kept.append(wt.model_copy(update={"word": txt}))
+    if not kept:
+        return cleaned
+    return cleaned.model_copy(update={"words": kept})
+
+
 def compile_ass_subtitles(
     timestamps: TimestampsDocument,
     style_cfg: dict[str, Any] | None,
     output_ass: Path,
+    *,
+    channel_mode: str | None = None,
 ) -> Path:
     """Compila `TimestampsDocument` en un archivo `04_subtitles.ass` (karaoke `\\kf` o limpio documental)."""
+    timestamps = sanitize_subtitle_timestamps(timestamps)
     cfg = {**DEFAULT_STYLE, **(style_cfg or {})}
     use_karaoke = bool(cfg.get("karaoke", True))
     max_words = int(cfg.get("max_words", DEFAULT_MAX_WORDS_PER_LINE if use_karaoke else 14))
@@ -672,11 +747,24 @@ def compile_ass_subtitles(
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
 
-    for group in groups:
+    is_confesiones = (channel_mode or "").strip().lower() == "confesiones_venganza"
+    end_pad_ms = CONFESIONES_SUBTITLE_END_PADDING_MS if is_confesiones else 0
+    for idx_g, group in enumerate(groups):
+        next_start = groups[idx_g + 1][0].start_ms if idx_g + 1 < len(groups) else None
         if use_karaoke:
             start_ts, end_ts, line_text = _build_karaoke_line(group)
+            if end_pad_ms > 0:
+                padded_end_ms = group[-1].end_ms + end_pad_ms
+                if next_start is not None and next_start > group[0].start_ms + 100:
+                    padded_end_ms = min(padded_end_ms, next_start)
+                end_ts = format_ass_timestamp(max(group[0].start_ms + 100, padded_end_ms))
         else:
-            start_ts, end_ts, line_text = _build_clean_dialogue_line(group, max_chars_per_line=max_chars)
+            start_ts, end_ts, line_text = _build_clean_dialogue_line(
+                group,
+                max_chars_per_line=max_chars,
+                end_padding_ms=end_pad_ms,
+                next_start_ms=next_start,
+            )
         lines.append(f"Dialogue: 0,{start_ts},{end_ts},{style_name},,0,0,0,,{line_text}")
 
     target = Path(output_ass)
@@ -1174,8 +1262,10 @@ def compile_srt_captions(
     max_words: int = DEFAULT_SRT_MAX_WORDS,
     max_chars: int = DEFAULT_SRT_MAX_CHARS,
     pause_break_ms: int = DEFAULT_SRT_PAUSE_BREAK_MS,
+    channel_mode: str | None = None,
 ) -> Path:
-    """Exporta un archivo `05_captions.srt` limpio sin estilos ni karaoke."""
+    """Exporta un archivo `05_captions.srt` limpio sin estilos ni karaoke (máx. 2 líneas <= 42 chars)."""
+    timestamps = sanitize_subtitle_timestamps(timestamps)
     groups = group_words_for_srt(
         timestamps.words,
         max_words=max_words,
@@ -1183,14 +1273,22 @@ def compile_srt_captions(
         pause_break_ms=pause_break_ms,
     )
 
+    is_confesiones_srt = (channel_mode or "").strip().lower() == "confesiones_venganza"
+    srt_pad_ms = CONFESIONES_SUBTITLE_END_PADDING_MS if is_confesiones_srt else 0
     blocks: list[str] = []
     for idx, group in enumerate(groups, start=1):
         start_ms = group[0].start_ms
-        end_ms = max(start_ms + 100, group[-1].end_ms)
+        end_ms = max(start_ms + 100, group[-1].end_ms + srt_pad_ms)
+        if srt_pad_ms > 0 and idx < len(groups):
+            next_start = groups[idx][0].start_ms
+            if next_start > start_ms + 100:
+                end_ms = min(end_ms, next_start)
         text = " ".join(w.word.strip() for w in group if w.word.strip())
         text = strip_markdown_formatting(text, drop_heading_lines=False).strip()
         if not text:
             continue
+        if len(text) > max_chars:
+            text = _wrap_two_balanced_lines(text, max_chars_per_line=max_chars).replace("\\N", "\n")
         blocks.append(
             f"{idx}\n"
             f"{format_srt_timestamp(start_ms)} --> {format_srt_timestamp(end_ms)}\n"

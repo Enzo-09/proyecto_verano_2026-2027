@@ -93,6 +93,14 @@ visual:
   sleep_dim_start_sec: 300.0
   sleep_dim_end_sec: 600.0
   sleep_dim_max_opacity: 0.55
+  qa:
+    enabled: true
+    min_mean_luma: 6.0
+    min_std_luma: 4.5
+    min_entropy: 2.2
+    expect_intro_card: false
+    expected_lufs: -16.0
+    lufs_tolerance: 2.0
 packaging:
   thumbnail_template: templates/thumbnails/archive_documentary.html
   brand_colors:

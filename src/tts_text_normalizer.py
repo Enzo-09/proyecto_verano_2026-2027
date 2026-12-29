@@ -1021,8 +1021,124 @@ def strip_literal_single_quotes(text: str) -> str:
     return result
 
 
+class PreTTSSanitizationError(ValueError):
+    """Error lanzado cuando un fragmento de texto queda vacío o ilegible tras la sanitización pre-TTS."""
+
+
+_PARENTHETICAL_STAGE_DIR_RE = re.compile(
+    r"\(\s*(?:pausa(?:\s+larga|\s+breve|\s+corta)?|pause(?:\s+briefly)?|silencio|silence|"
+    r"suspiro|sigh|risas|laughter|m[uú]sica|music|voz\s+baja|whisper(?:ing)?|efectos?\s+de\s+sonido|"
+    r"sfx|fade\s+(?:in|out)|corte|cut|escena\s+\d+|scene\s+\d+)\s*\)",
+    re.IGNORECASE,
+)
+_SPEAKER_LABEL_PREFIX_RE = re.compile(
+    r"^\s*(?:narrador(?:a)?|narrator|locutor(?:a)?|host|speaker|voz\s+en\s+off|voiceover)\s*:\s*",
+    re.IGNORECASE | re.MULTILINE,
+)
+_RARE_TTS_CHARS_RE = re.compile(
+    r"[\u200b-\u200f\ufeff\u2028\u2029•▪▫◆◇■□●○★☆►▸▶◄◂◀→←↑↓⇒⇐⇔|~^`\\#]|"
+    r"[\U0001F300-\U0001FAFF\u2600-\u27BF]"
+)
+_DUP_CONSECUTIVE_WORD_UNICODE_RE = re.compile(
+    r"\b([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,})\s+\1\b",
+    re.IGNORECASE,
+)
+_SEMICOLON_UPPER_RE = re.compile(r"\s*;\s*(?=[A-ZÁÉÍÓÚÑ¡¿])")
+_SEMICOLON_LOWER_RE = re.compile(r"\s*;\s*")
+_ANY_EMDASH_RE = re.compile(r"\s*[—–]+\s*")
+_MULTI_ELLIPSIS_RE = re.compile(r"(?:\.{2,}|…)(?:\s*(?:\.{2,}|…))+")
+_CURRENCY_SCALED_RE = re.compile(
+    r"(?:US\$|USD\s*|\$|€|£)\s*(\d+(?:[.,]\d+)?)\s*([KMB])\b",
+    re.IGNORECASE,
+)
+_CURRENCY_PLAIN_RE = re.compile(
+    r"(US\$|\$|€|£)\s*(\d{1,3}(?:,\d{3})+|\d+(?:[.,]\d+)?)\b"
+)
+_PERCENT_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
+_AMPERSAND_BETWEEN_WORDS_RE = re.compile(r"(?<=\w)\s*&\s*(?=\w)")
+
+
+def detect_duplicate_consecutive_words(text: str) -> list[str]:
+    """Detecta palabras duplicadas consecutivas (ej. `'el el'`, `'the the'`)."""
+    if not text:
+        return []
+    return [m.group(0) for m in _DUP_CONSECUTIVE_WORD_UNICODE_RE.finditer(text)]
+
+
+def strip_stage_directions_and_speaker_labels(text: str) -> str:
+    """Elimina acotaciones escénicas `[Escena 1]`, `(pausa)` y etiquetas `Narrador:`/`Narrator:`."""
+    if not text:
+        return ""
+    cleaned = _BRACKET_STAGE_DIR_RE.sub(" ", text)
+    cleaned = _PARENTHETICAL_STAGE_DIR_RE.sub(" ", cleaned)
+    cleaned = _SPEAKER_LABEL_PREFIX_RE.sub("", cleaned)
+    return cleaned
+
+
+def strip_rare_tts_characters(text: str) -> str:
+    """Elimina caracteres decorativos, emojis, invisibles y símbolos raros que confunden al TTS."""
+    if not text:
+        return ""
+    return _RARE_TTS_CHARS_RE.sub(" ", text)
+
+
+def normalize_symbols_and_currencies_for_tts(text: str, *, language: str = "en") -> str:
+    """Normaliza símbolos de moneda (`$500`), porcentajes (`45%`) y `&` a lectura natural según `en`/`es`."""
+    if not text:
+        return ""
+    is_es = _is_spanish_language(language)
+
+    def _unit_name(symbol: str, singular: bool) -> str:
+        sym = symbol.strip().upper()
+        if sym in {"$", "US$", "USD"}:
+            if is_es:
+                return "dólar" if singular else "dólares"
+            return "dollar" if singular else "dollars"
+        if sym == "€":
+            return "euro" if singular else "euros"
+        if sym == "£":
+            if is_es:
+                return "libra" if singular else "libras"
+            return "pound" if singular else "pounds"
+        return ""
+
+    def _replace_scaled(match: re.Match[str]) -> str:
+        full = match.group(0)
+        sym = "€" if "€" in full else ("£" if "£" in full else "$")
+        num = match.group(1)
+        scale = match.group(2).upper()
+        if is_es:
+            scale_map = {"K": "mil", "M": "millones de", "B": "mil millones de"}
+            unit = _unit_name(sym, False)
+            return f"{num} {scale_map[scale]} {unit}"
+        scale_map_en = {"K": "thousand", "M": "million", "B": "billion"}
+        unit = _unit_name(sym, False)
+        return f"{num} {scale_map_en[scale]} {unit}"
+
+    def _replace_plain(match: re.Match[str]) -> str:
+        sym = match.group(1)
+        raw_num = match.group(2)
+        numeric_check = raw_num.replace(",", "")
+        singular = numeric_check in {"1", "1.0", "1.00"}
+        unit = _unit_name(sym, singular)
+        return f"{raw_num} {unit}" if unit else match.group(0)
+
+    result = _CURRENCY_SCALED_RE.sub(_replace_scaled, text)
+    result = _CURRENCY_PLAIN_RE.sub(_replace_plain, result)
+    if is_es:
+        result = _PERCENT_RE.sub(r"\1 por ciento", result)
+        result = _AMPERSAND_BETWEEN_WORDS_RE.sub(" y ", result)
+        result = re.sub(r"\bEE\.\s*UU\.?", "Estados Unidos", result)
+    else:
+        result = _PERCENT_RE.sub(r"\1 percent", result)
+        result = _AMPERSAND_BETWEEN_WORDS_RE.sub(" and ", result)
+        result = re.sub(r"\bU\.S\.A\.?", "United States", result)
+        result = re.sub(r"\bU\.S\.(?!\w)", "United States", result)
+    return result
+
+
 def clean_stuttered_word_repetitions(text: str) -> str:
-    """Elimina cortes o repeticiones tartamudeadas de palabras antes de TTS (ej. 'The catacomb... The catacombs')."""
+    """Elimina cortes o repeticiones tartamudeadas de palabras antes de TTS (ej. 'The catacomb... The catacombs', 'el el')."""
     if not text:
         return ""
     result = text
@@ -1030,8 +1146,13 @@ def clean_stuttered_word_repetitions(text: str) -> str:
     result = _STUTTER_PHRASE_RE.sub(lambda m: f"{m.group(1)} {m.group(3)}", result)
     # 2) Palabra suelta cortada + repetición completa: "catacomb... catacombs" -> "catacombs"
     result = _STUTTER_SINGLE_WORD_RE.sub(lambda m: m.group(2), result)
-    # 3) Palabra duplicada consecutiva accidental: "the the" -> "the"
-    result = _DUPLICATE_CONSECUTIVE_WORD_RE.sub(lambda m: m.group(1), result)
+    # 3) Palabra duplicada consecutiva accidental (incluyendo tildes/ñ): "the the", "el el" -> "the", "el"
+    for _ in range(3):
+        prev = result
+        result = _DUPLICATE_CONSECUTIVE_WORD_RE.sub(lambda m: m.group(1), result)
+        result = _DUP_CONSECUTIVE_WORD_UNICODE_RE.sub(lambda m: m.group(1), result)
+        if result == prev:
+            break
     return result
 
 
@@ -1098,13 +1219,17 @@ def normalize_tts_punctuation(text: str) -> str:
         para = raw_para.strip()
         if not para:
             continue
+        para = _MULTI_ELLIPSIS_RE.sub("...", para)
         para = _COMMA_ELLIPSIS_RE.sub(", ", para)
         para = _MID_SENTENCE_ELLIPSIS_RE.sub(" ", para)
         para = _TRAILING_ELLIPSIS_RE.sub(".", para)
         para = _SPACED_DASH_PAUSE_RE.sub(", ", para)
+        para = _ANY_EMDASH_RE.sub(", ", para)
+        para = _SEMICOLON_UPPER_RE.sub(". ", para)
+        para = _SEMICOLON_LOWER_RE.sub(", ", para)
         para = _DUPLICATE_COMMA_RE.sub(",", para)
         para = _COMMA_PUNCT_COLLISION_RE.sub(lambda m: m.group(1) or m.group(2) or "", para)
-        para = re.sub(r"^\s*,\s*", "", para)
+        para = re.sub(r"^\s*[,;:.]+\s*", "", para)
         para = _TIGHT_MID_PUNCT_RE.sub(r"\1 \2", para)
         para = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", para)
         para = _HORIZONTAL_WS_RE.sub(" ", para).strip()
@@ -1559,6 +1684,40 @@ def sanitize_display_text(
     return cleaned
 
 
+def sanitize_pre_tts_text(
+    text: str,
+    *,
+    language: str = "en",
+    strict: bool = False,
+) -> str:
+    """Sanitizador determinístico pre-TTS por idioma (`en`/`es`).
+
+    Elimina Markdown, etiquetas de escena (`[Escena 1]`, `(pausa)`, `Narrador:`), caracteres raros,
+    normaliza puntuación (`—`, `;`, elipsis), expande monedas/porcentajes/siglas y elimina
+    palabras duplicadas consecutivas (`el el`, `the the`). Si `strict=True`, rechaza frases vacías.
+    """
+    if not text or not text.strip():
+        if strict:
+            raise PreTTSSanitizationError("Texto vacío o sin contenido legible antes del TTS.")
+        return ""
+    cleaned = strip_stage_directions_and_speaker_labels(text)
+    cleaned = strip_markdown_formatting(cleaned, drop_heading_lines=False)
+    cleaned = strip_rare_tts_characters(cleaned)
+    cleaned = sanitize_text_for_tts(cleaned)
+    cleaned = clean_single_newlines(cleaned)
+    cleaned = normalize_symbols_and_currencies_for_tts(cleaned, language=language)
+    cleaned = normalize_tts_punctuation(cleaned)
+    cleaned = clean_stuttered_word_repetitions(cleaned)
+    cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned).strip()
+
+    has_words = bool(re.search(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9]", cleaned))
+    if not has_words:
+        if strict:
+            raise PreTTSSanitizationError("El texto quedó sin palabras legibles tras la sanitización pre-TTS.")
+        return ""
+    return cleaned
+
+
 def normalize_text_for_tts(
     text: str,
     *,
@@ -1568,17 +1727,16 @@ def normalize_text_for_tts(
 ) -> str:
     """Construye una copia efímera `tts_text` justo antes de enviarla al motor TTS, sin mutar `display_text`.
 
-    1. Elimina encabezados Markdown, formato Markdown (`*`, `_`, `` ` ``, `#`, `>`, `[t](url)`),
-       numeración de capítulos/escenas, acotaciones `[...]` y comillas rotas.
+    1. Ejecuta la sanitización determinística pre-TTS por idioma (`Markdown`, acotaciones,
+       etiquetas de narrador, caracteres raros, puntuación `—`/`;`/elipsis, monedas/porcentajes,
+       palabras duplicadas consecutivas).
     2. Une saltos de línea simples dentro de cada párrafo (preservando `\\n\\n`).
     3. En inglés, normaliza números romanos de monarcas/títulos (`Suryavarman II` -> `Suryavarman the Second`),
        convierte fechas con coma y años de 4 dígitos, expande abreviaturas (Dr., Mr., etc.)
        y aplica el diccionario fonético/homógrafos (`lead` metal -> `led`, `pronunciation_overrides`)
        más cualquier hook fonético extensible solo en memoria para TTS.
     """
-    sanitized = sanitize_text_for_tts(text)
-    cleaned = clean_single_newlines(sanitized)
-    cleaned = normalize_tts_punctuation(cleaned)
+    cleaned = sanitize_pre_tts_text(text, language=language, strict=False)
     if not cleaned:
         return ""
     if _is_english_language(language):

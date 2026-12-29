@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import json
+import os
+import re
+import tempfile
 import time
 import traceback
 from collections.abc import Callable, Sequence
@@ -11,16 +15,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from rich.console import Console
 from rich.table import Table
 
 from src.db import create_job, get_job, init_db, update_job_stage
-from src.models import ChannelConfig
+from src.models import (
+    ChannelConfig,
+    ScriptDocument,
+    ScriptQAReport,
+    VideoVisualQAReport,
+    load_json_model,
+)
+from src.preflight import DEFAULT_ACTIVE_CHANNELS
+from src.providers.llm import unload_ollama_models_for_vram_hygiene
 from src.utils import console as default_console
 from src.utils import generate_job_id, get_logger, load_channel_config
+from src.video_qa import CONTACT_SHEET_FILENAME, VISUAL_QA_REPORT_FILENAME
 
 ERROR_LOG_FILENAME = "error.log"
+BATCH_SCRIPTS_REVIEW_FILENAME = "batch_scripts_review.md"
 MAX_ERROR_MESSAGE_CHARS = 2000
 MAX_TRACEBACK_FRAMES = 8
 
@@ -49,6 +63,7 @@ class BatchTask:
 
     channel: str
     test_mode: bool = False
+    smoke: bool = False
 
 
 @dataclass(slots=True)
@@ -58,6 +73,8 @@ class SingleJobExecution:
     job_id: str
     video_duration_sec: float | None = None
     estimated_cost_usd: float = 0.0
+    visual_qa_status: str | None = None
+    contact_sheet_path: Path | None = None
 
 
 @dataclass(slots=True)
@@ -73,6 +90,8 @@ class BatchJobSummary:
     compute_time_sec: float
     error_message: str | None = None
     error_log_path: Path | None = None
+    visual_qa_status: str | None = None
+    contact_sheet_path: Path | None = None
 
 
 @dataclass(slots=True)
@@ -85,6 +104,7 @@ class BatchRunResult:
     stopped_by_budget: bool
     max_cost_usd: float | None
     skipped_due_to_budget: int = 0
+    review_report_path: Path | None = None
 
     @property
     def completed_count(self) -> int:
@@ -127,14 +147,32 @@ def expand_batch_tasks(
     items: Sequence[BatchQueueItem],
     *,
     force_test_mode: bool = False,
+    force_smoke: bool = False,
 ) -> list[BatchTask]:
     """Expande los ítems de cola según `count` en tareas individuales secuenciales."""
     tasks: list[BatchTask] = []
     for item in items:
-        effective_test_mode = bool(item.test_mode or force_test_mode)
+        effective_test_mode = bool(item.test_mode or force_test_mode or force_smoke)
         for _ in range(item.count):
-            tasks.append(BatchTask(channel=item.channel, test_mode=effective_test_mode))
+            tasks.append(
+                BatchTask(
+                    channel=item.channel,
+                    test_mode=effective_test_mode,
+                    smoke=bool(force_smoke),
+                )
+            )
     return tasks
+
+
+def resolve_default_batch_channels(channels_dir: str | Path = "channels") -> list[str]:
+    """Devuelve los canales activos disponibles en `channels_dir` (o todos los YAMLs si no hay match)."""
+    root = Path(channels_dir)
+    if not root.is_dir():
+        return list(DEFAULT_ACTIVE_CHANNELS)
+    active = [ch for ch in DEFAULT_ACTIVE_CHANNELS if (root / f"{ch}.yaml").is_file()]
+    if active:
+        return active
+    return sorted(p.stem for p in root.glob("*.yaml") if p.is_file())
 
 
 def resolve_batch_tasks(
@@ -143,24 +181,37 @@ def resolve_batch_tasks(
     channel: str | None = None,
     count: int | None = None,
     test_mode: bool = False,
+    smoke: bool = False,
+    scripts_only: bool = False,
+    channels_dir: str | Path = "channels",
 ) -> list[BatchTask]:
-    """Construye la lista secuencial de tareas desde un YAML o desde `--channel`/`--count`."""
+    """Construye la lista secuencial de tareas desde un YAML, `--channel`/`--count` o los canales activos en `--smoke`/`--scripts-only`."""
     if queue_path is not None and channel is not None:
         raise ValueError("Indicá `--queue` o `--channel`, pero no ambos a la vez.")
     if queue_path is None and channel is None:
+        if smoke or scripts_only:
+            default_channels = resolve_default_batch_channels(channels_dir)
+            if not default_channels:
+                raise ValueError(f"No se encontraron canales YAML en `{channels_dir}`.")
+            resolved_count = 1 if count is None else count
+            items = [
+                BatchQueueItem(channel=ch, count=resolved_count, test_mode=bool(test_mode or smoke))
+                for ch in default_channels
+            ]
+            return expand_batch_tasks(items, force_test_mode=test_mode, force_smoke=smoke)
         raise ValueError("Debés indicar `--queue <archivo.yaml>` o `--channel <canal>`.")
 
     if queue_path is not None:
         items = load_batch_queue(queue_path)
-        return expand_batch_tasks(items, force_test_mode=test_mode)
+        return expand_batch_tasks(items, force_test_mode=test_mode, force_smoke=smoke)
 
     assert channel is not None
     resolved_count = 1 if count is None else count
     if resolved_count < 1:
         raise ValueError("`--count` debe ser mayor o igual a 1.")
 
-    item = BatchQueueItem(channel=channel, count=resolved_count, test_mode=test_mode)
-    return expand_batch_tasks([item], force_test_mode=test_mode)
+    item = BatchQueueItem(channel=channel, count=resolved_count, test_mode=bool(test_mode or smoke))
+    return expand_batch_tasks([item], force_test_mode=test_mode, force_smoke=smoke)
 
 
 def format_summarized_traceback(
@@ -194,37 +245,197 @@ def _budget_exceeded(accumulated_cost_usd: float, max_cost_usd: float | None) ->
     return accumulated_cost_usd >= max_cost_usd
 
 
+def extract_first_and_last_paragraph(text: str) -> tuple[str, str]:
+    """Devuelve `(primer_párrafo, último_párrafo)` normalizados de una escena."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return "", ""
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", cleaned) if p.strip()]
+    if not paragraphs:
+        return cleaned, cleaned
+    return paragraphs[0], paragraphs[-1]
+
+
+def collect_script_qa_warnings(run_dir: Path) -> list[str]:
+    """Recolecta warnings de QA desde `02b_script_qa.json` y `02_script_qa_report.json` si existen."""
+    warnings: list[str] = []
+    qa_path = run_dir / "02b_script_qa.json"
+    if qa_path.is_file():
+        try:
+            qa = load_json_model(ScriptQAReport, qa_path)
+            for issue in qa.issues:
+                warnings.append(
+                    f"[{qa.severity}] Escena {issue.block_index} ({issue.type}): {issue.fix_instruction}"
+                )
+        except (ValidationError, ValueError, OSError):
+            pass
+
+    preflight_qa_path = run_dir / "02_script_qa_report.json"
+    if preflight_qa_path.is_file():
+        try:
+            raw = json.loads(preflight_qa_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                if raw.get("status") == "fallback" and raw.get("error"):
+                    warnings.append(f"[preflight_qa fallback] {raw['error']}")
+                for fix in raw.get("qa_fixes_applied") or []:
+                    if isinstance(fix, str) and fix.strip():
+                        warnings.append(f"[qa_fix] {fix.strip()}")
+                for flag in raw.get("tts_pronunciation_flags") or []:
+                    if isinstance(flag, str) and flag.strip():
+                        warnings.append(f"[tts_pronunciation] {flag.strip()}")
+        except (ValueError, OSError):
+            pass
+
+    return warnings
+
+
+def generate_batch_scripts_review_markdown(
+    summaries: Sequence[BatchJobSummary],
+    *,
+    runs_dir: str | Path = "runs",
+    output_path: str | Path | None = None,
+) -> Path:
+    """Genera `batch_scripts_review.md` legible para revisar todos los guiones antes de TTS y video."""
+    runs_root = Path(runs_dir)
+    dst = Path(output_path) if output_path is not None else runs_root / BATCH_SCRIPTS_REVIEW_FILENAME
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    lines: list[str] = [
+        "# Batch Scripts Review",
+        "",
+        f"- **Generado:** {now_iso}",
+        f"- **Jobs incluidos:** {len(summaries)}",
+        "",
+        "---",
+        "",
+    ]
+
+    for summary in summaries:
+        run_dir = runs_root / summary.job_id
+        script_path = run_dir / "02_script.json"
+        lines.append(f"## Canal: `{summary.channel_id}` — Job `{summary.job_id}` ({summary.status})")
+        lines.append("")
+
+        if not script_path.is_file():
+            lines.append(f"> ⚠️ No se encontró `02_script.json`. Error: `{summary.error_message or 'desconocido'}`")
+            lines.append("")
+            lines.append("---")
+            lines.append("")
+            continue
+
+        try:
+            script = load_json_model(ScriptDocument, script_path)
+        except Exception as exc:
+            lines.append(f"> ⚠️ `02_script.json` inválido: `{exc}`")
+            lines.append("")
+            lines.append("---")
+            lines.append("")
+            continue
+
+        total_words = sum(len((sc.narration_text or "").split()) for sc in script.scenes)
+        qa_warnings = collect_script_qa_warnings(run_dir)
+
+        lines.append(f"- **Título:** {script.title}")
+        lines.append(f"- **Escenas:** {len(script.scenes)} | **Palabras:** {total_words}")
+        lines.append(f"- **Duración objetivo:** {script.target_duration_sec}s | **Idioma:** `{script.language}`")
+        lines.append("")
+        lines.append("### Warnings de QA")
+        if qa_warnings:
+            for warn in qa_warnings:
+                lines.append(f"- {warn}")
+        else:
+            lines.append("- Ninguno.")
+        lines.append("")
+        lines.append("### Escenas (primer y último párrafo)")
+        lines.append("")
+
+        for sc in script.scenes:
+            sc_words = len((sc.narration_text or "").split())
+            heading = f"#### Escena {sc.scene_id}"
+            if sc.chapter_title:
+                heading += f": {sc.chapter_title}"
+            heading += f" ({sc_words} palabras)"
+            lines.append(heading)
+            lines.append("")
+            first_p, last_p = extract_first_and_last_paragraph(sc.narration_text)
+            if first_p == last_p:
+                lines.append(f"**Párrafo único:** {first_p}")
+            else:
+                lines.append(f"**Primer párrafo:** {first_p}")
+                lines.append("")
+                lines.append(f"**Último párrafo:** {last_p}")
+            lines.append("")
+
+        lines.append("---")
+        lines.append("")
+
+    content = "\n".join(lines).rstrip() + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=dst.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dst)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return dst
+
+
 def run_single_job_pipeline(
     channel_cfg: ChannelConfig,
     *,
     job_id: str,
     test_mode: bool = False,
+    smoke: bool = False,
+    scripts_only: bool = False,
     force: bool = False,
     clean_tmp: bool = False,
     runs_dir: str | Path = "runs",
     channels_dir: str | Path = "channels",
     db_path: str | Path | None = None,
 ) -> SingleJobExecution:
-    """Ejecuta el pipeline completo (`01_script -> 02_audio -> 03_video -> 04_package`) para un job."""
+    """Ejecuta el pipeline completo (`01_script -> 02_audio -> 03_video -> 04_package`) para un job.
+
+    - Si `scripts_only=True`, corre únicamente `01_script`.
+    - Si `smoke=True`, corre `01_script -> 02_audio -> 03_video` (2 escenas cortas ~20–25s, sin empaquetado final).
+    """
     script_mod = importlib.import_module("src.stages.01_script")
     audio_mod = importlib.import_module("src.stages.02_audio")
     video_mod = importlib.import_module("src.stages.03_video")
     package_mod = importlib.import_module("src.stages.04_package")
 
+    effective_test = bool(test_mode or smoke)
+
     script_res = script_mod.run_script_stage(
         channel_cfg,
         job_id=job_id,
-        test_mode=test_mode,
+        test_mode=effective_test,
+        smoke=smoke,
         force=force,
         runs_dir=runs_dir,
         db_path=db_path,
     )
     active_job_id = script_res.job_id
 
+    if scripts_only:
+        job_row = get_job(active_job_id, db_path=db_path)
+        db_cost = float((job_row or {}).get("estimated_cost_usd") or 0.0)
+        return SingleJobExecution(
+            job_id=active_job_id,
+            video_duration_sec=None,
+            estimated_cost_usd=max(db_cost, float(script_res.estimated_cost_usd)),
+        )
+
     audio_mod.run_audio_stage(
         active_job_id,
         channel_cfg=channel_cfg,
-        test_mode=test_mode,
+        test_mode=effective_test,
+        smoke=smoke,
         force=force,
         runs_dir=runs_dir,
         channels_dir=channels_dir,
@@ -234,7 +445,8 @@ def run_single_job_pipeline(
     video_res = video_mod.run_video_stage(
         active_job_id,
         channel_cfg=channel_cfg,
-        test_mode=test_mode,
+        test_mode=effective_test,
+        smoke=smoke,
         force=force,
         clean_tmp=clean_tmp,
         runs_dir=runs_dir,
@@ -242,28 +454,33 @@ def run_single_job_pipeline(
         db_path=db_path,
     )
 
-    package_res = package_mod.run_package_stage(
-        active_job_id,
-        channel_cfg=channel_cfg,
-        test_mode=test_mode,
-        force=force,
-        runs_dir=runs_dir,
-        channels_dir=channels_dir,
-        db_path=db_path,
-    )
+    package_cost = 0.0
+    if not smoke:
+        package_res = package_mod.run_package_stage(
+            active_job_id,
+            channel_cfg=channel_cfg,
+            test_mode=effective_test,
+            force=force,
+            runs_dir=runs_dir,
+            channels_dir=channels_dir,
+            db_path=db_path,
+        )
+        package_cost = float(package_res.total_cost_usd)
 
     job_row = get_job(active_job_id, db_path=db_path)
     db_cost = float((job_row or {}).get("estimated_cost_usd") or 0.0)
     stage_cost = round(
         float(script_res.estimated_cost_usd)
         + float(video_res.image_cost_usd)
-        + float(package_res.total_cost_usd),
+        + package_cost,
         8,
     )
     return SingleJobExecution(
         job_id=active_job_id,
         video_duration_sec=float(video_res.manifest.duration_sec),
         estimated_cost_usd=max(db_cost, stage_cost),
+        visual_qa_status=video_res.visual_qa_status,
+        contact_sheet_path=video_res.contact_sheet_path,
     )
 
 
@@ -273,6 +490,9 @@ def run_batch(
     channel: str | None = None,
     count: int | None = None,
     test_mode: bool = False,
+    smoke: bool = False,
+    scripts_only: bool = False,
+    review_output: str | Path | None = None,
     force: bool = False,
     clean_tmp: bool = False,
     max_cost_usd: float | None = None,
@@ -293,6 +513,9 @@ def run_batch(
         channel=channel,
         count=count,
         test_mode=test_mode,
+        smoke=smoke,
+        scripts_only=scripts_only,
+        channels_dir=channels_dir,
     )
 
     runner = job_runner or run_single_job_pipeline
@@ -353,16 +576,20 @@ def run_batch(
                     db_path=db_path,
                 )
 
-            exec_result = runner(
-                channel_cfg,
-                job_id=job_id,
-                test_mode=task.test_mode,
-                force=force,
-                clean_tmp=clean_tmp,
-                runs_dir=runs_root,
-                channels_dir=channels_dir,
-                db_path=db_path,
-            )
+            runner_kwargs: dict[str, object] = {
+                "job_id": job_id,
+                "test_mode": task.test_mode,
+                "force": force,
+                "clean_tmp": clean_tmp,
+                "runs_dir": runs_root,
+                "channels_dir": channels_dir,
+                "db_path": db_path,
+            }
+            if job_runner is None:
+                runner_kwargs["smoke"] = task.smoke
+                runner_kwargs["scripts_only"] = scripts_only
+
+            exec_result = runner(channel_cfg, **runner_kwargs)
 
             compute_time_sec = time.monotonic() - started_at
             db_row = get_job(job_id, db_path=db_path)
@@ -370,6 +597,21 @@ def run_batch(
             returned_cost = float(exec_result.estimated_cost_usd) if exec_result is not None else 0.0
             job_cost = round(max(db_cost, returned_cost), 8)
             video_duration = exec_result.video_duration_sec if exec_result is not None else None
+            visual_qa_status = exec_result.visual_qa_status if exec_result is not None else None
+            contact_sheet_path = exec_result.contact_sheet_path if exec_result is not None else None
+
+            if visual_qa_status is None:
+                qa_file = run_dir / VISUAL_QA_REPORT_FILENAME
+                if qa_file.is_file():
+                    try:
+                        qa_rep = load_json_model(VideoVisualQAReport, qa_file)
+                        visual_qa_status = qa_rep.status
+                    except (ValidationError, ValueError, OSError):
+                        pass
+            if contact_sheet_path is None:
+                sheet_file = run_dir / CONTACT_SHEET_FILENAME
+                if sheet_file.is_file():
+                    contact_sheet_path = sheet_file
 
             if db_row is None:
                 create_job(
@@ -400,6 +642,8 @@ def run_batch(
                     video_duration_sec=video_duration,
                     estimated_cost_usd=job_cost,
                     compute_time_sec=compute_time_sec,
+                    visual_qa_status=visual_qa_status,
+                    contact_sheet_path=contact_sheet_path,
                 )
             )
             logger.info(
@@ -468,8 +712,26 @@ def run_batch(
                 exc,
                 error_log_path,
             )
+            # Asegurar higiene de VRAM si el job falló en mitad de Ollama antes de pasar al siguiente canal
+            if job_runner is None:
+                try:
+                    unload_ollama_models_for_vram_hygiene(
+                        include_env_defaults=True,
+                        verify_release=True,
+                    )
+                except Exception:
+                    pass
 
     total_compute_time = time.monotonic() - batch_started_at
+    review_report_path: Path | None = None
+    if scripts_only:
+        review_report_path = generate_batch_scripts_review_markdown(
+            summaries,
+            runs_dir=runs_root,
+            output_path=review_output,
+        )
+        logger.info("Resumen de revisión de guiones generado en %s", review_report_path)
+
     return BatchRunResult(
         jobs=summaries,
         total_cost_usd=round(accumulated_cost, 8),
@@ -477,6 +739,7 @@ def run_batch(
         stopped_by_budget=stopped_by_budget,
         max_cost_usd=max_cost_usd,
         skipped_due_to_budget=skipped_due_to_budget,
+        review_report_path=review_report_path,
     )
 
 
@@ -499,6 +762,7 @@ def build_batch_summary_table(result: BatchRunResult) -> Table:
     table.add_column("Job ID", style="bold")
     table.add_column("Canal")
     table.add_column("Estado", justify="center")
+    table.add_column("Visual QA", justify="center")
     table.add_column("Duración video", justify="right")
     table.add_column("Costo estimado", justify="right")
     table.add_column("Tiempo cómputo", justify="right")
@@ -508,10 +772,21 @@ def build_batch_summary_table(result: BatchRunResult) -> Table:
             status_cell = "[bold green]completed[/bold green]"
         else:
             status_cell = "[bold red]failed[/bold red]"
+
+        if job.visual_qa_status == "PASS":
+            qa_cell = "[bold green]PASS[/bold green]"
+        elif job.visual_qa_status == "WARN":
+            qa_cell = "[bold yellow]WARN[/bold yellow]"
+        elif job.visual_qa_status == "FAIL":
+            qa_cell = "[bold red]FAIL[/bold red]"
+        else:
+            qa_cell = "-"
+
         table.add_row(
             job.job_id,
             job.channel_id,
             status_cell,
+            qa_cell,
             _format_duration(job.video_duration_sec),
             f"${job.estimated_cost_usd:.4f}",
             _format_duration(job.compute_time_sec),
@@ -535,9 +810,37 @@ def print_batch_summary(
         f"Costo total: [bold]${result.total_cost_usd:.4f}[/bold]",
         f"Tiempo total: [bold]{_format_duration(result.total_compute_time_sec)}[/bold]",
     ]
+    qa_pass = sum(1 for j in result.jobs if j.visual_qa_status == "PASS")
+    qa_warn = sum(1 for j in result.jobs if j.visual_qa_status == "WARN")
+    qa_fail = sum(1 for j in result.jobs if j.visual_qa_status == "FAIL")
+    if qa_pass or qa_warn or qa_fail:
+        summary_parts.append(
+            f"Visual QA: [bold green]{qa_pass} PASS[/bold green] / "
+            f"[bold yellow]{qa_warn} WARN[/bold yellow] / "
+            f"[bold red]{qa_fail} FAIL[/bold red]"
+        )
     if result.stopped_by_budget and result.max_cost_usd is not None:
         summary_parts.append(
             f"[bold yellow]Detenido por presupuesto (${result.max_cost_usd:.4f}); "
             f"{result.skipped_due_to_budget} omitido(s)[/bold yellow]"
         )
     out.print(" | ".join(summary_parts))
+
+    sheets = [
+        (j.channel_id, j.job_id, j.visual_qa_status or "-", j.contact_sheet_path)
+        for j in result.jobs
+        if j.contact_sheet_path is not None
+    ]
+    if sheets:
+        out.print("[bold cyan]Contact sheets generados:[/bold cyan]")
+        for ch_id, j_id, qa_st, s_path in sheets:
+            out.print(f"  - [{qa_st}] {ch_id} ({j_id}): {s_path}")
+
+    failed_jobs = [j for j in result.jobs if j.status == "failed"]
+    if failed_jobs:
+        out.print("[bold red]Errores registrados en el lote:[/bold red]")
+        for fj in failed_jobs:
+            err_lines = [ln.strip() for ln in (fj.error_message or "").splitlines() if ln.strip()]
+            headline = err_lines[-1] if err_lines else "Error desconocido"
+            log_ref = f" (log: {fj.error_log_path})" if fj.error_log_path is not None else ""
+            out.print(f"  - [bold]{fj.channel_id}[/bold] ({fj.job_id}): {headline}{log_ref}")

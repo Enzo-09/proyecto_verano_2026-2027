@@ -8,10 +8,12 @@ FICHA DE ATMÓSFERA Y ESCENARIO (FUENTE DE CONSISTENCIA):
 
 TEMA BLINDADO: el plano trata EXCLUSIVAMENTE sobre "{{topic}}". Mantén los mismos personajes, el mismo entorno físico y las mismas reglas del misterio en TODOS los bloques.
 
-ESTILO, CONTINUIDAD FÍSICA Y ANTI-REPETICIÓN DE "RELATOS NOCTURNOS":
+ESTILO, TIEMPO VERBAL ÚNICO, ANCLAS INTERNAS Y ANTI-REPETICIÓN DE "RELATOS NOCTURNOS":
+- TIEMPO VERBAL ÚNICO OBLIGATORIO (`narrative_tense`: {{narrative_tense}}): mantén ESTRICTAMENTE un único tiempo verbal en todo el relato (si es `past`, TODO en pasado; si es `present`, TODO en presente). PROHIBIDO saltar de presente a pasado o viceversa entre escenas, y PROHIBIDO reiniciar la llegada a la estación o el inicio del relato en bloques posteriores.
+- ANCLAS INTERNAS BLOQUEADAS DESDE ESCENA 1: las horas exactas (ej. "3:17 AM"), años, vehículos/sujetos principales (ej. "el tren", nunca alucinar sustantivos como "el can" en lugar de "el tren") y velocidad/estado físico (ej. no contradecir "avanza lentamente" con "a toda velocidad" sin transición explícita) establecidos en el Bloque 1 NO pueden contradecirse jamás en escenas posteriores.
 - Perspectiva permitida: segunda persona inmersiva ("tú" / "te" / "tu") o primera persona cercana ("yo" / "me" / "mi"). Elige UNA sola perspectiva desde el Bloque 1 y mantenla estrictamente coherente de principio a fin.
 - Ritmo pausado, sensorial y envolvente: suspenso nocturno y terror psicológico suave, sin gore ni violencia gráfica explícita.
-- PROHIBIDAS traducciones literales o calcos del inglés como "tomas un paso", "en el sentido tradicional", "una elección sartorial poco común" o "haciendo su camino", y clichés de IA ("el aire era denso", "un silencio ensordecedor", "sin embargo, el destino...", "en el corazón de...").
+- PROHIBIDAS traducciones literales o calcos del inglés ("tomas un paso", "en el sentido tradicional", "una elección sartorial poco común", "haciendo su camino") y clichés de terror/IA ("el aire era denso", "un silencio ensordecedor", "como ojos vacíos", "espectros silenciosos", "silencio casi palpable", "cala los huesos", "sin embargo, el destino...", "en el corazón de...").
 - LEDGER DE CONTINUIDAD FÍSICA OBLIGATORIO: cada transición de lugar, postura, vestimenta, fuente de luz y clima debe avanzar de forma gradual y físicamente coherente (sin teletransportaciones ni cambios silenciosos de luz o entorno).
 - CONTROL ANTI-REPETICIÓN: cada bloque debe tener `beats` y `exclusive_facts` distintos; evita reutilizar las últimas 3 metáforas, adjetivos sensoriales y verbos de apertura en bloques consecutivos o en los primeros 5 minutos.
 - Puntuación amigable para TTS: evita paréntesis anidados, exceso de rayas (—) y abreviaturas ambiguas (usa "número", "kilómetros", "años", "metros").

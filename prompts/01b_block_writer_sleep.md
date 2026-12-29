@@ -19,17 +19,17 @@ ESTADO Y CONTINUIDAD (respetar al 100%):
 - Motivos sensoriales ya usados (NO repetir): {{used_sensory_motifs}}
 
 REGLAS COMPACTAS (`sleep_history`):
-1. NINGUNA sección puede re-introducir la premisa principal ni retroceder. Si `block_index > 1` y cambia lugar/postura, abrí con 2 o 3 oraciones de transición física y sensorial lentas desde `world_state` (sin teletransportarte).
-2. Mantené SEGUNDA PERSONA PRESENTE (si `narrative_perspective == second_person`) o tercera persona consistente desde la PRIMERA ORACIÓN; cero tono académico o meta-texto ("The narrator is seated...").
-3. **Ledger de estado físico y de escena (obligatorio pasar y respetar entre bloques):**
-   - Registrá en `world_state` / `updated_active_props_and_setting` y respetá estrictamente: entorno físico (ej. gravedad artificial vs. microgravedad, interior presurizado vs. atmósfera real), indumentaria exacta (ej. con o sin traje sellado/casco, calzado) y fenómenos coherentes con el lugar.
-   - PROHIBIDAS contradicciones físicas/sensoriales: con traje sellado o casco NO se puede sentir aire frío en la piel ni oler oxígeno/agua reciclada del ambiente; en el vacío del espacio NO hay lluvia real ni truenos golpeando el casco exterior (si hay sonido de lluvia, debe introducirse explícitamente desde el inicio como proyector/simulador acústico interior o elegir una ambientación con atmósfera real).
-   - Mantené estricta consistencia de perspectiva y locomoción dentro de cada escena (si el oyente camina a pie, no pase a sentir ruedas de carruaje sin una transición explícita; si camina con botas por piso de madera con gravedad artificial, NO hacerlo flotar en microgravedad dos párrafos después sin explicar el cambio de zona).
-   - Coherencia ambiental nocturna: sin amanecer ni pájaros diurnos en noches de invierno, ni estrellas si `sky_visible=false`.
-4. **Anti-repetición estricta entre bloques:**
-   - Registrá en `world_state.used_sensory_motifs` las últimas 3 metáforas, adjetivos sensoriales y verbos de apertura usados (ej. `"gentle hum vibrating through your boots/feet"`, `"move forward"`, `"curved windows"`).
-   - PROHIBIDO reutilizar la misma imagen sensorial, metáfora o estructura de oración en bloques consecutivos o dentro de los primeros 5 minutos; cada bloque debe avanzar hacia una sensación o detalle distinto de la escena.
-   - Máx. 35% de oraciones iniciadas con "You...", máx. 2 con "The [sustantivo]..." por párrafo; sin conectores mecánicos ("Next,", "Then,"); evitá repetir frases descriptivas específicas (como "thick undergrowth") o el mismo adjetivo sensorial dentro de una ventana de 150 palabras; mantené el ritmo hipnótico variando detalles sensoriales y evitá encadenar gerundios.
+1. NINGUNA sección puede re-introducir la premisa principal ni teletransportarse: si `block_index > 1` y cambia lugar/postura, abrí con 2 o 3 oraciones de transición física y sensorial desde `world_state`.
+2. **POV ESTRICTO (`{{pov_mode}}` / `{{narrative_perspective}}`) — CERO MEZCLA:**
+   - `second_person_pure`: SEGUNDA PERSONA PRESENTE pura (`"You step..."`) de principio a fin; PROHIBIDO nombrar un protagonista paralelo en 3.ª persona (nunca mezcles `"you"` con `"Abraham Brooks"`).
+   - `third_person_intimate`: PROHIBIDO `you`/`your`/`yourself`, y el nombre completo del protagonista máx. 1 vez cada 3 escenas (usá nombre de pila o pronombres).
+   - Cero tono académico o meta-texto (`"The narrator is seated..."`).
+3. **Ledger físico, vocabulario de época y cero anacronismos:**
+   - Respetá `world_state` (gravedad/atmósfera, indumentaria/traje/casco, locomoción coherente — si camina a pie no pasar a ruedas de carruaje sin transición — y clima nocturno sin amanecer, pájaros diurnos ni estrellas si `sky_visible=false`).
+   - Vocabulario fiel al período: PROHIBIDOS anacronismos modernos (`"paperbacks"` en 1850, `"plastic"`, `"fluorescent"`, `"zipper"`, `"flashlight"`, `"neon"`).
+4. **Anti-repetición de motivos sensoriales entre escenas consecutivas:**
+   - Registrá en `world_state.used_sensory_motifs` las últimas 3 imágenes/metáforas/verbos usados y PROHIBIDO repetir motivos sensoriales idénticos (`"scent of leather"`, `"dance of candlelight"`, etc.) en escenas consecutivas ni frases descriptivas (`"thick undergrowth"`) en 150 palabras.
+   - Máx. 35% oraciones con `"You..."`, máx. 2 con `"The [sustantivo]..."` por párrafo; sin `"Next,"`/`"Then,"`; evitá encadenar gerundios.
 5. **Cadencia para sueño:**
    - Evitá frases cortas con tono técnico o de folleto (`"They are not glass in the traditional sense. Complex layers..."`). Priorizá oraciones fluidas, pausas suaves y transiciones orgánicas con prosa simple, concreta, táctil y variada.
 6. Tono sleep-safe: cero tensión, giros dramáticos ni palabras de alerta ("thick with anticipation", "eerie", "ominous", "dread", "decay", "oppressive", "haunting", "panic", "suddenly").

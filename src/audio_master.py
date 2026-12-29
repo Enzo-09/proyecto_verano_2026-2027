@@ -12,6 +12,7 @@ import math
 import re
 import shutil
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -78,7 +79,11 @@ AMBIENT_BED_PRESETS: dict[str, str] = {
     "hum": "anoisesrc=c=brown:r={sample_rate}:a=0.50,highpass=f=45:p=1,lowpass=f=280:p=1,equalizer=f=110:t=q:w=1.8:g=3.5,volume=+12dB",
     "white_noise": "anoisesrc=c=pink:r={sample_rate}:a=0.40,highpass=f=120:p=1,lowpass=f=2200:p=1,highshelf=f=1500:t=q:w=0.7:g=-3.5,volume=+16dB",
     "ocean": "anoisesrc=c=brown:r={sample_rate}:a=0.48,highpass=f=60:p=1,lowpass=f=900:p=1,tremolo=f=0.12:d=0.45,volume=+15dB",
+    "room_tone": "anoisesrc=c=brown:r={sample_rate}:a=0.35,highpass=f=45:p=1,lowpass=f=380:p=1,volume=+12dB",
 }
+
+CONFESIONES_MAX_SILENCE_SEC = 0.7
+SLEEP_CONTINUOUS_BED_TARGET_LUFS = -32.0
 
 _ENVIRONMENT_TO_AMBIENT_BED: dict[str, str] = {
     "space_station": "hum",
@@ -962,6 +967,51 @@ def _matches_ambient_keywords(text: str, keywords: tuple[str, ...]) -> bool:
     return False
 
 
+def trim_dead_silences_wav(
+    input_wav: str | Path,
+    output_wav: str | Path,
+    *,
+    max_silence_sec: float = CONFESIONES_MAX_SILENCE_SEC,
+    threshold_db: float = -45.0,
+    logger: Any = None,
+) -> Path:
+    """Recorta silencios muertos > `max_silence_sec` entre segmentos TTS usando FFmpeg `silenceremove`."""
+    log = logger or get_logger(__name__)
+    src = Path(input_wav)
+    dst = Path(output_wav)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = dst.with_name(f".{dst.stem}.{uuid.uuid4().hex}.trim.wav")
+    af = (
+        f"silenceremove=stop_periods=-1:stop_duration={max_silence_sec:.2f}:"
+        f"stop_threshold={threshold_db:.1f}dB:stop_silence={min(0.35, max_silence_sec * 0.5):.2f}"
+    )
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(src),
+        "-af",
+        af,
+        "-ar",
+        str(TTS_SAMPLE_RATE),
+        "-ac",
+        "1",
+        "-c:a",
+        TTS_CODEC,
+        str(tmp_out),
+    ]
+    try:
+        run_cmd(cmd, logger=log)
+        if tmp_out.is_file() and tmp_out.stat().st_size > 44:
+            tmp_out.replace(dst)
+        elif src != dst:
+            shutil.copy2(src, dst)
+    finally:
+        if tmp_out.exists():
+            tmp_out.unlink(missing_ok=True)
+    return dst
+
+
 def resolve_scene_ambient_bed(
     ambient_bed_track: str | Path | None,
     *,
@@ -976,9 +1026,11 @@ def resolve_scene_ambient_bed(
     Prioriza `ambient_sound_profile` y `weather_hint` (provenientes de `environment_lock`),
     luego menciones explícitas de lluvia/zumbido/ruido blanco en `text_hint`,
     luego `environment` y finalmente palabras clave restantes en `text_hint`.
+    En `sleep_history`, si `ambient_bed_track` es `None`, cae a `"room_tone"` para evitar
+    silencio digital absoluto entre frases del TTS.
     """
     if ambient_bed_track is None:
-        return None
+        return "room_tone" if channel_mode == "sleep_history" else None
     raw = str(ambient_bed_track).strip()
     if not raw:
         return None
@@ -1154,6 +1206,7 @@ def build_master_mix_filter(
     ambient_bed_preset: str | None = None,
     has_ambient_bed_file: bool = False,
     ambient_bed_db: float = DEFAULT_AMBIENT_BED_DB,
+    ambient_bed_target_lufs: float | None = None,
     soften_ambient_bed: bool = False,
     enable_ambient_bed_ducking: bool = False,
     ambient_bed_ducking_attack_ms: float = DEFAULT_AMBIENT_BED_DUCKING_ATTACK_MS,
@@ -1215,6 +1268,11 @@ def build_master_mix_filter(
         else:
             mix_inputs.append("[amb_bed]")
 
+    bed_level_filter = (
+        f"loudnorm=I={ambient_bed_target_lufs:.1f}:TP=-3.0:LRA=7"
+        if ambient_bed_target_lufs is not None
+        else f"volume={ambient_bed_db}dB"
+    )
     if has_ambient_bed_file:
         bed_input_idx = 2 if has_music else 1
         bed_soften_prefix = (
@@ -1226,7 +1284,7 @@ def build_master_mix_filter(
             f"[{bed_input_idx}:a]aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
             f"atrim=0:{voice_duration:.6f},asetpts=PTS-STARTPTS,"
             f"{bed_soften_prefix}"
-            f"volume={ambient_bed_db}dB,"
+            f"{bed_level_filter},"
             f"afade=t=in:st=0:d={clamped_fade:.6f},"
             f"afade=t=out:st={fade_out_start:.6f}:d={clamped_fade:.6f}[bed_layer]"
         )
@@ -1256,7 +1314,7 @@ def build_master_mix_filter(
                 f"[bed_fire_low][bed_fire_crackle]amix=inputs=2:duration=shortest:normalize=0,"
                 f"aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
                 f"atrim=0:{voice_duration:.6f},asetpts=PTS-STARTPTS,"
-                f"volume={ambient_bed_db}dB,"
+                f"{bed_level_filter},"
                 f"afade=t=in:st=0:d={clamped_fade:.6f},"
                 f"afade=t=out:st={fade_out_start:.6f}:d={clamped_fade:.6f}[bed_layer]"
             )
@@ -1266,7 +1324,7 @@ def build_master_mix_filter(
                 f"{preset_chain},"
                 f"aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
                 f"atrim=0:{voice_duration:.6f},asetpts=PTS-STARTPTS,"
-                f"volume={ambient_bed_db}dB,"
+                f"{bed_level_filter},"
                 f"afade=t=in:st=0:d={clamped_fade:.6f},"
                 f"afade=t=out:st={fade_out_start:.6f}:d={clamped_fade:.6f}[bed_layer]"
             )
@@ -1309,6 +1367,7 @@ def master_audio(
     flatten_music_dynamics: bool = False,
     ambient_bed_track: str | Path | None = None,
     ambient_bed_db: float = DEFAULT_AMBIENT_BED_DB,
+    ambient_bed_target_lufs: float | None = None,
     ambient_bed_crossfade_sec: float = DEFAULT_AMBIENT_BED_CROSSFADE_SEC,
     enable_ambient_bed_ducking: bool | None = None,
     two_pass: bool = True,
@@ -1421,6 +1480,7 @@ def master_audio(
             ambient_bed_preset=bed_kind if bed_kind in AMBIENT_BED_PRESETS else None,
             has_ambient_bed_file=bed_kind == "file",
             ambient_bed_db=ambient_bed_db,
+            ambient_bed_target_lufs=ambient_bed_target_lufs,
             soften_ambient_bed=(
                 voice_postprocess_profile == "sleep_warm"
                 or (bed_path is not None and "rain" in bed_path.name.lower())

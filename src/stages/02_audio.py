@@ -18,8 +18,10 @@ from typing import Any
 from pydantic import ValidationError
 
 from src.audio_master import (
+    CONFESIONES_MAX_SILENCE_SEC,
     DEFAULT_AMBIENT_DIR,
     MASTER_AUDIO_FILENAME,
+    SLEEP_CONTINUOUS_BED_TARGET_LUFS,
     VOICE_CLEAN_FILENAME,
     concat_scene_clips,
     master_audio,
@@ -28,8 +30,11 @@ from src.audio_master import (
     resolve_scene_ambient_bed,
     resolve_voice_postprocess_profile,
     synthesize_script_scenes,
+    trim_dead_silences_wav,
 )
+from src.checkpoints import compute_stage_input_hash, record_stage_status
 from src.db import create_job, get_job, init_db, update_job_stage
+from src.media_qa_gate import run_audio_clips_qa_gate, run_subtitles_qa_gate
 from src.models import (
     AudioManifest,
     ChannelConfig,
@@ -233,7 +238,9 @@ def run_audio_stage(
     *,
     channel_cfg: ChannelConfig | None = None,
     test_mode: bool = False,
+    smoke: bool = False,
     force: bool = False,
+    subtitles_only: bool = False,
     runs_dir: str | Path = "runs",
     channels_dir: str | Path = "channels",
     ambient_dir: str | Path = DEFAULT_AMBIENT_DIR,
@@ -242,9 +249,17 @@ def run_audio_stage(
     aligner: Callable[..., TimestampsDocument] | None = None,
     style_cfg: dict[str, Any] | None = None,
 ) -> AudioStageResult:
-    """Ejecuta la etapa 02 para `job_id` leyendo `runs/{job_id}/02_script.json`."""
+    """Ejecuta la etapa 02 para `job_id` leyendo `runs/{job_id}/02_script.json`.
+
+    Si `subtitles_only=True`, reutiliza `03_voice_clean.wav`, `03_master.wav` y `03_audio_manifest.json`
+    existentes sin invocar TTS ni masterización, y regenera únicamente `04_timestamps.json`,
+    `04_subtitles.ass` y `05_captions.srt`.
+    """
     logger = get_logger(__name__)
     init_db(db_path)
+
+    effective_test_mode = bool(test_mode or smoke)
+    test_mode = effective_test_mode
 
     run_dir = Path(runs_dir) / job_id
     script_path = run_dir / SCRIPT_FILENAME
@@ -266,6 +281,109 @@ def run_audio_stage(
     timestamps_path = run_dir / TIMESTAMPS_FILENAME
     subtitles_path = run_dir / SUBTITLES_FILENAME
     captions_srt_path = run_dir / CAPTIONS_SRT_FILENAME
+
+    tts_input_hash = compute_stage_input_hash(
+        "tts",
+        run_dir,
+        resolved_channel,
+        test_mode=test_mode,
+        smoke=smoke,
+    )
+
+    if subtitles_only:
+        if not (voice_clean_path.is_file() and master_path.is_file() and manifest_path.is_file()):
+            raise FileNotFoundError(
+                f"Para `--resume-from subtitles` deben existir `{voice_clean_path.name}`, "
+                f"`{master_path.name}` y `{manifest_path.name}` en `{run_dir}`."
+            )
+        existing_manifest = load_json_model(AudioManifest, manifest_path)
+        subs_input_hash = compute_stage_input_hash(
+            "subtitles",
+            run_dir,
+            resolved_channel,
+            test_mode=test_mode,
+            smoke=smoke,
+        )
+        align_fn = aligner or align_audio_with_whisper
+        try:
+            whisper_language = (resolved_channel.language or script.language or "en").strip()
+            logger.info(
+                "Job %s (--resume-from subtitles): alineando palabras con Whisper sobre %s (language=%s)...",
+                job_id,
+                voice_clean_path.name,
+                whisper_language,
+            )
+            raw_timestamps = align_fn(
+                voice_clean_path,
+                whisper_language,
+                test_mode=test_mode,
+                output_json=timestamps_path,
+            )
+            timestamps = align_timestamps_with_script(raw_timestamps, script)
+            save_json_model(timestamps, timestamps_path)
+
+            effective_style_cfg = (
+                style_cfg
+                if style_cfg is not None
+                else resolve_subtitle_style(
+                    resolved_channel.visual.subtitle_style,
+                    resolved_channel.channel_mode,
+                )
+            )
+            compile_ass_subtitles(
+                timestamps,
+                effective_style_cfg,
+                subtitles_path,
+                channel_mode=resolved_channel.channel_mode,
+            )
+            compile_srt_captions(
+                timestamps,
+                captions_srt_path,
+                channel_mode=resolved_channel.channel_mode,
+            )
+            validate_subtitle_token_coverage(script, subtitles_path, raise_on_error=True)
+            validate_subtitle_token_coverage(script, captions_srt_path, raise_on_error=True)
+            if resolved_channel.visual.should_burn_subtitles:
+                run_subtitles_qa_gate(
+                    subtitles_path,
+                    captions_srt_path,
+                    audio_path=voice_clean_path,
+                    check_audio_gaps=not test_mode,
+                    logger=logger,
+                )
+
+            record_stage_status(
+                run_dir,
+                job_id=job_id,
+                channel_id=resolved_channel.channel_id,
+                stage="subtitles",
+                status="completed",
+                input_hash=subs_input_hash,
+                output_files=[TIMESTAMPS_FILENAME, SUBTITLES_FILENAME, CAPTIONS_SRT_FILENAME],
+            )
+            return AudioStageResult(
+                job_id=job_id,
+                manifest=existing_manifest,
+                manifest_path=manifest_path,
+                voice_clean_path=voice_clean_path,
+                master_audio_path=master_path,
+                timestamps_path=timestamps_path,
+                subtitles_path=subtitles_path,
+                captions_srt_path=captions_srt_path,
+                skipped=False,
+            )
+        except Exception as exc:
+            record_stage_status(
+                run_dir,
+                job_id=job_id,
+                channel_id=resolved_channel.channel_id,
+                stage="subtitles",
+                status="failed",
+                input_hash=subs_input_hash,
+                output_files=[],
+                error=str(exc)[:1000],
+            )
+            raise
 
     if not force:
         existing = _try_load_existing_outputs(
@@ -311,6 +429,7 @@ def run_audio_stage(
         pitch=resolved_channel.tts.pitch,
     )
     align_fn = aligner or align_audio_with_whisper
+    active_substage = "tts"
 
     try:
         job_cfg = load_job_run_config(run_dir)
@@ -426,8 +545,32 @@ def run_audio_stage(
             logger=logger,
         )
 
+        # Audio QA Gate post-TTS: verifica integridad, pico <= -1 dBFS, recorta silencios > 1.8s y valida WPM
+        run_audio_clips_qa_gate(
+            script.scenes,
+            {clip.scene_id: clip.wav_path for clip in clips},
+            channel_cfg=resolved_channel,
+            auto_trim_silences=True,
+            test_mode=test_mode,
+            logger=logger,
+        )
+
         logger.info("Job %s: concatenando voz limpia en %s...", job_id, voice_clean_path.name)
         scene_timings, _voice_dur = concat_scene_clips(clips, voice_clean_path, logger=logger)
+
+        if resolved_channel.channel_mode == "confesiones_venganza":
+            logger.info(
+                "Job %s: recortando silencios muertos > %.1fs en %s (modo confesiones_venganza)...",
+                job_id,
+                CONFESIONES_MAX_SILENCE_SEC,
+                voice_clean_path.name,
+            )
+            trim_dead_silences_wav(
+                voice_clean_path,
+                voice_clean_path,
+                max_silence_sec=CONFESIONES_MAX_SILENCE_SEC,
+                logger=logger,
+            )
 
         logger.info(
             "Job %s: masterizando audio en %s (voice_lufs=%.1f, voice_post=%s, music_db=%.1f, ducking=%s, flatten=%s, bed=%s, bed_db=%.1f, two_pass=%s)...",
@@ -455,11 +598,42 @@ def run_audio_stage(
             flatten_music_dynamics=effective_flatten_music,
             ambient_bed_track=effective_ambient_bed,
             ambient_bed_db=resolved_channel.audio.ambient_bed_db,
+            ambient_bed_target_lufs=(
+                SLEEP_CONTINUOUS_BED_TARGET_LUFS
+                if resolved_channel.channel_mode == "sleep_history"
+                else None
+            ),
             ambient_dir=ambient_dir,
             two_pass=not test_mode,
             logger=logger,
         )
 
+        manifest = AudioManifest(
+            voice_clean_path=str(voice_clean_path),
+            master_audio_path=str(master_path),
+            duration_sec=master_res.duration_sec,
+            lufs_measured=master_res.lufs_measured,
+            scene_timings=scene_timings,
+        )
+        save_json_model(manifest, manifest_path)
+        record_stage_status(
+            run_dir,
+            job_id=job_id,
+            channel_id=resolved_channel.channel_id,
+            stage="tts",
+            status="completed",
+            input_hash=tts_input_hash,
+            output_files=[VOICE_CLEAN_FILENAME, MASTER_AUDIO_FILENAME, AUDIO_MANIFEST_FILENAME],
+        )
+
+        active_substage = "subtitles"
+        subs_input_hash = compute_stage_input_hash(
+            "subtitles",
+            run_dir,
+            resolved_channel,
+            test_mode=test_mode,
+            smoke=smoke,
+        )
         whisper_language = (resolved_channel.language or script.language or "en").strip()
         logger.info(
             "Job %s: alineando palabras con Whisper sobre %s (language=%s)...",
@@ -485,11 +659,28 @@ def run_audio_stage(
                 resolved_channel.channel_mode,
             )
         )
-        compile_ass_subtitles(timestamps, effective_style_cfg, subtitles_path)
-        compile_srt_captions(timestamps, captions_srt_path)
+        compile_ass_subtitles(
+            timestamps,
+            effective_style_cfg,
+            subtitles_path,
+            channel_mode=resolved_channel.channel_mode,
+        )
+        compile_srt_captions(
+            timestamps,
+            captions_srt_path,
+            channel_mode=resolved_channel.channel_mode,
+        )
 
         ass_cov = validate_subtitle_token_coverage(script, subtitles_path, raise_on_error=True)
         srt_cov = validate_subtitle_token_coverage(script, captions_srt_path, raise_on_error=True)
+        if resolved_channel.visual.should_burn_subtitles:
+            run_subtitles_qa_gate(
+                subtitles_path,
+                captions_srt_path,
+                audio_path=voice_clean_path,
+                check_audio_gaps=not test_mode,
+                logger=logger,
+            )
         if ass_cov.overlong_cues:
             logger.warning(
                 "Job %s: %d cue(s) ASS superan el máximo recomendado de duración (máx=%.2fs).",
@@ -505,14 +696,15 @@ def run_audio_stage(
             ass_cov.max_cue_duration_ms / 1000.0,
         )
 
-        manifest = AudioManifest(
-            voice_clean_path=str(voice_clean_path),
-            master_audio_path=str(master_path),
-            duration_sec=master_res.duration_sec,
-            lufs_measured=master_res.lufs_measured,
-            scene_timings=scene_timings,
+        record_stage_status(
+            run_dir,
+            job_id=job_id,
+            channel_id=resolved_channel.channel_id,
+            stage="subtitles",
+            status="completed",
+            input_hash=subs_input_hash,
+            output_files=[TIMESTAMPS_FILENAME, SUBTITLES_FILENAME, CAPTIONS_SRT_FILENAME],
         )
-        save_json_model(manifest, manifest_path)
 
         update_job_stage(
             job_id,
@@ -541,6 +733,21 @@ def run_audio_stage(
             skipped=False,
         )
     except Exception as exc:
+        fail_hash = (
+            compute_stage_input_hash("subtitles", run_dir, resolved_channel, test_mode=test_mode, smoke=smoke)
+            if active_substage == "subtitles"
+            else tts_input_hash
+        )
+        record_stage_status(
+            run_dir,
+            job_id=job_id,
+            channel_id=resolved_channel.channel_id,
+            stage="subtitles" if active_substage == "subtitles" else "tts",
+            status="failed",
+            input_hash=fail_hash,
+            output_files=[],
+            error=str(exc)[:1000],
+        )
         update_job_stage(
             job_id,
             status="failed",

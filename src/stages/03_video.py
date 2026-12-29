@@ -20,7 +20,9 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from src.checkpoints import compute_stage_input_hash, record_stage_status
 from src.db import create_job, get_job, init_db, update_job_stage
+from src.media_qa_gate import run_pre_render_audio_qa_gate, run_subtitles_qa_gate
 from src.models import (
     AudioManifest,
     ChannelConfig,
@@ -32,6 +34,8 @@ from src.models import (
     StoryBible,
     TimestampsDocument,
     VideoManifest,
+    VideoVisualQAReport,
+    VisualQAStatus,
     load_json_model,
     save_json_model,
 )
@@ -76,6 +80,11 @@ from src.video_render import (
     render_atmosphere_video,
     render_scenes_video,
 )
+from src.video_qa import (
+    CONTACT_SHEET_FILENAME,
+    VISUAL_QA_REPORT_FILENAME,
+    verify_video_visual_qa,
+)
 from src.visual_scenes import (
     validate_scenes_visual_payload,
 )
@@ -92,6 +101,7 @@ BASE_VIDEO_FILENAME = "video_base.mp4"
 
 FINAL_AUDIO_BITRATE = "192k"
 FINAL_AUDIO_SAMPLE_RATE = 48000
+SHORT_MODE_FADE_OUT_SEC = 1.5
 
 
 @dataclass(slots=True)
@@ -106,6 +116,9 @@ class VideoStageResult:
     duration_delta_ms: float
     image_cost_usd: float
     skipped: bool
+    visual_qa_status: VisualQAStatus | None = None
+    contact_sheet_path: Path | None = None
+    visual_qa_report_path: Path | None = None
 
 
 def escape_ffmpeg_filter_path(path: str | Path) -> str:
@@ -192,12 +205,14 @@ def assemble_final_video(
     enable_subtitles: bool = True,
     encoder: str = "libx264",
     fps: int = 30,
+    fade_out_sec: float = 0.0,
     logger: Any = None,
 ) -> tuple[Path, bool]:
     """Une el video base sin audio con `audio_path` (AAC 192k, 48kHz) en `output_video`.
 
     Si `enable_subtitles=True`, valida que `subtitles_path` exista y contenga líneas de diálogo
     y quema los subtítulos ASS como último filtro de video justo antes del encode (`h264_nvenc`/`libx264`).
+    Si `fade_out_sec > 0`, aplica fade-out sincronizado de audio y video en los últimos `fade_out_sec` segundos.
     En caso contrario realiza remux `-c:v copy`.
     Devuelve `(ruta_final, subtitles_burned)`.
     """
@@ -220,6 +235,19 @@ def assemble_final_video(
             encoder,
         )
 
+    eff_fade_d = 0.0
+    eff_fade_st = 0.0
+    if fade_out_sec and fade_out_sec > 0.0:
+        media_dur = get_media_duration_sec(audio_in, logger=log)
+        eff_fade_d = min(float(fade_out_sec), max(0.2, media_dur * 0.4))
+        eff_fade_st = max(0.0, media_dur - eff_fade_d)
+        log.info(
+            "Aplicando fade-out A/V en los últimos %.2fs (inicio=%.2fs, duración=%.2fs).",
+            eff_fade_d,
+            eff_fade_st,
+            media_dur,
+        )
+
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp_dst = dst.with_name(f".{dst.stem}.{uuid.uuid4().hex}.tmp.mp4")
 
@@ -239,18 +267,26 @@ def assemble_final_video(
         "1:a:0",
     ]
 
+    video_filters: list[str] = []
     if subs_file is not None:
         escaped_subs = escape_ffmpeg_filter_path(subs_file)
         anti_band = build_anti_banding_filter(encoder)
-        vf_chain = (
-            f"{anti_band},ass=filename={escaped_subs},format=yuv420p"
-            if anti_band
-            else f"ass=filename={escaped_subs},format=yuv420p"
-        )
+        if anti_band:
+            video_filters.append(anti_band)
+        video_filters.append(f"ass=filename={escaped_subs}")
+        subtitles_burned = True
+    else:
+        subtitles_burned = False
+
+    if eff_fade_d > 0.0:
+        video_filters.append(f"fade=t=out:st={eff_fade_st:.3f}:d={eff_fade_d:.3f}")
+
+    if video_filters:
+        video_filters.append("format=yuv420p")
         cmd.extend(
             [
                 "-vf",
-                vf_chain,
+                ",".join(video_filters),
                 "-r",
                 str(fps),
                 "-video_track_timescale",
@@ -258,10 +294,11 @@ def assemble_final_video(
                 *get_encoder_args(encoder),
             ]
         )
-        subtitles_burned = True
     else:
         cmd.extend(["-c:v", "copy"])
-        subtitles_burned = False
+
+    if eff_fade_d > 0.0:
+        cmd.extend(["-af", f"afade=t=out:st={eff_fade_st:.3f}:d={eff_fade_d:.3f}"])
 
     cmd.extend(
         [
@@ -314,6 +351,15 @@ def _try_load_existing_outputs(
         manifest = load_json_model(VideoManifest, manifest_path)
     except ValidationError:
         return None
+    qa_status: VisualQAStatus | None = None
+    qa_report_path = output_path.parent / VISUAL_QA_REPORT_FILENAME
+    sheet_path = output_path.parent / CONTACT_SHEET_FILENAME
+    if qa_report_path.is_file():
+        try:
+            qa_rep = load_json_model(VideoVisualQAReport, qa_report_path)
+            qa_status = qa_rep.status
+        except ValidationError:
+            qa_status = None
     return VideoStageResult(
         job_id=job_id,
         manifest=manifest,
@@ -323,6 +369,9 @@ def _try_load_existing_outputs(
         duration_delta_ms=0.0,
         image_cost_usd=0.0,
         skipped=True,
+        visual_qa_status=qa_status,
+        contact_sheet_path=sheet_path if sheet_path.is_file() else None,
+        visual_qa_report_path=qa_report_path if qa_report_path.is_file() else None,
     )
 
 
@@ -331,8 +380,10 @@ def run_video_stage(
     *,
     channel_cfg: ChannelConfig | None = None,
     test_mode: bool = False,
+    smoke: bool = False,
     force: bool = False,
     clean_tmp: bool = False,
+    fade_out_sec: float | None = None,
     runs_dir: str | Path = "runs",
     channels_dir: str | Path = "channels",
     loops_dir: str | Path = DEFAULT_LOOPS_DIR,
@@ -344,6 +395,14 @@ def run_video_stage(
     """Ejecuta la etapa 03 para `job_id` produciendo `05_final.mp4` y `05_video_manifest.json`."""
     logger = get_logger(__name__)
     init_db(db_path)
+
+    effective_test_mode = bool(test_mode or smoke)
+    test_mode = effective_test_mode
+    effective_fade_out_sec = (
+        float(fade_out_sec)
+        if fade_out_sec is not None
+        else (SHORT_MODE_FADE_OUT_SEC if (test_mode or smoke) else 0.0)
+    )
 
     run_dir = Path(runs_dir) / job_id
     script_path = run_dir / SCRIPT_FILENAME
@@ -433,14 +492,23 @@ def run_video_stage(
                 ts_doc = load_json_model(TimestampsDocument, timestamps_path)
                 aligned_ts = align_timestamps_with_script(ts_doc, script)
                 if need_srt:
-                    compile_srt_captions(aligned_ts, captions_srt_path)
+                    compile_srt_captions(
+                        aligned_ts,
+                        captions_srt_path,
+                        channel_mode=resolved_channel.channel_mode,
+                    )
                     logger.info("Job %s: subtítulos limpios exportados en %s.", job_id, captions_srt_path.name)
                 if need_ass:
                     doc_style = resolve_subtitle_style(
                         resolved_channel.visual.subtitle_style,
                         resolved_channel.channel_mode,
                     )
-                    compile_ass_subtitles(aligned_ts, doc_style, subtitles_path)
+                    compile_ass_subtitles(
+                        aligned_ts,
+                        doc_style,
+                        subtitles_path,
+                        channel_mode=resolved_channel.channel_mode,
+                    )
                     logger.info("Job %s: subtítulos ASS compilados en %s.", job_id, subtitles_path.name)
             except Exception as exc:
                 logger.warning("Job %s: no se pudieron preparar subtítulos desde timestamps: %s", job_id, exc)
@@ -494,6 +562,13 @@ def run_video_stage(
     width, height = parse_resolution(visual.resolution)
     selected_encoder = encoder or detect_video_encoder(logger=logger)
     image_cost_usd = 0.0
+    video_input_hash = compute_stage_input_hash(
+        "video",
+        run_dir,
+        resolved_channel,
+        test_mode=test_mode,
+        smoke=smoke,
+    )
 
     try:
         job_cfg = load_job_run_config(run_dir)
@@ -558,12 +633,31 @@ def run_video_stage(
             include_env_defaults=True,
         )
 
+        # Audio QA Gate pre-render: valida integridad, clipping y duraciones antes de renderizar video
+        run_pre_render_audio_qa_gate(
+            script,
+            audio_manifest,
+            master_audio_path,
+            channel_cfg=resolved_channel,
+            test_mode=test_mode,
+            logger=logger,
+        )
+
         burn_subs = visual.should_burn_subtitles
         if burn_subs:
             _, validated_dialogue_count = validate_subtitles_for_burn_in(
                 subtitles_path,
                 captions_srt_path,
                 script=script,
+            )
+            voice_ref_path = Path(audio_manifest.voice_clean_path)
+            qa_audio_ref = voice_ref_path if voice_ref_path.is_file() else master_audio_path
+            run_subtitles_qa_gate(
+                subtitles_path,
+                captions_srt_path,
+                audio_path=qa_audio_ref,
+                check_audio_gaps=not test_mode,
+                logger=logger,
             )
             logger.info(
                 "Job %s: QA de subtítulos OK (%d líneas en %s, SRT presente en %s).",
@@ -678,6 +772,7 @@ def run_video_stage(
             enable_subtitles=burn_subs,
             encoder=selected_encoder,
             fps=visual.fps,
+            fade_out_sec=effective_fade_out_sec,
             logger=logger,
         )
 
@@ -702,6 +797,45 @@ def run_video_stage(
         )
         save_json_model(manifest, video_manifest_path)
 
+        visual_qa_status: VisualQAStatus | None = None
+        contact_sheet_path: Path | None = None
+        visual_qa_report_path: Path | None = None
+        stage_output_files = [FINAL_VIDEO_FILENAME, VIDEO_MANIFEST_FILENAME]
+
+        if visual.qa.enabled:
+            qa_report_target = run_dir / VISUAL_QA_REPORT_FILENAME
+            contact_sheet_target = run_dir / CONTACT_SHEET_FILENAME
+            try:
+                qa_res = verify_video_visual_qa(
+                    final_path,
+                    channel_cfg=resolved_channel,
+                    srt_path=captions_srt_path if captions_srt_path.is_file() else (subtitles_path if subtitles_path.is_file() else None),
+                    contact_sheet_path=contact_sheet_target,
+                    report_path=qa_report_target,
+                    test_mode=test_mode,
+                    channels_dir=channels_dir,
+                    logger=logger,
+                )
+                visual_qa_status = qa_res.status
+                if qa_res.contact_sheet_path:
+                    contact_sheet_path = Path(qa_res.contact_sheet_path)
+                    stage_output_files.append(CONTACT_SHEET_FILENAME)
+                if qa_report_target.is_file():
+                    visual_qa_report_path = qa_report_target
+                    stage_output_files.append(VISUAL_QA_REPORT_FILENAME)
+            except Exception as qa_exc:
+                logger.warning("Job %s: verificación visual post-render falló inesperadamente: %s", job_id, qa_exc)
+
+        record_stage_status(
+            run_dir,
+            job_id=job_id,
+            channel_id=resolved_channel.channel_id,
+            stage="video",
+            status="completed",
+            input_hash=video_input_hash,
+            output_files=stage_output_files,
+        )
+
         if clean_tmp and tmp_clips_dir.is_dir():
             shutil.rmtree(tmp_clips_dir)
             logger.info("Job %s: directorio temporal eliminado (%s).", job_id, tmp_clips_dir)
@@ -714,12 +848,13 @@ def run_video_stage(
         )
 
         logger.info(
-            "Etapa 03 completada: job=%s, modo=%s, duracion=%.2fs, encoder=%s, subtítulos=%s",
+            "Etapa 03 completada: job=%s, modo=%s, duracion=%.2fs, encoder=%s, subtítulos=%s, visual_qa=%s",
             job_id,
             visual.mode,
             video_duration,
             selected_encoder,
             subtitles_burned,
+            visual_qa_status or "SKIPPED",
         )
 
         return VideoStageResult(
@@ -731,8 +866,21 @@ def run_video_stage(
             duration_delta_ms=delta_ms,
             image_cost_usd=image_cost_usd,
             skipped=False,
+            visual_qa_status=visual_qa_status,
+            contact_sheet_path=contact_sheet_path,
+            visual_qa_report_path=visual_qa_report_path,
         )
     except Exception as exc:
+        record_stage_status(
+            run_dir,
+            job_id=job_id,
+            channel_id=resolved_channel.channel_id,
+            stage="video",
+            status="failed",
+            input_hash=video_input_hash,
+            output_files=[],
+            error=str(exc)[:1000],
+        )
         update_job_stage(
             job_id,
             status="failed",
