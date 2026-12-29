@@ -39,6 +39,8 @@ export interface JobListItem {
   test_mode: boolean;
   duration_sec: number | null;
   estimated_cost_usd: number;
+  disk_usage_bytes?: number;
+  cleanable_bytes?: number;
   created_at: string;
   updated_at: string;
   error_message: string | null;
@@ -51,6 +53,53 @@ export interface JobListItem {
   video_url?: string | null;
   stages: StageStatusMap;
   active_task: BackgroundTask | null;
+}
+
+export interface PruneOrphansResponse {
+  pruned_count: number;
+  pruned_job_ids: string[];
+  skipped_running_count: number;
+}
+
+export interface DeleteJobResponse {
+  deleted: boolean;
+  job_id: string;
+  removed_dir: boolean;
+}
+
+export interface BulkDeleteJobsResponse {
+  deleted_count: number;
+  deleted_job_ids: string[];
+  skipped_running: string[];
+  not_found: string[];
+}
+
+export interface JobsOverviewResponse {
+  jobs: JobListItem[];
+  total_runs_bytes: number;
+  total_cleanable_bytes: number;
+}
+
+export interface CleanIntermediatesResponse {
+  job_id: string;
+  freed_bytes: number;
+  remaining_bytes: number;
+  removed_items: string[];
+  include_final_video: boolean;
+}
+
+export interface CleanAllIntermediatesResponse {
+  cleaned_jobs_count: number;
+  skipped_running_count: number;
+  freed_bytes: number;
+  total_runs_bytes: number;
+  include_final_video: boolean;
+  jobs: Array<{
+    job_id: string;
+    freed_bytes: number;
+    remaining_bytes: number;
+    removed_items: string[];
+  }>;
 }
 
 export interface Chapter {

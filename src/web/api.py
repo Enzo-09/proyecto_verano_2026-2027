@@ -38,6 +38,7 @@ from src.analytics import build_experiments_summary
 from src.batch import BatchQueueItem, load_batch_queue
 from src.db import (
     count_jobs_by_channel,
+    delete_jobs_by_ids,
     get_daily_upload_stats,
     get_job,
     get_processed_source_ids,
@@ -142,6 +143,214 @@ METADATA_FILENAME = "06_metadata.json"
 THUMBNAIL_PNG_FILENAME = "06_thumbnail.png"
 THUMBNAIL_JPG_FILENAME = "06_thumbnail.jpg"
 ERROR_LOG_FILENAME = "error.log"
+
+JOB_ARTIFACT_FILENAMES: frozenset[str] = frozenset(
+    {
+        JOB_CONFIG_FILENAME,
+        "01_source.json",
+        SCRIPT_FILENAME,
+        BLUEPRINT_FILENAME,
+        "02a_historical_card.json",
+        "02a_fact_sheet.json",
+        "02a_fact_pack.json",
+        "02a_story_bible.json",
+        "02a_sleep_scene_bible.json",
+        "02a_blocks_progress.json",
+        SCRIPT_QA_FILENAME,
+        AUDIO_MANIFEST_FILENAME,
+        "03_voice_clean.wav",
+        MASTER_AUDIO_FILENAME,
+        "04_timestamps.json",
+        "04_subtitles.ass",
+        VIDEO_MANIFEST_FILENAME,
+        FINAL_VIDEO_FILENAME,
+        "05_captions.srt",
+        METADATA_FILENAME,
+        THUMBNAIL_PNG_FILENAME,
+        THUMBNAIL_JPG_FILENAME,
+        ERROR_LOG_FILENAME,
+    }
+)
+
+
+class BulkDeleteJobsRequest(StrictModel):
+    """Payload para eliminar múltiples jobs en lote (DB + carpeta `runs/{job_id}`)."""
+
+    job_ids: list[str] = Field(min_length=1)
+
+
+class CleanIntermediatesRequest(StrictModel):
+    """Payload opcional para liberar archivos intermedios pesados de un job o todos los finalizados."""
+
+    include_final_video: bool = False
+
+
+INTERMEDIATE_DIR_NAMES: tuple[str, ...] = ("tmp_clips", "clips")
+INTERMEDIATE_FILE_NAMES: tuple[str, ...] = (
+    "03_voice_clean.wav",
+    MASTER_AUDIO_FILENAME,
+    "05_final_preview_2m.mp4",
+)
+
+
+def _path_size_bytes(path: Path) -> int:
+    """Calcula el tamaño en bytes de un archivo o directorio (ignorando symlinks)."""
+    try:
+        if path.is_symlink() or not path.exists():
+            return 0
+        if path.is_file():
+            return path.stat().st_size
+        if not path.is_dir():
+            return 0
+    except OSError:
+        return 0
+
+    total = 0
+    stack: list[Path] = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                        elif entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def _collect_intermediate_targets(
+    run_dir: Path,
+    *,
+    include_final_video: bool = False,
+) -> list[Path]:
+    """Devuelve rutas de archivos/directorios intermedios dentro de `run_dir`."""
+    if not run_dir.is_dir() or run_dir.is_symlink():
+        return []
+    targets: list[Path] = []
+    seen: set[Path] = set()
+
+    for dirname in INTERMEDIATE_DIR_NAMES:
+        candidate = run_dir / dirname
+        if candidate.exists() and not candidate.is_symlink() and candidate.is_dir():
+            targets.append(candidate)
+            seen.add(candidate)
+
+    file_names = list(INTERMEDIATE_FILE_NAMES)
+    if include_final_video:
+        file_names.append(FINAL_VIDEO_FILENAME)
+
+    for filename in file_names:
+        candidate = run_dir / filename
+        if candidate.exists() and not candidate.is_symlink() and candidate.is_file():
+            targets.append(candidate)
+            seen.add(candidate)
+
+    # También limpiar temporales sueltos (*.tmp.mp4, *.tmp.wav, .*.tmp.*)
+    try:
+        for entry in run_dir.iterdir():
+            if entry in seen or entry.is_symlink() or not entry.is_file():
+                continue
+            lower_name = entry.name.lower()
+            if ".tmp." in lower_name or lower_name.endswith(".tmp"):
+                targets.append(entry)
+                seen.add(entry)
+    except OSError:
+        pass
+
+    return targets
+
+
+def _clean_job_intermediates_on_disk(
+    run_dir: Path,
+    *,
+    include_final_video: bool = False,
+) -> tuple[int, int, list[str]]:
+    """Borra archivos intermedios de `run_dir` y devuelve `(freed_bytes, remaining_bytes, removed_items)`."""
+    targets = _collect_intermediate_targets(run_dir, include_final_video=include_final_video)
+    freed_bytes = 0
+    removed_items: list[str] = []
+
+    for target in targets:
+        size = _path_size_bytes(target)
+        try:
+            if target.is_dir():
+                shutil.rmtree(target)
+                removed_items.append(f"{target.name}/")
+            else:
+                target.unlink(missing_ok=True)
+                removed_items.append(target.name)
+            freed_bytes += size
+        except OSError:
+            continue
+
+    remaining_bytes = _path_size_bytes(run_dir)
+    return freed_bytes, remaining_bytes, removed_items
+
+
+def _resolve_safe_job_dir(runs_root: Path, job_id: str) -> tuple[str, Path]:
+    """Valida `job_id` y garantiza que `runs/{job_id}` resuelva estrictamente dentro de `runs/`."""
+    safe_id = _validate_job_id(job_id)
+    base_resolved = runs_root.resolve()
+    raw_candidate = base_resolved / safe_id
+    if raw_candidate.is_symlink():
+        raise HTTPException(status_code=403, detail="No se permiten enlaces simbólicos en `runs/`.")
+    candidate = raw_candidate.resolve()
+    try:
+        candidate.relative_to(base_resolved)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="Path traversal no permitido fuera de `runs/`.",
+        ) from exc
+    if candidate == base_resolved:
+        raise HTTPException(status_code=400, detail="Identificador de job inválido.")
+    return safe_id, candidate
+
+
+def is_orphan_job_dir(run_dir: Path) -> bool:
+    """Devuelve True si la carpeta del job no existe o no contiene ningún archivo de config/salida."""
+    if not run_dir.is_dir():
+        return True
+    return not any((run_dir / filename).is_file() for filename in JOB_ARTIFACT_FILENAMES)
+
+
+def prune_orphan_jobs(
+    *,
+    runs_dir: str | Path = "runs",
+    db_path: str | Path | None = None,
+    active_job_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Elimina de SQLite los jobs cuya carpeta `runs/{job_id}` falta o no tiene config/salidas."""
+    runs_root = Path(runs_dir)
+    protected = active_job_ids or set()
+    rows = list_jobs(db_path=db_path)
+
+    orphan_ids: list[str] = []
+    skipped_running = 0
+
+    for row in rows:
+        job_id = str(row["job_id"])
+        if job_id in protected:
+            if is_orphan_job_dir(runs_root / job_id):
+                skipped_running += 1
+            continue
+        if is_orphan_job_dir(runs_root / job_id):
+            orphan_ids.append(job_id)
+
+    deleted_count = delete_jobs_by_ids(orphan_ids, db_path=db_path)
+    return {
+        "pruned_count": deleted_count,
+        "pruned_job_ids": orphan_ids,
+        "skipped_running_count": skipped_running,
+    }
 
 ALLOWED_RERUN_STAGES = ("audio", "video", "package")
 JOB_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -1762,6 +1971,12 @@ def create_app(
             if worker_state.get("stage"):
                 effective_stage = str(worker_state["stage"])
 
+        disk_usage_bytes = _path_size_bytes(run_dir)
+        cleanable_bytes = sum(
+            _path_size_bytes(t)
+            for t in _collect_intermediate_targets(run_dir, include_final_video=False)
+        )
+
         return {
             "job_id": job_id,
             "channel_id": job_row["channel_id"],
@@ -1773,6 +1988,8 @@ def create_app(
             "test_mode": bool(job_row["test_mode"]),
             "duration_sec": duration_sec,
             "estimated_cost_usd": float(job_row.get("estimated_cost_usd") or 0.0),
+            "disk_usage_bytes": disk_usage_bytes,
+            "cleanable_bytes": cleanable_bytes,
             "created_at": job_row["created_at"],
             "updated_at": job_row["updated_at"],
             "error_message": job_row.get("error_message"),
@@ -3345,7 +3562,196 @@ def create_app(
     def get_jobs() -> dict[str, Any]:
         rows = list_jobs(db_path=db_path)
         items = [_build_job_list_item(row) for row in rows]
-        return {"jobs": items}
+        total_runs_bytes = _path_size_bytes(runs_root)
+        total_cleanable_bytes = sum(int(item.get("cleanable_bytes") or 0) for item in items)
+        return {
+            "jobs": items,
+            "total_runs_bytes": total_runs_bytes,
+            "total_cleanable_bytes": total_cleanable_bytes,
+        }
+
+    def _is_job_busy_for_delete(job_id: str, job_row: dict[str, Any]) -> bool:
+        task = tasks.get(job_id)
+        return (
+            studio_worker.is_job_active_or_queued(job_id)
+            or (task is not None and task.get("status") == "running")
+            or upload_mgr.is_job_pending_or_active(job_id)
+            or str(job_row.get("status") or "") == "running"
+        )
+
+    def _delete_job_disk_and_db(safe_id: str, run_dir: Path) -> bool:
+        removed_dir = False
+        if run_dir.exists():
+            if not run_dir.is_dir():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"La ruta del job `{safe_id}` no es un directorio válido.",
+                )
+            shutil.rmtree(run_dir)
+            removed_dir = True
+        delete_jobs_by_ids([safe_id], db_path=db_path)
+        studio_worker.forget_jobs([safe_id])
+        return removed_dir
+
+    @api.post("/api/jobs/prune-orphans")
+    def prune_orphans() -> dict[str, Any]:
+        rows = list_jobs(db_path=db_path)
+        active_ids: set[str] = set()
+        for row in rows:
+            jid = str(row["job_id"])
+            task = tasks.get(jid)
+            if (
+                studio_worker.is_job_active(jid)
+                or (task is not None and task.get("status") == "running")
+                or upload_mgr.is_job_pending_or_active(jid)
+            ):
+                active_ids.add(jid)
+
+        result = prune_orphan_jobs(
+            runs_dir=runs_root,
+            db_path=db_path,
+            active_job_ids=active_ids,
+        )
+        if result["pruned_job_ids"]:
+            studio_worker.forget_jobs(result["pruned_job_ids"])
+        return result
+
+    @api.post("/api/jobs/bulk-delete")
+    def bulk_delete_jobs(payload: BulkDeleteJobsRequest) -> dict[str, Any]:
+        unique_pairs: list[tuple[str, Path]] = []
+        seen: set[str] = set()
+        for raw_id in payload.job_ids:
+            safe_id, run_dir = _resolve_safe_job_dir(runs_root, raw_id)
+            if safe_id not in seen:
+                seen.add(safe_id)
+                unique_pairs.append((safe_id, run_dir))
+
+        deleted_ids: list[str] = []
+        skipped_running: list[str] = []
+        not_found: list[str] = []
+
+        for safe_id, run_dir in unique_pairs:
+            job_row = get_job(safe_id, db_path=db_path)
+            if job_row is None:
+                not_found.append(safe_id)
+                continue
+            if _is_job_busy_for_delete(safe_id, job_row):
+                skipped_running.append(safe_id)
+                continue
+            _delete_job_disk_and_db(safe_id, run_dir)
+            deleted_ids.append(safe_id)
+
+        if not deleted_ids:
+            if skipped_running:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "No se pueden eliminar jobs que están en ejecución o en cola activa: "
+                        + ", ".join(skipped_running)
+                    ),
+                )
+            raise HTTPException(
+                status_code=404,
+                detail="Ninguno de los jobs solicitados fue encontrado: " + ", ".join(not_found),
+            )
+
+        return {
+            "deleted_count": len(deleted_ids),
+            "deleted_job_ids": deleted_ids,
+            "skipped_running": skipped_running,
+            "not_found": not_found,
+        }
+
+    @api.post("/api/jobs/clean-all-intermediates")
+    def clean_all_intermediates(
+        payload: CleanIntermediatesRequest | None = None,
+    ) -> dict[str, Any]:
+        include_final_video = bool(payload.include_final_video) if payload is not None else False
+        rows = list_jobs(db_path=db_path)
+        cleaned_jobs: list[dict[str, Any]] = []
+        total_freed = 0
+        skipped_running = 0
+
+        for row in rows:
+            jid = str(row["job_id"])
+            status = str(row.get("status") or "")
+            if _is_job_busy_for_delete(jid, row) or status not in TERMINAL_JOB_STATUSES:
+                skipped_running += 1
+                continue
+            try:
+                safe_id, run_dir = _resolve_safe_job_dir(runs_root, jid)
+            except HTTPException:
+                continue
+            if not run_dir.is_dir():
+                continue
+            freed_bytes, remaining_bytes, removed_items = _clean_job_intermediates_on_disk(
+                run_dir,
+                include_final_video=include_final_video,
+            )
+            if removed_items:
+                total_freed += freed_bytes
+                cleaned_jobs.append(
+                    {
+                        "job_id": safe_id,
+                        "freed_bytes": freed_bytes,
+                        "remaining_bytes": remaining_bytes,
+                        "removed_items": removed_items,
+                    }
+                )
+
+        return {
+            "cleaned_jobs_count": len(cleaned_jobs),
+            "skipped_running_count": skipped_running,
+            "freed_bytes": total_freed,
+            "total_runs_bytes": _path_size_bytes(runs_root),
+            "include_final_video": include_final_video,
+            "jobs": cleaned_jobs,
+        }
+
+    @api.post("/api/jobs/{job_id}/clean-intermediates")
+    def clean_single_job_intermediates(
+        job_id: str,
+        payload: CleanIntermediatesRequest | None = None,
+    ) -> dict[str, Any]:
+        include_final_video = bool(payload.include_final_video) if payload is not None else False
+        safe_id, run_dir = _resolve_safe_job_dir(runs_root, job_id)
+        job_row = get_job(safe_id, db_path=db_path)
+        if job_row is None:
+            raise HTTPException(status_code=404, detail=f"Job no encontrado: {safe_id}")
+        if _is_job_busy_for_delete(safe_id, job_row):
+            raise HTTPException(
+                status_code=409,
+                detail=f"No se puede limpiar el job `{safe_id}` porque está en ejecución o en cola activa.",
+            )
+        freed_bytes, remaining_bytes, removed_items = _clean_job_intermediates_on_disk(
+            run_dir,
+            include_final_video=include_final_video,
+        )
+        return {
+            "job_id": safe_id,
+            "freed_bytes": freed_bytes,
+            "remaining_bytes": remaining_bytes,
+            "removed_items": removed_items,
+            "include_final_video": include_final_video,
+        }
+
+    @api.delete("/api/jobs/{job_id}")
+    def delete_job_endpoint(job_id: str) -> dict[str, Any]:
+        safe_id, run_dir = _resolve_safe_job_dir(runs_root, job_id)
+        job_row = get_job(safe_id, db_path=db_path)
+        if job_row is None:
+            raise HTTPException(status_code=404, detail=f"Job no encontrado: {safe_id}")
+        if _is_job_busy_for_delete(safe_id, job_row):
+            raise HTTPException(
+                status_code=409,
+                detail=f"No se puede eliminar el job `{safe_id}` porque está en ejecución o en cola activa.",
+            )
+        removed_dir = _delete_job_disk_and_db(safe_id, run_dir)
+        return {
+            "deleted": True,
+            "job_id": safe_id,
+            "removed_dir": removed_dir,
+        }
 
     @api.get("/api/jobs/{job_id}")
     def get_job_detail(job_id: str) -> dict[str, Any]:

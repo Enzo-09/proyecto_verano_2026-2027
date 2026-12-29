@@ -195,6 +195,32 @@ def list_jobs(db_path: str | Path | None = None) -> list[dict[str, Any]]:
     return [_row_to_job(row) for row in rows]
 
 
+def delete_jobs_by_ids(
+    job_ids: list[str] | tuple[str, ...] | set[str],
+    *,
+    db_path: str | Path | None = None,
+) -> int:
+    """Elimina los jobs indicados de `jobs`, `job_queue` y `video_metrics` en una transacción."""
+    unique_ids = [str(jid) for jid in dict.fromkeys(job_ids) if str(jid).strip()]
+    if not unique_ids:
+        return 0
+    placeholders = ", ".join("?" for _ in unique_ids)
+    with _connect(db_path) as conn:
+        conn.execute(
+            f"DELETE FROM job_queue WHERE job_id IN ({placeholders})",
+            unique_ids,
+        )
+        conn.execute(
+            f"DELETE FROM video_metrics WHERE job_id IN ({placeholders})",
+            unique_ids,
+        )
+        cursor = conn.execute(
+            f"DELETE FROM jobs WHERE job_id IN ({placeholders})",
+            unique_ids,
+        )
+        return int(cursor.rowcount)
+
+
 def count_jobs_by_channel(channel_id: str, db_path: str | Path | None = None) -> int:
     """Devuelve la cantidad de jobs registrados en SQLite para un canal dado."""
     with _connect(db_path) as conn:

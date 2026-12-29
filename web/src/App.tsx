@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { fetchCatalog, fetchJobs, fetchQueueStatus } from "./api";
+import { fetchCatalog, fetchJobsOverview, fetchQueueStatus } from "./api";
 import { ChannelsPromptsAssetsView } from "./components/ChannelsPromptsAssetsView";
 import { ExperimentsView } from "./components/ExperimentsView";
 import { JobDetail } from "./components/JobDetail";
@@ -43,6 +43,8 @@ export function App() {
   const [studioTab, setStudioTab] = useState<StudioSubTab>("thumbnails");
 
   const [jobs, setJobs] = useState<JobListItem[]>([]);
+  const [totalRunsBytes, setTotalRunsBytes] = useState<number>(0);
+  const [totalCleanableBytes, setTotalCleanableBytes] = useState<number>(0);
   const [jobsLoading, setJobsLoading] = useState<boolean>(true);
   const [jobsError, setJobsError] = useState<string | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
@@ -60,8 +62,10 @@ export function App() {
   const loadJobs = useCallback(async () => {
     setJobsLoading(true);
     try {
-      const list = await fetchJobs();
-      setJobs(list);
+      const overview = await fetchJobsOverview();
+      setJobs(overview.jobs);
+      setTotalRunsBytes(overview.total_runs_bytes ?? 0);
+      setTotalCleanableBytes(overview.total_cleanable_bytes ?? 0);
       setJobsError(null);
     } catch (err) {
       setJobsError(err instanceof Error ? err.message : String(err));
@@ -323,10 +327,30 @@ export function App() {
             ) : (
               <JobsTable
                 jobs={jobs}
+                totalRunsBytes={totalRunsBytes}
+                totalCleanableBytes={totalCleanableBytes}
                 loading={jobsLoading}
                 error={jobsError}
                 onRefresh={() => void loadJobs()}
                 onSelectJob={setSelectedJobId}
+                onJobsDeleted={(deletedIds) => {
+                  const deletedSet = new Set(deletedIds);
+                  setJobs((prev) => {
+                    const remaining = prev.filter((item) => !deletedSet.has(item.job_id));
+                    const removedBytes = prev
+                      .filter((item) => deletedSet.has(item.job_id))
+                      .reduce((acc, item) => acc + (item.disk_usage_bytes ?? 0), 0);
+                    const removedCleanable = prev
+                      .filter((item) => deletedSet.has(item.job_id))
+                      .reduce((acc, item) => acc + (item.cleanable_bytes ?? 0), 0);
+                    setTotalRunsBytes((bytes) => Math.max(0, bytes - removedBytes));
+                    setTotalCleanableBytes((bytes) => Math.max(0, bytes - removedCleanable));
+                    return remaining;
+                  });
+                  setSelectedJobId((current) =>
+                    current && deletedSet.has(current) ? null : current,
+                  );
+                }}
               />
             ))}
 

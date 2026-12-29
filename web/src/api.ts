@@ -4,23 +4,29 @@ import type {
   BatchTemplateItem,
   BatchUploadPayload,
   BatchUploadResponse,
+  BulkDeleteJobsResponse,
   CatalogLoopItem,
   CatalogMusicItem,
   ChannelConfig,
   ChannelRecord,
   ChannelsAuthStatusResponse,
+  CleanAllIntermediatesResponse,
+  CleanIntermediatesResponse,
   CreateJobPayload,
   CreateJobResponse,
   CuratedTTSVoice,
+  DeleteJobResponse,
   DisconnectChannelAuthResponse,
   ExperimentsResponse,
   JobDetailResponse,
   JobListItem,
   JobScriptResponse,
+  JobsOverviewResponse,
   MetadataDocument,
   MetadataPatchPayload,
   PromptDetailResponse,
   PromptListItem,
+  PruneOrphansResponse,
   QueueSnapshotResponse,
   RedditSearchResponse,
   RegenerateSceneImagePayload,
@@ -97,6 +103,55 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 export async function fetchJobs(): Promise<JobListItem[]> {
   const data = await requestJson<{ jobs: JobListItem[] }>("/api/jobs");
   return data.jobs;
+}
+
+export async function fetchJobsOverview(): Promise<JobsOverviewResponse> {
+  return requestJson<JobsOverviewResponse>("/api/jobs");
+}
+
+export async function pruneOrphanJobs(): Promise<PruneOrphansResponse> {
+  return requestJson<PruneOrphansResponse>("/api/jobs/prune-orphans", {
+    method: "POST",
+  });
+}
+
+export async function cleanJobIntermediates(
+  jobId: string,
+  options?: { include_final_video?: boolean },
+): Promise<CleanIntermediatesResponse> {
+  return requestJson<CleanIntermediatesResponse>(
+    `/api/jobs/${encodeURIComponent(jobId)}/clean-intermediates`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        include_final_video: Boolean(options?.include_final_video),
+      }),
+    },
+  );
+}
+
+export async function cleanAllJobIntermediates(options?: {
+  include_final_video?: boolean;
+}): Promise<CleanAllIntermediatesResponse> {
+  return requestJson<CleanAllIntermediatesResponse>("/api/jobs/clean-all-intermediates", {
+    method: "POST",
+    body: JSON.stringify({
+      include_final_video: Boolean(options?.include_final_video),
+    }),
+  });
+}
+
+export async function deleteJob(jobId: string): Promise<DeleteJobResponse> {
+  return requestJson<DeleteJobResponse>(`/api/jobs/${encodeURIComponent(jobId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function bulkDeleteJobs(jobIds: string[]): Promise<BulkDeleteJobsResponse> {
+  return requestJson<BulkDeleteJobsResponse>("/api/jobs/bulk-delete", {
+    method: "POST",
+    body: JSON.stringify({ job_ids: jobIds }),
+  });
 }
 
 export async function fetchJobDetail(jobId: string): Promise<JobDetailResponse> {

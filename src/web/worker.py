@@ -1015,10 +1015,27 @@ class StudioWorker:
             for line in recent
         ]
 
+    def is_job_active(self, job_id: str) -> bool:
+        """Devuelve True si el job está actualmente en ejecución en algún carril."""
+        return job_id in self._active_jobs_by_id
+
     def is_job_active_or_queued(self, job_id: str) -> bool:
         if job_id in self._active_jobs_by_id:
             return True
         return any(item.job_id == job_id for item in self._pending_jobs)
+
+    def forget_jobs(self, job_ids: set[str] | list[str]) -> None:
+        """Elimina de la memoria del worker jobs ya purgados (ignorando los activos)."""
+        targets = {str(jid) for jid in job_ids if str(jid) not in self._active_jobs_by_id}
+        if not targets:
+            return
+        self._pending_jobs = [item for item in self._pending_jobs if item.job_id not in targets]
+        for jid in targets:
+            self._job_states.pop(jid, None)
+            self._logs_by_job.pop(jid, None)
+        if self._recent_jobs:
+            remaining = [item for item in self._recent_jobs if item.get("job_id") not in targets]
+            self._recent_jobs = deque(remaining, maxlen=self._recent_jobs.maxlen)
 
     def subscribe(self, job_id: str) -> asyncio.Queue[dict[str, Any]]:
         sub: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1000)
