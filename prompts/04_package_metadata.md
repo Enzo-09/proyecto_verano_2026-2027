@@ -27,7 +27,9 @@ REGLAS CRÍTICAS:
      * Usá solo entidades, cifras, fechas y lugares de la ENTRADA VERIFICADA.
      * PROHIBIDO subtítulos tipo ensayo (": Theories and Evidence", ": History and Theories", ": Facts and Theories", ": Mystery Explained", ": Analysis", ": Teorías y Evidencias") y guiones largos con rangos de años al final (`— <AÑO_INICIO>–<AÑO_FIN>`).
    - En `sleep_history`:
-     * Incluí `| Sleep History` al final de LAS 5 OPCIONES, dejando clara la época/tema.
+     * Usá inglés idiomático natural (prohibido adjetivos sueltos como `"in the 1850s Appalachian"` en lugar de `"in the 1850s Appalachians"` o `"1850s Appalachia"`).
+     * Prohibido términos anacrónicos pre-automóvil (`"Drive"` -> `"Carriage Ride"`, `"Journey"`, `"Walk"`) y palabras de suspenso/clickbait (`"Mystery"`, `"Secret"`, `"Shocking"`, `"Dark Truth"`).
+     * Terminá cada opción en `| Sleep History` o `| Bedtime History` con longitud objetivo de 48–68 caracteres totales.
 2. EYEBROW (`thumbnail_eyebrow`):
    - Entre 2 y 4 palabras (MÁXIMO absoluto 5 palabras), en formato ultracorto `AÑO/ERA · LUGAR` (ej.: `1250 BC · AEGEAN`, `BRONZE AGE · CYPRUS`), usando `{{historical_card_date_label}}`.
    - PROHIBIDO combinar nombre de era + siglo + BC/AD en el mismo campo (ej. PROHIBIDO `'Late Bronze Age · 13th Century BC'`). Elegí SOLO año/siglo o SOLO nombre corto de era junto al lugar.

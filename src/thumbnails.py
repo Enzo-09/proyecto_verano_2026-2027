@@ -30,6 +30,7 @@ from pydantic import ValidationError
 from src.metadata_gen import (
     BLUEPRINT_FILENAME,
     HISTORICAL_CARD_FILENAME,
+    STORY_BIBLE_FILENAME,
     normalize_thumbnail_hooks,
     resolve_verified_eyebrow,
 )
@@ -40,6 +41,8 @@ from src.models import (
     Scene,
     ScriptBlueprint,
     ScriptDocument,
+    SleepSceneBible,
+    StoryBible,
     ThumbnailVariantMeta,
     load_json_model,
 )
@@ -72,6 +75,9 @@ THUMB_VARIANTS_DIRNAME = "thumb_variants"
 VARIANT_FILENAMES: tuple[str, ...] = ("variant_1.png", "variant_2.png", "variant_3.png")
 
 DEFAULT_TEMPLATES_DIR = Path("templates/thumbnails")
+DEFAULT_PROMPTS_DIR = Path("prompts")
+PROMPT_SLEEP_THUMBNAIL_BG = "04_thumbnail_bg_sleep.md"
+SLEEP_SCENE_BIBLE_FILENAME = "02a_sleep_scene_bible.json"
 DEFAULT_PREVIEWS_DIR = Path("runs/_thumb_previews")
 DEFAULT_LOOPS_DIR = Path("assets/loops")
 AVAILABLE_TEMPLATES: tuple[str, ...] = (
@@ -141,6 +147,37 @@ MOOD_INTENSITY_SCORES: dict[str, int] = {
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _DATA_URI_IMAGE_RE = re.compile(r"^data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+$")
+_SLEEP_LONG_NICHE_BADGE_RE = re.compile(
+    r"\b(?:relaxing\s+bedtime\s+history|history\s+for\s+sleep|sleep\s+stories\s+for\s+adults|"
+    r"boring\s+history\s+for\s+sleep|calm\s+history\s+narration|bedtime\s+history\s+for\s+sleep)\b",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_sleep_thumbnail_badge(badge: str) -> str:
+    """Oculta `subtitle_badge` largos de nicho/eslogan en `sleep_history.html` preservando eyebrows cortos."""
+    cleaned = " ".join((badge or "").strip().split())
+    if not cleaned:
+        return ""
+    if _SLEEP_LONG_NICHE_BADGE_RE.search(cleaned):
+        return ""
+    words = [w for w in re.split(r"[\s·•|/\-–—]+", cleaned) if w]
+    if len(words) > 4 or len(cleaned) > 32:
+        return ""
+    return cleaned
+
+
+def _compute_sleep_hook_font_size(hook_text: str) -> int:
+    """Calcula un `font-size` en px para que `hook_text` quepa en máximo 2 líneas sin cortes incómodos."""
+    cleaned = " ".join((hook_text or "").strip().split())
+    if not cleaned:
+        return 76
+    words = cleaned.split(" ")
+    max_word_len = max(len(w) for w in words)
+    total_len = len(cleaned)
+    size_by_word = int(610 / max(1.0, max_word_len * 0.66))
+    size_by_total = int(1120 / max(1.0, total_len * 0.65))
+    return max(48, min(80, size_by_word, size_by_total))
 _CHROMIUM_BINARIES = ("chromium", "chromium-browser", "google-chrome")
 _INSTALL_HINT = "Instalá Chromium para Playwright con: `uv run playwright install chromium`."
 
@@ -282,6 +319,9 @@ def render_thumbnail_html(
     if not cleaned_hook:
         raise ValueError("`hook_text` no puede estar vacío.")
     cleaned_badge = " ".join((subtitle_badge or "").strip().split())
+    is_sleep_template = path.name.lower() == "sleep_history.html"
+    if is_sleep_template:
+        cleaned_badge = _sanitize_sleep_thumbnail_badge(cleaned_badge)
 
     raw_html = path.read_text(encoding="utf-8")
     replacements = {
@@ -293,9 +333,16 @@ def render_thumbnail_html(
     for placeholder, value in replacements.items():
         raw_html = raw_html.replace(placeholder, value)
 
+    extra_blocks: list[str] = []
+    if is_sleep_template:
+        hook_px = _compute_sleep_hook_font_size(cleaned_hook)
+        extra_blocks.append(f":root {{ --hook-font-size: {hook_px}px; }}")
     cleaned_css = (extra_css or "").strip()
-    if cleaned_css and "</style>" in raw_html:
-        raw_html = raw_html.replace("</style>", f"\n    {cleaned_css}\n  </style>", 1)
+    if cleaned_css:
+        extra_blocks.append(cleaned_css)
+    if extra_blocks and "</style>" in raw_html:
+        injected = "\n    ".join(extra_blocks)
+        raw_html = raw_html.replace("</style>", f"\n    {injected}\n  </style>", 1)
     return raw_html
 
 
@@ -495,6 +542,139 @@ def _load_optional_historical_context(
     return historical_card, blueprint
 
 
+def _load_optional_sleep_story_context(
+    run_dir: Path,
+    *,
+    blueprint: ScriptBlueprint | None = None,
+) -> tuple[SleepSceneBible | None, StoryBible | None]:
+    sleep_scene_bible: SleepSceneBible | None = (
+        blueprint.sleep_scene_bible if blueprint is not None else None
+    )
+    story_bible: StoryBible | None = (
+        blueprint.story_bible if blueprint is not None else None
+    )
+    if sleep_scene_bible is None:
+        ssb_path = run_dir / SLEEP_SCENE_BIBLE_FILENAME
+        if ssb_path.is_file():
+            try:
+                sleep_scene_bible = load_json_model(SleepSceneBible, ssb_path)
+            except ValidationError:
+                pass
+    if story_bible is None:
+        sb_path = run_dir / STORY_BIBLE_FILENAME
+        if sb_path.is_file():
+            try:
+                story_bible = load_json_model(StoryBible, sb_path)
+            except ValidationError:
+                pass
+    return sleep_scene_bible, story_bible
+
+
+def build_sleep_thumbnail_bg_prompt(
+    *,
+    script: ScriptDocument | None = None,
+    blueprint: ScriptBlueprint | None = None,
+    historical_card: HistoricalCard | None = None,
+    sleep_scene_bible: SleepSceneBible | None = None,
+    story_bible: StoryBible | None = None,
+    metadata_bg_prompt: str | None = None,
+    prompts_dir: str | Path = DEFAULT_PROMPTS_DIR,
+) -> str:
+    """Construye el prompt 16:9 de pintura al óleo nocturna desde el Story Bible/Sleep Scene Bible."""
+    era = ""
+    for candidate in (
+        historical_card.exact_period if historical_card is not None else "",
+        story_bible.canonical_timeframe if story_bible is not None else "",
+        sleep_scene_bible.historical_setting if sleep_scene_bible is not None else "",
+        blueprint.era_and_setting if blueprint is not None else "",
+    ):
+        if candidate and candidate.strip():
+            era = candidate.strip()
+            break
+    era = era or "a quiet historical evening"
+
+    location = ""
+    for candidate in (
+        historical_card.specific_location if historical_card is not None else "",
+        story_bible.canonical_location if story_bible is not None else "",
+        (
+            sleep_scene_bible.location_progression[0]
+            if sleep_scene_bible is not None and sleep_scene_bible.location_progression
+            else ""
+        ),
+        sleep_scene_bible.historical_setting if sleep_scene_bible is not None else "",
+        blueprint.era_and_setting if blueprint is not None else "",
+        script.title if script is not None else "",
+    ):
+        if candidate and candidate.strip():
+            location = candidate.strip()
+            break
+    location = location or "a secluded historic landscape"
+
+    weather = ""
+    if blueprint is not None and blueprint.environment_lock is not None and blueprint.environment_lock.weather.strip():
+        weather = blueprint.environment_lock.weather.strip()
+
+    corpus_parts: list[str] = []
+    if sleep_scene_bible is not None:
+        corpus_parts.append(sleep_scene_bible.historical_setting)
+        corpus_parts.extend(sleep_scene_bible.location_progression)
+        corpus_parts.extend(sleep_scene_bible.sensory_palette)
+    if historical_card is not None:
+        corpus_parts.extend(historical_card.period_material_vocabulary)
+    if blueprint is not None:
+        corpus_parts.append(blueprint.era_and_setting)
+        corpus_parts.extend(blueprint.visual_anchors)
+    if metadata_bg_prompt:
+        corpus_parts.append(metadata_bg_prompt)
+    if script is not None:
+        corpus_parts.append(script.title)
+        if script.scenes:
+            corpus_parts.append(script.scenes[0].visual_prompt)
+    corpus_low = " ".join(p for p in corpus_parts if p).lower()
+
+    if not weather:
+        if any(tok in corpus_low for tok in ("rain", "drizzle", "downpour", "rainy")):
+            weather = "soft steady night rain"
+        elif any(tok in corpus_low for tok in ("snow", "winter", "frost", "snowfall")):
+            weather = "quiet falling snow at night"
+        elif any(tok in corpus_low for tok in ("fog", "mist", "misty")):
+            weather = "drifting evening mist"
+        elif any(tok in corpus_low for tok in ("wind", "breeze", "gale")):
+            weather = "cool nocturnal breeze"
+        else:
+            weather = "calm nocturnal mist"
+
+    if any(tok in corpus_low for tok in ("carriage", "stagecoach", "coach", "wagon")):
+        focal_object = "a weathered wooden carriage lit by a warm glowing oil lantern"
+    elif any(tok in corpus_low for tok in ("fireplace", "hearth", "embers", "chimney")):
+        focal_object = "a warm stone hearth fireplace with softly glowing amber embers"
+    elif any(tok in corpus_low for tok in ("candle", "tallow", "beeswax")):
+        focal_object = "a flickering tallow candle glowing beside aged wood and linen"
+    elif any(tok in corpus_low for tok in ("lighthouse", "harbor", "harbour", "pier", "dock")):
+        focal_object = "a warm amber harbour lantern shining softly above still dark water"
+    elif any(tok in corpus_low for tok in ("lantern", "lamp", "oil lamp")):
+        focal_object = "a warm glowing brass oil lantern casting amber light into the night"
+    else:
+        focal_object = "a warm glowing oil lantern beside weathered timber and stone"
+
+    tpl_path = Path(prompts_dir) / PROMPT_SLEEP_THUMBNAIL_BG
+    if tpl_path.is_file():
+        template_text = tpl_path.read_text(encoding="utf-8").strip()
+    else:
+        template_text = (
+            "Dark nocturnal oil painting, 16:9 widescreen composition set in {{era}}, {{location}}, "
+            "during {{weather}}, with {{focal_object}} warmly lit on the right 60% and dark negative space "
+            "on the left 40% for text, no text, no watermarks."
+        )
+    return (
+        template_text.replace("{{era}}", era)
+        .replace("{{location}}", location)
+        .replace("{{weather}}", weather)
+        .replace("{{focal_object}}", focal_object)
+    )
+
+
 def resolve_background_image(
     script: ScriptDocument,
     run_dir: str | Path,
@@ -554,7 +734,9 @@ def resolve_background_image(
             return img_path, scene.scene_id, 0.0
 
     bg_path = run_root / THUMBNAIL_BG_FILENAME
-    if not force_bg and _is_valid_image_file(bg_path) and has_right_side_visual_interest(bg_path):
+    if not force_bg and _is_valid_image_file(bg_path) and (
+        channel_cfg.channel_mode == "sleep_history" or has_right_side_visual_interest(bg_path)
+    ):
         logger.info("Miniatura: reutilizando fondo dedicado existente -> %s", bg_path)
         return bg_path, None, 0.0
 
@@ -568,7 +750,7 @@ def resolve_background_image(
 
     if isinstance(provider, MockPlaceholderImageProvider):
         logger.info(
-            "Miniatura: generando fondo temático de alto contraste a la derecha (tema=%s, modo=%s)...",
+            "Miniatura: generando fondo temático de emergencia (tema=%s, modo=%s)...",
             theme,
             channel_cfg.channel_mode,
         )
@@ -583,20 +765,49 @@ def resolve_background_image(
         )
         return saved_path, target_scene.scene_id, 0.0
 
+    if channel_cfg.channel_mode == "sleep_history":
+        sleep_scene_bible, story_bible = _load_optional_sleep_story_context(run_root, blueprint=blueprint)
+        prompt_to_use = build_sleep_thumbnail_bg_prompt(
+            script=script,
+            blueprint=blueprint,
+            historical_card=historical_card,
+            sleep_scene_bible=sleep_scene_bible,
+            story_bible=story_bible,
+            metadata_bg_prompt=bg_prompt,
+        )
+    else:
+        prompt_to_use = (bg_prompt or "").strip() or target_scene.visual_prompt
+
     logger.info(
         "Miniatura: generando imagen de fondo dedicada (%s, mood=%s)...",
         type(provider).__name__,
         target_scene.mood,
     )
-    prompt_to_use = (bg_prompt or "").strip() or target_scene.visual_prompt
-    saved_path, cost_usd = provider.generate(
-        prompt_to_use,
-        bg_path,
-        width=THUMBNAIL_WIDTH,
-        height=THUMBNAIL_HEIGHT,
-        seed=target_scene.scene_id,
-    )
-    if not has_right_side_visual_interest(saved_path):
+    try:
+        saved_path, cost_usd = provider.generate(
+            prompt_to_use,
+            bg_path,
+            width=THUMBNAIL_WIDTH,
+            height=THUMBNAIL_HEIGHT,
+            seed=target_scene.scene_id,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Miniatura: falló la generación de imagen de fondo (%s); usando silueta procedural de emergencia.",
+            exc,
+        )
+        saved_path = render_thumbnail_thematic_bg(
+            bg_path,
+            theme=theme,
+            channel_mode=channel_cfg.channel_mode,
+            variant_index=0,
+            width=THUMBNAIL_WIDTH,
+            height=THUMBNAIL_HEIGHT,
+            modern_era=modern_era,
+        )
+        return saved_path, target_scene.scene_id, 0.0
+
+    if channel_cfg.channel_mode != "sleep_history" and not has_right_side_visual_interest(saved_path):
         saved_path = render_thumbnail_thematic_bg(
             saved_path,
             theme=theme,
@@ -1051,9 +1262,70 @@ def _resolve_variant_backgrounds(
             )
             return paths[:count], 0.0
 
-    # En `sleep_history` modo atmosphere generamos fondos dedicados limpios (nunca frames de
-    # crossfade del video que podrían mezclar dos lunas o quedar oscuros).
-    if channel_cfg.visual.mode == "atmosphere" and channel_cfg.channel_mode == "sleep_history":
+    # En `sleep_history`, si el job llega con 0 imágenes de escena, generamos automáticamente
+    # 1 imagen de fondo 16:9 atmosférica específica del episodio desde el Story Bible/Sleep Scene Bible
+    # y dejamos la silueta procedural únicamente como fallback de emergencia ante fallo.
+    if channel_cfg.channel_mode == "sleep_history":
+        top_scenes = select_top_scene_images(script, run_dir, count=count)
+        if top_scenes:
+            paths = [img_path for _, img_path in top_scenes]
+            while len(paths) < count:
+                paths.append(paths[len(paths) % len(top_scenes)])
+            return paths[:count], 0.0
+
+        dedicated_bg = run_dir / THUMBNAIL_BG_FILENAME
+        if not force_bg and _is_valid_image_file(dedicated_bg):
+            logger.info("Miniaturas (sleep_history): reutilizando fondo atmosférico 16:9 -> %s", dedicated_bg)
+            return [dedicated_bg] * count, 0.0
+
+        if image_provider is not None:
+            provider = image_provider
+        elif test_mode:
+            provider = MockPlaceholderImageProvider(default_mood="calm")
+        else:
+            provider = build_image_provider(channel_cfg, fallback_to_mock=True)
+
+        if not isinstance(provider, MockPlaceholderImageProvider):
+            sleep_scene_bible, story_bible = _load_optional_sleep_story_context(run_dir, blueprint=blueprint)
+            sleep_prompt = build_sleep_thumbnail_bg_prompt(
+                script=script,
+                blueprint=blueprint,
+                historical_card=historical_card,
+                sleep_scene_bible=sleep_scene_bible,
+                story_bible=story_bible,
+                metadata_bg_prompt=bg_prompt,
+            )
+            logger.info(
+                "Miniaturas (sleep_history): 0 imágenes de escena; generando fondo atmosférico 16:9 (%s)...",
+                type(provider).__name__,
+            )
+            try:
+                saved_bg, cost_usd = provider.generate(
+                    sleep_prompt,
+                    dedicated_bg,
+                    width=THUMBNAIL_WIDTH,
+                    height=THUMBNAIL_HEIGHT,
+                    seed=1,
+                )
+                if _is_valid_image_file(saved_bg):
+                    return [saved_bg] * count, float(cost_usd)
+                logger.warning(
+                    "Miniaturas (sleep_history): imagen generada inválida en %s; usando silueta de emergencia.",
+                    saved_bg,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Miniaturas (sleep_history): falló la generación de imagen atmosférica (%s); "
+                    "usando silueta procedural de emergencia.",
+                    exc,
+                )
+        else:
+            logger.info(
+                "Miniaturas (sleep_history): sin proveedor de imagen activo (modo=%s); "
+                "usando silueta procedural de emergencia.",
+                "test_mode" if test_mode else "mock",
+            )
+
         variants_dir = run_dir / THUMB_VARIANTS_DIRNAME
         variants_dir.mkdir(parents=True, exist_ok=True)
         paths = []
@@ -1224,6 +1496,9 @@ def generate_thumbnail_variants_for_job(
         story_title=script.title,
         language=resolved_channel.language,
         count=len(VARIANT_FILENAMES),
+        eyebrow=metadata_eyebrow,
+        historical_card=historical_card,
+        channel_mode=resolved_channel.channel_mode,
     )
 
     backgrounds, image_cost = _resolve_variant_backgrounds(

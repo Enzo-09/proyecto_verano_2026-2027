@@ -79,6 +79,10 @@ from src.thumbnails import (
     THUMBNAIL_HEIGHT,
     THUMBNAIL_WIDTH,
     ThumbnailVariantRequest,
+    _load_optional_historical_context,
+    _load_optional_sleep_story_context,
+    _sanitize_sleep_thumbnail_badge,
+    build_sleep_thumbnail_bg_prompt,
     render_thumbnail_variants,
     resolve_template_path,
 )
@@ -3586,7 +3590,37 @@ def create_app(
                     }
                 )
 
-        return {"job_id": safe_id, "items": items}
+        recommended_bg_prompt: str | None = None
+        metadata = _try_load_model(MetadataDocument, run_dir / METADATA_FILENAME)
+        channel_cfg_for_media: ChannelConfig | None = None
+        try:
+            channel_cfg_for_media, _ = load_effective_channel_config(
+                run_dir,
+                str(job_row["channel_id"]),
+                channels_dir=channels_root,
+            )
+        except Exception:
+            channel_cfg_for_media = None
+
+        if channel_cfg_for_media is not None and channel_cfg_for_media.channel_mode == "sleep_history":
+            hc, bp = _load_optional_historical_context(run_dir)
+            ssb, sb = _load_optional_sleep_story_context(run_dir, blueprint=bp)
+            recommended_bg_prompt = build_sleep_thumbnail_bg_prompt(
+                script=script,
+                blueprint=bp,
+                historical_card=hc,
+                sleep_scene_bible=ssb,
+                story_bible=sb,
+                metadata_bg_prompt=metadata.thumbnail_bg_prompt if metadata is not None else None,
+            )
+        elif metadata is not None and metadata.thumbnail_bg_prompt:
+            recommended_bg_prompt = metadata.thumbnail_bg_prompt
+
+        return {
+            "job_id": safe_id,
+            "items": items,
+            "recommended_bg_prompt": recommended_bg_prompt,
+        }
 
     @api.post("/api/jobs/{job_id}/thumbnail/upload-bg", status_code=201)
     async def upload_thumbnail_background(
@@ -3749,13 +3783,17 @@ def create_app(
         ts_ms = int(time.time() * 1000)
         batch_token = uuid.uuid4().hex[:6]
 
+        effective_badge = payload.subtitle_badge.strip()
+        if primary_tpl.stem.lower() == "sleep_history":
+            effective_badge = _sanitize_sleep_thumbnail_badge(effective_badge)
+
         specs: list[ThumbnailVariantRequest] = []
         if payload.variants == 1:
             specs.append(
                 ThumbnailVariantRequest(
                     template_id=primary_tpl.stem,
                     hook_text=payload.hook_text,
-                    subtitle_badge=payload.subtitle_badge.strip(),
+                    subtitle_badge=effective_badge,
                     accent_color=payload.accent_color.upper(),
                     background_path=bg_abs,
                     output_path=variants_dir / f"preview_{ts_ms}_{batch_token}.png",
@@ -3769,7 +3807,7 @@ def create_app(
                 ThumbnailVariantRequest(
                     template_id=primary_tpl.stem,
                     hook_text=payload.hook_text,
-                    subtitle_badge=payload.subtitle_badge.strip(),
+                    subtitle_badge=effective_badge,
                     accent_color=payload.accent_color.upper(),
                     background_path=bg_abs,
                     output_path=variants_dir / f"preview_{ts_ms}_{batch_token}_a.png",
@@ -3780,7 +3818,7 @@ def create_app(
                 ThumbnailVariantRequest(
                     template_id=primary_tpl.stem,
                     hook_text=payload.hook_text,
-                    subtitle_badge=payload.subtitle_badge.strip(),
+                    subtitle_badge=effective_badge,
                     accent_color=alt_accent,
                     background_path=bg_abs,
                     output_path=variants_dir / f"preview_{ts_ms}_{batch_token}_b.png",
@@ -3796,7 +3834,7 @@ def create_app(
                     ThumbnailVariantRequest(
                         template_id=alt_tpl_id,
                         hook_text=payload.hook_text,
-                        subtitle_badge=payload.subtitle_badge.strip(),
+                        subtitle_badge=effective_badge,
                         accent_color=payload.accent_color.upper(),
                         background_path=bg_abs,
                         output_path=variants_dir / f"preview_{ts_ms}_{batch_token}_c.png",

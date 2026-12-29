@@ -320,3 +320,104 @@ def test_render_three_variants_and_select_updates_official_thumbnail_and_metadat
     assert updated_meta.thumbnail_params.subtitle_badge == "ARCTIC FILE"
     assert updated_meta.thumbnail_params.accent_color == chosen["accent_color"]
     assert updated_meta.thumbnail_params.background_path == "scenes/scene_0001.png"
+
+
+def test_thumbnail_studio_sleep_history_hides_long_niche_badge_and_suggests_bg_prompt(tmp_path: Path) -> None:
+    """En Thumbnail Studio para `sleep_history`, sugiere prompt Story Bible y oculta badges largos de nicho."""
+    from src.models import HistoricalCard
+
+    runs_dir = tmp_path / "runs"
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "studio_sleep.db"
+    init_db(db_path)
+
+    job_id = "20261229_sleep_studio"
+    create_job(
+        job_id,
+        "scifi_hfy_en",
+        status="completed",
+        current_stage="04_package",
+        test_mode=True,
+        db_path=db_path,
+    )
+    run_dir = runs_dir / job_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    save_json_model(
+        ScriptDocument(
+            job_id=job_id,
+            channel_id="scifi_hfy_en",
+            title="A Rainy Night in the 1850s Appalachians",
+            language="en",
+            target_duration_sec=60,
+            scenes=[
+                Scene(
+                    scene_id=1,
+                    chapter_title="Rain on the Road",
+                    narration_text="Rain taps softly on the wooden carriage roof.",
+                    visual_prompt="Lantern-lit wooden carriage on a muddy 1850s Appalachian road in steady rain",
+                    mood="calm",
+                )
+            ],
+        ),
+        run_dir / "02_script.json",
+    )
+    save_json_model(
+        HistoricalCard(
+            exact_period="1850s",
+            thumbnail_date_label="1850S",
+            specific_location="Appalachia",
+            verifiable_facts=["Carriages traveled mountain roads by oil lantern in the 1850s."],
+            period_material_vocabulary=["oil lantern", "wooden carriage"],
+        ),
+        run_dir / "02a_historical_card.json",
+    )
+    (run_dir / "06_thumbnail_bg.png").write_bytes(_make_png_bytes(1280, 720, (14, 22, 38)))
+
+    app = create_app(
+        runs_dir=runs_dir,
+        channels_dir=CHANNELS_DIR,
+        assets_dir=assets_dir,
+        templates_dir=TEMPLATES_DIR,
+        db_path=db_path,
+        web_dist_dir=tmp_path / "no_dist",
+    )
+    client = TestClient(app)
+
+    media_resp = client.get(f"/api/jobs/{job_id}/scenes-media")
+    assert media_resp.status_code == 200, media_resp.text
+    media_body = media_resp.json()
+    assert media_body["recommended_bg_prompt"]
+    assert "1850s" in media_body["recommended_bg_prompt"]
+    assert "Appalachia" in media_body["recommended_bg_prompt"]
+    assert "oil painting" in media_body["recommended_bg_prompt"].lower()
+
+    render_long = client.post(
+        f"/api/jobs/{job_id}/thumbnail/render",
+        json={
+            "template_id": "sleep_history",
+            "hook_text": "MIDNIGHT CARRIAGE",
+            "subtitle_badge": "RELAXING BEDTIME HISTORY FOR SLEEP",
+            "accent_color": "#EAB308",
+            "background_path": "06_thumbnail_bg.png",
+            "variants": 1,
+        },
+    )
+    assert render_long.status_code == 200, render_long.text
+    assert render_long.json()["variants"][0]["subtitle_badge"] == ""
+
+    render_short = client.post(
+        f"/api/jobs/{job_id}/thumbnail/render",
+        json={
+            "template_id": "sleep_history",
+            "hook_text": "BY LANTERN LIGHT",
+            "subtitle_badge": "1850S · APPALACHIA",
+            "accent_color": "#EAB308",
+            "background_path": "06_thumbnail_bg.png",
+            "variants": 1,
+        },
+    )
+    assert render_short.status_code == 200, render_short.text
+    assert render_short.json()["variants"][0]["subtitle_badge"] == "1850S · APPALACHIA"
+

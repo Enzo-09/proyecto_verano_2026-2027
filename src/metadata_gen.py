@@ -45,16 +45,25 @@ METADATA_FILENAME = "06_metadata.json"
 DEFAULT_THUMBNAIL_FILENAME = "thumbnail.png"
 PROMPT_PACKAGING_METADATA = "04_package_metadata.md"
 PROMPT_PACKAGING_METADATA_RETRY = "04_package_metadata_retry.md"
+PROMPT_PACKAGING_METADATA_SLEEP = "04_package_metadata_sleep.md"
+PROMPT_PACKAGING_METADATA_RETRY_SLEEP = "04_package_metadata_retry_sleep.md"
 
 DEFAULT_AUTO_CHAPTER_INTERVAL_SEC = 300
 MIN_EYEBROW_WORDS = 2
 IDEAL_MAX_EYEBROW_WORDS = 4
 MAX_EYEBROW_WORDS = 5
+SLEEP_MAX_EYEBROW_WORDS = 3
 MIN_HOOK_WORDS = 2
 MAX_HOOK_WORDS = 4
+SLEEP_MIN_HOOK_WORDS = 2
+SLEEP_MAX_HOOK_WORDS = 3
 FALLBACK_HOOK_MIN_WORDS = 2
 FALLBACK_HOOK_MAX_WORDS = 3
 FALLBACK_HOOK_MAX_CHARS = 20
+SLEEP_TITLE_MIN_CHARS = 48
+SLEEP_TITLE_MAX_CHARS = 68
+SLEEP_DESC_MIN_SENTENCES = 2
+SLEEP_DESC_MAX_SENTENCES = 3
 MAX_YOUTUBE_TITLE_CHARS = 100
 EXPECTED_THUMBNAIL_HOOKS = 3
 DEFAULT_MAX_TAGS = 15
@@ -86,6 +95,21 @@ _FALLBACK_HOOKS_ES: tuple[str, ...] = (
     "QUÉ PASÓ REALMENTE",
     "LA HISTORIA REAL",
     "MISTERIO SIN FIN",
+)
+_SLEEP_FALLBACK_HOOKS_EN: tuple[str, ...] = (
+    "BY LANTERN LIGHT",
+    "THE QUIET ROAD",
+    "MIDNIGHT CALM",
+    "SOFT NIGHT RAIN",
+    "WARM HEARTH GLOW",
+    "STILL NIGHT AIR",
+)
+_SLEEP_FALLBACK_HOOKS_ES: tuple[str, ...] = (
+    "LUZ DE FAROL",
+    "CAMINO SERENO",
+    "NOCHE EN CALMA",
+    "BAJO LA LLUVIA",
+    "SILENCIO NOCTURNO",
 )
 
 _TIMESTAMP_LINE_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?\s+\S")
@@ -262,13 +286,26 @@ def _extract_eyebrow_excluded_tokens(
     return excluded
 
 
-def _is_valid_fallback_hook(cleaned: str, *, excluded_tokens: set[str] | None = None) -> bool:
+def _is_valid_fallback_hook(
+    cleaned: str,
+    *,
+    excluded_tokens: set[str] | None = None,
+    channel_mode: str | None = None,
+    primary_title: str = "",
+) -> bool:
     """Valida que un hook de fallback tenga 2–3 palabras, <= 20 caracteres, sin años/eyebrow ni clichés."""
     if not cleaned or len(cleaned) > FALLBACK_HOOK_MAX_CHARS:
         return False
     words = [tok for tok in cleaned.split(" ") if tok]
     if not (FALLBACK_HOOK_MIN_WORDS <= len(words) <= FALLBACK_HOOK_MAX_WORDS):
         return False
+    if channel_mode == "sleep_history":
+        if _has_hyphenated_compound(cleaned):
+            return False
+        if _SLEEP_FORBIDDEN_CLICKBAIT_RE.search(cleaned):
+            return False
+        if primary_title and _hook_repeats_title_opening(cleaned, primary_title):
+            return False
     norm_hook = _normalize_match_text(cleaned)
     norm_no_apos = norm_hook.replace("'", "")
     for banned in BLACKLISTED_THUMBNAIL_HOOKS:
@@ -289,6 +326,8 @@ def _hook_candidates_from_text(
     text: str,
     *,
     excluded_tokens: set[str] | None = None,
+    channel_mode: str | None = None,
+    primary_title: str = "",
 ) -> list[str]:
     """Extrae candidatos cortos de alto impacto (2–3 palabras, <= 20 chars) sin años ni ciudades del eyebrow."""
     excluded = excluded_tokens or set()
@@ -323,7 +362,12 @@ def _hook_candidates_from_text(
             if slice_words and slice_words[-1].casefold() in _TRAILING_CONNECTORS:
                 continue
             candidate = " ".join(slice_words).upper()
-            if _is_valid_fallback_hook(candidate, excluded_tokens=excluded):
+            if _is_valid_fallback_hook(
+                candidate,
+                excluded_tokens=excluded,
+                channel_mode=channel_mode,
+                primary_title=primary_title,
+            ):
                 key = candidate.casefold()
                 if key not in seen:
                     seen.add(key)
@@ -343,11 +387,13 @@ def normalize_thumbnail_hooks(
     count: int = EXPECTED_THUMBNAIL_HOOKS,
     eyebrow: str | None = None,
     historical_card: HistoricalCard | None = None,
+    channel_mode: str | None = None,
 ) -> list[str]:
     """Sanitiza hooks con `sanitize_thumbnail_hook()` y garantiza exactamente `count` hooks únicos."""
     logger = get_logger(__name__)
     result: list[str] = []
     seen: set[str] = set()
+    primary_title = (title_options[0] if title_options else "") or story_title
     excluded_tokens = _extract_eyebrow_excluded_tokens(
         eyebrow=eyebrow,
         historical_card=historical_card,
@@ -358,7 +404,12 @@ def normalize_thumbnail_hooks(
             return False
         cleaned = sanitize_thumbnail_hook(raw_value)
         if fallback_mode:
-            if not _is_valid_fallback_hook(cleaned, excluded_tokens=excluded_tokens):
+            if not _is_valid_fallback_hook(
+                cleaned,
+                excluded_tokens=excluded_tokens,
+                channel_mode=channel_mode,
+                primary_title=primary_title,
+            ):
                 return False
         elif not _is_valid_hook_length(cleaned):
             return False
@@ -386,11 +437,19 @@ def normalize_thumbnail_hooks(
             count,
         )
         for title in (*(title_options or ()), story_title):
-            for derived in _hook_candidates_from_text(title, excluded_tokens=excluded_tokens):
+            for derived in _hook_candidates_from_text(
+                title,
+                excluded_tokens=excluded_tokens,
+                channel_mode=channel_mode,
+                primary_title=primary_title,
+            ):
                 if _add(derived, fallback_mode=True):
                     return result
 
-        defaults = _FALLBACK_HOOKS_EN if language.strip().lower().startswith("en") else _FALLBACK_HOOKS_ES
+        if channel_mode == "sleep_history":
+            defaults = _SLEEP_FALLBACK_HOOKS_EN if language.strip().lower().startswith("en") else _SLEEP_FALLBACK_HOOKS_ES
+        else:
+            defaults = _FALLBACK_HOOKS_EN if language.strip().lower().startswith("en") else _FALLBACK_HOOKS_ES
         for fallback in defaults:
             if _add(fallback, fallback_mode=True):
                 return result
@@ -509,8 +568,262 @@ _TRAILING_DASH_YEAR_RANGE_RE = re.compile(
     re.IGNORECASE,
 )
 _SLEEP_HISTORY_SUFFIX = "| Sleep History"
+_SLEEP_BEDTIME_HISTORY_SUFFIX = "| Bedtime History"
 _SLEEP_HISTORY_SUFFIX_RE = re.compile(r"\s*\|\s*sleep\s+history\s*$", re.IGNORECASE)
-_SLEEP_ALT_SUFFIX_RE = re.compile(r"\s*(?:\||[-–—])\s*(?:bedtime\s+history|history\s+for\s+sleep|sleep\s+story)\s*$", re.IGNORECASE)
+_SLEEP_BEDTIME_HISTORY_SUFFIX_RE = re.compile(r"\s*\|\s*bedtime\s+history\s*$", re.IGNORECASE)
+_SLEEP_ALT_SUFFIX_RE = re.compile(r"\s*(?:\||[-–—])\s*(?:history\s+for\s+sleep|sleep\s+story)\s*$", re.IGNORECASE)
+
+_SLEEP_DANGLING_ADJECTIVE_FIXES: dict[str, tuple[str, str]] = {
+    "appalachian": ("Appalachians", "Appalachians / Appalachia"),
+    "alpine": ("Alps", "Alps"),
+    "himalayan": ("Himalayas", "Himalayas"),
+    "carpathian": ("Carpathians", "Carpathians"),
+    "pyrenean": ("Pyrenees", "Pyrenees"),
+    "andean": ("Andes", "Andes"),
+    "highland": ("Highlands", "Highlands"),
+    "rocky": ("Rockies", "Rockies"),
+    "victorian": ("Victorian England", "Victorian England / Victorian London"),
+    "edwardian": ("Edwardian England", "Edwardian England"),
+    "medieval": ("Medieval Europe", "Medieval Europe"),
+    "colonial": ("Colonial America", "Colonial America"),
+    "georgian": ("Georgian London", "Georgian London"),
+    "tudor": ("Tudor England", "Tudor England"),
+    "elizabethan": ("Elizabethan England", "Elizabethan England"),
+}
+_SLEEP_DANGLING_ADJ_RE = re.compile(
+    r"\b(?P<prep>in|through|across|to|into|of)\s+(?P<art>the\s+)?(?P<decade>\d{4}s\s+)?"
+    r"(?P<adj>" + "|".join(_SLEEP_DANGLING_ADJECTIVE_FIXES) + r")\s*(?=$|[:,;?.—–-])",
+    re.IGNORECASE,
+)
+_SLEEP_FORBIDDEN_CLICKBAIT_RE = re.compile(
+    r"\b(?:mystery|mysteries|mysterious|secret|secrets|shocking|dark\s+truth|"
+    r"terrifying|creepy|haunted|haunting|unsolved|horrifying|nightmare|"
+    r"eerie|sinister|deadly|disturbing|chilling|gone\s+wrong|you\s+won['’]t\s+believe)\b",
+    re.IGNORECASE,
+)
+_SLEEP_PRE_AUTO_DRIVE_RE = re.compile(
+    r"\b(?:drive|driving|road\s+trip|highway|freeway|motorway|automobile|car\s+ride)\b",
+    re.IGNORECASE,
+)
+_PRE_AUTO_ERA_KEYWORDS_RE = re.compile(
+    r"\b(?:ancient|medieval|renaissance|victorian|colonial|frontier|antebellum|"
+    r"georgian|tudor|elizabethan|roman|greek|bronze\s+age|middle\s+ages|"
+    r"carriage|stagecoach|horse-drawn|wagon|"
+    r"(?:1st|2nd|3rd|[4-9]th|1[0-9]th)\s+century)\b",
+    re.IGNORECASE,
+)
+_HYPHENATED_COMPOUND_RE = re.compile(r"[A-Za-z0-9À-ÿ][-–—][A-Za-z0-9À-ÿ]")
+_VEHICLE_LOCOMOTION_RE = re.compile(
+    r"\b(?:carriage|stagecoach|coach|wagon|cart|sleigh|train|locomotive|"
+    r"boat|ship|ferry|canoe|barge|vessel|horseback|saddle|wheels|hooves)\b",
+    re.IGNORECASE,
+)
+_FOOT_LOCOMOTION_RE = re.compile(
+    r"\b(?:underfoot|beneath\s+(?:your|the)\s+feet|under\s+(?:your|the)\s+feet|"
+    r"on\s+foot|footsteps|footfalls|boots\s+(?:crunch|sink|splash|press))\b",
+    re.IGNORECASE,
+)
+_DRIVE_CARRIAGE_RE = re.compile(
+    r"\b(?:drive|driving)\s+(?:a|the|your|this)?\s*(?:carriage|stagecoach|coach|wagon)\b",
+    re.IGNORECASE,
+)
+_STANDALONE_HASHTAG_LINE_RE = re.compile(r"^(?:#\S+\s*)+$")
+
+
+def _is_pre_automobile_era(
+    *texts: str,
+    blueprint: ScriptBlueprint | None = None,
+    historical_card: HistoricalCard | None = None,
+) -> bool:
+    """Determina si el episodio corresponde a una época pre-automóvil (antes de 1900)."""
+    era_parts: list[str] = []
+    if historical_card is not None:
+        era_parts.extend([historical_card.exact_period, historical_card.thumbnail_date_label])
+    if blueprint is not None:
+        era_parts.extend([blueprint.era_and_setting, blueprint.working_topic])
+        if blueprint.sleep_scene_bible is not None:
+            era_parts.append(blueprint.sleep_scene_bible.historical_setting)
+    era_parts.extend(t for t in texts if t)
+    joined = " ".join(p for p in era_parts if p)
+    if not joined.strip():
+        return False
+
+    if re.search(r"\b\d{1,4}\s*(?:BC|BCE)\b", joined, re.IGNORECASE):
+        return True
+    years = [int(y) for y in re.findall(r"\b(\d{4})s?\b", joined) if 1000 <= int(y) <= 2099]
+    if years:
+        if any(y < 1900 for y in years) and not any(y >= 1900 for y in years):
+            return True
+    if _PRE_AUTO_ERA_KEYWORDS_RE.search(joined):
+        return True
+    return False
+
+
+def _detect_sleep_unidiomatic_english_title(title: str) -> tuple[str, str] | None:
+    """Detecta adjetivos regionales/topográficos sueltos en inglés (ej. `in the 1850s Appalachian`)."""
+    body = _strip_sleep_history_suffix(title)
+    match = _SLEEP_DANGLING_ADJ_RE.search(body)
+    if not match:
+        return None
+    adj_key = match.group("adj").casefold()
+    _, suggestion = _SLEEP_DANGLING_ADJECTIVE_FIXES[adj_key]
+    return match.group(0).strip(), suggestion
+
+
+def _fix_sleep_unidiomatic_english_title(title: str) -> str:
+    """Corrige adjetivos topográficos/regionales sueltos en títulos EN de `sleep_history`."""
+    suffix = ""
+    if _SLEEP_BEDTIME_HISTORY_SUFFIX_RE.search(title):
+        suffix = f" {_SLEEP_BEDTIME_HISTORY_SUFFIX}"
+    elif _SLEEP_HISTORY_SUFFIX_RE.search(title):
+        suffix = f" {_SLEEP_HISTORY_SUFFIX}"
+    body = _strip_sleep_history_suffix(title)
+
+    def _repl(match: re.Match[str]) -> str:
+        adj_key = match.group("adj").casefold()
+        replacement_noun, _ = _SLEEP_DANGLING_ADJECTIVE_FIXES[adj_key]
+        prep = match.group("prep")
+        art = match.group("art") or ""
+        decade = match.group("decade") or ""
+        return f"{prep} {art}{decade}{replacement_noun}"
+
+    fixed_body = _SLEEP_DANGLING_ADJ_RE.sub(_repl, body)
+    return f"{fixed_body.strip()}{suffix}".strip()
+
+
+def _has_hyphenated_compound(text: str) -> bool:
+    """Detecta palabras compuestas con guion (ej. `Rain-Slicked`, `Candle-Lit`)."""
+    return bool(_HYPHENATED_COMPOUND_RE.search(text or ""))
+
+
+def _hook_repeats_title_opening(hook: str, title: str) -> bool:
+    """Detecta si `thumbnail_hook` repite literalmente las primeras 2–3 palabras del título #1."""
+    if not hook or not title:
+        return False
+    clean_title = _strip_sleep_history_suffix(title)
+    hook_words = normalize_entity_text(hook).split()
+    title_words = normalize_entity_text(clean_title).split()
+    if len(hook_words) < 2 or len(title_words) < 2:
+        return False
+
+    opening_prefixes: list[list[str]] = [title_words[:2]]
+    if len(title_words) >= 3:
+        opening_prefixes.append(title_words[:3])
+    if title_words[0] in {"a", "an", "the"} and len(title_words) >= 3:
+        opening_prefixes.append(title_words[1:3])
+        if len(title_words) >= 4:
+            opening_prefixes.append(title_words[1:4])
+
+    for prefix in opening_prefixes:
+        if len(prefix) < 2:
+            continue
+        if hook_words == prefix or hook_words[: len(prefix)] == prefix:
+            return True
+    return False
+
+
+def _extract_description_intro_sentences(description: str) -> list[str]:
+    """Extrae las oraciones introductorias de `description` (antes de capítulos y hashtags finales)."""
+    body = _strip_trailing_chapters(description)
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    while lines and _STANDALONE_HASHTAG_LINE_RE.match(lines[-1]):
+        lines.pop()
+    prose = " ".join(lines).strip()
+    if not prose:
+        return []
+    # Eliminar hashtags sueltos al final de la última línea si los hubiera
+    prose = re.sub(r"(?:\s+#\S+)+\s*$", "", prose).strip()
+    if not prose:
+        return []
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", prose) if s.strip()]
+    return sentences
+
+
+def validate_sleep_description(
+    description: str,
+    channel_cfg: ChannelConfig,
+    *,
+    is_pre_automobile: bool = False,
+) -> list[str]:
+    """Valida la descripción en `sleep_history`: 2–3 oraciones calmas y sin locomoción contradictoria."""
+    if channel_cfg.channel_mode != "sleep_history":
+        return []
+    errors: list[str] = []
+    sentences = _extract_description_intro_sentences(description)
+    if len(sentences) < SLEEP_DESC_MIN_SENTENCES or len(sentences) > SLEEP_DESC_MAX_SENTENCES:
+        errors.append(
+            f"`description` en `sleep_history` debe tener entre {SLEEP_DESC_MIN_SENTENCES} y "
+            f"{SLEEP_DESC_MAX_SENTENCES} oraciones sensoriales calmas antes de los capítulos "
+            f"(recibido: {len(sentences)})."
+        )
+
+    for sentence in sentences:
+        has_vehicle = bool(_VEHICLE_LOCOMOTION_RE.search(sentence))
+        has_foot = bool(_FOOT_LOCOMOTION_RE.search(sentence))
+        if has_vehicle and has_foot:
+            errors.append(
+                f"`description` mezcla locomoción contradictoria en la misma oración ({sentence!r}): "
+                "no combines vehículo/carruaje con sensaciones a pie (`underfoot`, `footsteps`, `on foot`)."
+            )
+        elif is_pre_automobile and _DRIVE_CARRIAGE_RE.search(sentence):
+            errors.append(
+                f"`description` usa `{_DRIVE_CARRIAGE_RE.search(sentence).group(0)}` en época pre-automóvil "  # type: ignore[union-attr]
+                f"({sentence!r}); preferí `ride in a carriage` o `travel by carriage`."
+            )
+
+        clickbait_match = _SLEEP_FORBIDDEN_CLICKBAIT_RE.search(sentence)
+        if clickbait_match:
+            errors.append(
+                f"`description` en `sleep_history` contiene la palabra de suspenso/clickbait "
+                f"{clickbait_match.group(0)!r}; mantené un tono sereno y sensorial."
+            )
+
+    return errors
+
+
+def _sanitize_sleep_description(
+    description: str,
+    *,
+    language: str = "en",
+    is_pre_automobile: bool = False,
+) -> str:
+    """Repara determinísticamente contradicciones de locomoción y conteo de oraciones tras reintento."""
+    body = _strip_trailing_chapters(description)
+    raw_lines = [line.strip() for line in body.splitlines() if line.strip()]
+    hashtag_lines: list[str] = []
+    while raw_lines and _STANDALONE_HASHTAG_LINE_RE.match(raw_lines[-1]):
+        hashtag_lines.insert(0, raw_lines.pop())
+
+    sentences = _extract_description_intro_sentences("\n".join(raw_lines))
+    cleaned_sentences: list[str] = []
+    for sentence in sentences:
+        fixed = sentence
+        if is_pre_automobile:
+            fixed = _DRIVE_CARRIAGE_RE.sub("ride in a carriage", fixed)
+        if _VEHICLE_LOCOMOTION_RE.search(fixed) and _FOOT_LOCOMOTION_RE.search(fixed):
+            fixed = re.sub(
+                r"\b(?:underfoot|beneath\s+(?:your|the)\s+feet|under\s+(?:your|the)\s+feet)\b",
+                "beneath the wheels",
+                fixed,
+                flags=re.IGNORECASE,
+            )
+            fixed = re.sub(r"\b(?:on\s+foot|footsteps|footfalls)\b", "along the road", fixed, flags=re.IGNORECASE)
+        if _SLEEP_FORBIDDEN_CLICKBAIT_RE.search(fixed):
+            fixed = _SLEEP_FORBIDDEN_CLICKBAIT_RE.sub("quiet story", fixed)
+        cleaned_sentences.append(fixed)
+
+    if len(cleaned_sentences) > SLEEP_DESC_MAX_SENTENCES:
+        cleaned_sentences = cleaned_sentences[:SLEEP_DESC_MAX_SENTENCES]
+    elif len(cleaned_sentences) == 1:
+        if is_spanish_language(language):
+            cleaned_sentences.append("Acomodate y dejate llevar por los sonidos serenos de la noche.")
+        else:
+            cleaned_sentences.append("Settle in and drift slowly through the quiet details of the night.")
+
+    rebuilt = " ".join(cleaned_sentences).strip()
+    if hashtag_lines:
+        rebuilt = f"{rebuilt}\n\n" + "\n".join(hashtag_lines)
+    return rebuilt or description.strip()
 _GENERIC_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^(?:the\s+)?echo(?:es)?\s+of\s+\d{3,4}\b", re.IGNORECASE),
     re.compile(r"^(?:a\s+)?mystery\s+on\s+the\s+high\s+seas\b", re.IGNORECASE),
@@ -766,14 +1079,15 @@ def compact_thumbnail_eyebrow(
     blueprint: ScriptBlueprint | None = None,
     script_title: str = "",
     language: str = "en",
+    max_words: int = MAX_EYEBROW_WORDS,
 ) -> str:
-    """Compacta determinísticamente `thumbnail_eyebrow` a 2–5 palabras (ideal 2–4) antes de fallar el job.
+    """Compacta determinísticamente `thumbnail_eyebrow` a 2–5 palabras (o 2–3 en `sleep_history`) antes de fallar el job.
 
     Estrategia en cascada:
-    1. Elimina relleno temporal redundante (`Late`, `Early`, `Mid`, `Century`, `The`) si supera 5 palabras.
+    1. Elimina relleno temporal redundante (`Late`, `Early`, `Mid`, `Century`, `The`) si supera `max_words`.
     2. Si tiene separador `·` (o `•`), recorta cada lado a un máximo de 2 palabras (o conserva la mitad más específica).
     3. Como último recurso, construye `<año_o_periodo_corto> · <lugar_principal_corto>` desde `StoryBible`
-       (o `HistoricalCard` / `ScriptBlueprint` / título) truncado limpiamente a 2–4 palabras.
+       (o `HistoricalCard` / `ScriptBlueprint` / título) truncado limpiamente a `max_words`.
     """
     cleaned = " ".join((eyebrow or "").strip().strip(_ENCLOSING_QUOTES).split())
     if cleaned and _has_bare_number_without_unit(cleaned) is not None:
@@ -781,15 +1095,16 @@ def compact_thumbnail_eyebrow(
 
     effective_story_bible = story_bible or (blueprint.story_bible if blueprint is not None else None)
     word_count = count_eyebrow_words(cleaned)
+    ideal_budget = min(IDEAL_MAX_EYEBROW_WORDS, max_words)
 
     if (
-        MIN_EYEBROW_WORDS <= word_count <= MAX_EYEBROW_WORDS
+        MIN_EYEBROW_WORDS <= word_count <= max_words
         and not _has_dangling_eyebrow_ending(cleaned)
         and not _has_broad_date_range(cleaned)
     ):
         return cleaned
 
-    if word_count > MAX_EYEBROW_WORDS:
+    if word_count > max_words:
         has_middot = "·" in cleaned or "•" in cleaned
         if has_middot:
             raw_segments = [seg.strip() for seg in re.split(r"\s*[·•]\s*", cleaned) if seg.strip()]
@@ -799,20 +1114,21 @@ def compact_thumbnail_eyebrow(
             ]
             candidate_step1 = " · ".join(stripped_segments)
             if (
-                MIN_EYEBROW_WORDS <= count_eyebrow_words(candidate_step1) <= MAX_EYEBROW_WORDS
+                MIN_EYEBROW_WORDS <= count_eyebrow_words(candidate_step1) <= max_words
                 and not _has_dangling_eyebrow_ending(candidate_step1)
                 and not _has_broad_date_range(candidate_step1)
             ):
                 return candidate_step1
 
-            # Paso 2: recortar cada lado a un máximo de 2 palabras
+            # Paso 2: recortar cada lado a un máximo de 2 palabras (o 1 si `max_words <= 3`)
             base_segments = stripped_segments or raw_segments
+            side_limit = 1 if max_words <= 3 and len(base_segments) >= 2 else 2
             trimmed_sides: list[str] = []
             for seg in base_segments:
                 seg_tokens = _extract_word_tokens(seg)
                 if not seg_tokens:
                     continue
-                kept = list(seg_tokens[:2])
+                kept = list(seg_tokens[:side_limit])
                 while len(kept) > 1 and kept[-1].casefold() in _EYEBROW_DANGLING_TOKENS:
                     kept.pop()
                 if kept:
@@ -829,7 +1145,7 @@ def compact_thumbnail_eyebrow(
 
             candidate_step2 = " · ".join(trimmed_sides)
             if (
-                MIN_EYEBROW_WORDS <= count_eyebrow_words(candidate_step2) <= MAX_EYEBROW_WORDS
+                MIN_EYEBROW_WORDS <= count_eyebrow_words(candidate_step2) <= max_words
                 and not _has_dangling_eyebrow_ending(candidate_step2)
                 and not _has_broad_date_range(candidate_step2)
             ):
@@ -842,9 +1158,9 @@ def compact_thumbnail_eyebrow(
                 default="",
             )
             if best_half:
-                best_trimmed = _truncate_eyebrow_words(best_half, IDEAL_MAX_EYEBROW_WORDS)
+                best_trimmed = _truncate_eyebrow_words(best_half, ideal_budget)
                 if (
-                    MIN_EYEBROW_WORDS <= count_eyebrow_words(best_trimmed) <= MAX_EYEBROW_WORDS
+                    MIN_EYEBROW_WORDS <= count_eyebrow_words(best_trimmed) <= max_words
                     and not _has_dangling_eyebrow_ending(best_trimmed)
                     and not _has_broad_date_range(best_trimmed)
                 ):
@@ -852,14 +1168,14 @@ def compact_thumbnail_eyebrow(
         else:
             step1_plain = _strip_eyebrow_redundant_fillers(cleaned)
             if (
-                MIN_EYEBROW_WORDS <= count_eyebrow_words(step1_plain) <= MAX_EYEBROW_WORDS
+                MIN_EYEBROW_WORDS <= count_eyebrow_words(step1_plain) <= max_words
                 and not _has_dangling_eyebrow_ending(step1_plain)
                 and not _has_broad_date_range(step1_plain)
             ):
                 return step1_plain
-            trimmed_plain = _truncate_eyebrow_words(step1_plain or cleaned, IDEAL_MAX_EYEBROW_WORDS)
+            trimmed_plain = _truncate_eyebrow_words(step1_plain or cleaned, ideal_budget)
             if (
-                MIN_EYEBROW_WORDS <= count_eyebrow_words(trimmed_plain) <= MAX_EYEBROW_WORDS
+                MIN_EYEBROW_WORDS <= count_eyebrow_words(trimmed_plain) <= max_words
                 and not _has_dangling_eyebrow_ending(trimmed_plain)
                 and not _has_broad_date_range(trimmed_plain)
             ):
@@ -868,35 +1184,35 @@ def compact_thumbnail_eyebrow(
     # Último recurso: construir desde StoryBible -> HistoricalCard -> ScriptBlueprint -> script_title
     if effective_story_bible is not None:
         sb_eyebrow = build_story_bible_eyebrow(effective_story_bible, language=language)
-        if MIN_EYEBROW_WORDS <= count_eyebrow_words(sb_eyebrow) <= MAX_EYEBROW_WORDS:
+        if MIN_EYEBROW_WORDS <= count_eyebrow_words(sb_eyebrow) <= max_words:
             return sb_eyebrow
 
     if historical_card is not None:
-        hc_eyebrow = build_historical_eyebrow(historical_card)
-        if MIN_EYEBROW_WORDS <= count_eyebrow_words(hc_eyebrow) <= MAX_EYEBROW_WORDS:
+        hc_eyebrow = build_historical_eyebrow(historical_card, max_words=max_words)
+        if MIN_EYEBROW_WORDS <= count_eyebrow_words(hc_eyebrow) <= max_words:
             return hc_eyebrow
 
     if blueprint is not None and blueprint.era_and_setting.strip():
         era_eyebrow = _truncate_eyebrow_safely(
             _strip_eyebrow_redundant_fillers(blueprint.era_and_setting) or blueprint.era_and_setting,
-            IDEAL_MAX_EYEBROW_WORDS,
+            ideal_budget,
         )
-        if MIN_EYEBROW_WORDS <= count_eyebrow_words(era_eyebrow) <= MAX_EYEBROW_WORDS:
+        if MIN_EYEBROW_WORDS <= count_eyebrow_words(era_eyebrow) <= max_words:
             return era_eyebrow
 
     if script_title.strip():
         title_eyebrow = _truncate_eyebrow_safely(
             _strip_eyebrow_redundant_fillers(script_title) or script_title,
-            IDEAL_MAX_EYEBROW_WORDS,
+            ideal_budget,
         )
-        if MIN_EYEBROW_WORDS <= count_eyebrow_words(title_eyebrow) <= MAX_EYEBROW_WORDS:
+        if MIN_EYEBROW_WORDS <= count_eyebrow_words(title_eyebrow) <= max_words:
             return title_eyebrow
 
     return cleaned
 
 
-def build_historical_eyebrow(historical_card: HistoricalCard) -> str:
-    """Construye un badge superior verificado (2–5 palabras) desde `02a_historical_card.json`.
+def build_historical_eyebrow(historical_card: HistoricalCard, *, max_words: int = MAX_EYEBROW_WORDS) -> str:
+    """Construye un badge superior verificado (2–5 palabras, o 2–3 en `sleep_history`) desde `02a_historical_card.json`.
 
     Preserva nombres de ciudades/lugares completos sin cortarlos por la mitad
     (ej. `"1966 · RIO DE JANEIRO"`, `"c. 250 BCE · ALEXANDRIA"`, `"JUNE 1947 · MALACCA STRAIT"`).
@@ -904,9 +1220,9 @@ def build_historical_eyebrow(historical_card: HistoricalCard) -> str:
     date_label = " ".join(historical_card.thumbnail_date_label.strip().split())
     if not date_label or _has_broad_date_range(date_label):
         date_label = " ".join(historical_card.exact_period.strip().split())
-    if count_eyebrow_words(date_label) > MAX_EYEBROW_WORDS:
+    if count_eyebrow_words(date_label) > max_words:
         date_label = _strip_eyebrow_redundant_fillers(date_label) or _truncate_eyebrow_words(
-            date_label, IDEAL_MAX_EYEBROW_WORDS
+            date_label, min(IDEAL_MAX_EYEBROW_WORDS, max_words)
         )
 
     loc_parts = [part.strip() for part in historical_card.specific_location.split(",") if part.strip()]
@@ -920,7 +1236,7 @@ def build_historical_eyebrow(historical_card: HistoricalCard) -> str:
         candidate_loc = " ".join(part_words).upper()
         if candidate_loc.casefold() in date_label.casefold():
             continue
-        if len(date_words) + len(part_words) <= MAX_EYEBROW_WORDS:
+        if len(date_words) + len(part_words) <= max_words:
             return f"{date_label} · {candidate_loc}"
 
     # 2. Si `date_label` era largo (ej. "AUGUST 17 1966") y no cupo la ciudad completa,
@@ -930,11 +1246,11 @@ def build_historical_eyebrow(historical_card: HistoricalCard) -> str:
         short_year = year_match.group(1)
         for part in loc_parts:
             part_words = _extract_word_tokens(part)
-            if part_words and 1 + len(part_words) <= MAX_EYEBROW_WORDS:
+            if part_words and 1 + len(part_words) <= max_words:
                 return f"{short_year} · {' '.join(part_words).upper()}"
 
     if len(date_words) >= MIN_EYEBROW_WORDS:
-        return _truncate_eyebrow_words(date_label, MAX_EYEBROW_WORDS) or date_label
+        return _truncate_eyebrow_words(date_label, max_words) or date_label
     return date_label
 
 
@@ -1017,7 +1333,7 @@ def _sleep_history_suffix_for_language(language: str | None = "en") -> str:
 
 
 def _has_sleep_history_suffix(title: str, language: str | None = "en") -> bool:
-    if _SLEEP_HISTORY_SUFFIX_RE.search(title):
+    if _SLEEP_HISTORY_SUFFIX_RE.search(title) or _SLEEP_BEDTIME_HISTORY_SUFFIX_RE.search(title):
         return True
     if is_spanish_language(language):
         return bool(re.search(r"\|\s*(?:historia(?:s)?\s+para\s+dormir|relatos?\s+para\s+dormir)\s*$", title, re.IGNORECASE))
@@ -1026,15 +1342,19 @@ def _has_sleep_history_suffix(title: str, language: str | None = "en") -> bool:
 
 def _strip_sleep_history_suffix(title: str) -> str:
     cleaned = _SLEEP_HISTORY_SUFFIX_RE.sub("", title)
+    cleaned = _SLEEP_BEDTIME_HISTORY_SUFFIX_RE.sub("", cleaned)
     cleaned = re.sub(r"\|\s*(?:historia(?:s)?\s+para\s+dormir|relatos?\s+para\s+dormir)\s*$", "", cleaned, flags=re.IGNORECASE)
     return cleaned.strip()
 
 
 def _ensure_sleep_history_suffix(title: str, *, language: str | None = "en") -> str:
-    """Garantiza que un título de `sleep_history` termine consistentemente en el sufijo del idioma."""
+    """Garantiza que un título de `sleep_history` termine en `| Sleep History` o `| Bedtime History`."""
     cleaned = " ".join(title.strip().split())
     if not cleaned:
         return cleaned
+    if not is_spanish_language(language) and _SLEEP_BEDTIME_HISTORY_SUFFIX_RE.search(cleaned):
+        base = _SLEEP_BEDTIME_HISTORY_SUFFIX_RE.sub("", cleaned).strip(" |-—–:")
+        return f"{base} {_SLEEP_BEDTIME_HISTORY_SUFFIX}" if base else cleaned
     suffix = _sleep_history_suffix_for_language(language)
     base = _strip_sleep_history_suffix(cleaned)
     base = _SLEEP_ALT_SUFFIX_RE.sub("", base).strip(" |-—–:")
@@ -1281,12 +1601,55 @@ def validate_titles_individually(
                     "concreto del episodio."
                 )
 
-        if channel_cfg.channel_mode == "sleep_history" and not _has_sleep_history_suffix(title, channel_cfg.language):
-            expected_suffix = _sleep_history_suffix_for_language(channel_cfg.language)
-            item_errors.append(
-                f"El título #{idx + 1} ({title!r}) debe terminar en `{expected_suffix}` de forma consistente "
-                "para el canal `sleep_history`."
-            )
+        if channel_cfg.channel_mode == "sleep_history":
+            if not _has_sleep_history_suffix(title, channel_cfg.language):
+                expected_suffix = _sleep_history_suffix_for_language(channel_cfg.language)
+                if is_spanish_language(channel_cfg.language):
+                    item_errors.append(
+                        f"El título #{idx + 1} ({title!r}) debe terminar en `{expected_suffix}` de forma consistente "
+                        "para el canal `sleep_history`."
+                    )
+                else:
+                    item_errors.append(
+                        f"El título #{idx + 1} ({title!r}) debe terminar en `| Sleep History` o `| Bedtime History` "
+                        "de forma consistente para el canal `sleep_history`."
+                    )
+
+            if not is_spanish_language(channel_cfg.language):
+                unidiomatic = _detect_sleep_unidiomatic_english_title(title)
+                if unidiomatic is not None:
+                    bad_phrase, suggestion = unidiomatic
+                    item_errors.append(
+                        f"El título #{idx + 1} ({title!r}) usa un adjetivo suelto no idiomático ({bad_phrase!r}); "
+                        f"usá un topónimo/sustantivo natural en inglés (ej. {suggestion})."
+                    )
+
+                is_pre_auto = _is_pre_automobile_era(
+                    title,
+                    script_title,
+                    blueprint=blueprint,
+                    historical_card=historical_card,
+                )
+                if is_pre_auto:
+                    drive_match = _SLEEP_PRE_AUTO_DRIVE_RE.search(title_without_sleep)
+                    if drive_match:
+                        item_errors.append(
+                            f"El título #{idx + 1} ({title!r}) usa el término anacrónico {drive_match.group(0)!r} "
+                            "para una época pre-automóvil; usá `Carriage Ride`, `Journey` o `Walk`."
+                        )
+
+            clickbait_match = _SLEEP_FORBIDDEN_CLICKBAIT_RE.search(title_without_sleep)
+            if clickbait_match:
+                item_errors.append(
+                    f"El título #{idx + 1} ({title!r}) contiene la palabra de suspenso/clickbait "
+                    f"{clickbait_match.group(0)!r}, prohibida en el canal `sleep_history`."
+                )
+
+            if len(title) < SLEEP_TITLE_MIN_CHARS or len(title) > SLEEP_TITLE_MAX_CHARS:
+                item_errors.append(
+                    f"El título #{idx + 1} ({title!r}) tiene {len(title)} caracteres; el objetivo en `sleep_history` "
+                    f"es entre {SLEEP_TITLE_MIN_CHARS} y {SLEEP_TITLE_MAX_CHARS} caracteres totales."
+                )
 
         if is_spanish_language(channel_cfg.language):
             en_title_leaks = detect_residual_english_in_spanish_metadata(
@@ -1357,17 +1720,22 @@ def validate_thumbnail_eyebrow(
 ) -> list[str]:
     """Valida determinísticamente `thumbnail_eyebrow` contra largo, ficha histórica y eslóganes del canal."""
     errors: list[str] = []
+    max_eyebrow_words = (
+        SLEEP_MAX_EYEBROW_WORDS
+        if channel_cfg.channel_mode == "sleep_history"
+        else MAX_EYEBROW_WORDS
+    )
     word_count = count_eyebrow_words(eyebrow)
     if word_count < MIN_EYEBROW_WORDS:
         missing = MIN_EYEBROW_WORDS - word_count
         errors.append(
-            f"`thumbnail_eyebrow` debe tener entre {MIN_EYEBROW_WORDS} y {MAX_EYEBROW_WORDS} palabras "
+            f"`thumbnail_eyebrow` debe tener entre {MIN_EYEBROW_WORDS} y {max_eyebrow_words} palabras "
             f"(recibido: {word_count} en {eyebrow!r}; faltan {missing} palabra(s))."
         )
-    elif word_count > MAX_EYEBROW_WORDS:
-        excess = word_count - MAX_EYEBROW_WORDS
+    elif word_count > max_eyebrow_words:
+        excess = word_count - max_eyebrow_words
         errors.append(
-            f"`thumbnail_eyebrow` debe tener entre {MIN_EYEBROW_WORDS} y {MAX_EYEBROW_WORDS} palabras "
+            f"`thumbnail_eyebrow` debe tener entre {MIN_EYEBROW_WORDS} y {max_eyebrow_words} palabras "
             f"(recibido: {word_count} en {eyebrow!r}; sobran {excess} palabra(s))."
         )
 
@@ -1531,22 +1899,43 @@ def validate_thumbnail_hook(
     title: str = "",
     script_title: str = "",
     language: str | None = None,
+    channel_mode: str | None = None,
 ) -> list[str]:
     """Valida determinísticamente `thumbnail_hook` (largo, lista negra, contradicciones y entidades ancla)."""
     errors: list[str] = []
+    is_sleep = channel_mode == "sleep_history"
+    max_hook_words = SLEEP_MAX_HOOK_WORDS if is_sleep else MAX_HOOK_WORDS
     words = _extract_word_tokens(hook)
     if len(words) < MIN_HOOK_WORDS:
         missing = MIN_HOOK_WORDS - len(words)
         errors.append(
-            f"`thumbnail_hook` debe tener entre {MIN_HOOK_WORDS} y {MAX_HOOK_WORDS} palabras "
+            f"`thumbnail_hook` debe tener entre {MIN_HOOK_WORDS} y {max_hook_words} palabras "
             f"(recibido: {len(words)} en {hook!r}; faltan {missing} palabra(s))."
         )
-    elif len(words) > MAX_HOOK_WORDS:
-        excess = len(words) - MAX_HOOK_WORDS
+    elif len(words) > max_hook_words:
+        excess = len(words) - max_hook_words
         errors.append(
-            f"`thumbnail_hook` debe tener entre {MIN_HOOK_WORDS} y {MAX_HOOK_WORDS} palabras "
+            f"`thumbnail_hook` debe tener entre {MIN_HOOK_WORDS} y {max_hook_words} palabras "
             f"(recibido: {len(words)} en {hook!r}; sobran {excess} palabra(s))."
         )
+
+    if is_sleep:
+        if _has_hyphenated_compound(hook):
+            errors.append(
+                f"`thumbnail_hook` ({hook!r}) contiene guiones compuestos (ej. `Rain-Slicked`), "
+                "prohibidos en `sleep_history`; usá 2–3 palabras cortas simples."
+            )
+        if title and _hook_repeats_title_opening(hook, title):
+            errors.append(
+                f"`thumbnail_hook` ({hook!r}) repite las primeras 2–3 palabras literales del título #1 "
+                f"({title!r}); debe aportar un ángulo visual/sensorial complementario."
+            )
+        sleep_clickbait = _SLEEP_FORBIDDEN_CLICKBAIT_RE.search(hook)
+        if sleep_clickbait:
+            errors.append(
+                f"`thumbnail_hook` ({hook!r}) contiene la palabra de suspenso/clickbait "
+                f"{sleep_clickbait.group(0)!r}, prohibida en `sleep_history`."
+            )
 
     if language and is_spanish_language(language):
         en_hook_leaks = detect_residual_english_in_spanish_metadata(
@@ -1646,7 +2035,10 @@ def _truncate_title_cleanly(title: str, max_chars: int = MAX_YOUTUBE_TITLE_CHARS
     suffix = ""
     base = cleaned
     m_es_sleep = re.search(r"\|\s*(?:historia(?:s)?\s+para\s+dormir|relatos?\s+para\s+dormir)\s*$", cleaned, re.IGNORECASE)
-    if _SLEEP_HISTORY_SUFFIX_RE.search(cleaned):
+    if _SLEEP_BEDTIME_HISTORY_SUFFIX_RE.search(cleaned):
+        suffix = f" {_SLEEP_BEDTIME_HISTORY_SUFFIX}"
+        base = _SLEEP_BEDTIME_HISTORY_SUFFIX_RE.sub("", cleaned).strip(" |-—–:")
+    elif _SLEEP_HISTORY_SUFFIX_RE.search(cleaned):
         suffix = f" {_SLEEP_HISTORY_SUFFIX}"
         base = _SLEEP_HISTORY_SUFFIX_RE.sub("", cleaned).strip(" |-—–:")
     elif m_es_sleep:
@@ -1688,7 +2080,9 @@ def _sanitize_package_output_after_retry(
     updates: dict[str, Any] = {}
     effective_story_bible = story_bible or (blueprint.story_bible if blueprint is not None else None)
 
-    # 1. `thumbnail_eyebrow`: compactar determinísticamente (2–5 palabras, ideal 2–4) antes de fallar el job
+    # 1. `thumbnail_eyebrow`: compactar determinísticamente (2–5 palabras, o 2–3 en `sleep_history`) antes de fallar el job
+    is_sleep = channel_cfg.channel_mode == "sleep_history"
+    eyebrow_max_words = SLEEP_MAX_EYEBROW_WORDS if is_sleep else MAX_EYEBROW_WORDS
     eyebrow_errors = validate_thumbnail_eyebrow(
         candidate.thumbnail_eyebrow,
         channel_cfg,
@@ -1703,11 +2097,12 @@ def _sanitize_package_output_after_retry(
             blueprint=blueprint,
             script_title=script_title or candidate.title,
             language=channel_cfg.language,
+            max_words=eyebrow_max_words,
         )
         if compacted:
             eyebrow_candidates.append(compacted)
         if historical_card is not None:
-            hc_eyebrow = build_historical_eyebrow(historical_card)
+            hc_eyebrow = build_historical_eyebrow(historical_card, max_words=eyebrow_max_words)
             if hc_eyebrow:
                 eyebrow_candidates.append(hc_eyebrow)
         if effective_story_bible is not None:
@@ -1715,10 +2110,10 @@ def _sanitize_package_output_after_retry(
             if sb_eyebrow:
                 eyebrow_candidates.append(sb_eyebrow)
         if blueprint is not None and blueprint.era_and_setting.strip():
-            era_trimmed = _truncate_eyebrow_safely(blueprint.era_and_setting, IDEAL_MAX_EYEBROW_WORDS)
+            era_trimmed = _truncate_eyebrow_safely(blueprint.era_and_setting, min(IDEAL_MAX_EYEBROW_WORDS, eyebrow_max_words))
             if era_trimmed:
                 eyebrow_candidates.append(era_trimmed)
-        title_trimmed = _truncate_eyebrow_safely(script_title or candidate.title, IDEAL_MAX_EYEBROW_WORDS)
+        title_trimmed = _truncate_eyebrow_safely(script_title or candidate.title, min(IDEAL_MAX_EYEBROW_WORDS, eyebrow_max_words))
         if title_trimmed:
             eyebrow_candidates.append(title_trimmed)
 
@@ -1746,19 +2141,49 @@ def _sanitize_package_output_after_retry(
     norm_effective_eyebrow = _normalize_match_text(effective_eyebrow)
 
     # 2. Títulos: reemplazar `·` por separador válido (`:` o `—`), limpiar modo y validar longitud y unicidad.
+    is_pre_auto = _is_pre_automobile_era(
+        candidate.title,
+        script_title,
+        blueprint=blueprint,
+        historical_card=historical_card,
+    )
+
     def _clean_title_for_mode(raw: str) -> str:
         text = _sanitize_title_middots(raw)
         if channel_cfg.channel_mode == "archive_documentary":
             text = _ESSAY_DOCUMENTARY_TITLE_RE.sub("", text).strip(" :-—–")
             text = _strip_trailing_dash_year_range(text)
-        elif channel_cfg.channel_mode == "sleep_history":
+            return _truncate_title_cleanly(text, MAX_YOUTUBE_TITLE_CHARS)
+        if channel_cfg.channel_mode == "sleep_history":
+            if not is_spanish_language(channel_cfg.language):
+                text = _fix_sleep_unidiomatic_english_title(text)
+                if is_pre_auto:
+                    text = _SLEEP_PRE_AUTO_DRIVE_RE.sub("Carriage Ride", text)
             text = _ensure_sleep_history_suffix(text, language=channel_cfg.language)
+            return _truncate_title_cleanly(text, SLEEP_TITLE_MAX_CHARS)
         return _truncate_title_cleanly(text, MAX_YOUTUBE_TITLE_CHARS)
 
     def _rebuild_unique_title(base_seed: str, seen_keys: set[str], slot_idx: int) -> str:
         subject = _sanitize_title_middots(script_title or (blueprint.working_topic if blueprint is not None else "") or base_seed)
-        subject = _SLEEP_HISTORY_SUFFIX_RE.sub("", subject).strip(" :-—–") or "The Unsolved Case"
-        if channel_cfg.language.strip().lower().startswith("es"):
+        subject = _strip_sleep_history_suffix(subject).strip(" :-—–") or "The Quiet Night"
+        if channel_cfg.channel_mode == "sleep_history":
+            if channel_cfg.language.strip().lower().startswith("es"):
+                templates = (
+                    f"Una Noche Tranquila en {subject} | Historia para Dormir",
+                    f"Viaje Nocturno por {subject} | Historia para Dormir",
+                    f"Lluvia Suave en {subject} | Historia para Dormir",
+                    f"Luz de Farol en {subject} | Historia para Dormir",
+                    f"Horas Serenas en {subject} | Historia para Dormir",
+                )
+            else:
+                templates = (
+                    f"A Quiet Rainy Night in {subject} | Sleep History",
+                    f"A Slow Evening Journey in {subject} | Bedtime History",
+                    f"Soft Lantern Light Across {subject} | Sleep History",
+                    f"Calm Midnight Hours in {subject} | Bedtime History",
+                    f"Drifting Through Evening in {subject} | Sleep History",
+                )
+        elif channel_cfg.language.strip().lower().startswith("es"):
             templates = (
                 f"El Misterio de {subject}",
                 f"Qué Pasó Realmente en {subject}",
@@ -1777,7 +2202,7 @@ def _sanitize_package_output_after_retry(
         for offset in range(len(templates)):
             rebuilt = _clean_title_for_mode(templates[(slot_idx + offset) % len(templates)])
             key = rebuilt.casefold()
-            if rebuilt and key not in seen_keys and _normalize_match_text(_SLEEP_HISTORY_SUFFIX_RE.sub("", rebuilt)) != norm_effective_eyebrow:
+            if rebuilt and key not in seen_keys and _normalize_match_text(_strip_sleep_history_suffix(rebuilt)) != norm_effective_eyebrow:
                 return rebuilt
         return _clean_title_for_mode(f"{subject} ({slot_idx + 1})")
 
@@ -1844,21 +2269,53 @@ def _sanitize_package_output_after_retry(
             )
             updates["thumbnail_anchor_entities"] = fallback_entities
 
-    # 4. `thumbnail_hook`: corregir solo longitud (<2 o >4 palabras), sin ocultar clichés prohibidos
+    # 4. `thumbnail_hook`: corregir longitud y reglas mecánicas de `sleep_history`, sin ocultar clichés prohibidos
     hook_words = _extract_word_tokens(candidate.thumbnail_hook)
-    if len(hook_words) < MIN_HOOK_WORDS or len(hook_words) > MAX_HOOK_WORDS:
+    max_hook_w = SLEEP_MAX_HOOK_WORDS if is_sleep else MAX_HOOK_WORDS
+    effective_title = str(updates.get("title", candidate.title))
+    norm_hook_check = _normalize_match_text(candidate.thumbnail_hook)
+    norm_hook_check_no_apos = norm_hook_check.replace("'", "")
+    is_blacklisted_hook = any(
+        _normalize_match_text(b) in norm_hook_check
+        or _normalize_match_text(b).replace("'", "") in norm_hook_check_no_apos
+        for b in BLACKLISTED_THUMBNAIL_HOOKS
+    )
+    needs_hook_fix = (
+        len(hook_words) < MIN_HOOK_WORDS
+        or len(hook_words) > max_hook_w
+        or (
+            is_sleep
+            and not is_blacklisted_hook
+            and (
+                _has_hyphenated_compound(candidate.thumbnail_hook)
+                or _hook_repeats_title_opening(candidate.thumbnail_hook, effective_title)
+                or bool(_SLEEP_FORBIDDEN_CLICKBAIT_RE.search(candidate.thumbnail_hook))
+            )
+        )
+    )
+    if needs_hook_fix and not is_blacklisted_hook:
         sanitized = sanitize_thumbnail_hook(candidate.thumbnail_hook)
-        if _is_valid_hook_length(sanitized):
+        if is_sleep:
+            sanitized_ok = (
+                MIN_HOOK_WORDS <= len(_extract_word_tokens(sanitized)) <= SLEEP_MAX_HOOK_WORDS
+                and not _has_hyphenated_compound(sanitized)
+                and not _hook_repeats_title_opening(sanitized, effective_title)
+                and not _SLEEP_FORBIDDEN_CLICKBAIT_RE.search(sanitized)
+            )
+        else:
+            sanitized_ok = _is_valid_hook_length(sanitized)
+        if sanitized_ok:
             replacement_hook = sanitized
         else:
             derived_hooks = normalize_thumbnail_hooks(
                 [],
-                title_options=[updates.get("title", candidate.title), *updates.get("title_variants", candidate.title_variants)],
+                title_options=[effective_title, *updates.get("title_variants", candidate.title_variants)],
                 story_title=script_title,
                 language=channel_cfg.language,
                 count=1,
                 eyebrow=effective_eyebrow,
                 historical_card=historical_card,
+                channel_mode=channel_cfg.channel_mode,
             )
             replacement_hook = derived_hooks[0] if derived_hooks else candidate.thumbnail_hook
         if replacement_hook != candidate.thumbnail_hook:
@@ -1868,6 +2325,23 @@ def _sanitize_package_output_after_retry(
                 replacement_hook,
             )
             updates["thumbnail_hook"] = replacement_hook
+
+    # 5. `description` en `sleep_history`: reparar locomoción contradictoria o conteo de oraciones tras reintento
+    if is_sleep and validate_sleep_description(
+        candidate.description,
+        channel_cfg,
+        is_pre_automobile=is_pre_auto,
+    ):
+        repaired_desc = _sanitize_sleep_description(
+            candidate.description,
+            language=channel_cfg.language,
+            is_pre_automobile=is_pre_auto,
+        )
+        if repaired_desc != candidate.description:
+            logger.warning(
+                "Sanitizando `description` en `sleep_history` tras reintento."
+            )
+            updates["description"] = repaired_desc
 
     return candidate.model_copy(update=updates) if updates else candidate
 
@@ -1946,7 +2420,29 @@ def _generate_deterministic_fallback_titles(
     has_year_in_subject = bool(year and year in clean_subject)
     has_loc_in_subject = bool(location and normalize_entity_text(location) in norm_subject)
 
-    if channel_cfg.language.strip().lower().startswith("es"):
+    if channel_cfg.channel_mode == "sleep_history":
+        clean_loc = _fix_sleep_unidiomatic_english_title(location) if location else ""
+        if channel_cfg.language.strip().lower().startswith("es"):
+            raw_templates = [
+                f"Una Noche Tranquila en {subject_no_article} | Historia para Dormir",
+                f"Viaje Nocturno por {subject_no_article} | Historia para Dormir",
+                f"Lluvia Suave Sobre {subject_no_article} | Historia para Dormir",
+                f"Luz de Farol en {subject_no_article} | Historia para Dormir",
+                f"Horas de Calma en {subject_no_article} | Historia para Dormir",
+            ]
+        else:
+            place_label = clean_loc or subject_no_article
+            era_prefix = f"{year} " if (year and year not in place_label) else ""
+            raw_templates = [
+                f"A Rainy Night in {era_prefix}{place_label} | Sleep History",
+                f"A Quiet Evening Journey Through {era_prefix}{place_label} | Bedtime History",
+                f"Soft Lantern Light Across {era_prefix}{place_label} | Sleep History",
+                f"Slow Midnight Hours in {era_prefix}{place_label} | Bedtime History",
+                f"A Peaceful Night Walk in {era_prefix}{place_label} | Sleep History",
+                f"Gentle Rain and Quiet Roads in {place_label} | Sleep History",
+                f"Drifting to Sleep in {era_prefix}{subject_no_article} | Bedtime History",
+            ]
+    elif channel_cfg.language.strip().lower().startswith("es"):
         raw_templates: list[str] = []
         if year and location and not has_year_in_subject and not has_loc_in_subject:
             raw_templates.append(f"El Misterio de {subject_no_article} en {location} ({year})")
@@ -1992,8 +2488,17 @@ def _generate_deterministic_fallback_titles(
             candidate = _ESSAY_DOCUMENTARY_TITLE_RE.sub("", candidate).strip(" :-—–")
             candidate = _strip_trailing_dash_year_range(candidate)
         elif channel_cfg.channel_mode == "sleep_history":
+            candidate = _fix_sleep_unidiomatic_english_title(candidate)
             candidate = _ensure_sleep_history_suffix(candidate, language=channel_cfg.language)
-        candidate = _truncate_title_cleanly(candidate, MAX_YOUTUBE_TITLE_CHARS)
+            candidate = _truncate_title_cleanly(candidate, SLEEP_TITLE_MAX_CHARS)
+            if len(candidate) < SLEEP_TITLE_MIN_CHARS:
+                base_part = _strip_sleep_history_suffix(candidate)
+                suf = _SLEEP_BEDTIME_HISTORY_SUFFIX if _SLEEP_BEDTIME_HISTORY_SUFFIX_RE.search(candidate) else _sleep_history_suffix_for_language(channel_cfg.language)
+                padded = f"A Calm Evening in {base_part} {suf}"
+                if SLEEP_TITLE_MIN_CHARS <= len(padded) <= SLEEP_TITLE_MAX_CHARS:
+                    candidate = padded
+        else:
+            candidate = _truncate_title_cleanly(candidate, MAX_YOUTUBE_TITLE_CHARS)
         if not candidate or "·" in candidate or "•" in candidate:
             continue
         norm_cand = normalize_entity_text(_SLEEP_HISTORY_SUFFIX_RE.sub("", candidate))
@@ -2017,22 +2522,27 @@ def _build_retry_user_prompt(
     rejected_hook: str | None = None,
     hook_errors: list[str] | None = None,
     language: str = "en",
+    channel_mode: str = "archive_documentary",
 ) -> str:
-    """Construye el prompt de reintento desde `prompts/04_package_metadata_retry.md`, guiando solo campos inválidos."""
+    """Construye el prompt de reintento desde `prompts/04_package_metadata_retry*.md`, guiando solo campos inválidos."""
     all_violations: list[str] = []
     for idx in sorted(title_errors_by_idx):
         all_violations.extend(title_errors_by_idx[idx])
     all_violations.extend(other_errors)
     violations_block = "\n".join(f"- {v}" for v in all_violations)
 
+    is_sleep = channel_mode == "sleep_history"
+    max_eyebrow_w = SLEEP_MAX_EYEBROW_WORDS if is_sleep else MAX_EYEBROW_WORDS
+    max_hook_w = SLEEP_MAX_HOOK_WORDS if is_sleep else MAX_HOOK_WORDS
+
     guided_lines: list[str] = []
     if eyebrow_errors and rejected_eyebrow is not None:
         ew_count = count_eyebrow_words(rejected_eyebrow)
         delta_note = ""
-        if ew_count > MAX_EYEBROW_WORDS:
-            delta_note = f" (sobran {ew_count - MAX_EYEBROW_WORDS} palabra(s); objetivo: 2 a 4 palabras, máximo 5)"
+        if ew_count > max_eyebrow_w:
+            delta_note = f" (sobran {ew_count - max_eyebrow_w} palabra(s); objetivo: {MIN_EYEBROW_WORDS} a {max_eyebrow_w} palabras)"
         elif ew_count < MIN_EYEBROW_WORDS:
-            delta_note = f" (faltan {MIN_EYEBROW_WORDS - ew_count} palabra(s); objetivo: 2 a 4 palabras, máximo 5)"
+            delta_note = f" (faltan {MIN_EYEBROW_WORDS - ew_count} palabra(s); objetivo: {MIN_EYEBROW_WORDS} a {max_eyebrow_w} palabras)"
         guided_lines.append(
             f"- Campo inválido `thumbnail_eyebrow`: valor rechazado={rejected_eyebrow!r} "
             f"({ew_count} palabras{delta_note}). Motivo: {'; '.join(eyebrow_errors)}"
@@ -2040,10 +2550,10 @@ def _build_retry_user_prompt(
     if hook_errors and rejected_hook is not None:
         hw_count = len(_extract_word_tokens(rejected_hook))
         delta_note = ""
-        if hw_count > MAX_HOOK_WORDS:
-            delta_note = f" (sobran {hw_count - MAX_HOOK_WORDS} palabra(s); objetivo: 2 a 4 palabras)"
+        if hw_count > max_hook_w:
+            delta_note = f" (sobran {hw_count - max_hook_w} palabra(s); objetivo: {MIN_HOOK_WORDS} a {max_hook_w} palabras)"
         elif hw_count < MIN_HOOK_WORDS:
-            delta_note = f" (faltan {MIN_HOOK_WORDS - hw_count} palabra(s); objetivo: 2 a 4 palabras)"
+            delta_note = f" (faltan {MIN_HOOK_WORDS - hw_count} palabra(s); objetivo: {MIN_HOOK_WORDS} a {max_hook_w} palabras)"
         guided_lines.append(
             f"- Campo inválido `thumbnail_hook`: valor rechazado={rejected_hook!r} "
             f"({hw_count} palabras{delta_note}). Motivo: {'; '.join(hook_errors)}"
@@ -2082,13 +2592,18 @@ def _build_retry_user_prompt(
             + "\n"
         )
 
+    retry_prompt_filename = (
+        PROMPT_PACKAGING_METADATA_RETRY_SLEEP
+        if is_sleep and (prompts_dir / _resolve_localized_prompt_file(prompts_dir, PROMPT_PACKAGING_METADATA_RETRY_SLEEP, language)).is_file()
+        else PROMPT_PACKAGING_METADATA_RETRY
+    )
     retry_template_path = prompts_dir / _resolve_localized_prompt_file(
-        prompts_dir, PROMPT_PACKAGING_METADATA_RETRY, language
+        prompts_dir, retry_prompt_filename, language
     )
     if retry_template_path.is_file():
         return _render_prompt(
             prompts_dir,
-            PROMPT_PACKAGING_METADATA_RETRY,
+            retry_prompt_filename,
             language=language,
             violations_block=violations_block,
             invalid_fields_guidance=invalid_fields_guidance,
@@ -2259,8 +2774,23 @@ def validate_package_metadata(
             title=output.title,
             script_title=script_title,
             language=channel_cfg.language,
+            channel_mode=channel_cfg.channel_mode,
         )
     )
+    if channel_cfg.channel_mode == "sleep_history":
+        is_pre_auto = _is_pre_automobile_era(
+            output.title,
+            script_title,
+            blueprint=blueprint,
+            historical_card=historical_card,
+        )
+        errors.extend(
+            validate_sleep_description(
+                output.description,
+                channel_cfg,
+                is_pre_automobile=is_pre_auto,
+            )
+        )
     return errors
 
 
@@ -2764,9 +3294,15 @@ def generate_metadata(
         chapters_block,
         historical_card=historical_card,
     )
+    packaging_prompt_file = (
+        PROMPT_PACKAGING_METADATA_SLEEP
+        if resolved_channel.channel_mode == "sleep_history"
+        and (Path(prompts_dir) / _resolve_localized_prompt_file(Path(prompts_dir), PROMPT_PACKAGING_METADATA_SLEEP, resolved_channel.language)).is_file()
+        else PROMPT_PACKAGING_METADATA
+    )
     system_prompt = _render_prompt(
         Path(prompts_dir),
-        PROMPT_PACKAGING_METADATA,
+        packaging_prompt_file,
         **prompt_vars,
     )
 
@@ -2855,8 +3391,24 @@ def generate_metadata(
             historical_card=historical_card,
             title=candidate.title,
             script_title=script.title,
+            language=resolved_channel.language,
+            channel_mode=resolved_channel.channel_mode,
         )
-        other_errors: list[str] = [*eyebrow_errors, *hook_errors]
+        description_errors = (
+            validate_sleep_description(
+                candidate.description,
+                resolved_channel,
+                is_pre_automobile=_is_pre_automobile_era(
+                    candidate.title,
+                    script.title,
+                    blueprint=blueprint,
+                    historical_card=historical_card,
+                ),
+            )
+            if resolved_channel.channel_mode == "sleep_history"
+            else []
+        )
+        other_errors: list[str] = [*eyebrow_errors, *hook_errors, *description_errors]
         violations: list[str] = []
         for idx in sorted(title_errors_by_idx):
             violations.extend(title_errors_by_idx[idx])
@@ -2944,6 +3496,7 @@ def generate_metadata(
             rejected_hook=candidate.thumbnail_hook,
             hook_errors=hook_errors,
             language=resolved_channel.language,
+            channel_mode=resolved_channel.channel_mode,
         )
 
     resolved_thumb = (
@@ -2980,6 +3533,7 @@ def generate_metadata(
             language=resolved_channel.language,
             eyebrow=resolved_eyebrow,
             historical_card=historical_card,
+            channel_mode=resolved_channel.channel_mode,
         )
         metadata = MetadataDocument(
             title_options=title_options,

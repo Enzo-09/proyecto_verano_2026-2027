@@ -1809,5 +1809,324 @@ def test_generate_metadata_guided_retry_and_deterministic_eyebrow_fallback_no_ab
     assert res_4w.metadata.thumbnail_eyebrow == "1250 BC · AEGEAN SEA"
 
 
+def _sleep_appalachia_channel() -> ChannelConfig:
+    return _sample_channel().model_copy(
+        update={
+            "channel_id": "scifi_hfy_en",
+            "name": "Bedtime History",
+            "channel_mode": "sleep_history",
+            "niche": "relaxing_bedtime_history_for_sleep",
+            "packaging": PackagingConfig(
+                thumbnail_template="templates/thumbnails/sleep_history.html",
+                brand_colors=["#0C1220", "#EAB308", "#F1F5F9"],
+                default_tags=["bedtime history", "history for sleep"],
+            ),
+        }
+    )
+
+
+def _sleep_appalachia_blueprint() -> ScriptBlueprint:
+    return ScriptBlueprint(
+        working_topic="A Rainy Night Carriage Ride in the 1850s Appalachians",
+        era_and_setting="1850s Appalachia, Blue Ridge Mountains",
+        core_angle="A slow lantern-lit carriage journey along a muddy mountain road in 1850s Appalachia.",
+        tone_profile="calm_sleep",
+        fact_sheet=FactSheet(
+            entities=[
+                FactSheetEntity(name="Appalachians", type="place", verified_role_or_detail="Mountain range in eastern North America"),
+                FactSheetEntity(name="Appalachia", type="place", verified_role_or_detail="1850s mountain region"),
+                FactSheetEntity(name="Blue Ridge", type="place", verified_role_or_detail="Mountain ridge and forest road"),
+            ],
+            key_dates=[
+                FactSheetDate(date="1850s", event="Horse-drawn carriage travel across mountain turnpikes"),
+            ],
+            confirmed_facts=["Travelers relied on wooden carriages and oil lanterns along mountain turnpikes in the 1850s."],
+            disputed_or_unknown=[],
+        ),
+        visual_anchors=["Lantern-lit wooden carriage on a misty 1850s mountain road at night"],
+        blocks=[
+            BlueprintBlock(
+                block_index=1,
+                title="Rain on the Mountain Road",
+                target_words=300,
+                purpose="setting_scene",
+                beats=["Steady rain on the wooden carriage roof", "Warm oil lantern glowing in the dusk"],
+            ),
+        ],
+    )
+
+
+def test_sleep_history_title_eyebrow_hook_and_description_validators() -> None:
+    """Valida reglas deterministas específicas de Sleep History (títulos, anti-duplicación, eyebrow y descripción)."""
+    from src.metadata_gen import validate_sleep_description, validate_title_options
+
+    sleep_ch = _sleep_appalachia_channel()
+    bp = _sleep_appalachia_blueprint()
+    hc = HistoricalCard(
+        exact_period="1850s",
+        thumbnail_date_label="1850S",
+        specific_location="Appalachia, Blue Ridge Mountains",
+        verifiable_facts=["Horse-drawn carriages carried mail and travelers through 1850s Appalachia."],
+        period_material_vocabulary=["oil lantern", "wooden carriage", "wool cloak"],
+        anachronisms_to_avoid=["automobile", "highway"],
+    )
+
+    # 1. Títulos válidos (48–68 chars, inglés idiomático, sin anacronismos ni clickbait, sufijos Sleep/Bedtime History)
+    valid_titles = [
+        "A Rainy Night in the 1850s Appalachians | Sleep History",
+        "A Slow Carriage Ride Through 1850s Appalachia | Bedtime History",
+        "Lantern Light Along the 1850s Appalachian Road | Sleep History",
+        "Evening Rain Over Quiet 1850s Appalachia | Bedtime History",
+        "A Quiet Mountain Journey in 1850s Appalachia | Sleep History",
+    ]
+    assert validate_title_options(valid_titles, sleep_ch, blueprint=bp, historical_card=hc) == []
+
+    # 2. Adjetivo suelto no idiomático ("in the 1850s Appalachian") -> rechazado
+    errs_adj = validate_title_options(
+        ["A Rainy Night in the 1850s Appalachian | Sleep History"],
+        sleep_ch,
+        blueprint=bp,
+        historical_card=hc,
+    )
+    assert any("no idiomático" in e for e in errs_adj)
+
+    # 3. Término anacrónico pre-automóvil ("Drive") -> rechazado
+    errs_drive = validate_title_options(
+        ["A Rainy Night Drive in 1850s Appalachia | Sleep History"],
+        sleep_ch,
+        blueprint=bp,
+        historical_card=hc,
+    )
+    assert any("anacrónico" in e for e in errs_drive)
+
+    # 4. Palabras de suspenso/clickbait ("Mystery", "Secret", "Shocking", "Dark Truth") -> rechazadas
+    for bad_title in (
+        "The Quiet Mystery of 1850s Appalachia Roads | Sleep History",
+        "A Hidden Secret in the 1850s Appalachians | Sleep History",
+        "The Shocking Night in 1850s Appalachia | Bedtime History",
+        "The Dark Truth of the 1850s Appalachians | Sleep History",
+    ):
+        errs_cb = validate_title_options([bad_title], sleep_ch, blueprint=bp, historical_card=hc)
+        assert any("suspenso/clickbait" in e for e in errs_cb), f"Debía rechazar {bad_title!r}"
+
+    # 5. Longitud fuera de 48–68 caracteres -> rechazada
+    errs_short = validate_title_options(
+        ["1850s Appalachia Night | Sleep History"],
+        sleep_ch,
+        blueprint=bp,
+        historical_card=hc,
+    )
+    assert any("48 y 68" in e for e in errs_short)
+    errs_long = validate_title_options(
+        ["A Very Long Rainy Midnight Wooden Carriage Journey Through 1850s Appalachia | Sleep History"],
+        sleep_ch,
+        blueprint=bp,
+        historical_card=hc,
+    )
+    assert any("48 y 68" in e for e in errs_long)
+
+    # 6. Eyebrow móvil en Sleep History: máximo 2–3 palabras
+    assert validate_thumbnail_eyebrow("1850S · APPALACHIA", sleep_ch, historical_card=hc) == []
+    errs_eyebrow = validate_thumbnail_eyebrow("LATE 1850S · APPALACHIAN MOUNTAINS", sleep_ch, historical_card=hc)
+    assert any("2 y 3 palabras" in e for e in errs_eyebrow)
+
+    # 7. Hook anti-duplicación título vs miniatura + sin guiones compuestos + 2–3 palabras
+    title_1 = "A Rainy Night in the 1850s Appalachians | Sleep History"
+    for valid_hook in ("MIDNIGHT CARRIAGE", "THE RAINY ROAD", "BY LANTERN LIGHT"):
+        assert (
+            validate_thumbnail_hook(
+                valid_hook,
+                anchor_entities=["Appalachia"],
+                blueprint=bp,
+                historical_card=hc,
+                title=title_1,
+                channel_mode="sleep_history",
+            )
+            == []
+        )
+
+    errs_dup_1 = validate_thumbnail_hook(
+        "A RAINY NIGHT",
+        anchor_entities=["Appalachia"],
+        blueprint=bp,
+        historical_card=hc,
+        title=title_1,
+        channel_mode="sleep_history",
+    )
+    assert any("repite las primeras" in e for e in errs_dup_1)
+
+    errs_dup_2 = validate_thumbnail_hook(
+        "RAINY NIGHT",
+        anchor_entities=["Appalachia"],
+        blueprint=bp,
+        historical_card=hc,
+        title=title_1,
+        channel_mode="sleep_history",
+    )
+    assert any("repite las primeras" in e for e in errs_dup_2)
+
+    errs_hyphen = validate_thumbnail_hook(
+        "RAIN-SLICKED ROAD",
+        anchor_entities=["Appalachia"],
+        blueprint=bp,
+        historical_card=hc,
+        title=title_1,
+        channel_mode="sleep_history",
+    )
+    assert any("guiones compuestos" in e for e in errs_hyphen)
+
+    errs_4w_hook = validate_thumbnail_hook(
+        "SOFT RAIN ON ROAD",
+        anchor_entities=["Appalachia"],
+        blueprint=bp,
+        historical_card=hc,
+        title=title_1,
+        channel_mode="sleep_history",
+    )
+    assert any("2 y 3 palabras" in e for e in errs_4w_hook)
+
+    # 8. Descripción: locomoción contradictoria y 2–3 oraciones calmas
+    good_desc = (
+        "Rain taps softly against the wooden roof of a slow carriage winding through the 1850s Appalachians. "
+        "Warm oil lantern light spills across the muddy turnpike as distant pines sway in the cool evening air.\n\n"
+        "#SleepHistory #BedtimeHistory #Appalachia"
+    )
+    assert validate_sleep_description(good_desc, sleep_ch, is_pre_automobile=True) == []
+
+    bad_loco_desc = (
+        "Drive a carriage down the dark mountain trail while wet gravel crunches underfoot. "
+        "Settle into the quiet rhythm of the evening rain."
+    )
+    errs_loco = validate_sleep_description(bad_loco_desc, sleep_ch, is_pre_automobile=True)
+    assert any("locomoción contradictoria" in e for e in errs_loco)
+
+    bad_count_desc = "Rain taps softly against the wooden carriage roof."
+    errs_count = validate_sleep_description(bad_count_desc, sleep_ch, is_pre_automobile=True)
+    assert any("2 y 3 oraciones" in e for e in errs_count)
+
+
+def test_generate_metadata_sleep_history_uses_dedicated_prompt_and_retries_cleanly(tmp_path: Path) -> None:
+    """`generate_metadata` en `sleep_history` usa `04_package_metadata_sleep.md` y reintenta ante violaciones."""
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    job_id = "20261229_sleep_appalachia"
+    run_dir = runs_dir / job_id
+    init_db(db_path)
+
+    sleep_ch = _sleep_appalachia_channel()
+    bp = _sleep_appalachia_blueprint()
+    hc = HistoricalCard(
+        exact_period="1850s",
+        thumbnail_date_label="1850S",
+        specific_location="Appalachia, Blue Ridge Mountains",
+        verifiable_facts=["Horse-drawn carriages carried travelers through 1850s Appalachia."],
+        period_material_vocabulary=["oil lantern", "wooden carriage"],
+        anachronisms_to_avoid=["automobile"],
+    )
+    save_json_model(bp, run_dir / "02a_blueprint.json")
+    save_json_model(hc, run_dir / "02a_historical_card.json")
+    save_json_model(
+        ScriptDocument(
+            job_id=job_id,
+            channel_id=sleep_ch.channel_id,
+            title="A Rainy Night in the 1850s Appalachians",
+            language="en",
+            target_duration_sec=60,
+            scenes=[
+                Scene(
+                    scene_id=1,
+                    chapter_title="Rain on the Mountain Road",
+                    narration_text="Steady rain taps against the roof of the wooden carriage in 1850s Appalachia.",
+                    visual_prompt="Lantern-lit carriage on a rainy 1850s mountain road",
+                    mood="calm",
+                )
+            ],
+        ),
+        run_dir / "02_script.json",
+    )
+    save_json_model(
+        AudioManifest(
+            voice_clean_path="v.wav",
+            master_audio_path="m.wav",
+            duration_sec=60.0,
+            lufs_measured=-16.0,
+            scene_timings=[SceneTiming(scene_id=1, start_ms=0, end_ms=60_000)],
+        ),
+        run_dir / "03_audio_manifest.json",
+    )
+
+    bad_sleep_attempt = {
+        "title": "A Rainy Night Drive in the 1850s Appalachian | Sleep History",
+        "title_variants": [
+            "The Secret Mystery of 1850s Appalachia | Sleep History",
+            "Lantern Light Along the 1850s Appalachian Road | Sleep History",
+            "Evening Rain Over Quiet 1850s Appalachia | Bedtime History",
+            "A Quiet Mountain Journey in 1850s Appalachia | Sleep History",
+        ],
+        "thumbnail_eyebrow": "LATE 1850S · APPALACHIAN MOUNTAINS",
+        "thumbnail_hook": "A RAINY NIGHT",
+        "thumbnail_anchor_entities": ["Appalachia"],
+        "thumbnail_bg_prompt": "Warm lantern-lit 1850s wooden carriage on a rainy mountain road on the right 60% of the frame, dark atmospheric shadow on the left, no text",
+        "description": "Drive a carriage through the rain as mud squelches underfoot.",
+        "tags": ["sleep history", "1850s appalachia", "rainy night"],
+    }
+    good_sleep_attempt = {
+        "title": "A Rainy Night in the 1850s Appalachians | Sleep History",
+        "title_variants": [
+            "A Slow Carriage Ride Through 1850s Appalachia | Bedtime History",
+            "Lantern Light Along the 1850s Appalachian Road | Sleep History",
+            "Evening Rain Over Quiet 1850s Appalachia | Bedtime History",
+            "A Quiet Mountain Journey in 1850s Appalachia | Sleep History",
+        ],
+        "thumbnail_eyebrow": "1850S · APPALACHIA",
+        "thumbnail_hook": "MIDNIGHT CARRIAGE",
+        "thumbnail_anchor_entities": ["Appalachia"],
+        "thumbnail_bg_prompt": "Warm lantern-lit 1850s wooden carriage on a rainy mountain road on the right 60% of the frame, dark atmospheric shadow on the left, no text",
+        "description": (
+            "Rain taps steadily against the wooden roof of a slow carriage winding through the 1850s Appalachians. "
+            "Soft lantern light pools along the misty turnpike while distant pine trees rustle in the cool night air.\n\n"
+            "#SleepHistory #BedtimeHistory #Appalachia"
+        ),
+        "tags": ["sleep history", "1850s appalachia", "rainy night"],
+    }
+
+    fake_llm = FakeLLM(
+        [
+            LLMResponse(content=bad_sleep_attempt, input_tokens=200, output_tokens=100, model="local", estimated_cost_usd=0.0),  # type: ignore[arg-type]
+            LLMResponse(content=good_sleep_attempt, input_tokens=200, output_tokens=100, model="local", estimated_cost_usd=0.0),  # type: ignore[arg-type]
+        ]
+    )
+
+    result = generate_metadata(
+        job_id,
+        channel_cfg=sleep_ch,
+        runs_dir=runs_dir,
+        prompts_dir=PROMPTS_DIR,
+        db_path=db_path,
+        llm=fake_llm,
+    )
+
+    assert len(fake_llm.calls) == 2
+    system_prompt = str(fake_llm.calls[0]["system"])
+    assert "A Rainy Night in the 1850s Appalachians | Sleep History" in system_prompt
+    assert "MIDNIGHT CARRIAGE" in system_prompt
+    assert "TWO DEAD MEN" not in system_prompt
+
+    retry_prompt = str(fake_llm.calls[1]["prompt"])
+    assert "REGLAS ESTRICTAS PARA SLEEP HISTORY" in retry_prompt
+    assert "no idiomático" in retry_prompt
+    assert "anacrónico" in retry_prompt
+    assert "suspenso/clickbait" in retry_prompt
+    assert "repite las primeras" in retry_prompt
+    assert "locomoción contradictoria" in retry_prompt
+
+    assert result.metadata.title_options[0] == "A Rainy Night in the 1850s Appalachians | Sleep History"
+    assert result.metadata.title_options[1] == "A Slow Carriage Ride Through 1850s Appalachia | Bedtime History"
+    assert result.metadata.thumbnail_eyebrow == "1850S · APPALACHIA"
+    assert result.metadata.thumbnail_hook == "MIDNIGHT CARRIAGE"
+    assert "00:00 Rain on the Mountain Road" in result.metadata.description
+
+
+
 
 

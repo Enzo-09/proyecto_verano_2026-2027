@@ -232,3 +232,199 @@ def test_new_editorial_templates_and_channel_mappings() -> None:
 
     archive_cfg, _ = load_channel_config("horror_nosleep_en", channels_dir=REPO_ROOT / "channels")
     assert archive_cfg.packaging.thumbnail_template == "templates/thumbnails/archive_documentary.html"
+
+
+def test_sleep_history_html_typography_gradient_and_long_badge_suppression() -> None:
+    """Verifica tipografía del eyebrow (>=26px), hook <=2 líneas sin hyphens, gradiente L->R y ocultado de badge largo."""
+    dummy_uri = "data:image/png;base64,iVBORw0KGgo="
+    sleep_tpl = TEMPLATES_DIR / "sleep_history.html"
+
+    # 1. Badge largo de nicho (`RELAXING BEDTIME HISTORY FOR SLEEP`) debe eliminarse
+    rendered_long_badge = render_thumbnail_html(
+        sleep_tpl,
+        image_data_uri=dummy_uri,
+        hook_text="MIDNIGHT CARRIAGE",
+        subtitle_badge="RELAXING BEDTIME HISTORY FOR SLEEP",
+        accent_color="#EAB308",
+    )
+    assert "RELAXING BEDTIME HISTORY FOR SLEEP" not in rendered_long_badge
+    assert '<div class="badge"></div>' in rendered_long_badge
+    assert "font-size: 29px;" in rendered_long_badge
+    assert "hyphens: none;" in rendered_long_badge
+    assert "-webkit-line-clamp: 2;" in rendered_long_badge
+    assert "rgba(8, 12, 24, 0.88) 0%" in rendered_long_badge
+    assert "rgba(8, 12, 24, 0.55) 48%" in rendered_long_badge
+    assert "rgba(8, 12, 24, 0.12) 100%" in rendered_long_badge
+    assert "--hook-font-size: 80px;" in rendered_long_badge
+
+    # 2. Eyebrow corto (`1850S · APPALACHIA`) se preserva y hook largo ajusta font-size dinámicamente
+    rendered_short_eyebrow = render_thumbnail_html(
+        sleep_tpl,
+        image_data_uri=dummy_uri,
+        hook_text="APPALACHIAN MOUNTAIN JOURNEY",
+        subtitle_badge="1850S · APPALACHIA",
+        accent_color="#EAB308",
+    )
+    assert "1850S · APPALACHIA" in rendered_short_eyebrow
+    assert "--hook-font-size: 61px;" in rendered_short_eyebrow
+
+
+def test_sleep_history_auto_generates_16_9_bg_and_falls_back_on_error(tmp_path: Path) -> None:
+    """Con 0 imágenes de escena en Sleep History, genera fondo 16:9 desde Story Bible y usa silueta solo si falla."""
+    from src.models import (
+        BlueprintBlock,
+        EnvironmentLock,
+        FactSheet,
+        HistoricalCard,
+        ScriptBlueprint,
+        SleepSceneBible,
+    )
+    from src.providers.image import ImageProvider
+    from src.thumbnails import (
+        THUMBNAIL_BG_FILENAME,
+        build_sleep_thumbnail_bg_prompt,
+        generate_thumbnail_variants_for_job,
+    )
+
+    class RecordingImageProvider(ImageProvider):
+        def __init__(self, *, should_fail: bool = False) -> None:
+            self.should_fail = should_fail
+            self.prompts: list[str] = []
+
+        def generate(
+            self,
+            prompt: str,
+            output_path: Path,
+            width: int = THUMBNAIL_WIDTH,
+            height: int = THUMBNAIL_HEIGHT,
+            seed: int | None = None,
+        ) -> tuple[Path, float]:
+            self.prompts.append(prompt)
+            if self.should_fail:
+                raise RuntimeError("image backend offline")
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            img = Image.new("RGB", (width, height), (18, 28, 46))
+            img.save(output_path, format="PNG")
+            return output_path, 0.02
+
+    sleep_cfg = _channel(mode="atmosphere").model_copy(
+        update={
+            "channel_id": "scifi_hfy_en",
+            "name": "Bedtime History",
+            "channel_mode": "sleep_history",
+            "niche": "relaxing_bedtime_history_for_sleep",
+            "packaging": PackagingConfig(
+                thumbnail_template="templates/thumbnails/sleep_history.html",
+                brand_colors=["#0C1220", "#EAB308", "#F1F5F9"],
+            ),
+        }
+    )
+
+    def _seed_sleep_job(job_id: str) -> Path:
+        run_dir = tmp_path / "runs" / job_id
+        save_json_model(
+            ScriptDocument(
+                job_id=job_id,
+                channel_id="scifi_hfy_en",
+                title="A Rainy Night in the 1850s Appalachians",
+                language="en",
+                target_duration_sec=60,
+                scenes=[
+                    Scene(
+                        scene_id=1,
+                        chapter_title="Mountain Road",
+                        narration_text="Rain taps on the wooden carriage roof as the oil lantern glows.",
+                        visual_prompt="Wooden carriage with warm oil lantern in 1850s Appalachia rain",
+                        mood="calm",
+                    )
+                ],
+            ),
+            run_dir / "02_script.json",
+        )
+        save_json_model(
+            HistoricalCard(
+                exact_period="1850s",
+                thumbnail_date_label="1850S",
+                specific_location="Appalachia, Blue Ridge Mountains",
+                verifiable_facts=["Horse-drawn carriages carried travelers through 1850s Appalachia."],
+                period_material_vocabulary=["oil lantern", "wooden carriage"],
+            ),
+            run_dir / "02a_historical_card.json",
+        )
+        save_json_model(
+            ScriptBlueprint(
+                working_topic="A Rainy Night in the 1850s Appalachians",
+                era_and_setting="1850s Appalachia",
+                core_angle="A calm carriage journey through rainy mountain woods.",
+                tone_profile="calm_sleep",
+                environment_lock=EnvironmentLock(
+                    time_of_day="night",
+                    weather="steady autumn rain",
+                    sky_visible=False,
+                    ambient_sound_profile="rain",
+                ),
+                sleep_scene_bible=SleepSceneBible(
+                    historical_setting="1850s Appalachia",
+                    time_of_day="night",
+                    location_progression=["covered wooden carriage", "muddy mountain turnpike", "quiet roadside inn"],
+                    sensory_palette=["warm oil lantern", "rain on timber roof", "wet pine needles"],
+                    language="en",
+                ),
+                fact_sheet=FactSheet(confirmed_facts=["Carriages crossed mountain turnpikes by lantern light."]),
+                visual_anchors=["Wooden carriage with warm oil lantern on right"],
+                blocks=[
+                    BlueprintBlock(
+                        block_index=1,
+                        title="Rain on the Roof",
+                        target_words=300,
+                        purpose="setting_scene",
+                        beats=["Rain tapping softly on timber"],
+                    )
+                ],
+            ),
+            run_dir / "02a_blueprint.json",
+        )
+        return run_dir
+
+    # Caso 1: proveedor activo genera automáticamente 1 imagen 16:9 desde Story Bible
+    run_ok = _seed_sleep_job("20261229_sleep_bg_ok")
+    ok_provider = RecordingImageProvider(should_fail=False)
+    res_ok = generate_thumbnail_variants_for_job(
+        "20261229_sleep_bg_ok",
+        channel_cfg=sleep_cfg,
+        hooks=["MIDNIGHT CARRIAGE", "THE RAINY ROAD", "BY LANTERN LIGHT"],
+        subtitle_badge="1850S · APPALACHIA",
+        runs_dir=tmp_path / "runs",
+        templates_dir=TEMPLATES_DIR,
+        image_provider=ok_provider,
+    )
+    assert len(ok_provider.prompts) == 1
+    prompt_used = ok_provider.prompts[0]
+    assert "1850s" in prompt_used
+    assert "Appalachia" in prompt_used
+    assert "steady autumn rain" in prompt_used
+    assert "oil painting" in prompt_used.lower()
+    assert "right 60%" in prompt_used.lower()
+    assert "left 40%" in prompt_used.lower()
+    assert (run_ok / THUMBNAIL_BG_FILENAME).is_file()
+    assert res_ok.image_cost_usd == pytest.approx(0.02)
+    assert all(v.background_path == THUMBNAIL_BG_FILENAME for v in res_ok.variants)
+
+    # Caso 2: si falla la generación de imagen, cae al fallback de emergencia (silueta procedural)
+    run_fail = _seed_sleep_job("20261229_sleep_bg_fail")
+    fail_provider = RecordingImageProvider(should_fail=True)
+    res_fail = generate_thumbnail_variants_for_job(
+        "20261229_sleep_bg_fail",
+        channel_cfg=sleep_cfg,
+        hooks=["MIDNIGHT CARRIAGE", "THE RAINY ROAD", "BY LANTERN LIGHT"],
+        subtitle_badge="1850S · APPALACHIA",
+        runs_dir=tmp_path / "runs",
+        templates_dir=TEMPLATES_DIR,
+        image_provider=fail_provider,
+    )
+    assert len(fail_provider.prompts) == 1
+    assert res_fail.image_cost_usd == 0.0
+    assert res_fail.thumbnail_path.is_file()
+    assert (run_fail / "thumb_variants" / "bg_frame_1.png").is_file()
+    assert build_sleep_thumbnail_bg_prompt()  # fallback sin argumentos no rompe
+

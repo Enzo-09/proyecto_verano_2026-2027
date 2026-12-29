@@ -253,6 +253,7 @@ export interface ExperimentsResponse {
 export interface ChannelConfig {
   channel_id: string;
   name: string;
+  channel_mode?: string;
   language: string;
   niche: string;
   source: {
@@ -501,6 +502,7 @@ export interface SceneMediaItem {
 export interface ScenesMediaResponse {
   job_id: string;
   items: SceneMediaItem[];
+  recommended_bg_prompt?: string | null;
 }
 
 export interface ThumbnailGenerateBgResponse extends SceneMediaItem {

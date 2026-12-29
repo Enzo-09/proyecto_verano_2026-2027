@@ -217,10 +217,16 @@ export function ThumbnailStudioView({
           );
         setHookText(initialHook);
 
+        const isSleepChannel =
+          defaultTpl.toLowerCase() === "sleep_history" ||
+          matchedChannel?.config.channel_mode === "sleep_history";
         const initialBadge =
           savedParams?.subtitle_badge !== undefined
             ? savedParams.subtitle_badge
-            : (matchedChannel?.config.niche ?? "").replace(/_/g, " ").toUpperCase();
+            : (jobDetail.metadata?.thumbnail_eyebrow?.trim() ||
+              (isSleepChannel
+                ? ""
+                : (matchedChannel?.config.niche ?? "").replace(/_/g, " ").toUpperCase()));
         setSubtitleBadge(initialBadge);
 
         const brandColors = matchedChannel?.config.packaging.brand_colors ?? [];
@@ -240,8 +246,10 @@ export function ThumbnailStudioView({
         setBackgroundPath(initialBg);
 
         const firstPrompt =
-          scenesRes.items.find((it) => it.visual_prompt)?.visual_prompt ??
-          jobDetail.script?.scenes?.[0]?.visual_prompt ??
+          scenesRes.recommended_bg_prompt?.trim() ||
+          jobDetail.metadata?.thumbnail_bg_prompt?.trim() ||
+          scenesRes.items.find((it) => it.visual_prompt)?.visual_prompt ||
+          jobDetail.script?.scenes?.[0]?.visual_prompt ||
           "";
         setGenPrompt(firstPrompt);
       } catch (err) {
