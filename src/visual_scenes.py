@@ -72,6 +72,9 @@ DocumentaryShotType = Literal[
     "radar_sonar_grid",
     "atmospheric_chart",
     "archival_ledger",
+    "network_nodes",
+    "seismic_wave",
+    "quote_highlight",
 ]
 
 ThemeCategory = Literal[
@@ -82,17 +85,45 @@ ThemeCategory = Literal[
 ]
 
 SHOT_CYCLE: tuple[DocumentaryShotType, ...] = (
-    "archival_landscape",
-    "map_route",
+    "network_nodes",
     "evidence_dossier",
-    "atmospheric_chart",
-    "radio_signal",
-    "timeline_card",
+    "seismic_wave",
     "archival_ledger",
+    "quote_highlight",
+    "map_route",
+    "timeline_card",
     "period_artifact",
+    "atmospheric_chart",
+    "archival_landscape",
+    "radio_signal",
     "transmission_excerpt",
     "radar_sonar_grid",
 )
+
+DATA_CARD_SHOT_TYPES: frozenset[DocumentaryShotType] = frozenset(
+    {
+        "evidence_dossier",
+        "timeline_card",
+        "archival_ledger",
+    }
+)
+
+BROLL_PROCEDURAL_SHOT_TYPES: frozenset[DocumentaryShotType] = frozenset(
+    {
+        "network_nodes",
+        "seismic_wave",
+        "quote_highlight",
+        "map_route",
+        "period_artifact",
+        "archival_landscape",
+        "atmospheric_chart",
+        "radio_signal",
+        "radar_sonar_grid",
+        "transmission_excerpt",
+    }
+)
+
+MAX_BROLL_SCENE_SHARE = 0.30
 
 SHOT_TYPE_CATEGORIES: dict[DocumentaryShotType, frozenset[ThemeCategory]] = {
     "archival_landscape": frozenset({"maritime", "geological_climate", "urban_historical", "aerial"}),
@@ -101,6 +132,9 @@ SHOT_TYPE_CATEGORIES: dict[DocumentaryShotType, frozenset[ThemeCategory]] = {
     "timeline_card": frozenset({"maritime", "geological_climate", "urban_historical", "aerial"}),
     "period_artifact": frozenset({"maritime", "geological_climate", "urban_historical", "aerial"}),
     "transmission_excerpt": frozenset({"maritime", "geological_climate", "urban_historical", "aerial"}),
+    "network_nodes": frozenset({"maritime", "geological_climate", "urban_historical", "aerial"}),
+    "seismic_wave": frozenset({"maritime", "geological_climate", "urban_historical", "aerial"}),
+    "quote_highlight": frozenset({"maritime", "geological_climate", "urban_historical", "aerial"}),
     "atmospheric_chart": frozenset({"geological_climate", "maritime", "aerial"}),
     "archival_ledger": frozenset({"urban_historical", "geological_climate", "maritime"}),
     "radio_signal": frozenset({"maritime", "aerial"}),
@@ -727,6 +761,24 @@ _SHOT_KEYWORDS: dict[DocumentaryShotType, tuple[str, ...]] = {
         "gazette", "municipal", "diary", "town", "village", "province", "district",
         "price", "grain", "wheat", "archive", "record",
     ),
+    "network_nodes": (
+        "trade", "network", "networks", "alliance", "alliances", "collapse", "collapsed",
+        "supply", "copper", "tin", "bronze", "merchant", "merchants", "kingdom", "kingdoms",
+        "empire", "empires", "severed", "disrupted", "isolated", "diplomatic", "correspondence",
+        "exchange", "import", "export", "palace", "palaces", "comercio", "alianza", "colapso", "red",
+    ),
+    "seismic_wave": (
+        "earthquake", "earthquakes", "seismic", "tremor", "fault", "shattered", "disaster",
+        "catastrophe", "shock", "shockwave", "signal", "trace", "pulse", "reading", "readings",
+        "surge", "spike", "impact", "destruction", "rupture", "collapsed walls",
+        "terremoto", "sismo", "desastre", "señal", "temblor",
+    ),
+    "quote_highlight": (
+        "tablet", "tablets", "inscription", "inscriptions", "letter", "letters", "wrote",
+        "written", "percent", "hundred", "thousand", "million", "ships", "cities", "men",
+        "soldiers", "destroyed", "vanished", "lost", "claimed", "reported", "number",
+        "tablilla", "carta", "cifra", "número",
+    ),
 }
 
 _FONT_CANDIDATES_BOLD: tuple[str, ...] = (
@@ -1257,6 +1309,85 @@ def _strip_garbage_prefix(text: str) -> str:
     return cleaned
 
 
+_TIMELINE_PLURAL_NOUNS = (
+    "cities|kingdoms|empires|palaces|raiders|invaders|ships|vessels|earthquakes|"
+    "fortresses|tablets|records|reports|letters|settlers|sailors|soldiers|tribes|"
+    "peoples|routes|ruins|flames|storms|waves|years|decades|centuries|attacks|battles"
+)
+_TIMELINE_A_BEFORE_PLURAL_RE = re.compile(
+    rf"\b(?:a|an)\s+(?=(?:{_TIMELINE_PLURAL_NOUNS})\b)",
+    re.IGNORECASE,
+)
+_TIMELINE_A_BEFORE_VOWEL_RE = re.compile(
+    r"\b(a)\s+(?=(?:earthquake|empire|invasion|attack|inscription|expedition|ancient|archival|unknown|unexplained|abandoned|island|uprising|alliance|aegean|anatolian|assyrian|egyptian|archive|artifact)\b)",
+    re.IGNORECASE,
+)
+_TIMELINE_AN_BEFORE_CONSONANT_RE = re.compile(
+    r"\b(an)\s+(?=(?:bronze|iron|city|kingdom|palace|raider|ship|vessel|fortress|tablet|record|report|letter|storm|wave|war|battle|trade|collapse|crisis|drought|famine|siege)\b)",
+    re.IGNORECASE,
+)
+_TIMELINE_PLURAL_WAS_RE = re.compile(
+    rf"\b({_TIMELINE_PLURAL_NOUNS})\s+was\b",
+    re.IGNORECASE,
+)
+_TIMELINE_PLURAL_IS_RE = re.compile(
+    rf"\b({_TIMELINE_PLURAL_NOUNS})\s+is\b",
+    re.IGNORECASE,
+)
+_TIMELINE_PLURAL_HAS_RE = re.compile(
+    rf"\b({_TIMELINE_PLURAL_NOUNS})\s+has\b",
+    re.IGNORECASE,
+)
+_TIMELINE_DOUBLED_WORD_RE = re.compile(
+    r"\b(the|in|of|and|a|an|to|for|with|on|at|from|by|el|la|los|las|de|del|en|y)\s+\1\b",
+    re.IGNORECASE,
+)
+_TIMELINE_SINGULAR_MAP = {
+    "years": "year",
+    "centuries": "century",
+    "decades": "decade",
+    "cities": "city",
+    "ships": "ship",
+    "palaces": "palace",
+    "kingdoms": "kingdom",
+    "empires": "empire",
+    "earthquakes": "earthquake",
+}
+_TIMELINE_ONE_PLURAL_RE = re.compile(
+    r"\b1\s+(years|centuries|decades|cities|ships|palaces|kingdoms|empires|earthquakes)\b",
+    re.IGNORECASE,
+)
+
+
+def clean_timeline_caption_style(caption: str) -> str:
+    """Limpieza rápida de estilo y plurales obvios en etiquetas cortas de la línea de tiempo."""
+    cleaned = " ".join((caption or "").strip().split())
+    if not cleaned:
+        return ""
+    cleaned = _TIMELINE_DOUBLED_WORD_RE.sub(r"\1", cleaned)
+    cleaned = _TIMELINE_A_BEFORE_PLURAL_RE.sub("", cleaned)
+    cleaned = _TIMELINE_A_BEFORE_VOWEL_RE.sub(
+        lambda m: "An " if m.group(1)[0].isupper() else "an ",
+        cleaned,
+    )
+    cleaned = _TIMELINE_AN_BEFORE_CONSONANT_RE.sub(
+        lambda m: "A " if m.group(1)[0].isupper() else "a ",
+        cleaned,
+    )
+    cleaned = _TIMELINE_PLURAL_WAS_RE.sub(r"\1 were", cleaned)
+    cleaned = _TIMELINE_PLURAL_IS_RE.sub(r"\1 are", cleaned)
+    cleaned = _TIMELINE_PLURAL_HAS_RE.sub(r"\1 have", cleaned)
+    cleaned = _TIMELINE_ONE_PLURAL_RE.sub(
+        lambda m: f"1 {_TIMELINE_SINGULAR_MAP.get(m.group(1).lower(), m.group(1))}",
+        cleaned,
+    )
+    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip().rstrip(",;:—–-")
+    if cleaned and cleaned[0].islower():
+        cleaned = cleaned[0].upper() + cleaned[1:]
+    return cleaned
+
+
 def _compact_timeline_caption(event_raw: str, *, max_words: int = 12) -> str:
     """Mantiene la leyenda de timeline en 1 oración completa y concisa (<= `max_words`), sin truncamiento bruto."""
     display = sanitize_display_text(event_raw or "", drop_heading_lines=False)
@@ -1275,7 +1406,7 @@ def _compact_timeline_caption(event_raw: str, *, max_words: int = 12) -> str:
     words = primary_sent.split()
     if len(words) <= max_words:
         if not _ends_with_dangling_word(primary_sent):
-            return primary_sent
+            return clean_timeline_caption_style(primary_sent)
         return ""
     # Intentar una cláusula independiente natural completa dentro del límite (NUNCA cortar a mitad de frase)
     clauses = [
@@ -1291,7 +1422,8 @@ def _compact_timeline_caption(event_raw: str, *, max_words: int = 12) -> str:
     for clause in clauses:
         cw = clause.split()
         if 4 <= len(cw) <= max_words and not _ends_with_dangling_word(clause) and _has_finite_verb_or_predicate(clause):
-            return clause.rstrip(".") + ("." if primary_sent.endswith(".") else "")
+            rebuilt = clause.rstrip(".") + ("." if primary_sent.endswith(".") else "")
+            return clean_timeline_caption_style(rebuilt)
     # Prohibido hacer slicing bruto `words[:max_words]`: si no se puede compactar en oración completa, rechazar.
     return ""
 
@@ -3059,6 +3191,171 @@ def build_diegetic_card_title(
     return t("labels.archival_field_log", language)
 
 
+def extract_quote_highlight_phrase(
+    scene_text: str | None,
+    *,
+    evidence_bullets: Sequence[str] | None = None,
+    chapter_title: str | None = None,
+    max_words: int = 12,
+    language: str = "en",
+) -> str:
+    """Extrae 1 frase corta o dato numérico clave de la narración (máx. 10–12 palabras) para `quote_highlight`."""
+    candidates: list[str] = []
+    if scene_text and scene_text.strip():
+        cleaned_text = sanitize_display_text(
+            " ".join(scene_text.strip().split()),
+            language=language,
+            drop_heading_lines=False,
+        )
+        for sent in re.split(r"(?<=[.!?])\s+", cleaned_text):
+            s = sent.strip()
+            if s:
+                candidates.append(s)
+    if evidence_bullets:
+        for b in evidence_bullets:
+            if b and b.strip():
+                candidates.append(
+                    sanitize_display_text(" ".join(b.strip().split()), language=language, drop_heading_lines=False)
+                )
+
+    def _fit_clause(raw: str) -> str:
+        words = raw.split()
+        if 4 <= len(words) <= max_words and not _ends_with_dangling_word(raw):
+            return raw.rstrip(" ,;:-—–")
+        for clause in re.split(r"[;—–]|,\s+", raw):
+            c = clause.strip().rstrip(" ,;:-—–")
+            cw = c.split()
+            if 4 <= len(cw) <= max_words and not _ends_with_dangling_word(c):
+                return c
+        if len(words) > max_words:
+            kept = list(words[:max_words])
+            while len(kept) > 4 and kept[-1].rstrip(",.;:!?—–-").casefold() in _LOCATION_DANGLING_WORDS:
+                kept.pop()
+            if len(kept) >= 4:
+                return " ".join(kept).rstrip(" ,;:-—–")
+        return ""
+
+    # 1) Priorizar oración/cláusula corta que ya quepa en 4..max_words y conserve un dato numérico o año real
+    for cand in candidates:
+        if any(ch.isdigit() for ch in cand):
+            fitted = _fit_clause(cand)
+            if fitted and any(ch.isdigit() for ch in fitted):
+                return fitted
+
+    # 2) Luego cualquier frase/cláusula declarativa limpia de la escena
+    for cand in candidates:
+        fitted = _fit_clause(cand)
+        if fitted:
+            return fitted
+
+    # 3) Fallback al título diegético de la escena
+    clean_ch = clean_diegetic_chapter_title(chapter_title)
+    if clean_ch:
+        return clean_ch
+    return t("labels.archival_record", language)
+
+
+def select_next_documentary_shot(
+    text: str,
+    *,
+    segment_index: int,
+    prev_shot: DocumentaryShotType | None = None,
+    recent_shots: Sequence[DocumentaryShotType] | None = None,
+    scene_shot_counts: dict[str, int] | None = None,
+    scene_total_clips: int = 1,
+    theme: str | None = None,
+    theme_category: ThemeCategory | None = None,
+    has_primary_quote: bool | None = None,
+    distinct_date_count: int | None = None,
+    has_numeric_data: bool | None = None,
+) -> DocumentaryShotType:
+    """Director visual anti-repetición para documentales.
+
+    Reglas:
+    1. Ningún template de B-roll puede repetirse de forma consecutiva (`cand != prev_shot`).
+    2. Ningún template de B-roll puede superar el 30% (`MAX_BROLL_SCENE_SHARE`) del total de clips visuales de una escena.
+    3. Alterna entre tarjetas de datos (`evidence_dossier`, `timeline_card`, `archival_ledger`) y distintos B-rolls
+       procedurales según palabras clave semánticas del bloque.
+    """
+    lowered = (text or "").lower()
+    recent_list = list(recent_shots or ())
+    avoid_recent = set(recent_list)
+    if prev_shot is not None:
+        avoid_recent.add(prev_shot)
+
+    resolved_category: ThemeCategory | None = theme_category
+    if resolved_category is None and theme is not None:
+        resolved_category = infer_theme_category(theme)
+
+    allow_quote_shot = has_primary_quote if has_primary_quote is not None else bool(_QUOTED_TEXT_RE.search(text or ""))
+    allow_chart_shot = has_numeric_data if has_numeric_data is not None else has_real_numeric_data(text or "")
+
+    if resolved_category is not None:
+        allowed_cycle = get_compatible_shot_types(
+            resolved_category,
+            has_primary_quote=allow_quote_shot,
+            distinct_date_count=distinct_date_count,
+            has_numeric_data=allow_chart_shot,
+        )
+    else:
+        allowed_cycle = tuple(
+            s
+            for s in SHOT_CYCLE
+            if (s != "transmission_excerpt" or allow_quote_shot)
+            and (s != "timeline_card" or distinct_date_count is None or distinct_date_count >= 3)
+            and (s != "atmospheric_chart" or allow_chart_shot)
+        )
+
+    counts = scene_shot_counts or {}
+    # Tope <= 30% por escena para cualquier template de B-roll (mínimo 1 uso permitido en escenas de 1..3 clips)
+    max_broll_uses = max(1, int(math.floor(max(1, scene_total_clips) * MAX_BROLL_SCENE_SHARE)))
+
+    def _under_scene_cap(cand: DocumentaryShotType) -> bool:
+        if cand in BROLL_PROCEDURAL_SHOT_TYPES:
+            return counts.get(cand, 0) < max_broll_uses
+        return True
+
+    eligible = [s for s in allowed_cycle if s != prev_shot and _under_scene_cap(s)]
+    if not eligible:
+        eligible = [s for s in allowed_cycle if s != prev_shot]
+    if not eligible:
+        return allowed_cycle[0]
+
+    # Alternancia entre tarjetas de datos (`evidence_dossier`, `timeline_card`, `archival_ledger`) y B-rolls procedurales
+    consecutive_brolls = 0
+    for past in reversed(recent_list):
+        if past in BROLL_PROCEDURAL_SHOT_TYPES:
+            consecutive_brolls += 1
+        else:
+            break
+
+    prefer_data_card = prev_shot in BROLL_PROCEDURAL_SHOT_TYPES and consecutive_brolls >= 1
+    prefer_broll = prev_shot in DATA_CARD_SHOT_TYPES
+
+    if prefer_data_card:
+        preferred = [s for s in eligible if s in DATA_CARD_SHOT_TYPES and s not in recent_list[-2:]]
+        if not preferred:
+            preferred = [s for s in eligible if s in DATA_CARD_SHOT_TYPES]
+    elif prefer_broll:
+        preferred = [s for s in eligible if s in BROLL_PROCEDURAL_SHOT_TYPES]
+    else:
+        preferred = list(eligible)
+
+    pool = preferred or eligible
+
+    # Ordenar por: (1) hits semánticos en `_SHOT_KEYWORDS`, (2) no repetido recientemente, (3) menor uso en la escena, (4) rotación
+    def _rank(cand: DocumentaryShotType) -> tuple[int, int, int, int]:
+        kws = _SHOT_KEYWORDS.get(cand, ())
+        hits = sum(1 for kw in kws if kw in lowered)
+        not_recent = 1 if cand not in avoid_recent else 0
+        used_count = counts.get(cand, 0)
+        rot_idx = (allowed_cycle.index(cand) - segment_index) % len(allowed_cycle)
+        return (-hits, -not_recent, used_count, rot_idx)
+
+    pool.sort(key=_rank)
+    return pool[0]
+
+
 def classify_documentary_shot(
     text: str,
     *,
@@ -3151,17 +3448,18 @@ def extract_documentary_overlay(
     archival_record_lbl = t("labels.archival_record", language)
     radio_tx_lbl = t("labels.radio_transmission", language)
 
-    location = ""
-    if effective_bible is not None and effective_bible.canonical_location.strip():
-        loc_parts = [p.strip() for p in re.split(r"[,/]+", effective_bible.canonical_location) if p.strip()]
-        location = loc_parts[0][:28].upper() if loc_parts else ""
-    elif historical_card is not None and historical_card.specific_location.strip():
-        loc_parts = [p.strip() for p in historical_card.specific_location.split(",") if p.strip()]
-        location = loc_parts[0].upper() if loc_parts else ""
-    elif blueprint is not None and blueprint.era_and_setting.strip():
-        loc_parts = [p.strip() for p in blueprint.era_and_setting.split(",") if p.strip()]
-        if loc_parts and not any(ch.isdigit() for ch in loc_parts[0]):
-            location = loc_parts[0][:28].upper()
+    location = resolve_scene_location(
+        scene=scene,
+        scene_text=cleaned or None,
+        chapter_title=chapter_title,
+        evidence_bullets=scene.evidence_bullets if scene is not None else None,
+        story_bible=effective_bible,
+        historical_card=historical_card,
+        blueprint=blueprint,
+        theme=theme,
+        language=language,
+        max_chars=MAX_CARD_LOCATION_CHARS,
+    ).upper()
 
     # Fuente única de verdad temporal para el HUD (coincide 100% con la tarjeta y la narración)
     explicit_scene_date = (
@@ -5379,6 +5677,524 @@ def compute_timeline_node_layout(
     return safe_margin_x, col_w, nodes
 
 
+MAX_CARD_LOCATION_CHARS = 38
+MAX_CARD_RECORD_CHARS = 140
+
+_KNOWN_HISTORICAL_PLACE_PARENTS: dict[str, str] = {
+    "mycenae": "Peloponnese",
+    "tiryns": "Peloponnese",
+    "pylos": "Peloponnese",
+    "sparta": "Peloponnese",
+    "cyprus": "Eastern Mediterranean",
+    "alashiya": "Eastern Mediterranean",
+    "ugarit": "Northern Levant",
+    "hattusa": "Central Anatolia",
+    "troy": "Western Anatolia",
+    "knossos": "Crete",
+    "crete": "Aegean Sea",
+    "athens": "Attica",
+    "thebes": "Boeotia",
+    "kadesh": "Levant",
+    "megiddo": "Levant",
+    "nile delta": "Lower Egypt",
+    "alexandria": "Egypt",
+    "adelaide": "South Australia",
+    "somerton beach": "Adelaide",
+    "roanoke island": "North Carolina",
+    "nuremberg": "Bavaria",
+    "rio de janeiro": "Brazil",
+}
+
+_SCENE_ENTITY_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "from", "into", "onto", "that", "this", "these", "those",
+        "was", "were", "are", "been", "being", "have", "has", "had", "not", "but", "about",
+        "over", "under", "between", "through", "during", "before", "after", "around", "near",
+        "across", "within", "without", "among", "against", "toward", "towards", "their", "there",
+        "where", "when", "what", "which", "while", "then", "than", "also", "still", "only",
+        "first", "second", "third", "last", "early", "late", "mid", "century", "year", "years",
+        "archive", "archival", "record", "dossier", "evidence", "file", "field", "log", "chapter",
+        "scene", "target", "fall", "rise", "collapse", "crisis", "mystery", "history", "story",
+        "los", "las", "del", "con", "por", "para", "sin", "sobre", "entre", "hacia", "desde",
+        "registro", "expediente", "archivo", "historia", "siglo", "año", "años",
+    }
+)
+
+_LOCATION_DANGLING_WORDS = frozenset(
+    {"of", "the", "in", "on", "at", "to", "for", "and", "or", "de", "del", "la", "el", "en", "y"}
+)
+
+
+@dataclass(frozen=True)
+class ArchivalLedgerData:
+    """Payload estrictamente acotado por escena para la tarjeta `RECORD` / `DOSSIER` (`archival_ledger`)."""
+
+    eyebrow: str
+    title: str
+    date: str
+    location: str
+    subject: str
+    record: str
+
+
+def _compact_single_location(raw: str, *, max_chars: int = MAX_CARD_LOCATION_CHARS) -> str:
+    """Acota una ubicación a 1 lugar concreto (máx. `max_chars`, por defecto 38), sin listas macro."""
+    cleaned = " ".join((raw or "").strip().split())
+    if not cleaned:
+        return ""
+    # Si contiene separadores de lista múltiple (`;`, `/`, `|`, `·`, `•`), tomar SOLO el primer segmento concreto.
+    first_chunk = re.split(r"\s*[;/|·•]\s*", cleaned)[0].strip(" ,:-—–")
+    comma_parts = [p.strip(" :-—–") for p in first_chunk.split(",") if p.strip(" :-—–")]
+    if not comma_parts:
+        return ""
+    # Nunca pegar listas macro de 3+ regiones; como máximo "Lugar, Región" si entra en `max_chars`.
+    if len(comma_parts) >= 2:
+        pair = f"{comma_parts[0]}, {comma_parts[1]}"
+        if len(pair) <= max_chars and not any(tok in pair.lower() for tok in (" and ", " & ")):
+            return pair
+    primary = comma_parts[0]
+    if len(primary) <= max_chars:
+        return primary
+    words = primary.split()
+    kept: list[str] = []
+    for word in words:
+        trial = " ".join([*kept, word])
+        if len(trial) > max_chars:
+            break
+        kept.append(word)
+    while len(kept) > 1 and kept[-1].rstrip(",.:;").casefold() in _LOCATION_DANGLING_WORDS:
+        kept.pop()
+    return " ".join(kept).rstrip(",.:;-—–") if kept else primary[:max_chars].rstrip(" ,.:;-—–")
+
+
+def resolve_scene_location(
+    *,
+    scene: Scene | None = None,
+    scene_text: str | None = None,
+    chapter_title: str | None = None,
+    evidence_bullets: Sequence[str] | None = None,
+    story_bible: StoryBible | None = None,
+    historical_card: HistoricalCard | None = None,
+    fact_sheet: FactSheet | None = None,
+    blueprint: ScriptBlueprint | None = None,
+    theme: str = "generic_archive",
+    language: str = "en",
+    max_chars: int = MAX_CARD_LOCATION_CHARS,
+) -> str:
+    """Resuelve 1 ubicación concreta perteneciente a la escena actual (<= 38 chars), sin pegar listas macro."""
+    explicit_scene_loc = getattr(scene, "location", None) if scene is not None else None
+    if isinstance(explicit_scene_loc, str) and explicit_scene_loc.strip():
+        return _compact_single_location(explicit_scene_loc, max_chars=max_chars)
+
+    effective_bible = story_bible or (blueprint.story_bible if blueprint is not None else None)
+    fs = fact_sheet or (blueprint.fact_sheet if blueprint is not None else None)
+    eff_title = chapter_title if chapter_title is not None else (scene.chapter_title if scene is not None else "")
+    eff_text = scene_text if scene_text is not None else (scene.narration_text if scene is not None else "")
+    eff_bullets = evidence_bullets if evidence_bullets is not None else (scene.evidence_bullets if scene is not None else ())
+
+    title_lower = (eff_title or "").casefold()
+    body_lower = " ".join([eff_text or "", *(b for b in (eff_bullets or ()) if b)]).casefold()
+    combined_lower = f"{title_lower} {body_lower}".strip()
+
+    # Pool de nombres de lugar candidatos (individuales, nunca listas macro completas)
+    candidate_places: list[str] = []
+    seen_places: set[str] = set()
+
+    def _add_place(raw_place: str) -> None:
+        cleaned_p = " ".join(raw_place.strip(" ,.;:()-—–").split())
+        if not cleaned_p or len(cleaned_p) < 3 or any(ch.isdigit() for ch in cleaned_p):
+            return
+        key = cleaned_p.casefold()
+        if key in _SCENE_ENTITY_STOPWORDS or key in seen_places:
+            return
+        seen_places.add(key)
+        candidate_places.append(cleaned_p)
+
+    for raw_loc in (
+        effective_bible.canonical_location if effective_bible is not None else "",
+        fs.real_location if fs is not None and fs.real_location else "",
+        fs.exact_location if fs is not None and fs.exact_location else "",
+        historical_card.real_location if historical_card is not None and historical_card.real_location else "",
+        historical_card.specific_location if historical_card is not None else "",
+    ):
+        if raw_loc:
+            for seg in re.split(r"[,;/|·•]+|\band\b", raw_loc, flags=re.IGNORECASE):
+                _add_place(seg)
+
+    for place_key in _KNOWN_HISTORICAL_PLACE_PARENTS:
+        _add_place(place_key.title())
+    for parent_val in _KNOWN_HISTORICAL_PLACE_PARENTS.values():
+        _add_place(parent_val)
+    for geo_key in VERIFIED_GEOGRAPHIC_LOCATIONS:
+        _add_place(geo_key.title())
+
+    # Buscar lugares que aparezcan explícitamente en ESTA escena (priorizando `chapter_title`, luego `narration_text`)
+    matched: list[tuple[int, int, str]] = []
+    if combined_lower:
+        for place in candidate_places:
+            pat = re.compile(rf"\b{re.escape(place.casefold())}\b")
+            in_title = pat.search(title_lower) if title_lower else None
+            in_body = pat.search(body_lower) if body_lower else None
+            if in_title or in_body:
+                score = (3 if in_title else 0) + (1 if in_body else 0)
+                pos = in_title.start() if in_title else (in_body.start() if in_body else 99999)
+                # Preferir topónimos más específicos sobre macro-regiones genéricas
+                specificity = 0 if place.casefold() in {"eastern mediterranean", "mediterranean", "mediterranean sea"} else 1
+                matched.append((score + specificity, -pos, place))
+
+    if matched:
+        matched.sort(key=lambda item: (-item[0], -item[1], -len(item[2])))
+        primary_place = matched[0][2]
+        # Si existe una región padre conocida (ej. Mycenae -> Peloponnese, Cyprus -> Eastern Mediterranean) y cabe en 38 chars:
+        parent = _KNOWN_HISTORICAL_PLACE_PARENTS.get(primary_place.casefold())
+        if parent and parent.casefold() != primary_place.casefold():
+            pair = f"{primary_place}, {parent}"
+            if len(pair) <= max_chars:
+                return pair
+        # O si hay una segunda ubicación más amplia en la misma escena que quepa en `max_chars`
+        for _sc, _neg_pos, other in matched[1:]:
+            if other.casefold() == primary_place.casefold():
+                continue
+            if primary_place.casefold() in other.casefold() or other.casefold() in primary_place.casefold():
+                continue
+            pair = f"{primary_place}, {other}"
+            if len(pair) <= max_chars:
+                return pair
+            break
+        return _compact_single_location(primary_place, max_chars=max_chars)
+
+    # Fallback acotado: tomar SOLO 1 segmento de `canonical_location` / `historical_card` (<= 38 chars), nunca lista macro
+    for fallback_raw in (
+        effective_bible.canonical_location if effective_bible is not None else "",
+        fs.real_location if fs is not None and fs.real_location else "",
+        fs.exact_location if fs is not None and fs.exact_location else "",
+        historical_card.real_location if historical_card is not None and historical_card.real_location else "",
+        historical_card.specific_location if historical_card is not None else "",
+        blueprint.era_and_setting if blueprint is not None else "",
+    ):
+        if fallback_raw and fallback_raw.strip():
+            compacted = _compact_single_location(fallback_raw, max_chars=max_chars)
+            if compacted:
+                return compacted
+
+    return _compact_single_location(
+        t("labels.archival_field", language).title() if is_spanish_language(language) else theme.replace("_", " ").title(),
+        max_chars=max_chars,
+    )
+
+
+def extract_scene_key_entities(
+    chapter_title: str | None,
+    narration_text: str | None,
+) -> list[str]:
+    """Extrae entidades clave / palabras temáticas concretas del título o narración de la escena actual."""
+    entities: list[str] = []
+    seen: set[str] = set()
+
+    def _push(tok: str) -> None:
+        cleaned = tok.strip(" ,.;:!?\"'()[]—–-·•")
+        if not cleaned or len(cleaned) < 4 or cleaned.isdigit():
+            return
+        key = cleaned.casefold()
+        if key in _SCENE_ENTITY_STOPWORDS or key in seen:
+            return
+        seen.add(key)
+        entities.append(cleaned)
+
+    if chapter_title and chapter_title.strip():
+        clean_title = clean_diegetic_chapter_title(chapter_title) or chapter_title
+        for word in re.findall(r"[A-Za-zÀ-ÿ]+", clean_title):
+            _push(word)
+
+    if narration_text and narration_text.strip():
+        # Priorizar sustantivos propios capitalizados dentro de la oración
+        for match in re.finditer(r"\b[A-ZÁÉÍÓÚÑ][a-zà-ÿ]{3,}\b", narration_text):
+            _push(match.group(0))
+        if len(entities) < 3:
+            for word in re.findall(r"[A-Za-zÀ-ÿ]{5,}", narration_text):
+                _push(word)
+                if len(entities) >= 8:
+                    break
+
+    return entities
+
+
+def derive_scene_factual_record(
+    narration_text: str | None,
+    *,
+    max_chars: int = MAX_CARD_RECORD_CHARS,
+    language: str = "en",
+) -> str:
+    """Deriva un registro factual limpio desde la primera oración factual de la escena (<= 140 caracteres)."""
+    cleaned = sanitize_display_text(
+        " ".join((narration_text or "").strip().split()),
+        language=language,
+        drop_heading_lines=False,
+    )
+    if not cleaned:
+        return ""
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()]
+    chosen = ""
+    for sent in sentences:
+        if not sent.endswith("?") and len(sent.split()) >= 5:
+            chosen = sent
+            break
+    if not chosen:
+        chosen = sentences[0] if sentences else cleaned
+
+    if len(chosen) <= max_chars:
+        return chosen.rstrip(" ,;:-—–") + ("" if chosen.rstrip().endswith((".", "!", "?")) else ".")
+
+    # Intentar primera cláusula natural completa dentro de `max_chars`
+    for clause in re.split(r"[;—–]|,\s+(?:while|although|though|before|after|where|which|leaving)\b", chosen, flags=re.IGNORECASE):
+        c = clause.strip().rstrip(",;:-—–")
+        if 24 <= len(c) <= max_chars - 1 and not _ends_with_dangling_word(c):
+            return c.rstrip(".") + "."
+
+    # Recorte limpio por palabra sin cortar palabras ni dejar preposiciones colgantes
+    words = chosen.split()
+    kept: list[str] = []
+    for word in words:
+        trial = " ".join([*kept, word])
+        if len(trial) > max_chars - 1:
+            break
+        kept.append(word)
+    while len(kept) > 3 and kept[-1].rstrip(",.;:!?—–-").casefold() in _LOCATION_DANGLING_WORDS:
+        kept.pop()
+    result = " ".join(kept).rstrip(" ,;:-—–")
+    if not result:
+        result = chosen[: max_chars - 1].rstrip(" ,;:-—–")
+    return result.rstrip(".") + "."
+
+
+def _text_mentions_any_scene_entity(text: str, entities: Sequence[str]) -> bool:
+    if not text or not entities:
+        return False
+    lowered = text.casefold()
+    text_tokens = [tok.casefold() for tok in re.findall(r"[A-Za-zÀ-ÿ]{4,}", lowered)]
+    for ent in entities:
+        ek = ent.casefold()
+        if re.search(rf"\b{re.escape(ek)}\b", lowered):
+            return True
+        # Soportar variantes morfológicas directas (ej. Mycenae/Mycenaean, Hittite/Hittites, Cyprus/Cypriot)
+        stem = ek[:5] if len(ek) >= 6 else ek
+        if len(stem) >= 5 and any(tok.startswith(stem) or ek.startswith(tok[:5]) for tok in text_tokens if len(tok) >= 5):
+            return True
+    return False
+
+
+def ensure_scene_card_coherence(
+    *,
+    subject: str,
+    record: str,
+    chapter_title: str | None,
+    narration_text: str | None,
+    max_record_chars: int = MAX_CARD_RECORD_CHARS,
+    language: str = "en",
+) -> tuple[str, str, bool]:
+    """Verifica que al menos una entidad clave de la escena aparezca en `subject` o `record`.
+
+    Si no coincide, deriva el `record` directamente de la primera oración factual de esa escena
+    (truncada limpiamente a <= 140 caracteres) y alinea `subject` al título/entidades de la escena.
+    """
+    scene_entities = extract_scene_key_entities(chapter_title, narration_text)
+    if not scene_entities:
+        return subject, record, True
+
+    combined_card = f"{subject} {record}".strip()
+    if _text_mentions_any_scene_entity(combined_card, scene_entities):
+        return subject, record, True
+
+    from src.utils import get_logger
+
+    logger = get_logger(__name__)
+    fallback_record = derive_scene_factual_record(
+        narration_text,
+        max_chars=max_record_chars,
+        language=language,
+    )
+    fixed_subject = subject
+    if not _text_mentions_any_scene_entity(subject, scene_entities):
+        clean_title = clean_diegetic_chapter_title(chapter_title)
+        if clean_title:
+            fixed_subject = clean_title
+        else:
+            fixed_subject = ", ".join(scene_entities[:2])
+    logger.warning(
+        "Coherencia escena-tarjeta corregida: subject=%r -> %r, record=%r -> %r",
+        subject,
+        fixed_subject,
+        record[:80],
+        fallback_record[:80],
+    )
+    return fixed_subject, (fallback_record or record), False
+
+
+def build_archival_ledger_data(
+    *,
+    scene: Scene | None = None,
+    canonical_date_override: str | None = None,
+    scene_text: str | None = None,
+    chapter_title: str | None = None,
+    evidence_bullets: Sequence[str] | None = None,
+    fact_sheet: FactSheet | None = None,
+    historical_card: HistoricalCard | None = None,
+    blueprint: ScriptBlueprint | None = None,
+    story_bible: StoryBible | None = None,
+    future_spoiler_terms: set[str] | None = None,
+    theme: str = "generic_archive",
+    segment_index: int = 0,
+    language: str = "en",
+) -> ArchivalLedgerData:
+    """Construye los campos de la tarjeta `RECORD` / `DOSSIER` (`archival_ledger`) con binding estricto por escena."""
+    effective_bible = story_bible or (blueprint.story_bible if blueprint is not None else None)
+    fs = fact_sheet or (blueprint.fact_sheet if blueprint is not None else None)
+    eff_scene_text = scene_text if scene_text is not None else (scene.narration_text if scene is not None else None)
+    eff_chapter_title = chapter_title if chapter_title is not None else (scene.chapter_title if scene is not None else None)
+    eff_bullets = evidence_bullets if evidence_bullets is not None else (scene.evidence_bullets if scene is not None else None)
+    archival_record_lbl = t("labels.archival_record", language)
+
+    # 1) Fecha unificada idéntica a `EVIDENCE FILE` y `ARCHIVE LOG`
+    if canonical_date_override and canonical_date_override.strip():
+        matched_date = sanitize_archival_date(canonical_date_override, language=language) or archival_record_lbl
+    else:
+        _primary_yr, matched_date = resolve_scene_date_truth(
+            scene=scene,
+            scene_text=eff_scene_text,
+            chapter_title=eff_chapter_title,
+            evidence_bullets=eff_bullets,
+            historical_card=historical_card,
+            blueprint=blueprint,
+            story_bible=effective_bible,
+            segment_index=segment_index,
+            language=language,
+        )
+
+    # 2) Ubicación concreta acotada a 1 lugar de ESTA escena (<= 38 chars)
+    location = resolve_scene_location(
+        scene=scene,
+        scene_text=eff_scene_text,
+        chapter_title=eff_chapter_title,
+        evidence_bullets=eff_bullets,
+        story_bible=effective_bible,
+        historical_card=historical_card,
+        fact_sheet=fs,
+        blueprint=blueprint,
+        theme=theme,
+        language=language,
+        max_chars=MAX_CARD_LOCATION_CHARS,
+    )
+
+    # 3) Subject estrictamente vinculado a ESTA escena (NUNCA `entities[segment_index % len]`)
+    scene_entities = extract_scene_key_entities(eff_chapter_title, eff_scene_text)
+    explicit_subject = getattr(scene, "primary_subject", None) if scene is not None else None
+    subject = ""
+    if isinstance(explicit_subject, str) and explicit_subject.strip():
+        subject = " ".join(explicit_subject.strip().split())
+    else:
+        entity_candidates: list[tuple[str, str]] = []
+        if fs is not None:
+            for ent in fs.entities:
+                if ent.name and ent.name.strip():
+                    entity_candidates.append((ent.name.strip(), (ent.verified_role_or_detail or "").strip()))
+        if historical_card is not None:
+            for ent in historical_card.real_entities:
+                if ent.name and ent.name.strip():
+                    entity_candidates.append((ent.name.strip(), (ent.verified_role_or_detail or "").strip()))
+        if effective_bible is not None:
+            for ent_name in effective_bible.canonical_entities:
+                if ent_name and ent_name.strip():
+                    entity_candidates.append((ent_name.strip(), ""))
+
+        scene_haystack = f"{eff_chapter_title or ''} {eff_scene_text or ''}".casefold()
+        for ent_name, ent_role in entity_candidates:
+            if _contains_spoiler_term(ent_name, future_spoiler_terms):
+                continue
+            if (
+                ent_name.casefold() in scene_haystack
+                or _text_mentions_any_scene_entity(ent_name, scene_entities)
+            ):
+                subject = f"{ent_name} — {ent_role}" if ent_role and len(ent_name) + len(ent_role) <= 68 else ent_name
+                break
+
+    if not subject:
+        clean_ch = clean_diegetic_chapter_title(eff_chapter_title)
+        subject = clean_ch or (", ".join(scene_entities[:2]) if scene_entities else location)
+
+    # 4) Record estrictamente vinculado a ESTA escena (facts / evidence_bullets / outline[scene_id] / 1.ª oración factual <= 140 chars)
+    record = ""
+    explicit_facts = getattr(scene, "facts", None) if scene is not None else None
+    scene_fact_pool: list[str] = []
+    if isinstance(explicit_facts, (list, tuple)):
+        scene_fact_pool.extend(str(f).strip() for f in explicit_facts if str(f).strip())
+    if eff_bullets:
+        scene_fact_pool.extend(str(b).strip() for b in eff_bullets if str(b).strip())
+    if effective_bible is not None and scene is not None:
+        for outline_item in effective_bible.scene_outline:
+            if outline_item.scene_index == scene.scene_id:
+                scene_fact_pool.extend(ev.strip() for ev in outline_item.events_covered if ev and ev.strip())
+                break
+
+    for cand_fact in scene_fact_pool:
+        if _contains_spoiler_term(cand_fact, future_spoiler_terms):
+            continue
+        if matched_date and _contains_conflicting_date(cand_fact, matched_date):
+            continue
+        if not scene_entities or _text_mentions_any_scene_entity(cand_fact, scene_entities):
+            record = (
+                cand_fact
+                if len(cand_fact) <= MAX_CARD_RECORD_CHARS
+                else derive_scene_factual_record(cand_fact, max_chars=MAX_CARD_RECORD_CHARS, language=language)
+            )
+            break
+
+    if not record:
+        record = derive_scene_factual_record(
+            eff_scene_text,
+            max_chars=MAX_CARD_RECORD_CHARS,
+            language=language,
+        )
+
+    # 5) Check obligatorio de coherencia escena-tarjeta antes de renderizar
+    subject, record, _coherent = ensure_scene_card_coherence(
+        subject=subject,
+        record=record,
+        chapter_title=eff_chapter_title,
+        narration_text=eff_scene_text,
+        max_record_chars=MAX_CARD_RECORD_CHARS,
+        language=language,
+    )
+
+    eyebrow = _build_dynamic_card_header(
+        historical_card=historical_card,
+        blueprint=blueprint,
+        chapter_title=eff_chapter_title,
+        theme=theme,
+        language=language,
+    )
+    title = build_diegetic_card_title(
+        scene_text=eff_scene_text,
+        chapter_title=eff_chapter_title,
+        historical_card=historical_card,
+        blueprint=blueprint,
+        story_bible=effective_bible,
+        canonical_date=matched_date,
+        theme=theme,
+        card_index=segment_index,
+        language=language,
+    )
+    title = _ARCHIVAL_ISO_JAN1_RE.sub(r"\1", title)
+
+    return ArchivalLedgerData(
+        eyebrow=sanitize_display_text(eyebrow, language=language, drop_heading_lines=False) or eyebrow,
+        title=sanitize_display_text(title, language=language, drop_heading_lines=False) or title,
+        date=sanitize_display_text(matched_date, language=language, drop_heading_lines=False) or matched_date,
+        location=sanitize_display_text(location, language=language, drop_heading_lines=False) or location,
+        subject=sanitize_display_text(subject, language=language, drop_heading_lines=False) or subject,
+        record=sanitize_display_text(record, language=language, drop_heading_lines=False) or record,
+    )
+
+
 def build_evidence_card_data(
     *,
     file_number: int,
@@ -5442,50 +6258,66 @@ def build_evidence_card_data(
             language=language,
         )
 
-    # 3) Location (priorizar canonical_location de story_bible)
-    location = (
-        (effective_bible.canonical_location.strip() if effective_bible is not None else "")
-        or (fs.real_location.strip() if fs is not None and fs.real_location else "")
-        or (fs.exact_location.strip() if fs is not None and fs.exact_location else "")
-        or (historical_card.real_location.strip() if historical_card is not None and historical_card.real_location else "")
-        or (historical_card.specific_location.strip() if historical_card is not None and historical_card.specific_location.strip() else "")
-        or (blueprint.era_and_setting.strip() if blueprint is not None and blueprint.era_and_setting.strip() else "")
-        or (t("labels.archival_field", language).title() if is_spanish_language(language) else theme.replace("_", " ").title())
+    # 3) Location: acotada a 1 ubicación concreta de ESTA escena (<= 38 chars), sin listas macro del episodio
+    location = resolve_scene_location(
+        scene=scene,
+        scene_text=eff_scene_text,
+        chapter_title=eff_chapter_title,
+        evidence_bullets=eff_bullets,
+        story_bible=effective_bible,
+        historical_card=historical_card,
+        fact_sheet=fs,
+        blueprint=blueprint,
+        theme=theme,
+        language=language,
+        max_chars=MAX_CARD_LOCATION_CHARS,
     )
 
-    # 4) Subjects / Key People (priorizar entidades mencionadas en la escena actual; NUNCA pegar `video_title` completo)
-    people_pool: list[str] = []
-    if effective_bible is not None:
-        people_pool.extend(effective_bible.canonical_entities)
-        if effective_bible.canonical_subject and not _matches_full_video_title(
-            effective_bible.canonical_subject, video_title
-        ):
-            people_pool.append(effective_bible.canonical_subject)
-    if fs is not None:
-        people_pool.extend(fs.key_people)
-        people_pool.extend(e.name for e in fs.entities)
-    if historical_card is not None:
-        people_pool.extend(historical_card.key_people)
-        people_pool.extend(e.name for e in historical_card.real_entities)
-    dedup_people: list[str] = []
-    seen_p: set[str] = set()
-    for p in people_pool:
-        cleaned_p = p.strip()
-        if not cleaned_p or _matches_full_video_title(cleaned_p, video_title):
-            continue
-        if _contains_spoiler_term(cleaned_p, future_spoiler_terms):
-            continue
-        if cleaned_p.casefold() not in seen_p:
-            seen_p.add(cleaned_p.casefold())
-            dedup_people.append(cleaned_p)
-    in_scene = [
-        p
-        for p in dedup_people
-        if p.casefold() in scene_lower
-        or any(tok.casefold() in scene_lower for tok in p.split() if len(tok) >= 4)
-    ]
-    chosen_people = (in_scene or dedup_people)[:2]
-    subjects = ", ".join(chosen_people) if chosen_people else subject_header.title()
+    # 4) Subjects / Key People: binding estricto a entidades presentes en ESTA escena (prohibido rellenar con entidades ajenas)
+    explicit_subject = getattr(scene, "primary_subject", None) if scene is not None else None
+    scene_entities = extract_scene_key_entities(eff_chapter_title, eff_scene_text)
+    if isinstance(explicit_subject, str) and explicit_subject.strip():
+        subjects = " ".join(explicit_subject.strip().split())
+    else:
+        people_pool: list[str] = []
+        if effective_bible is not None:
+            people_pool.extend(effective_bible.canonical_entities)
+            if effective_bible.canonical_subject and not _matches_full_video_title(
+                effective_bible.canonical_subject, video_title
+            ):
+                people_pool.append(effective_bible.canonical_subject)
+        if fs is not None:
+            people_pool.extend(fs.key_people)
+            people_pool.extend(e.name for e in fs.entities)
+        if historical_card is not None:
+            people_pool.extend(historical_card.key_people)
+            people_pool.extend(e.name for e in historical_card.real_entities)
+        dedup_people: list[str] = []
+        seen_p: set[str] = set()
+        for p in people_pool:
+            cleaned_p = p.strip()
+            if not cleaned_p or _matches_full_video_title(cleaned_p, video_title):
+                continue
+            if _contains_spoiler_term(cleaned_p, future_spoiler_terms):
+                continue
+            if cleaned_p.casefold() not in seen_p:
+                seen_p.add(cleaned_p.casefold())
+                dedup_people.append(cleaned_p)
+        scene_scope_lower = f"{(eff_chapter_title or '').casefold()} {scene_lower}".strip()
+        in_scene = [
+            p
+            for p in dedup_people
+            if p.casefold() in scene_scope_lower
+            or any(tok.casefold() in scene_scope_lower for tok in p.split() if len(tok) >= 4)
+        ]
+        if in_scene:
+            subjects = ", ".join(in_scene[:2])
+        elif eff_scene_text and eff_scene_text.strip():
+            clean_ch = clean_diegetic_chapter_title(eff_chapter_title)
+            subjects = clean_ch or (", ".join(scene_entities[:2]) if scene_entities else subject_header.title())
+        else:
+            chosen_people = dedup_people[:2]
+            subjects = ", ".join(chosen_people) if chosen_people else subject_header.title()
 
     # 5) Status (localizado según `language`)
     if fs is not None and (fs.core_mysteries or fs.disputed_or_unknown):
@@ -5592,6 +6424,19 @@ def build_evidence_card_data(
                 break
 
     # Nunca rellenar con texto genérico/placeholder hardcodeado si esta escena no tiene evidencia nueva válida.
+    # Validación de coherencia escena-tarjeta antes de renderizar:
+    if eff_scene_text and eff_scene_text.strip() and key_evidence:
+        subjects, coherent_record, was_coherent = ensure_scene_card_coherence(
+            subject=subjects,
+            record=" ".join(key_evidence),
+            chapter_title=eff_chapter_title,
+            narration_text=eff_scene_text,
+            max_record_chars=MAX_CARD_RECORD_CHARS,
+            language=language,
+        )
+        if not was_coherent and coherent_record:
+            key_evidence = [coherent_record]
+
     if used_evidence_bullets is not None:
         for b in key_evidence:
             used_evidence_bullets.add(b.casefold().strip())
@@ -6450,8 +7295,252 @@ def render_documentary_plate(
 
         canvas.alpha_composite(overlay)
 
+    elif shot_type == "network_nodes":
+        # Nodos minimalistas con líneas punteadas que se iluminan o se cortan (rutas comerciales, alianzas, colapsos)
+        canvas = _vertical_gradient(width, height, (10, 15, 23), (18, 24, 34))
+        _draw_radial_glow(canvas, width * 0.50, height * 0.46, width * 0.36, (218, 158, 72), 66)
+        overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        # Grilla sutil de fondo
+        step = max(72, width // 14)
+        for gx in range(step, width, step):
+            draw.line([(gx, 0), (gx, height)], fill=(196, 172, 128, 22), width=1)
+        for gy in range(step, height, step):
+            draw.line([(0, gy), (width, gy)], fill=(196, 172, 128, 22), width=1)
+
+        node_specs = [
+            (0.20, 0.34),
+            (0.38, 0.24),
+            (0.58, 0.30),
+            (0.78, 0.36),
+            (0.28, 0.62),
+            (0.52, 0.58),
+            (0.72, 0.64),
+        ]
+        nodes_px: list[tuple[int, int]] = []
+        for nx_r, ny_r in node_specs:
+            jx = rng.uniform(-0.025, 0.025)
+            jy = rng.uniform(-0.025, 0.025)
+            nodes_px.append((int(width * (nx_r + jx)), int(height * (ny_r + jy))))
+
+        edges = [(0, 1), (1, 2), (2, 3), (0, 4), (4, 5), (5, 6), (1, 5), (2, 6), (2, 5)]
+        scene_lower = (scene_text or "").lower()
+        is_collapse_scene = any(
+            kw in scene_lower for kw in ("collapse", "sever", "disrupt", "fell", "fall", "destroy", "broken", "cut", "colapso")
+        )
+        severed_indices = {2, 6, 8} if is_collapse_scene else {(segment_index % len(edges))}
+
+        for e_idx, (a_i, b_i) in enumerate(edges):
+            x0, y0 = nodes_px[a_i]
+            x1, y1 = nodes_px[b_i]
+            is_severed = e_idx in severed_indices
+            steps_n = 28
+            for s_i in range(0, steps_n, 2):
+                if is_severed and 10 <= s_i <= 18:
+                    continue
+                t0 = s_i / steps_n
+                t1 = min(1.0, (s_i + 1) / steps_n)
+                px0 = x0 + (x1 - x0) * t0
+                py0 = y0 + (y1 - y0) * t0
+                px1 = x0 + (x1 - x0) * t1
+                py1 = y0 + (y1 - y0) * t1
+                line_col = (214, 96, 68, 170) if is_severed else (232, 176, 86, 195)
+                draw.line([(px0, py0), (px1, py1)], fill=line_col, width=max(2, int(2.5 * scale)))
+            if is_severed:
+                mx, my = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+                cr = int(9 * scale)
+                draw.line([(mx - cr, my - cr), (mx + cr, my + cr)], fill=(228, 108, 76, 225), width=max(2, int(2 * scale)))
+                draw.line([(mx - cr, my + cr), (mx + cr, my - cr)], fill=(228, 108, 76, 225), width=max(2, int(2 * scale)))
+
+        node_labels = extract_scene_key_entities(chapter_title, scene_text)[:4]
+        mono_f = _load_ttf(_FONT_CANDIDATES_MONO, max(11, int(round(15 * scale))))
+        for idx_n, (nx, ny) in enumerate(nodes_px):
+            is_lit = (idx_n + segment_index) % 2 == 0
+            outer_r = int((18 if is_lit else 12) * scale)
+            inner_r = int((7 if is_lit else 5) * scale)
+            halo_col = (244, 194, 98, 110) if is_lit else (196, 152, 86, 65)
+            core_col = (252, 214, 132, 245) if is_lit else (210, 166, 94, 210)
+            draw.ellipse([nx - outer_r, ny - outer_r, nx + outer_r, ny + outer_r], outline=halo_col, width=max(2, int(2 * scale)))
+            draw.ellipse([nx - inner_r, ny - inner_r, nx + inner_r, ny + inner_r], fill=core_col)
+            if idx_n < len(node_labels):
+                draw.text(
+                    (nx + outer_r + int(8 * scale), ny - int(8 * scale)),
+                    node_labels[idx_n].upper()[:18],
+                    fill=(232, 224, 206, 215),
+                    font=mono_f,
+                )
+
+        # Etiqueta discreta en esquina inferior derecha (sin colisionar con ARCHIVE LOG arriba-izquierda)
+        net_date = (
+            sanitize_archival_date(canonical_date_override, language=language)
+            if canonical_date_override and canonical_date_override.strip()
+            else resolve_scene_date_truth(
+                scene=scene,
+                scene_text=scene_text,
+                chapter_title=chapter_title,
+                historical_card=historical_card,
+                blueprint=blueprint,
+                story_bible=effective_bible,
+                segment_index=segment_index,
+                language=language,
+            )[1]
+        )
+        tag_text = f"NETWORK TOPOLOGY · {net_date}" if net_date else "NETWORK TOPOLOGY"
+        draw.text((int(width * 0.10), int(height * 0.80)), tag_text[:48], fill=(224, 174, 94, 195), font=mono_f)
+        canvas.alpha_composite(overlay)
+
+    elif shot_type == "seismic_wave":
+        # Onda sísmica / traza analógica minimalista sobre grilla oscura (terremotos, desastres, señales)
+        canvas = _vertical_gradient(width, height, (9, 14, 21), (16, 22, 30))
+        _draw_radial_glow(canvas, width * 0.52, height * 0.48, width * 0.42, (218, 152, 62), 62)
+        overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        gx0, gy0 = int(width * 0.10), int(height * 0.22)
+        gx1, gy1 = int(width * 0.90), int(height * 0.74)
+        gw = gx1 - gx0
+        gh = gy1 - gy0
+        mid_y = gy0 + gh // 2
+
+        # Grilla analógica oscura
+        cols, rows_n = 16, 8
+        for ci in range(cols + 1):
+            x = gx0 + int(gw * (ci / cols))
+            alpha = 52 if ci % 4 == 0 else 22
+            draw.line([(x, gy0), (x, gy1)], fill=(204, 174, 122, alpha), width=1)
+        for ri in range(rows_n + 1):
+            y = gy0 + int(gh * (ri / rows_n))
+            alpha = 65 if ri == rows_n // 2 else (45 if ri % 2 == 0 else 20)
+            draw.line([(gx0, y), (gx1, y)], fill=(204, 174, 122, alpha), width=1)
+
+        # Traza sísmica / analógica con envolvente de pico de evento
+        peak_center = 0.38 + (segment_index % 4) * 0.11
+        wave_pts: list[tuple[float, float]] = []
+        ghost_pts: list[tuple[float, float]] = []
+        samples = 220
+        for s_i in range(samples + 1):
+            u = s_i / samples
+            x = gx0 + u * gw
+            dist = abs(u - peak_center)
+            env = math.exp(-((dist / 0.11) ** 2))
+            aftershock = 0.42 * math.exp(-(((u - (peak_center + 0.18)) / 0.06) ** 2))
+            amp = (0.06 + 0.88 * env + aftershock) * (gh * 0.40)
+            osc = (
+                math.sin(u * 68.0 + segment_index * 1.3) * 0.55
+                + math.sin(u * 142.0 + segment_index * 0.7) * 0.30
+                + math.cos(u * 23.0) * 0.15
+            )
+            y = mid_y + osc * amp
+            wave_pts.append((x, y))
+            ghost_pts.append((x, mid_y + osc * amp * 0.45 + int(4 * scale)))
+
+        if len(ghost_pts) >= 2:
+            draw.line(ghost_pts, fill=(196, 138, 56, 90), width=max(1, int(2 * scale)))
+        if len(wave_pts) >= 2:
+            draw.line(wave_pts, fill=(246, 196, 98, 240), width=max(2, int(3 * scale)))
+
+        # Marcador del pico principal
+        px_peak = gx0 + int(gw * peak_center)
+        draw.line([(px_peak, gy0), (px_peak, gy1)], fill=(238, 174, 82, 115), width=1)
+        pr = int(7 * scale)
+        draw.ellipse([px_peak - pr, mid_y - pr, px_peak + pr, mid_y + pr], outline=(248, 206, 118, 225), width=2)
+
+        mono_f = _load_ttf(_FONT_CANDIDATES_MONO, max(11, int(round(16 * scale))))
+        sig_date = (
+            sanitize_archival_date(canonical_date_override, language=language)
+            if canonical_date_override and canonical_date_override.strip()
+            else resolve_scene_date_truth(
+                scene=scene,
+                scene_text=scene_text,
+                chapter_title=chapter_title,
+                historical_card=historical_card,
+                blueprint=blueprint,
+                story_bible=effective_bible,
+                segment_index=segment_index,
+                language=language,
+            )[1]
+        )
+        is_seismic = any(
+            kw in (scene_text or "").lower() for kw in ("earthquake", "seismic", "tremor", "volcano", "terremoto", "sismo")
+        )
+        trace_lbl = "SEISMIC TRACE" if is_seismic else "SIGNAL TRACE"
+        footer_lbl = f"{trace_lbl} · {sig_date}" if sig_date else trace_lbl
+        draw.text((gx0, gy1 + int(16 * scale)), footer_lbl[:48], fill=(232, 182, 98, 210), font=mono_f)
+        canvas.alpha_composite(overlay)
+
+    elif shot_type == "quote_highlight":
+        # Placa oscura minimalista que destaca 1 frase corta o dato numérico clave (máx. 10–12 palabras)
+        canvas = _vertical_gradient(width, height, (11, 14, 20), (19, 24, 33))
+        _draw_radial_glow(canvas, width * 0.50, height * 0.45, width * 0.36, (216, 156, 70), 58)
+        overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        qx0, qy0 = int(width * 0.16), int(height * 0.24)
+        qx1, qy1 = int(width * 0.84), int(height * 0.72)
+        draw.line([(qx0, qy0), (qx1, qy0)], fill=(218, 164, 82, 120), width=max(1, int(2 * scale)))
+        draw.line([(qx0, qy1), (qx1, qy1)], fill=(218, 164, 82, 120), width=max(1, int(2 * scale)))
+        draw.rectangle([qx0, qy0 + int(22 * scale), qx0 + int(6 * scale), qy1 - int(22 * scale)], fill=(232, 174, 84, 225))
+
+        qh_date = (
+            sanitize_archival_date(canonical_date_override, language=language)
+            if canonical_date_override and canonical_date_override.strip()
+            else resolve_scene_date_truth(
+                scene=scene,
+                scene_text=scene_text,
+                chapter_title=chapter_title,
+                historical_card=historical_card,
+                blueprint=blueprint,
+                story_bible=effective_bible,
+                segment_index=segment_index,
+                language=language,
+            )[1]
+        )
+        qh_loc = resolve_scene_location(
+            scene=scene,
+            scene_text=scene_text,
+            chapter_title=chapter_title,
+            evidence_bullets=evidence_bullets,
+            story_bible=effective_bible,
+            historical_card=historical_card,
+            fact_sheet=fact_sheet,
+            blueprint=blueprint,
+            theme=theme,
+            language=language,
+            max_chars=MAX_CARD_LOCATION_CHARS,
+        ).upper()
+        kicker = f"{qh_date} · {qh_loc}" if (qh_date and qh_loc) else (qh_date or qh_loc or t("labels.archival_record", language))
+
+        mono_f = _load_ttf(_FONT_CANDIDATES_MONO, max(12, int(round(18 * scale))))
+        tx = qx0 + int(38 * scale)
+        ty = qy0 + int(30 * scale)
+        draw.text((tx, ty), kicker[:60], fill=(232, 180, 96, 225), font=mono_f)
+        ty += int(46 * scale)
+
+        highlight_phrase = extract_quote_highlight_phrase(
+            scene_text,
+            evidence_bullets=evidence_bullets,
+            chapter_title=chapter_title,
+            max_words=12,
+            language=language,
+        )
+        q_lines, q_font, q_step = _fit_wrapped_text(
+            draw,
+            highlight_phrase,
+            _FONT_CANDIDATES_SERIF,
+            start_size=max(22, int(round(44 * scale))),
+            min_size=max(16, int(round(26 * scale))),
+            max_width_px=(qx1 - tx) - int(28 * scale),
+            max_height_px=max(int(120 * scale), (qy1 - ty) - int(28 * scale)),
+        )
+        for qln in q_lines:
+            draw.text((tx, ty), qln, fill=(246, 244, 238, 245), font=q_font)
+            ty += q_step
+
+        canvas.alpha_composite(overlay)
+
     elif shot_type == "archival_ledger":
-        # Folio / registro poblado con metadatos y hechos verificados del episodio (sin headers hardcodeados)
+        # Folio / registro poblado con binding estricto a la escena actual (sin entidades ni hechos globales aleatorios)
         canvas = _vertical_gradient(width, height, (15, 14, 16), (26, 23, 22))
         _draw_radial_glow(canvas, width * 0.50, height * 0.44, width * 0.38, (216, 154, 72), 68)
         overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
@@ -6463,20 +7552,19 @@ def render_documentary_plate(
         lx1, ly1 = int(width * 0.84), int(height * 0.74)
         draw.rectangle([lx0, ly0, lx1, ly1], fill=(22, 20, 22, 232), outline=(214, 166, 94, 125), width=2)
 
-        ledger_eyebrow = _build_dynamic_card_header(
-            historical_card=historical_card,
-            blueprint=blueprint,
-            chapter_title=chapter_title,
-            theme=theme,
-            language=language,
-        )
-        ledger_title = build_diegetic_card_title(
+        ledger_data = build_archival_ledger_data(
+            scene=scene,
+            canonical_date_override=canonical_date_override,
             scene_text=scene_text,
             chapter_title=chapter_title,
+            evidence_bullets=evidence_bullets,
+            fact_sheet=fact_sheet,
             historical_card=historical_card,
             blueprint=blueprint,
+            story_bible=effective_bible,
+            future_spoiler_terms=future_spoiler_terms,
             theme=theme,
-            card_index=segment_index,
+            segment_index=segment_index,
             language=language,
         )
         tx = lx0 + int(42 * scale)
@@ -6484,7 +7572,7 @@ def render_documentary_plate(
         max_l_w = (lx1 - lx0) - int(84 * scale)
         le_lines, le_font, le_step = _fit_wrapped_text(
             draw,
-            ledger_eyebrow,
+            ledger_data.eyebrow,
             _FONT_CANDIDATES_MONO,
             start_size=max(12, int(round(17 * scale))),
             min_size=max(10, int(round(12 * scale))),
@@ -6498,7 +7586,7 @@ def render_documentary_plate(
 
         lt_lines, lt_font, lt_step = _fit_wrapped_text(
             draw,
-            ledger_title,
+            ledger_data.title,
             _FONT_CANDIDATES_BOLD,
             start_size=max(17, int(round(30 * scale))),
             min_size=max(13, int(round(18 * scale))),
@@ -6513,19 +7601,14 @@ def render_documentary_plate(
         ty += int(18 * scale)
 
         rows: list[tuple[str, str]] = []
-        if historical_card is not None and historical_card.specific_location.strip():
-            rows.append((t("labels.location", language), historical_card.specific_location.strip()))
-        if historical_card is not None and historical_card.exact_period.strip():
-            rows.append((t("labels.period", language), sanitize_archival_date(historical_card.exact_period, language=language) or historical_card.exact_period.strip()))
-        if blueprint is not None and blueprint.fact_sheet.entities:
-            ent = blueprint.fact_sheet.entities[segment_index % len(blueprint.fact_sheet.entities)]
-            rows.append((t("labels.subject", language), f"{ent.name} — {ent.verified_role_or_detail}"))
-        if historical_card is not None and historical_card.verifiable_facts:
-            fact = historical_card.verifiable_facts[segment_index % len(historical_card.verifiable_facts)]
-            rows.append((t("labels.record", language), fact))
-        elif blueprint is not None and blueprint.fact_sheet.confirmed_facts:
-            fact = blueprint.fact_sheet.confirmed_facts[segment_index % len(blueprint.fact_sheet.confirmed_facts)]
-            rows.append((t("labels.record", language), fact))
+        if ledger_data.location:
+            rows.append((t("labels.location", language), ledger_data.location))
+        if ledger_data.date:
+            rows.append((t("labels.period", language), ledger_data.date))
+        if ledger_data.subject:
+            rows.append((t("labels.subject", language), ledger_data.subject))
+        if ledger_data.record:
+            rows.append((t("labels.record", language), ledger_data.record))
 
         col_val_x = tx + int(170 * scale)
         val_max_w = max(int(200 * scale), (lx1 - int(40 * scale)) - col_val_x)
@@ -7214,6 +8297,183 @@ def _draw_night_window_layer(
     fdraw.rectangle([0, 0, bx, height], fill=(7, 9, 16, 170))
     fdraw.rectangle([width - bx, 0, width, height], fill=(7, 9, 16, 170))
     canvas.alpha_composite(frame.filter(ImageFilter.GaussianBlur(radius=max(9, width // 88))))
+
+
+SLEEP_INTRO_CARD_DURATION_SEC = 9.0
+SLEEP_INTRO_CROSSFADE_SEC = 3.0
+
+
+def _clean_sleep_intro_title(raw_title: str | None) -> str:
+    """Limpia el título del episodio para la placa de apertura (sin sufijos SEO de YouTube)."""
+    cleaned = sanitize_display_text(
+        " ".join((raw_title or "").strip().split()),
+        drop_heading_lines=False,
+    )
+    if not cleaned:
+        return ""
+    cleaned = re.sub(
+        r"\s*\|\s*(?:sleep\s+history|bedtime\s+history|historia(?:s)?\s+para\s+dormir|relatos?\s+para\s+dormir)\s*$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    ).strip(" |-—–:")
+    return cleaned
+
+
+def render_sleep_intro_title_plate(
+    output_path: str | Path,
+    *,
+    episode_title: str,
+    theme: str = "nocturnal_landscape",
+    thematic_mode: SleepThematicMode | None = None,
+    sleep_scene_bible: SleepSceneBible | None = None,
+    subtitle: str | None = None,
+    width: int = 1920,
+    height: int = 1080,
+) -> Path:
+    """Renderiza la placa ultra-tenue de apertura (primeros 8–10s) para Bedtime Stories.
+
+    Estética estricta de baja estimulación:
+    - Fondo nocturno muy oscuro sin blancos puros (tonos gris cálido y ámbar apagado).
+    - Título del episodio centrado en tipografía serif fina.
+    - Silueta ambiental sutil en el tercio inferior acorde al `thematic_mode`.
+    """
+    scale = height / 1080.0
+    resolved_mode: SleepThematicMode = thematic_mode or resolve_sleep_thematic_mode(
+        theme,
+        sleep_scene_bible=sleep_scene_bible,
+    )
+
+    # Lienzo nocturno ultra-tenue (baja luminancia, cero blancos puros)
+    canvas = _vertical_gradient(width, height, (7, 9, 14), (14, 16, 22))
+    _draw_radial_glow(canvas, width * 0.50, height * 0.66, width * 0.44, (124, 96, 60), 28)
+
+    # Capa de silueta ambiental sutil en el tercio inferior (suavizada con blur para evitar bordes duros)
+    sil_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    sil_draw = ImageDraw.Draw(sil_layer)
+    horizon_y = int(height * 0.76)
+
+    if resolved_mode == "ocean_night":
+        # Horizonte marino calmo + promontorio distante y reflejo ámbar muy tenue
+        sil_draw.rectangle([0, horizon_y, width, height], fill=(8, 11, 16, 235))
+        headland = [
+            (0, horizon_y + int(12 * scale)),
+            (int(width * 0.16), horizon_y - int(22 * scale)),
+            (int(width * 0.34), horizon_y - int(8 * scale)),
+            (int(width * 0.50), horizon_y + int(4 * scale)),
+            (0, horizon_y + int(24 * scale)),
+        ]
+        sil_draw.polygon(headland, fill=(10, 12, 17, 240))
+        sil_draw.line([(0, horizon_y), (width, horizon_y)], fill=(78, 66, 50, 75), width=max(1, int(2 * scale)))
+        for idx_r in range(6):
+            ry = horizon_y + int((18 + idx_r * 16) * scale)
+            half_w = int(width * (0.14 - idx_r * 0.015))
+            sil_draw.line(
+                [(width // 2 - half_w, ry), (width // 2 + half_w, ry)],
+                fill=(108, 86, 56, max(16, 48 - idx_r * 6)),
+                width=max(1, int(2 * scale)),
+            )
+    elif resolved_mode in {"space_station", "night_window"}:
+        # Marco de ventanal nocturno minimalista + curva de horizonte muy sutil
+        sil_draw.arc(
+            [-int(width * 0.2), int(height * 0.72), int(width * 1.2), int(height * 1.45)],
+            start=190,
+            end=350,
+            fill=(82, 70, 54, 72),
+            width=max(2, int(2 * scale)),
+        )
+        sil_draw.rectangle([0, int(height * 0.84), width, height], fill=(7, 9, 13, 235))
+        frame_pad_x = int(width * 0.08)
+        frame_pad_y = int(height * 0.08)
+        sil_draw.rectangle(
+            [frame_pad_x, frame_pad_y, width - frame_pad_x, height - frame_pad_y],
+            outline=(72, 64, 52, 48),
+            width=max(1, int(2 * scale)),
+        )
+    else:
+        # Colinas nocturnas suaves + silueta ambiental de arboleda distante
+        hill_pts = [
+            (0, height),
+            (0, int(height * 0.80)),
+            (int(width * 0.18), int(height * 0.75)),
+            (int(width * 0.42), int(height * 0.79)),
+            (int(width * 0.68), int(height * 0.74)),
+            (int(width * 0.88), int(height * 0.78)),
+            (width, int(height * 0.76)),
+            (width, height),
+        ]
+        sil_draw.polygon(hill_pts, fill=(9, 11, 15, 240))
+        # Arboleda distante muy sutil en los laterales
+        for tx_ratio, h_ratio in ((0.10, 0.13), (0.16, 0.10), (0.23, 0.08), (0.78, 0.09), (0.85, 0.12), (0.91, 0.10)):
+            tx = int(width * tx_ratio)
+            base_y = int(height * 0.80)
+            tree_h = int(height * h_ratio)
+            half_w = int(tree_h * 0.34)
+            sil_draw.polygon(
+                [(tx, base_y - tree_h), (tx - half_w, base_y), (tx + half_w, base_y)],
+                fill=(8, 10, 14, 230),
+            )
+        sil_draw.line([(0, int(height * 0.80)), (width, int(height * 0.80))], fill=(76, 64, 48, 42), width=1)
+
+    sil_layer = sil_layer.filter(ImageFilter.GaussianBlur(radius=max(1.5, 2.2 * scale)))
+    canvas.alpha_composite(sil_layer)
+
+    # Capa tipográfica fina (gris cálido / ámbar apagado — sin blancos puros)
+    text_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(text_layer)
+
+    display_title = _clean_sleep_intro_title(episode_title) or "A Quiet Night"
+    sub_raw = (
+        subtitle
+        or (sleep_scene_bible.historical_setting if sleep_scene_bible is not None else "")
+        or ""
+    ).strip()
+    display_sub = _clean_sleep_intro_title(sub_raw)[:48] if sub_raw else ""
+
+    rule_half_w = int(width * 0.14)
+    cx = width // 2
+    top_rule_y = int(height * 0.36)
+    draw.line([(cx - rule_half_w, top_rule_y), (cx + rule_half_w, top_rule_y)], fill=(122, 98, 66, 95), width=max(1, int(scale)))
+
+    # Título en tipografía serif fina, gris cálido apagado (máx. RGB <= 150, nunca blanco puro)
+    max_title_w = int(width * 0.68)
+    title_lines, title_font, title_step = _fit_wrapped_text(
+        draw,
+        display_title,
+        _FONT_CANDIDATES_SERIF,
+        start_size=max(22, int(round(44 * scale))),
+        min_size=max(16, int(round(26 * scale))),
+        max_width_px=max_title_w,
+        max_height_px=int(height * 0.22),
+    )
+    total_title_h = len(title_lines) * title_step
+    ty = top_rule_y + int(34 * scale)
+    for line in title_lines:
+        bbox = draw.textbbox((0, 0), line, font=title_font)
+        lw = bbox[2] - bbox[0]
+        draw.text((cx - lw // 2, ty), line, fill=(148, 138, 124, 210), font=title_font)
+        ty += title_step
+
+    bottom_rule_y = ty + int(24 * scale)
+    draw.line([(cx - rule_half_w, bottom_rule_y), (cx + rule_half_w, bottom_rule_y)], fill=(122, 98, 66, 95), width=max(1, int(scale)))
+
+    if display_sub and display_sub.casefold() != display_title.casefold():
+        sub_font = _load_ttf(_FONT_CANDIDATES_SERIF, max(13, int(round(21 * scale))))
+        sbbox = draw.textbbox((0, 0), display_sub, font=sub_font)
+        sw = sbbox[2] - sbbox[0]
+        draw.text(
+            (cx - sw // 2, bottom_rule_y + int(20 * scale)),
+            display_sub,
+            fill=(136, 112, 78, 175),
+            font=sub_font,
+        )
+
+    canvas.alpha_composite(text_layer)
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(out_path, format="PNG")
+    return out_path
 
 
 def render_sleep_atmosphere_plate(

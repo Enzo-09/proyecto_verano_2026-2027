@@ -361,3 +361,88 @@ def test_render_atmosphere_sleep_space_station_end_to_end(tmp_path: Path) -> Non
     assert res.output_path.is_file()
     assert res.duration_sec > 10.0
     assert res.clips_rendered >= 2
+
+
+def test_sleep_intro_title_plate_ultra_dim_no_pure_whites_and_3s_crossfade(tmp_path: Path) -> None:
+    """La placa de apertura de Bedtime Stories es ultra-tenue (sin blancos puros) y hace xfade de 3s al lienzo oscuro."""
+    from unittest.mock import patch
+
+    from src.video_render import _compose_crossfaded_segments
+    from src.visual_scenes import (
+        SLEEP_INTRO_CARD_DURATION_SEC,
+        SLEEP_INTRO_CROSSFADE_SEC,
+        render_sleep_intro_title_plate,
+    )
+
+    assert 8.0 <= SLEEP_INTRO_CARD_DURATION_SEC <= 10.0
+    assert SLEEP_INTRO_CROSSFADE_SEC == 3.0
+
+    for mode in ("rain_cabin", "ocean_night", "space_station"):
+        intro_png = render_sleep_intro_title_plate(
+            tmp_path / f"intro_{mode}.png",
+            episode_title="A Quiet Walk Through Rainy Pines | Sleep History",
+            theme="cabin_woods",
+            thematic_mode=mode,  # type: ignore[arg-type]
+            subtitle="Northern Forest, Late Autumn",
+            width=640,
+            height=360,
+        )
+        assert intro_png.is_file()
+        with Image.open(intro_png) as img:
+            rgb = img.convert("RGB")
+            mean_luma = ImageStat.Stat(rgb.convert("L")).mean[0]
+            extrema = rgb.getextrema()
+            max_rgb = max(hi for _lo, hi in extrema)
+            assert mean_luma < 40.0, f"Placa intro demasiado brillante ({mean_luma})"
+            assert max_rgb <= 170, f"Placa intro contiene blancos puros o alto contraste (max RGB={max_rgb})"
+
+    # Verificar que _compose_crossfaded_segments emite xfade de exactamente 3.0s desde la placa de 9s
+    seg0 = tmp_path / "intro.mp4"
+    seg1 = tmp_path / "body.mp4"
+    audio = tmp_path / "a.wav"
+    dst = tmp_path / "out.mp4"
+    seg0.write_bytes(b"0")
+    seg1.write_bytes(b"1")
+    audio.write_bytes(b"a")
+
+    captured: list[list[str]] = []
+
+    def _fake_run_cmd(cmd: list[str], **_kwargs: object) -> None:
+        captured.append(cmd)
+        Path(cmd[-1]).write_bytes(b"mp4")
+
+    with patch("src.video_render.run_cmd", side_effect=_fake_run_cmd):
+        _compose_crossfaded_segments(
+            [seg0, seg1],
+            audio,
+            dst,
+            audio_duration=40.0,
+            segment_duration=34.0,
+            segment_durations=[9.0, 34.0],
+            crossfade_sec=5.0,
+            first_crossfade_sec=3.0,
+            width=640,
+            height=360,
+            fps=24,
+            encoder="libx264",
+            include_audio=False,
+            enable_waveform=False,
+            sleep_dim_params=None,
+            logger=None,
+        )
+
+    assert captured
+    cmd_str = " ".join(captured[0])
+    assert "xfade=transition=fade:duration=3.0000:offset=6.0000" in cmd_str
+
+
+def test_sleep_writer_prompts_enforce_locomotion_consistency_and_lexical_variation() -> None:
+    """Los prompts de Bedtime Stories exigen consistencia de locomoción y variación léxica en 150 palabras."""
+    for rel_path in (
+        "prompts/01b_block_writer_sleep.md",
+        "prompts/es/01b_block_writer_sleep.md",
+    ):
+        text = Path(rel_path).read_text(encoding="utf-8")
+        assert "ruedas de carruaje" in text
+        assert "thick undergrowth" in text
+        assert "150 palabras" in text

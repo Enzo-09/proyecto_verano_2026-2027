@@ -28,6 +28,10 @@ from src.models import AudioManifest, FactSheet, HistoricalCard, Scene, ScriptBl
 from src.providers.image import parse_resolution, scene_image_path
 from src.utils import get_logger, run_cmd
 from src.visual_scenes import (
+    BROLL_PROCEDURAL_SHOT_TYPES,
+    MAX_BROLL_SCENE_SHARE,
+    SLEEP_INTRO_CARD_DURATION_SEC,
+    SLEEP_INTRO_CROSSFADE_SEC,
     SLEEP_VARIANT_COUNT,
     DocumentaryOverlay,
     DocumentaryShotType,
@@ -50,10 +54,12 @@ from src.visual_scenes import (
     render_documentary_overlay_png,
     render_documentary_plate,
     render_sleep_atmosphere_plate,
+    render_sleep_intro_title_plate,
     resolve_active_timeline_index,
     resolve_scene_date_truth,
     resolve_sleep_segment_theme,
     resolve_sleep_thematic_mode,
+    select_next_documentary_shot,
     validate_evidence_card,
     validate_hud_card_date_consistency,
     validate_timeline_entries,
@@ -67,6 +73,7 @@ _HEADERED_DOC_PLATES: frozenset[str] = frozenset(
         "archival_ledger",
         "atmospheric_chart",
         "radar_sonar_grid",
+        "quote_highlight",
     }
 )
 
@@ -1494,6 +1501,7 @@ def _xfade_segment_group(
     dst: Path,
     *,
     crossfade_sec: float,
+    first_crossfade_sec: float | None = None,
     xfade_transition: str = "fade",
     fps: int,
     encoder: str,
@@ -1530,7 +1538,8 @@ def _xfade_segment_group(
         acc_dur = segment_durations[0]
         for idx in range(1, len(segment_paths)):
             out_label = f"xf{idx}"
-            effective_fade = min(crossfade_sec, max(0.25, acc_dur * 0.45), max(0.25, segment_durations[idx] * 0.45))
+            base_fade = first_crossfade_sec if (idx == 1 and first_crossfade_sec is not None) else crossfade_sec
+            effective_fade = min(base_fade, max(0.25, acc_dur * 0.45), max(0.25, segment_durations[idx] * 0.45))
             offset = max(0.05, acc_dur - effective_fade)
             filter_parts.append(
                 f"[{prev_label}][in{idx}]xfade=transition={xfade_transition}:"
@@ -1618,7 +1627,9 @@ def _compose_crossfaded_segments(
     *,
     audio_duration: float,
     segment_duration: float,
+    segment_durations: list[float] | None = None,
     crossfade_sec: float,
+    first_crossfade_sec: float | None = None,
     xfade_transition: str = "fade",
     width: int,
     height: int,
@@ -1630,13 +1641,14 @@ def _compose_crossfaded_segments(
     logger: Any,
 ) -> Path:
     """Ensambla `segment_paths` con `xfade` suave, dividiendo en bloques si hay muchos segmentos."""
-    durations = [segment_duration] * len(segment_paths)
+    durations = list(segment_durations) if segment_durations is not None else [segment_duration] * len(segment_paths)
     if len(segment_paths) <= MAX_XFADE_CHUNK_SIZE:
         out_path, _ = _xfade_segment_group(
             segment_paths,
             durations,
             dst,
             crossfade_sec=crossfade_sec,
+            first_crossfade_sec=first_crossfade_sec,
             xfade_transition=xfade_transition,
             fps=fps,
             encoder=encoder,
@@ -1670,6 +1682,7 @@ def _compose_crossfaded_segments(
                     sub_durs,
                     chunk_out,
                     crossfade_sec=crossfade_sec,
+                    first_crossfade_sec=first_crossfade_sec if (pass_idx == 0 and start == 0) else None,
                     xfade_transition=xfade_transition,
                     fps=fps,
                     encoder=encoder,
@@ -1906,6 +1919,21 @@ def render_atmosphere_video(
             planned_beats: list[DocumentaryBeatSpec] = []
             step_sec = max(0.1, seg_dur - fade_d)
 
+            # Precalcular total de clips por escena para aplicar el tope <= 30% de B-roll por escena
+            scene_total_clips_by_id: dict[int, int] = {}
+            for pre_idx in range(segment_count):
+                pre_mid = pre_idx * step_sec + seg_dur * 0.5
+                pre_scene = _scene_for_time_window(
+                    script,
+                    audio_manifest,
+                    mid_sec=pre_mid,
+                    segment_index=pre_idx,
+                    total_segments=segment_count,
+                )
+                pre_sid = pre_scene.scene_id if pre_scene is not None else 0
+                scene_total_clips_by_id[pre_sid] = scene_total_clips_by_id.get(pre_sid, 0) + 1
+            scene_shot_counts_by_id: dict[int, dict[str, int]] = {}
+
             for idx in range(segment_count):
                 mid_sec = idx * step_sec + seg_dur * 0.5
                 scene = _scene_for_time_window(
@@ -1915,6 +1943,9 @@ def render_atmosphere_video(
                     segment_index=idx,
                     total_segments=segment_count,
                 )
+                cur_scene_id = scene.scene_id if scene is not None else 0
+                cur_scene_total = scene_total_clips_by_id.get(cur_scene_id, 1)
+                cur_scene_counts = scene_shot_counts_by_id.setdefault(cur_scene_id, {})
                 chapter_title = (scene.chapter_title or "").strip() if scene else ""
                 chapter_key = chapter_title.casefold() if chapter_title else None
                 chapter_changed = bool(chapter_key) and (chapter_key != last_chapter_key)
@@ -1993,11 +2024,13 @@ def render_atmosphere_video(
                         blueprint=blueprint,
                         historical_card=historical_card,
                     )
-                    shot_type = classify_documentary_shot(
+                    shot_type = select_next_documentary_shot(
                         paragraph_text,
                         segment_index=idx,
                         prev_shot=prev_shot,
                         recent_shots=recent_shots[-5:],
+                        scene_shot_counts=cur_scene_counts,
+                        scene_total_clips=cur_scene_total,
                         theme=episode_theme,
                         theme_category=episode_theme_category,
                         has_primary_quote=bool(primary_quote),
@@ -2120,9 +2153,17 @@ def render_atmosphere_video(
                                 distinct_date_count=seg_tl_count if can_advance_timeline else 0,
                                 has_numeric_data=has_numeric,
                             )
+                            max_broll_uses = max(1, int(math.floor(max(1, cur_scene_total) * MAX_BROLL_SCENE_SHARE)))
+                            eligible_alt = [
+                                s
+                                for s in compat
+                                if s != "evidence_dossier"
+                                and s != prev_shot
+                                and (s not in BROLL_PROCEDURAL_SHOT_TYPES or cur_scene_counts.get(s, 0) < max_broll_uses)
+                            ]
                             shot_type = next(
-                                (s for s in compat if s != "evidence_dossier" and s != prev_shot and s not in recent_shots[-3:]),
-                                next((s for s in compat if s != "evidence_dossier" and s != prev_shot), "archival_landscape"),
+                                (s for s in eligible_alt if s not in recent_shots[-3:]),
+                                eligible_alt[0] if eligible_alt else next((s for s in compat if s != "evidence_dossier" and s != prev_shot), "network_nodes"),
                             )
                         else:
                             used_evidence_signatures.add(ev_sig)
@@ -2138,10 +2179,20 @@ def render_atmosphere_video(
                             distinct_date_count=0,
                             has_numeric_data=has_numeric,
                         )
-                        shot_type = next((s for s in compat if s != prev_shot), "archival_landscape")
+                        max_broll_uses = max(1, int(math.floor(max(1, cur_scene_total) * MAX_BROLL_SCENE_SHARE)))
+                        shot_type = next(
+                            (
+                                s
+                                for s in compat
+                                if s != prev_shot
+                                and (s not in BROLL_PROCEDURAL_SHOT_TYPES or cur_scene_counts.get(s, 0) < max_broll_uses)
+                            ),
+                            next((s for s in compat if s != prev_shot), "network_nodes"),
+                        )
 
                     prev_shot = shot_type
                     recent_shots.append(shot_type)
+                    cur_scene_counts[shot_type] = cur_scene_counts.get(shot_type, 0) + 1
                     used_plate_shot = shot_type
                     consecutive_vector_plates += 1
 
@@ -2326,12 +2377,30 @@ def render_atmosphere_video(
         and (only_synthetic_available or blueprint is not None or historical_card is not None)
     )
     if use_sleep_living_scenes:
+        intro_title = (
+            (script.title.strip() if script is not None and script.title.strip() else "")
+            or (blueprint.working_topic.strip() if blueprint is not None and blueprint.working_topic.strip() else "")
+        )
+        use_intro_card = bool(intro_title) and audio_duration >= 12.0
+        intro_dur = (
+            SLEEP_INTRO_CARD_DURATION_SEC
+            if audio_duration >= 15.0
+            else min(SLEEP_INTRO_CARD_DURATION_SEC, max(8.0, audio_duration * 0.55))
+        )
+        intro_fade = SLEEP_INTRO_CROSSFADE_SEC if use_intro_card else 0.0
+        body_target_duration = (
+            max(6.0, audio_duration - (intro_dur - intro_fade))
+            if use_intro_card
+            else audio_duration
+        )
+
         segment_count, seg_dur, fade_d = plan_sleep_segments(
-            audio_duration,
+            body_target_duration,
             crossfade_sec=crossfade_sec if crossfade_sec >= 3.0 else DEFAULT_SLEEP_CROSSFADE_SEC,
         )
         log.info(
-            "Modo sleep_history: %d escenas nocturnas (%.2fs c/u, crossfade=%.2fs, tema=%s, sleep_dim=%.0f-%.0fs).",
+            "Modo sleep_history: %s%d escenas nocturnas (%.2fs c/u, crossfade=%.2fs, tema=%s, sleep_dim=%.0f-%.0fs).",
+            f"placa apertura {intro_dur:.1f}s (xfade {intro_fade:.1f}s) + " if use_intro_card else "",
             segment_count,
             seg_dur,
             fade_d,
@@ -2342,20 +2411,69 @@ def render_atmosphere_video(
 
         with tempfile.TemporaryDirectory(prefix="sleep_scenes_") as tmp_dir_str:
             tmp_dir = Path(tmp_dir_str)
-            segment_paths = []
+            segment_paths: list[Path] = []
+            segment_durations_list: list[float] = []
+
+            if use_intro_card:
+                first_scene = script.scenes[0] if (script is not None and script.scenes) else None
+                first_theme = resolve_sleep_segment_theme(
+                    blueprint,
+                    segment_index=0,
+                    total_segments=segment_count,
+                    fallback_theme=episode_theme,
+                )
+                first_thematic_mode = resolve_sleep_thematic_mode(
+                    first_theme,
+                    scene=first_scene,
+                    blueprint=blueprint,
+                    environment_lock=blueprint.environment_lock if blueprint is not None else None,
+                    sleep_scene_bible=blueprint.sleep_scene_bible if blueprint is not None else None,
+                )
+                intro_plate_path = render_sleep_intro_title_plate(
+                    tmp_dir / "sleep_intro_title.png",
+                    episode_title=intro_title,
+                    theme=first_theme,
+                    thematic_mode=first_thematic_mode,
+                    sleep_scene_bible=blueprint.sleep_scene_bible if blueprint is not None else None,
+                    subtitle=(blueprint.era_and_setting if blueprint is not None else None),
+                    width=width,
+                    height=height,
+                )
+                intro_seg_out = tmp_dir / "sleep_intro_seg.mp4"
+                segment_paths.append(
+                    _render_segment_for_rotation(
+                        intro_plate_path,
+                        intro_seg_out,
+                        segment_index=0,
+                        duration_sec=intro_dur,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                        encoder=selected_encoder,
+                        zoom_max=1.02,
+                        overlay_png=None,
+                        allow_hflip=False,
+                        subtle_hearth_pulse=False,
+                        sleep_thematic_mode=first_thematic_mode,
+                        logger=log,
+                    )
+                )
+                segment_durations_list.append(intro_dur)
+
             # Garantizar que nunca se haga crossfade entre dos segmentos con el mismo visual:
             # si solo hay 1 segmento, se renderiza un clip continuo sin xfade; si hay varios,
             # cada segmento usa una composición nocturna distinta a la inmediatamente anterior
             # y vincula su paleta oscura al tipo de escena (exterior_moon, warm_hearth_interior, dim_bedroom).
             prev_variant_idx: int | None = None
             step_sec = max(1.0, seg_dur - fade_d)
+            body_seg_dur = body_target_duration if segment_count == 1 else seg_dur
             for idx in range(segment_count):
                 variant_idx = idx % SLEEP_VARIANT_COUNT
                 if prev_variant_idx is not None and variant_idx == prev_variant_idx:
                     variant_idx = (variant_idx + 1) % SLEEP_VARIANT_COUNT
                 prev_variant_idx = variant_idx
 
-                mid_sec = idx * step_sec + seg_dur * 0.5
+                mid_sec = (intro_dur - intro_fade if use_intro_card else 0.0) + idx * step_sec + body_seg_dur * 0.5
                 active_scene = _scene_for_time_window(
                     script,
                     audio_manifest,
@@ -2401,7 +2519,7 @@ def render_atmosphere_video(
                         plate_path,
                         seg_out,
                         segment_index=idx,
-                        duration_sec=audio_duration if segment_count == 1 else seg_dur,
+                        duration_sec=body_seg_dur,
                         width=width,
                         height=height,
                         fps=fps,
@@ -2417,14 +2535,17 @@ def render_atmosphere_video(
                         logger=log,
                     )
                 )
+                segment_durations_list.append(body_seg_dur)
 
             _compose_crossfaded_segments(
                 segment_paths,
                 audio,
                 dst,
                 audio_duration=audio_duration,
-                segment_duration=audio_duration if segment_count == 1 else seg_dur,
-                crossfade_sec=0.0 if segment_count == 1 else fade_d,
+                segment_duration=body_seg_dur,
+                segment_durations=segment_durations_list,
+                crossfade_sec=fade_d if (segment_count > 1 or use_intro_card) else 0.0,
+                first_crossfade_sec=intro_fade if use_intro_card else None,
                 width=width,
                 height=height,
                 fps=fps,
@@ -2443,7 +2564,7 @@ def render_atmosphere_video(
             resolution=f"{width}x{height}",
             fps=fps,
             visual_mode="atmosphere",
-            clips_rendered=segment_count,
+            clips_rendered=len(segment_paths),
             clips_skipped=0,
         )
 

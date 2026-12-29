@@ -12,18 +12,31 @@ from src.models import (
     FactSheetDate,
     FactSheetEntity,
     HistoricalCard,
+    Scene,
     StoryBible,
     StoryBibleSceneOutlineItem,
     StoryBibleTimelineEntry,
 )
 from src.video_render import _HEADERED_DOC_PLATES, _render_segment_for_rotation
 from src.visual_scenes import (
+    BROLL_PROCEDURAL_SHOT_TYPES,
+    DATA_CARD_SHOT_TYPES,
+    MAX_BROLL_SCENE_SHARE,
+    MAX_CARD_LOCATION_CHARS,
+    MAX_CARD_RECORD_CHARS,
+    build_archival_ledger_data,
     build_evidence_card_data,
+    clean_timeline_caption_style,
+    ensure_scene_card_coherence,
     extract_distinct_timeline_entries,
+    extract_documentary_overlay,
     extract_map_place_labels,
+    extract_quote_highlight_phrase,
     render_documentary_plate,
     render_evidence_card_html,
     resolve_active_timeline_index,
+    resolve_scene_location,
+    select_next_documentary_shot,
 )
 
 
@@ -304,3 +317,343 @@ def test_archive_log_overlay_never_overlaps_evidence_file_or_crossfade(tmp_path:
     # ov_in >= 0.8 + 0.15 = 0.950; ov_out <= 12.0 - 0.8 - 0.35 - 0.15 = 10.700
     assert "fade=t=in:st=0.950:d=0.350:alpha=1" in fc
     assert "fade=t=out:st=10.700:d=0.350:alpha=1" in fc
+
+
+def _bronze_age_episode_context() -> tuple[StoryBible, FactSheet, HistoricalCard]:
+    macro_location = (
+        "Eastern Mediterranean, Aegean Sea, Anatolia, Levant, Cyprus, Egypt, Mesopotamia"
+    )
+    sb = StoryBible(
+        canonical_subject="Late Bronze Age Collapse",
+        canonical_location=macro_location,
+        canonical_timeframe="1250-1150 BC",
+        verified_timeline=[
+            StoryBibleTimelineEntry(date="1250 BC", event="A major earthquake strikes Mycenae in the Peloponnese."),
+            StoryBibleTimelineEntry(date="1237 BC", event="Hittite king Tudhaliya IV targets Cyprus to secure copper trade."),
+            StoryBibleTimelineEntry(date="1209 BC", event="Suppiluliuma II fights naval battles off the coast of Cyprus."),
+        ],
+        canonical_entities=[
+            "Middle Assyrian Empire",
+            "Phoenicia",
+            "Mycenae",
+            "Hittites",
+            "Cyprus",
+            "Tudhaliya IV",
+        ],
+        scene_outline=[
+            StoryBibleSceneOutlineItem(
+                scene_index=1,
+                scene_title="Mycenae Earthquake",
+                narrative_focus="Seismic destruction at Mycenae around 1250 BC.",
+                time_window="1250 BC",
+                events_covered=["A severe earthquake fractured the cyclopean citadel walls of Mycenae in 1250 BC."],
+                primary_milestone_date="1250 BC",
+            ),
+            StoryBibleSceneOutlineItem(
+                scene_index=2,
+                scene_title="Hittites Target Cyprus",
+                narrative_focus="Hittite campaigns against Cyprus between 1237 BC and 1209 BC.",
+                time_window="1237 BC-1209 BC",
+                events_covered=["Hittite rulers launched naval campaigns against Cyprus between 1237 BC and 1209 BC."],
+                primary_milestone_date="1237 BC-1209 BC",
+            ),
+        ],
+    )
+    fs = FactSheet(
+        canonical_subject="Late Bronze Age Collapse",
+        real_year="1250 BC",
+        real_location=macro_location,
+        setting_type="urban_archive",
+        exact_location=macro_location,
+        key_people=["Tudhaliya IV", "Suppiluliuma II"],
+        entities=[
+            FactSheetEntity(name="Middle Assyrian Empire", type="institution", verified_role_or_detail="Mesopotamian rival power"),
+            FactSheetEntity(name="Phoenicia", type="place", verified_role_or_detail="Levantine maritime cities"),
+            FactSheetEntity(name="Mycenae", type="place", verified_role_or_detail="Fortified Peloponnesian citadel"),
+            FactSheetEntity(name="Hittites", type="institution", verified_role_or_detail="Anatolian Bronze Age kingdom"),
+        ],
+        confirmed_facts=[
+            "The Middle Assyrian Empire expanded across upper Mesopotamia during the thirteenth century BC.",
+            "Phoenician ports maintained coastal shipping lanes along the Levant.",
+            "Mycenae suffered severe earthquake damage around 1250 BC.",
+        ],
+    )
+    hc = HistoricalCard(
+        exact_period="1250 BC - 1150 BC",
+        thumbnail_date_label="1250 BC",
+        specific_location=macro_location,
+        verifiable_facts=[
+            "The Middle Assyrian Empire rivaled Hittite power in northern Syria.",
+            "Phoenicia survived the collapse as a network of independent coastal cities.",
+        ],
+        period_material_vocabulary=["bronze weapons", "clay tablets"],
+    )
+    return sb, fs, hc
+
+
+def test_record_and_evidence_cards_strict_scene_binding_and_location_limit(tmp_path: Path) -> None:
+    """RECORD y EVIDENCE FILE nunca heredan entidades/hechos globales ajenos ni listas macro de LOCATION."""
+    sb, fs, hc = _bronze_age_episode_context()
+
+    scene_mycenae = Scene(
+        scene_id=1,
+        chapter_title="Mycenae Earthquake",
+        narration_text=(
+            "Around 1250 BC, a violent earthquake shattered the palace workshops of Mycenae in the Peloponnese. "
+            "Archaeologists uncovered crushed skeletons beneath collapsed mudbrick walls inside the citadel."
+        ),
+        visual_prompt="Ruined Bronze Age citadel of Mycenae",
+        mood="tense",
+        primary_year="1250 BC",
+        date_label="1250 BC",
+        evidence_bullets=[
+            "A violent earthquake fractured the citadel workshops of Mycenae around 1250 BC.",
+            "Excavations revealed crushed remains beneath collapsed mudbrick palace walls in Mycenae.",
+        ],
+    )
+
+    # segment_index=0 y 1 antes habrían elegido "Middle Assyrian Empire" / "Phoenicia" por módulo global
+    ledger = build_archival_ledger_data(
+        scene=scene_mycenae,
+        fact_sheet=fs,
+        historical_card=hc,
+        story_bible=sb,
+        segment_index=0,
+    )
+    assert "assyrian" not in ledger.subject.lower()
+    assert "phoenicia" not in ledger.subject.lower()
+    assert "assyrian" not in ledger.record.lower()
+    assert "phoenicia" not in ledger.record.lower()
+    assert "mycenae" in ledger.subject.lower() or "mycenae" in ledger.record.lower()
+    assert ledger.location == "Mycenae, Peloponnese"
+    assert len(ledger.location) <= MAX_CARD_LOCATION_CHARS
+    assert ledger.date == "1250 BC"
+
+    # Render real de `archival_ledger` en Pillow
+    out_png = render_documentary_plate(
+        tmp_path / "ledger_mycenae.png",
+        shot_type="archival_ledger",
+        theme="urban_archive",
+        segment_index=0,
+        width=960,
+        height=540,
+        scene=scene_mycenae,
+        fact_sheet=fs,
+        historical_card=hc,
+        story_bible=sb,
+    )
+    assert out_png.is_file()
+
+
+def test_date_consistency_across_evidence_file_record_and_archive_log_and_cyprus_location() -> None:
+    """EVIDENCE FILE, RECORD y ARCHIVE LOG usan exactamente el mismo `scene.date_label` y LOCATION <= 38 chars."""
+    sb, fs, hc = _bronze_age_episode_context()
+
+    scene_cyprus = Scene(
+        scene_id=2,
+        chapter_title="Hittites Target Cyprus",
+        narration_text=(
+            "Between 1237 BC and 1209 BC, Hittite kings targeted Cyprus to control vital copper supplies. "
+            "Clay tablets record naval engagements off the island as trade routes destabilized."
+        ),
+        visual_prompt="Bronze Age ships off the coast of Cyprus",
+        mood="investigative",
+        primary_year="1237 BC–1209 BC",
+        date_label="1237 BC–1209 BC",
+        evidence_bullets=[
+            "Hittite kings launched naval campaigns targeting Cyprus between 1237 BC and 1209 BC.",
+            "Cuneiform tablets from Hattusa document sea battles fought off the coast of Cyprus.",
+        ],
+    )
+
+    ev_card = build_evidence_card_data(
+        file_number=2,
+        scene=scene_cyprus,
+        fact_sheet=fs,
+        historical_card=hc,
+        story_bible=sb,
+        segment_index=1,
+    )
+    ledger = build_archival_ledger_data(
+        scene=scene_cyprus,
+        fact_sheet=fs,
+        historical_card=hc,
+        story_bible=sb,
+        segment_index=1,
+    )
+    overlay = extract_documentary_overlay(
+        scene_cyprus.narration_text,
+        scene=scene_cyprus,
+        historical_card=hc,
+        story_bible=sb,
+        chapter_title=scene_cyprus.chapter_title,
+        chapter_changed=True,
+        segment_index=1,
+    )
+
+    # Misma fecha exacta en las 3 tarjetas (nunca 1237 BC–1209 BC en una y 1209 BC en otra)
+    assert ev_card.date == "1237 BC–1209 BC"
+    assert ledger.date == "1237 BC–1209 BC"
+    assert overlay is not None
+    assert "1237 BC–1209 BC" in overlay.secondary_text
+
+    # LOCATION acotado a 1 ubicación concreta <= 38 chars (sin lista macro del episodio)
+    assert ev_card.location == "Cyprus, Eastern Mediterranean"
+    assert ledger.location == "Cyprus, Eastern Mediterranean"
+    assert len(ev_card.location) <= MAX_CARD_LOCATION_CHARS
+    assert len(ledger.location) <= MAX_CARD_LOCATION_CHARS
+    assert "Anatolia" not in ev_card.location
+    assert "Mesopotamia" not in ledger.location
+
+    # Sin entidades ajenas globales en SUBJECT/RECORD
+    assert "phoenicia" not in ev_card.subjects.lower()
+    assert "assyrian" not in ledger.subject.lower()
+
+
+def test_scene_card_coherence_check_recovers_record_from_first_factual_sentence() -> None:
+    """Si subject/record no mencionan ninguna entidad de la escena, deriva `record` de la 1.ª oración factual <= 140 chars."""
+    narration = (
+        "Around 1250 BC, a devastating earthquake fractured the massive stone walls of Mycenae, "
+        "forcing residents to rebuild fortifications across the Peloponnese before trade collapsed completely."
+    )
+    fixed_subject, fixed_record, was_coherent = ensure_scene_card_coherence(
+        subject="Middle Assyrian Empire",
+        record="Phoenician merchants expanded purple dye trade across coastal ports.",
+        chapter_title="Mycenae Earthquake",
+        narration_text=narration,
+    )
+    assert was_coherent is False
+    assert "mycenae" in fixed_subject.lower()
+    assert "mycenae" in fixed_record.lower()
+    assert len(fixed_record) <= MAX_CARD_RECORD_CHARS
+    assert fixed_record.endswith(".")
+
+
+def test_resolve_scene_location_clamps_long_macro_list_to_38_chars() -> None:
+    loc = resolve_scene_location(
+        scene_text="Merchants sailed along coastal waters during the crisis.",
+        historical_card=HistoricalCard(
+            exact_period="1200 BC",
+            thumbnail_date_label="1200 BC",
+            specific_location="Eastern Mediterranean, Aegean Sea, Anatolia, Levant, Cyprus, Egypt, Mesopotamia",
+            verifiable_facts=["Coastal trade declined."],
+            period_material_vocabulary=["bronze"],
+        ),
+    )
+    assert len(loc) <= MAX_CARD_LOCATION_CHARS
+    assert "Anatolia" not in loc
+    assert "Mesopotamia" not in loc
+
+
+def test_clean_timeline_caption_style_fixes_obvious_plurals_and_typos() -> None:
+    assert clean_timeline_caption_style("a cities was destroyed in the the Aegean") == "Cities were destroyed in the Aegean"
+    assert clean_timeline_caption_style("a earthquake damaged Mycenae") == "An earthquake damaged Mycenae"
+    assert clean_timeline_caption_style("an bronze palace collapsed 1 years later") == "A bronze palace collapsed 1 year later"
+
+
+def test_three_new_procedural_broll_templates_render_and_extract_highlight(tmp_path: Path) -> None:
+    """Los 3 nuevos templates procedurales (`network_nodes`, `seismic_wave`, `quote_highlight`) renderizan limpiamente."""
+    sb, fs, hc = _bronze_age_episode_context()
+    scene = Scene(
+        scene_id=1,
+        chapter_title="Mycenae Earthquake",
+        narration_text=(
+            "Around 1250 BC, a massive earthquake shattered Mycenae and severed copper trade networks across Cyprus. "
+            "Over 40 fortified palaces burned within fifty years."
+        ),
+        visual_prompt="Bronze Age citadel",
+        mood="tense",
+        primary_year="1250 BC",
+        date_label="1250 BC",
+    )
+
+    phrase = extract_quote_highlight_phrase(scene.narration_text, chapter_title=scene.chapter_title)
+    assert 4 <= len(phrase.split()) <= 12
+    assert any(ch.isdigit() for ch in phrase)
+
+    rendered_bytes: list[bytes] = []
+    for idx, shot in enumerate(("network_nodes", "seismic_wave", "quote_highlight")):
+        out = render_documentary_plate(
+            tmp_path / f"{shot}.png",
+            shot_type=shot,  # type: ignore[arg-type]
+            theme="urban_archive",
+            segment_index=idx,
+            width=960,
+            height=540,
+            scene=scene,
+            fact_sheet=fs,
+            historical_card=hc,
+            story_bible=sb,
+        )
+        assert out.is_file()
+        with Image.open(out) as img:
+            assert img.size == (960, 540)
+        rendered_bytes.append(out.read_bytes())
+
+    # Los 3 templates deben producir imágenes visualmente distintas
+    assert len(set(rendered_bytes)) == 3
+
+
+def test_visual_director_enforces_no_consecutive_repeat_30pct_cap_and_card_alternation() -> None:
+    """Ningún B-roll se repite consecutivamente ni supera 30% de clips de la escena; alterna tarjetas y B-rolls."""
+    texts = [
+        "Trade networks and copper alliances collapsed across Aegean kingdoms.",
+        "Official archive evidence and investigation records document the citadel.",
+        "A massive earthquake and seismic tremor shattered Mycenae walls.",
+        "Chronology and decades of crisis reshaped the timeline of Anatolia.",
+        "Cuneiform tablets recorded 40 ships lost in a single storm.",
+        "Municipal ledger and palace register entries fell silent after 1200 BC.",
+        "Diplomatic trade routes and merchant networks were completely severed.",
+        "Witness reports and archival evidence point to rapid abandonment.",
+        "Another seismic shockwave struck the fault line near Tiryns.",
+        "Clay tablets inscribed with urgent numbers warned of impending famine.",
+    ]
+    total_clips = len(texts)
+    scene_counts: dict[str, int] = {}
+    chosen_sequence: list[str] = []
+    prev_shot = None
+
+    for idx, text in enumerate(texts):
+        shot = select_next_documentary_shot(
+            text,
+            segment_index=idx,
+            prev_shot=prev_shot,
+            recent_shots=chosen_sequence[-4:],  # type: ignore[arg-type]
+            scene_shot_counts=scene_counts,
+            scene_total_clips=total_clips,
+            theme_category="urban_historical",
+            has_primary_quote=False,
+            distinct_date_count=4,
+            has_numeric_data=False,
+        )
+        assert shot != prev_shot, f"Repetición consecutiva en índice {idx}: {shot}"
+        chosen_sequence.append(shot)
+        scene_counts[shot] = scene_counts.get(shot, 0) + 1
+        prev_shot = shot
+
+    # Ningún template de B-roll puede superar el 30% del total de clips de la escena
+    for shot_name, count in scene_counts.items():
+        if shot_name in BROLL_PROCEDURAL_SHOT_TYPES:
+            assert count / total_clips <= MAX_BROLL_SCENE_SHARE, (
+                f"B-roll {shot_name!r} superó el 30% ({count}/{total_clips})"
+            )
+
+    # Debe alternar tarjetas de datos y B-rolls procedurales e incluir los nuevos templates semánticos
+    assert any(s in DATA_CARD_SHOT_TYPES for s in chosen_sequence)
+    assert any(s in BROLL_PROCEDURAL_SHOT_TYPES for s in chosen_sequence)
+    assert "network_nodes" in chosen_sequence
+    assert "seismic_wave" in chosen_sequence
+    assert "quote_highlight" in chosen_sequence
+
+
+def test_archive_script_prompts_include_non_repetitive_scene_closing_rule() -> None:
+    """Los prompts de guion documental incluyen la regla de cierre sin repetir consecuencias."""
+    expected = "No cierres una escena resumiendo ni repitiendo consecuencias"
+    for rel_path in (
+        "prompts/01b_block_writer_archive.md",
+        "prompts/es/01b_block_writer_archive.md",
+        "prompts/01h_regenerate_scene_archive.md",
+        "prompts/es/01h_regenerate_scene_archive.md",
+    ):
+        text = Path(rel_path).read_text(encoding="utf-8")
+        assert expected in text, f"Falta la regla de cierre en {rel_path}"
