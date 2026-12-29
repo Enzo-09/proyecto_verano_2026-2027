@@ -387,6 +387,17 @@ KOKORO_VOICE_PRESETS: dict[str, KokoroVoicePreset] = {
         style="Narración Calma / Blend Michael+Lewis (0.90x)",
         edge_inspiration="en-US-AndrewNeural",
     ),
+    "es_nocturno_grave": KokoroVoicePreset(
+        name="es_nocturno_grave",
+        label="Nocturno Grave ES (Kokoro)",
+        components=(("em_santa", 0.70), ("em_alex", 0.30)),
+        default_speed=0.90,
+        lang="es",
+        accent="ES",
+        gender="male",
+        style="Español Grave y Pausado / Blend Santa+Alex (0.90x)",
+        edge_inspiration="es-MX-JorgeNeural",
+    ),
 }
 
 EDGE_TO_KOKORO_FALLBACK_MAP: dict[str, tuple[str, float]] = {
@@ -402,10 +413,11 @@ EDGE_TO_KOKORO_FALLBACK_MAP: dict[str, tuple[str, float]] = {
     "en-gb-sonianeural": ("bf_emma", 0.94),
     "en-us-avamultilingualneural": ("af_heart", 0.94),
     "es-es-elviraneural": ("ef_dora", 0.96),
+    "es-mx-dalianeural": ("ef_dora", 0.98),
     "es-es-alvaroneural": ("em_alex", 0.96),
     "es-ar-tomasneural": ("em_alex", 0.96),
-    "es-mx-jorgeneural": ("em_alex", 0.96),
-    "es-co-gonzaloneural": ("em_alex", 0.96),
+    "es-mx-jorgeneural": ("es_nocturno_grave", 0.90),
+    "es-co-gonzaloneural": ("em_alex", 0.98),
 }
 
 
@@ -1341,13 +1353,31 @@ _CURATED_TTS_VOICES: tuple[dict[str, str], ...] = (
     },
     # Kokoro ONNX (Local) — Español
     {
+        "id": "es_nocturno_grave",
+        "label": "Nocturno Grave (Kokoro Blend)",
+        "provider": "kokoro",
+        "language": "es",
+        "accent": "ES",
+        "gender": "male",
+        "style": "Grave y pausado / Blend Santa+Alex (speed 0.90)",
+    },
+    {
+        "id": "em_santa",
+        "label": "Santa",
+        "provider": "kokoro",
+        "language": "es",
+        "accent": "ES",
+        "gender": "male",
+        "style": "Español / Grave y profundo",
+    },
+    {
         "id": "em_alex",
         "label": "Alex",
         "provider": "kokoro",
         "language": "es",
         "accent": "ES",
         "gender": "male",
-        "style": "Español / Narrativo",
+        "style": "Español / Narrativo y ágil",
     },
     {
         "id": "ef_dora",
@@ -1356,7 +1386,7 @@ _CURATED_TTS_VOICES: tuple[dict[str, str], ...] = (
         "language": "es",
         "accent": "ES",
         "gender": "female",
-        "style": "Femenina / Narrativa",
+        "style": "Femenina / Expresiva",
     },
 )
 

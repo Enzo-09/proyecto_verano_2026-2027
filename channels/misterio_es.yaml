@@ -12,6 +12,12 @@ source:
   max_age_days: null
 
 script:
+  # Calibrado a WPM efectivo en español documental (~131 WPM con es-AR-TomasNeural @ 0.98x y pausas sobrias)
+  target_duration_sec: 810
+  min_words: 1650
+  max_words: 2050
+  min_scenes: 8
+  max_scenes: 10
   banned_cliches:
     - en el corazón de
     - un escalofriante recordatorio
@@ -46,8 +52,10 @@ llm:
   temperature: 0.7
 
 tts:
+  # Voz sobria y periodística distinta de Relatos Nocturnos y Confesiones (fallback offline Kokoro ONNX: em_alex @ 0.96x)
+  # Velocidad 0.98x + pausas 420-680ms (oración), 900-1350ms (párrafo) y 600-900ms (escena)
   provider: edge
-  voice: es-MX-JorgeNeural
+  voice: es-AR-TomasNeural
   speed: 0.98
   pacing_profile: archive_documentary
   sentence_pause_ms_range:
@@ -77,6 +85,7 @@ visual:
   mode: atmosphere
   resolution: 1920x1080
   fps: 30
+  subtitles_enabled: true
   enable_subtitles: true
   burn_subtitles: true
   subtitle_style: clean_bottom

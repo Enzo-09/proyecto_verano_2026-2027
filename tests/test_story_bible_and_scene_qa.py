@@ -982,3 +982,87 @@ def test_timeline_date_contradiction_deterministic_fallback_job_20261227_004(
 
     # La escena reparada pasa la re-validación sin errores
     assert validate_scene_against_story_bible(repaired_s5, story_bible, scene_id=5) == []
+
+
+def test_story_bible_closed_time_window_verified_facts_and_arithmetic_guard() -> None:
+    """Valida time_window cerrado, verified_facts por expedición y sanidad aritmética (+1 año)."""
+    import json
+
+    from src.models import StoryBibleVerifiedFactGroup
+
+    sb = StoryBible(
+        canonical_subject="Shackleton's Endurance Expedition",
+        canonical_location="Weddell Sea, Antarctica",
+        canonical_timeframe="1898-1916",
+        verified_timeline=[
+            StoryBibleTimelineEntry(date="1898", event="Ernest Shackleton qualifies as a master mariner."),
+            StoryBibleTimelineEntry(date="1900", event="Ernest Shackleton joins the Union-Castle Line."),
+            StoryBibleTimelineEntry(date="1915-11-21", event="Endurance sinks in the Weddell Sea pack ice."),
+        ],
+        canonical_entities=["Ernest Shackleton", "Endurance", "Weddell Sea", "Union-Castle Line"],
+        verified_facts=[
+            StoryBibleVerifiedFactGroup(
+                event_or_expedition="Merchant Marine Career (1898–1900)",
+                date_range="1898–1900",
+                people=["Ernest Shackleton"],
+                places_and_ships=["Union-Castle Line", "Britain", "South Africa"],
+                confirmed_facts=["Certified as master mariner in 1898.", "Joined Union-Castle Line in 1900."],
+            ),
+            StoryBibleVerifiedFactGroup(
+                event_or_expedition="Endurance Expedition (1914–1917)",
+                date_range="1914–1917",
+                people=["Ernest Shackleton", "Frank Wild", "Tom Crean"],
+                places_and_ships=["Endurance", "Weddell Sea", "Elephant Island", "South Georgia"],
+                confirmed_facts=["Endurance sank on 21 November 1915."],
+            ),
+        ],
+        scene_outline=[
+            StoryBibleSceneOutlineItem(
+                scene_index=1,
+                scene_title="Master Mariner Certification, 1898",
+                narrative_focus="Shackleton qualifies as master mariner and joins Union-Castle Line.",
+                time_window="1898–1900",
+                events_covered=["Master mariner certification in 1898", "Joining Union-Castle Line in 1900"],
+                do_not_cover_yet=["Sinking of Endurance in 1915", "Rescue from Elephant Island in 1916"],
+                primary_milestone_date="1898",
+                primary_milestone="Ernest Shackleton qualifies as a master mariner.",
+            ),
+        ],
+    )
+
+    # 1) Salto futuro a 1915 dentro de una escena cerrada 1898–1900 -> time_window_violation
+    leaked_text = (
+        "In 1898, Ernest Shackleton earned his master mariner certificate, years before the Endurance "
+        "sank in 1915 in the Weddell Sea."
+    )
+    issues_leak = validate_scene_against_story_bible(leaked_text, sb, scene_id=1)
+    assert any(i.kind == "time_window_violation" and "1915" in i.quote for i in issues_leak)
+
+    # 2) Error aritmético: 'the subsequent year' entre 1898 y 1900 (+2, no +1)
+    bad_math_text = (
+        "In 1898, Ernest Shackleton earned his master mariner certificate. "
+        "In the subsequent year, 1900, he joined the Union-Castle Line."
+    )
+    issues_math = validate_scene_against_story_bible(bad_math_text, sb, scene_id=1)
+    assert any(i.kind == "chronological_arithmetic_error" for i in issues_math)
+
+    # 3) Escena limpia dentro de 1898–1900 sin saltos ni errores aritméticos -> pasa
+    clean_text = (
+        "In 1898, Ernest Shackleton earned his master mariner certificate. "
+        "Two years later, in 1900, he joined the Union-Castle Line sailing between Britain and South Africa."
+    )
+    assert validate_scene_against_story_bible(clean_text, sb, scene_id=1) == []
+
+    # 4) build_scoped_story_bible_json expone time_window, events_covered, do_not_cover_yet y verified_facts
+    scoped = json.loads(
+        stage_script.build_scoped_story_bible_json(
+            sb,
+            scene_index=1,
+            scene_plan_entry={"assigned_years": ["1898", "1900"], "assigned_facts": [], "assigned_entities": []},
+        )
+    )
+    assert scoped["time_window"] == "1898–1900"
+    assert scoped["events_covered"] == ["Master mariner certification in 1898", "Joining Union-Castle Line in 1900"]
+    assert scoped["do_not_cover_yet"] == ["Sinking of Endurance in 1915", "Rescue from Elephant Island in 1916"]
+    assert len(scoped["verified_facts"]) == 1
+    assert scoped["verified_facts"][0]["event_or_expedition"] == "Merchant Marine Career (1898–1900)"

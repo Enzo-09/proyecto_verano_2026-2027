@@ -26,6 +26,13 @@ from typing import Any, Literal
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
 
+from src.i18n import (
+    format_localized_date,
+    get_month_name,
+    is_spanish_language,
+    normalize_language_code,
+    t,
+)
 from src.models import (
     EnvironmentLock,
     FactSheet,
@@ -35,6 +42,17 @@ from src.models import (
     ScriptDocument,
     SleepSceneBible,
     StoryBible,
+)
+from src.script_guards import (
+    check_historical_temporal_consistency,
+    detect_consecutive_chronological_progression_issues,
+    extract_chronological_years,
+    format_signed_year,
+    format_signed_year_range,
+    infer_default_era,
+    is_unnatural_or_ungrammatical_chapter_title,
+    parse_time_window,
+    parse_year_mentions,
 )
 from src.tts_text_normalizer import (
     detect_broken_possessives,
@@ -152,6 +170,8 @@ CANONICAL_ENVIRONMENTS: tuple[str, ...] = (
     "snow_mountains",
     "volcanic_climate",
     "cabin_woods",
+    "space_station",
+    "night_window",
     "great_lakes_storm",
     "open_water",
     "arctic_ice",
@@ -196,6 +216,8 @@ _THEME_TO_CATEGORY: dict[str, ThemeCategory] = {
     "desert": "geological_climate",
     "forest": "geological_climate",
     "cabin_woods": "geological_climate",
+    "space_station": "aerial",
+    "night_window": "urban_historical",
     "urban_archive": "urban_historical",
     "interior_archive": "urban_historical",
     "renaissance_city": "urban_historical",
@@ -273,10 +295,40 @@ _ENVIRONMENT_ALIASES: dict[str, str] = {
     "desert": "desert",
     "ancient_egypt": "desert",
     "forest": "forest",
+    "space_station": "space_station",
+    "orbital_station": "space_station",
+    "spacecraft": "space_station",
+    "starship": "space_station",
+    "spaceship": "space_station",
+    "deep_space": "space_station",
+    "lunar_base": "space_station",
+    "night_window": "night_window",
+    "rain_cabin": "cabin_woods",
+    "ocean_night": "open_water",
     "generic_archive": "generic_archive",
 }
 
 _ENVIRONMENT_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "space_station",
+        (
+            "space station",
+            "orbital station",
+            "observation deck",
+            "cupola",
+            "spacecraft",
+            "starship",
+            "spaceship",
+            "zero gravity",
+            "airlock",
+            "viewport",
+            "deep space",
+            "orbital",
+            "lunar base",
+            "mars habitat",
+            "nebula",
+        ),
+    ),
     (
         "coastal_hill",
         (
@@ -706,14 +758,18 @@ _DATE_MONTH_RE = re.compile(
     r"\s+\d{1,2}(?:,\s*\d{3,4})?"
     r"|(?:January|February|March|April|May|June|July|August|September|October|November|December)"
     r"\s+\d{3,4}"
-    r"|(?:c\.\s*)?\d{1,4}\s*(?:BCE|BC|CE|AD)"
+    r"|\d{1,2}(?:°|º)?\s+de\s+(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)"
+    r"(?:\s+de\s+\d{3,4})?"
+    r"|(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)"
+    r"\s+de\s+\d{3,4}"
+    r"|(?:c\.\s*)?\d{1,4}\s*(?:BCE|BC|CE|AD|a\.?\s*C\.?|d\.?\s*C\.?)"
     r"|(?:1[4-9]\d{2}|20[0-2]\d)"
     r")\b",
     re.IGNORECASE,
 )
-_QUOTED_TEXT_RE = re.compile(r'["“]([^"”]{18,95})["”]')
+_QUOTED_TEXT_RE = re.compile(r'["“«]([^"”»]{18,95})["”»]')
 _RADIO_HINT_RE = re.compile(
-    r"\b(radio|transmission|khz|mhz|itasca|khaqq|signal|calling|broadcast|message|distress|morse|logbook|radar)\b",
+    r"\b(radio|transmission|transmisi[oó]n|khz|mhz|itasca|khaqq|signal|se[ñn]al|calling|broadcast|message|mensaje|distress|socorro|morse|logbook|bit[aá]cora|radar)\b",
     re.IGNORECASE,
 )
 _MODERN_ERA_YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2})\b")
@@ -1053,14 +1109,15 @@ _AD_PREFIX_RE = re.compile(r"(?<!\w)(?:A\.?\s*D\.?|C\.?\s*E\.?)\s*(\d{1,4})\b", 
 _BC_NORMALIZE_RE = re.compile(r"\b(\d{1,4})\s*(?:B\.?\s*C\.?\s*E?\.?|A\.?\s*C\.?)(?!\w)", re.IGNORECASE)
 
 
-def normalize_timeline_date_label(raw_date: str) -> str:
+def normalize_timeline_date_label(raw_date: str, *, language: str = "en") -> str:
     """Normaliza etiquetas de fecha de línea de tiempo (`'1431 AD'` -> `'1431'`, `'A.D. 1431'` -> `'1431'`)."""
-    cleaned = sanitize_archival_date(raw_date) or " ".join((raw_date or "").strip().split())
+    cleaned = sanitize_archival_date(raw_date, language=language) or " ".join((raw_date or "").strip().split())
     if not cleaned:
         return ""
     cleaned = _AD_SUFFIX_RE.sub(r"\1", cleaned)
     cleaned = _AD_PREFIX_RE.sub(r"\1", cleaned)
-    cleaned = _BC_NORMALIZE_RE.sub(r"\1 BC", cleaned)
+    bc_lbl = t("era.bc", language).upper()
+    cleaned = _BC_NORMALIZE_RE.sub(rf"\1 {bc_lbl}", cleaned)
     return " ".join(cleaned.split()).strip()
 
 
@@ -1135,13 +1192,25 @@ _COMMON_FINITE_VERBS: frozenset[str] = frozenset(
         "emerged", "appeared", "occurred", "happened", "started", "ended", "continued", "remained",
         "dated", "tracked", "traced", "mapped", "logged", "intercepted", "transmitted", "broadcast",
         "decoded", "carved", "inscribed", "funded", "landed", "reduced", "packed", "included",
-        "fue", "era", "fueron", "eran", "tuvo", "tuvieron", "halló", "hallaron", "dejó", "dejaron",
-        "envió", "recibió", "reportó", "publicó", "desapareció", "descubrió", "registró", "afirmó",
-        "escribió", "llegó", "zarpó", "regresó", "confirmó", "reveló", "mostró", "ocurrió", "comenzó",
+        "fue", "era", "fueron", "eran", "es", "son", "está", "están", "estaba", "estaban",
+        "hay", "había", "habían", "tuvo", "tuvieron", "tiene", "tienen", "tenía", "tenían",
+        "halló", "hallaron", "dejó", "dejaron", "envió", "recibió", "reportó", "publicó",
+        "desapareció", "descubrió", "registró", "afirmó", "escribió", "llegó", "zarpó",
+        "regresó", "confirmó", "reveló", "mostró", "ocurrió", "comenzó", "inició", "abrió",
+        "ordenó", "examinó", "analizó", "comparó", "arrojó", "produjo", "apareció",
+        "permaneció", "quedó", "ocultaba", "llevaba", "mostraba", "indicaba", "incluía",
+        "encontró", "encontraron", "ubicó", "ubicaron", "localizó", "localizaron",
+        "eliminaron", "cortaron", "compararon", "arrojaron", "examinaron", "analizaron",
+        "concluyeron", "determinaron", "investigaron", "embalsamó", "preservó", "resultó",
+        "resultaron", "muestra", "revela", "indica", "sugiere", "confirma", "describe",
+        "señala", "apunta", "mantiene", "sigue", "siguen", "alcanzó", "alcanzaron",
     }
 )
 
 _REGULAR_VERB_SUFFIX_RE = re.compile(r"^[a-z]{3,}(?:ed|ized|ised|ated|ified|ied)$")
+_SPANISH_FINITE_VERB_SUFFIX_RE = re.compile(
+    r"^[a-záéíóúüñ]{3,}(?:aron|ieron|aban|ían|ió|aba|ía|ó)$"
+)
 _PRESENT_3RD_VERB_RE = re.compile(
     r"^(?:leads?|sails?|arrives?|returns?|finds?|shows?|reveals?|confirms?|reports?|claims?|"
     r"emerges?|begins?|ends?|remains?|contains?|includes?|describes?|records?|documents?|marks?|"
@@ -1163,6 +1232,9 @@ def _has_finite_verb_or_predicate(text: str) -> bool:
             return True
         if _PRESENT_3RD_VERB_RE.match(base):
             return True
+        if _SPANISH_FINITE_VERB_SUFFIX_RE.match(base):
+            if idx > 0 or len(tokens) >= 5:
+                return True
         if _REGULAR_VERB_SUFFIX_RE.match(base):
             # Evitar confundir adjetivos aislados al inicio sin sujeto ni otro verbo
             if idx > 0 or len(tokens) >= 6:
@@ -1358,6 +1430,8 @@ def extract_distinct_timeline_entries(
     blueprint: ScriptBlueprint | None = None,
     historical_card: HistoricalCard | None = None,
     story_bible: StoryBible | None = None,
+    *,
+    language: str = "en",
 ) -> list[tuple[str, str]]:
     """Extrae entradas de línea temporal ordenadas cronológicamente y sin fechas/descripciones duplicadas o contradictorias."""
     raw_entries: list[tuple[str, str]] = []
@@ -1367,7 +1441,7 @@ def extract_distinct_timeline_entries(
     seen_captions: list[str] = []
 
     def _add(date_raw: str, event_raw: str) -> None:
-        dt = normalize_timeline_date_label(date_raw)
+        dt = normalize_timeline_date_label(date_raw, language=language)
         ev = _compact_timeline_caption(event_raw, max_words=12)
         if not dt or not ev:
             return
@@ -2343,6 +2417,8 @@ def _collect_verified_dates(
     historical_card: HistoricalCard | None = None,
     blueprint: ScriptBlueprint | None = None,
     story_bible: StoryBible | None = None,
+    *,
+    language: str = "en",
 ) -> list[str]:
     """Recopila fechas verificadas priorizando `story_bible.verified_timeline`."""
     verified: list[str] = []
@@ -2351,7 +2427,7 @@ def _collect_verified_dates(
     def _add(raw: str | None) -> None:
         if not raw or not raw.strip():
             return
-        cleaned = sanitize_archival_date(raw) or " ".join(raw.strip().split())
+        cleaned = sanitize_archival_date(raw, language=language) or " ".join(raw.strip().split())
         key = cleaned.casefold()
         if key not in seen:
             seen.add(key)
@@ -2386,6 +2462,7 @@ def _resolve_verified_date_from_text(
     historical_card: HistoricalCard | None = None,
     blueprint: ScriptBlueprint | None = None,
     story_bible: StoryBible | None = None,
+    language: str = "en",
 ) -> str:
     """Extrae una fecha desde `scene_text` garantizando consistencia estricta con `story_bible` / Fact Sheet."""
     if not scene_text or not scene_text.strip():
@@ -2394,11 +2471,12 @@ def _resolve_verified_date_from_text(
     if not match:
         return ""
     candidate_raw = " ".join(match.group(1).strip().split())
-    candidate = sanitize_archival_date(candidate_raw) or candidate_raw.upper()
+    candidate = sanitize_archival_date(candidate_raw, language=language) or candidate_raw.upper()
     verified_dates = _collect_verified_dates(
         historical_card=historical_card,
         blueprint=blueprint,
         story_bible=story_bible,
+        language=language,
     )
     if not verified_dates:
         return candidate.upper()
@@ -2512,8 +2590,9 @@ def is_truncated_or_broken_title(title: str | None, *, max_words: int = 5) -> st
         p
         for p in parts
         if not re.fullmatch(
-            r"(?:(?:JANUARY|FEBRUARY|MARCH|APRIL|MAY|JUNE|JULY|AUGUST|SEPTEMBER|OCTOBER|NOVEMBER|DECEMBER)\s+(?:\d{1,2},?\s+)?)?"
-            r"\d{1,4}(?:\s*[–\-]\s*\d{1,4}|\s*(?:BC|BCE))?",
+            r"(?:(?:JANUARY|FEBRUARY|MARCH|APRIL|MAY|JUNE|JULY|AUGUST|SEPTEMBER|OCTOBER|NOVEMBER|DECEMBER)\s+(?:\d{1,2},?\s+)?"
+            r"|(?:\d{1,2}(?:°|º)?\s+DE\s+)?(?:ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|AGOSTO|SEPTIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE)\s+DE\s+)?"
+            r"\d{1,4}(?:\s*[–\-]\s*\d{1,4}|\s*(?:BC|BCE|A\.?\s*C\.?|D\.?\s*C\.?))?",
             p,
             flags=re.IGNORECASE,
         )
@@ -2656,6 +2735,7 @@ def _extract_location_tag(
     historical_card: HistoricalCard | None = None,
     blueprint: ScriptBlueprint | None = None,
     theme: str = "generic_archive",
+    language: str = "en",
 ) -> str:
     if historical_card is not None and historical_card.specific_location.strip():
         loc_parts = [p.strip() for p in historical_card.specific_location.split(",") if p.strip()]
@@ -2670,29 +2750,91 @@ def _extract_location_tag(
         for part in loc_parts:
             if not any(ch.isdigit() for ch in part):
                 return part[:28].upper()
-    if theme and theme != "generic_archive":
+    if theme and theme != "generic_archive" and not is_spanish_language(language):
         return theme.replace("_", " ").upper()[:28]
-    return "ARCHIVAL FIELD"
+    return t("labels.archival_field", language)
 
 
-def _extract_year_bounds(date_str: str | None) -> tuple[int, int] | None:
-    """Extrae `(min_year, max_year)` de una fecha o rango (`'1947'` -> `(1947, 1947)`, `'1940–1952'` -> `(1940, 1952)`)."""
+_EXPLICIT_EVENT_RANGE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:from|between)\s+(1[0-9]{3}|20[0-2][0-9])\s+(?:to|and|through|until)\s+(1[0-9]{3}|20[0-2][0-9])\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:entre|desde|de)\s+(1[0-9]{3}|20[0-2][0-9])\s+(?:y|a|hasta)\s+(1[0-9]{3}|20[0-2][0-9])\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![\d/#:\-$£€A-Za-z])(1[0-9]{3}|20[0-2][0-9])\s*[–—-]\s*(1[0-9]{3}|20[0-2][0-9])(?![\d/#:\-A-Za-z])"
+    ),
+)
+
+
+def _extract_explicit_event_range(text: str) -> tuple[int, int] | None:
+    """Devuelve `(lo, hi)` únicamente si el texto expresa explícitamente un rango temporal `A–B`."""
+    if not text or not text.strip():
+        return None
+    for pat in _EXPLICIT_EVENT_RANGE_PATTERNS:
+        for match in pat.finditer(text):
+            y1, y2 = int(match.group(1)), int(match.group(2))
+            if 1000 <= y1 < y2 <= 2099:
+                return (y1, y2)
+    return None
+
+
+def _extract_year_bounds(
+    date_str: str | None,
+    *,
+    default_era: str | None = None,
+) -> tuple[int, int] | None:
+    """Extrae `(min_year, max_year)` con signo (`BC`/`BCE` negativos, `AD`/`CE` positivos) usando el parser unificado."""
     if not date_str or not date_str.strip():
         return None
     norm = sanitize_display_text(date_str, drop_heading_lines=False)
-    m_bc = _BC_ERA_RE.search(norm)
-    if m_bc:
-        y = -int(m_bc.group(1))
-        return (y, y)
-    m_range = _YEAR_RANGE_RE.search(norm)
-    if m_range:
-        y1 = int(m_range.group(1))
-        end_raw = m_range.group(2)
-        y2 = int(m_range.group(1)[:2] + end_raw) if (len(end_raw) == 2 and len(m_range.group(1)) == 4) else int(end_raw)
-        return (min(y1, y2), max(y1, y2))
-    years = [int(y) for y in _YEAR_FOUR_DIGIT_RE.findall(norm)]
+    eff_era = infer_default_era(norm) or default_era
+    years = parse_year_mentions(norm, default_era=eff_era, exclude_contextual_mentions=True)
     if years:
         return (min(years), max(years))
+    return parse_time_window(norm, default_era=eff_era)
+
+
+def _resolve_outline_milestone_date(
+    story_bible: StoryBible | None,
+    *,
+    scene: Scene | None = None,
+    chapter_title: str | None = None,
+    language: str = "en",
+) -> str:
+    """Obtiene la fecha estructurada del `scene_outline` para el bloque puntual si existe."""
+    if story_bible is None or not story_bible.scene_outline:
+        return ""
+    ch_title = (chapter_title or (scene.chapter_title if scene is not None else None) or "").strip()
+    ch_low = ch_title.casefold()
+    if ch_low:
+        for item in story_bible.scene_outline:
+            if item.scene_title.strip().casefold() == ch_low and item.primary_milestone_date:
+                dt = sanitize_archival_date(item.primary_milestone_date, language=language)
+                if dt:
+                    return dt
+    if scene is not None:
+        for item in story_bible.scene_outline:
+            if item.scene_index == scene.scene_id and item.primary_milestone_date:
+                # Solo usar match por índice si no hay conflicto de título explícito con otro ítem
+                if not ch_low or not item.scene_title.strip() or item.scene_title.strip().casefold() == ch_low:
+                    dt = sanitize_archival_date(item.primary_milestone_date, language=language)
+                    if dt:
+                        return dt
+    return ""
+
+
+def _upgrade_year_to_full_date_from_text(year: int, text: str, *, language: str = "en") -> str | None:
+    """Si `text` contiene una fecha completa (`MONTH DD, YYYY` / `D de mes de YYYY`) para `year`, la devuelve en mayúsculas."""
+    if not text:
+        return None
+    for m_dt in _DATE_MONTH_RE.finditer(text):
+        cand = sanitize_archival_date(m_dt.group(1), language=language)
+        if cand and _extract_year_bounds(cand) == (year, year):
+            return cand.upper()
     return None
 
 
@@ -2706,21 +2848,25 @@ def resolve_scene_date_truth(
     blueprint: ScriptBlueprint | None = None,
     story_bible: StoryBible | None = None,
     segment_index: int = 0,
+    language: str = "en",
 ) -> tuple[str, str]:
     """Fuente única de verdad temporal `(primary_year, date_label)` compartida por HUD, tarjeta y narración.
 
     1) Prioriza `scene.date_label` / `scene.primary_year` si están definidos en `02_script.json`.
-    2) Si no, analiza las fechas reales de la narración (y bullets) de la escena:
-       - 1 año único -> `(YYYY, "MONTH DD, YYYY" o "YYYY")`.
-       - Múltiples años -> rango unificado `("YYYY1–YYYY2", "YYYY1–YYYY2")` (ej. `"1940–1952"`).
-    3) Solo si la escena no menciona ninguna fecha, cae a `story_bible` / `fact_sheet` / `historical_card`.
+    2) Luego prioriza el hito estructurado de `story_bible.scene_outline` para ese bloque puntual.
+    3) Como fallback por regex sobre la narración, excluye códigos (`/`, `-`, `#`) y referencias
+       editoriales/bibliográficas (`1859 translation`, `date stamp from 1941`), y solo devuelve
+       un rango `A–B` cuando el texto expresa explícitamente inicio y fin del mismo evento.
+    4) Solo si nada de lo anterior aporta fecha, cae al timeline / `fact_sheet` / `historical_card`.
     """
     effective_bible = story_bible or (blueprint.story_bible if blueprint is not None else None)
     fs = blueprint.fact_sheet if blueprint is not None else None
+    bc_lbl = t("era.bc", language)
+    archival_record_lbl = t("labels.archival_record", language)
 
     if scene is not None:
-        explicit_label = sanitize_archival_date(scene.date_label) if scene.date_label else ""
-        explicit_year = sanitize_archival_date(scene.primary_year) if scene.primary_year else ""
+        explicit_label = sanitize_archival_date(scene.date_label, language=language) if scene.date_label else ""
+        explicit_year = sanitize_archival_date(scene.primary_year, language=language) if scene.primary_year else ""
         if explicit_label or explicit_year:
             date_label = explicit_label or explicit_year
             if explicit_year:
@@ -2729,7 +2875,7 @@ def resolve_scene_date_truth(
                 bounds = _extract_year_bounds(date_label)
                 if bounds is not None:
                     primary_year = (
-                        f"{abs(bounds[0])} BC"
+                        f"{abs(bounds[0])} {bc_lbl}"
                         if bounds[0] < 0
                         else (f"{bounds[0]}–{bounds[1]}" if bounds[0] != bounds[1] else str(bounds[0]))
                     )
@@ -2738,59 +2884,82 @@ def resolve_scene_date_truth(
             return primary_year, date_label
 
     raw_text = scene_text if scene_text is not None else (scene.narration_text if scene is not None else "")
-    combined_chunks: list[str] = []
-    if raw_text and raw_text.strip():
-        combined_chunks.append(sanitize_display_text(raw_text, drop_heading_lines=False))
-    if evidence_bullets:
-        for b in evidence_bullets:
-            if b and b.strip():
-                combined_chunks.append(sanitize_display_text(b, drop_heading_lines=False))
-    combined = " ".join(combined_chunks)
-
-    if combined:
-        bc_years = [-int(m.group(1)) for m in _BC_ERA_RE.finditer(combined)]
-        ad_years = [int(y) for y in _YEAR_FOUR_DIGIT_RE.findall(combined) if 1000 <= int(y) <= 2099]
-        all_years = sorted(set(bc_years + ad_years))
-        if len(all_years) >= 2:
-            lo, hi = all_years[0], all_years[-1]
-            if lo < 0 and hi < 0:
-                rng_label = f"{abs(lo)}–{abs(hi)} BC"
-            elif lo < 0:
-                rng_label = f"{abs(lo)} BC–{hi}"
-            else:
-                rng_label = f"{lo}–{hi}"
-            return rng_label, rng_label
-        if len(all_years) == 1:
-            yr = all_years[0]
-            yr_str = f"{abs(yr)} BC" if yr < 0 else str(yr)
-            # Buscar si hay fecha completa (Mes Día, Año) para ese mismo año en la escena
-            for m_dt in _DATE_MONTH_RE.finditer(combined):
-                cand = sanitize_archival_date(m_dt.group(1))
-                cand_bounds = _extract_year_bounds(cand)
-                if cand and cand_bounds == (yr, yr):
-                    return yr_str, cand.upper()
-            return yr_str, yr_str
-
-    # Fallback únicamente cuando la escena no menciona ninguna fecha propia
+    clean_narration = sanitize_display_text(raw_text, language=language, drop_heading_lines=False) if raw_text and raw_text.strip() else ""
     ch_title = chapter_title or (scene.chapter_title if scene is not None else None)
-    if effective_bible is not None and effective_bible.scene_outline and ch_title:
-        ch_low = ch_title.strip().casefold()
-        for item in effective_bible.scene_outline:
-            if item.scene_title.strip().casefold() == ch_low and item.primary_milestone_date:
-                dt = sanitize_archival_date(item.primary_milestone_date)
-                if dt:
-                    bounds = _extract_year_bounds(dt)
-                    yr_s = (
-                        (f"{bounds[0]}–{bounds[1]}" if bounds[0] != bounds[1] else str(bounds[0]))
-                        if bounds and bounds[0] > 0
-                        else dt
-                    )
-                    return yr_s, dt
+
+    # Prioridad 2: fecha estructurada del bloque puntual en `story_bible.scene_outline`
+    # (verificando que no sea un código/año espurio `< 1500` cuando la narración sí tiene una fecha cronológica real)
+    outline_dt = _resolve_outline_milestone_date(effective_bible, scene=scene, chapter_title=ch_title, language=language)
+    if outline_dt:
+        bounds = _extract_year_bounds(outline_dt)
+        narration_years = extract_chronological_years(clean_narration, exclude_contextual_mentions=True) if clean_narration else []
+        outline_is_spurious = bool(
+            bounds is not None
+            and bounds[0] == bounds[1]
+            and 0 < bounds[0] < 1500
+            and narration_years
+            and bounds[0] not in narration_years
+        )
+        if not outline_is_spurious:
+            if bounds is not None and bounds[0] > 0:
+                if bounds[0] == bounds[1]:
+                    upgraded = _upgrade_year_to_full_date_from_text(bounds[0], clean_narration, language=language)
+                    # Solo conservar el formato más específico (ej. DECEMBER 1, 1948 vs 1948)
+                    if upgraded and len(outline_dt) <= 4:
+                        return str(bounds[0]), upgraded
+                    return str(bounds[0]), outline_dt
+                rng = f"{bounds[0]}–{bounds[1]}"
+                return rng, rng
+            return outline_dt, outline_dt
+
+    # Prioridad 3: fallback seguro sobre narración (y bullets solo si la narración no aporta fecha)
+    candidate_texts: list[str] = []
+    if clean_narration:
+        candidate_texts.append(clean_narration)
+    if evidence_bullets:
+        bullets_joined = " ".join(
+            sanitize_display_text(b, language=language, drop_heading_lines=False)
+            for b in evidence_bullets
+            if b and b.strip()
+        )
+        if bullets_joined:
+            candidate_texts.append(bullets_joined)
+
+    for text_source in candidate_texts:
+        # 3a) Rango explícito inicio-fin del mismo evento ("Between 1940 and 1952", "entre 1948 y 1950", "1940–1952")
+        explicit_rng = _extract_explicit_event_range(text_source)
+        if explicit_rng is not None:
+            rng_label = f"{explicit_rng[0]}–{explicit_rng[1]}"
+            return rng_label, rng_label
+
+        # 3b) Años cronológicos reales (sin códigos 1171/7 ni citas editoriales/bibliográficas 1859/1941)
+        bc_years = [-int(m.group(1)) for m in _BC_ERA_RE.finditer(text_source)]
+        ad_years = extract_chronological_years(text_source, exclude_contextual_mentions=True)
+        ordered_years: list[int] = []
+        for y in bc_years + ad_years:
+            if y not in ordered_years:
+                ordered_years.append(y)
+
+        if ordered_years:
+            # Preferir la fecha completa (Mes Día, Año / D de mes de Año) más temprana de la acción principal
+            for m_dt in _DATE_MONTH_RE.finditer(text_source):
+                cand = sanitize_archival_date(m_dt.group(1), language=language)
+                cand_bounds = _extract_year_bounds(cand)
+                if cand and cand_bounds is not None and cand_bounds[0] == cand_bounds[1] and cand_bounds[0] in ordered_years:
+                    yr = cand_bounds[0]
+                    yr_str = f"{abs(yr)} {bc_lbl}" if yr < 0 else str(yr)
+                    return yr_str, cand.upper()
+            # Sin fecha completa: tomar el año principal (primer año cronológico de la acción del bloque),
+            # NUNCA fabricar un rango "A–B" uniendo años desconectados.
+            primary = ordered_years[0]
+            yr_str = f"{abs(primary)} {bc_lbl}" if primary < 0 else str(primary)
+            return yr_str, yr_str
 
     timeline_entries = extract_distinct_timeline_entries(
         blueprint=blueprint,
         historical_card=historical_card,
         story_bible=effective_bible,
+        language=language,
     )
     if timeline_entries:
         active_tl_idx = resolve_active_timeline_index(
@@ -2815,9 +2984,9 @@ def resolve_scene_date_truth(
         or (historical_card.real_year if historical_card is not None and historical_card.real_year else None)
         or (historical_card.thumbnail_date_label if historical_card is not None else None)
         or (historical_card.exact_period if historical_card is not None else None)
-        or "ARCHIVAL RECORD"
+        or archival_record_lbl
     )
-    cleaned_fb = sanitize_archival_date(raw_fallback) or "ARCHIVAL RECORD"
+    cleaned_fb = sanitize_archival_date(raw_fallback, language=language) or archival_record_lbl
     bounds = _extract_year_bounds(cleaned_fb)
     yr_s = (
         (f"{bounds[0]}–{bounds[1]}" if bounds[0] != bounds[1] else str(bounds[0]))
@@ -2837,10 +3006,12 @@ def build_diegetic_card_title(
     canonical_date: str | None = None,
     theme: str = "generic_archive",
     card_index: int = 0,
+    language: str = "en",
 ) -> str:
     """Genera un título diegético completo (<= 5 palabras semánticas), sincronizado con `canonical_date` y sin truncar."""
+    archival_record_lbl = t("labels.archival_record", language)
     date_str = (
-        sanitize_archival_date(canonical_date)
+        sanitize_archival_date(canonical_date, language=language)
         if canonical_date and canonical_date.strip()
         else resolve_scene_date_truth(
             scene_text=scene_text,
@@ -2849,15 +3020,17 @@ def build_diegetic_card_title(
             blueprint=blueprint,
             story_bible=story_bible,
             segment_index=card_index,
+            language=language,
         )[1]
     )
-    if date_str == "ARCHIVAL RECORD":
+    if date_str.upper() in {"ARCHIVAL RECORD", archival_record_lbl.upper()}:
         date_str = ""
 
     location_str = _extract_location_tag(
         historical_card=historical_card,
         blueprint=blueprint,
         theme=theme,
+        language=language,
     )
 
     diegetic_chapter = clean_diegetic_chapter_title(chapter_title)
@@ -2875,14 +3048,15 @@ def build_diegetic_card_title(
             if len(upper_ch) <= 54:
                 return upper_ch
 
+    field_log_lbl = t("labels.field_log", language)
     # Prohibido hacer slicing de `matched_entry.split()[:4]`: usar siempre campos estructurados cortos y completos.
     if date_str and location_str and location_str not in date_str and len(location_str.split()) <= 4:
         return f"{date_str} · {location_str}"
     if date_str:
-        return f"FIELD LOG · {date_str}"
+        return f"{field_log_lbl} · {date_str}"
     if location_str and len(location_str.split()) <= 4:
-        return f"FIELD LOG · {location_str}"
-    return "ARCHIVAL FIELD LOG"
+        return f"{field_log_lbl} · {location_str}"
+    return t("labels.archival_field_log", language)
 
 
 def classify_documentary_shot(
@@ -2966,12 +3140,16 @@ def extract_documentary_overlay(
     chapter_changed: bool = False,
     theme: str = "generic_archive",
     segment_index: int = 0,
+    language: str = "en",
 ) -> DocumentaryOverlay | None:
-    """Extrae una placa minimalista para el HUD `ARCHIVE LOG` desde la misma fuente de verdad temporal que la tarjeta."""
-    cleaned = sanitize_display_text(" ".join(narration_text.strip().split()), drop_heading_lines=False)
+    """Extrae una placa minimalista para el HUD `ARCHIVE LOG` / `REGISTRO DE ARCHIVO` desde la misma fuente temporal."""
+    cleaned = sanitize_display_text(" ".join(narration_text.strip().split()), language=language, drop_heading_lines=False)
     seen = used_overlays if used_overlays is not None else set()
     seen_excerpts = used_excerpts if used_excerpts is not None else set()
     effective_bible = story_bible or (blueprint.story_bible if blueprint is not None else None)
+    archive_log_lbl = t("labels.archive_log", language)
+    archival_record_lbl = t("labels.archival_record", language)
+    radio_tx_lbl = t("labels.radio_transmission", language)
 
     location = ""
     if effective_bible is not None and effective_bible.canonical_location.strip():
@@ -2987,10 +3165,10 @@ def extract_documentary_overlay(
 
     # Fuente única de verdad temporal para el HUD (coincide 100% con la tarjeta y la narración)
     explicit_scene_date = (
-        sanitize_archival_date(canonical_date_override)
+        sanitize_archival_date(canonical_date_override, language=language)
         if canonical_date_override and canonical_date_override.strip()
         else (
-            sanitize_archival_date(scene.date_label or scene.primary_year)
+            sanitize_archival_date(scene.date_label or scene.primary_year, language=language)
             if scene is not None and (scene.date_label or scene.primary_year)
             else ""
         )
@@ -3004,8 +3182,9 @@ def extract_documentary_overlay(
         blueprint=blueprint,
         story_bible=effective_bible,
         segment_index=segment_index,
+        language=language,
     )[1]
-    if unified_date == "ARCHIVAL RECORD":
+    if unified_date.upper() in {"ARCHIVAL RECORD", archival_record_lbl.upper()}:
         unified_date = ""
 
     if cleaned:
@@ -3017,14 +3196,14 @@ def extract_documentary_overlay(
             if key not in seen and q_norm not in seen_excerpts:
                 seen.add(key)
                 seen_excerpts.add(q_norm)
-                label = "RADIO TRANSMISSION" if _RADIO_HINT_RE.search(cleaned) else "ARCHIVAL RECORD"
+                label = radio_tx_lbl if _RADIO_HINT_RE.search(cleaned) else archival_record_lbl
                 return DocumentaryOverlay(
                     kind="quote",
                     primary_text=f'"{quote_raw}"',
                     secondary_text=label,
                 )
 
-    # En cada cambio de capítulo o ubicación, refrescar el HUD `ARCHIVE LOG` con título diegético real y completo
+    # En cada cambio de capítulo o ubicación, refrescar el HUD con título diegético real y completo
     if chapter_changed:
         diegetic_chapter = clean_diegetic_chapter_title(chapter_title)
         if diegetic_chapter and is_truncated_or_broken_title(diegetic_chapter, max_words=5) is None:
@@ -3039,16 +3218,17 @@ def extract_documentary_overlay(
                 canonical_date=unified_date or None,
                 theme=theme,
                 card_index=segment_index,
+                language=language,
             )[:52]
 
         date_badge = unified_date
-        secondary = "ARCHIVE LOG"
+        secondary = archive_log_lbl
         if date_badge and location:
-            secondary = f"ARCHIVE LOG · {date_badge} · {location}"
+            secondary = f"{archive_log_lbl} · {date_badge} · {location}"
         elif location:
-            secondary = f"ARCHIVE LOG · {location}"
+            secondary = f"{archive_log_lbl} · {location}"
         elif date_badge:
-            secondary = f"ARCHIVE LOG · {date_badge}"
+            secondary = f"{archive_log_lbl} · {date_badge}"
 
         key = f"chapter:{primary.casefold()}"
         if key not in seen:
@@ -3056,7 +3236,7 @@ def extract_documentary_overlay(
             return DocumentaryOverlay(
                 kind="dateline",
                 primary_text=primary,
-                secondary_text=secondary[:56],
+                secondary_text=secondary[:64],
             )
 
     # Sin cambio de capítulo: emitir placa de fecha solo si existe fecha explícita/verificada en el segmento
@@ -3065,8 +3245,12 @@ def extract_documentary_overlay(
             historical_card=historical_card,
             blueprint=blueprint,
             story_bible=effective_bible,
+            language=language,
         )
-        text_has_date = bool(_DATE_MONTH_RE.search(cleaned) or _YEAR_FOUR_DIGIT_RE.search(cleaned))
+        text_has_date = bool(
+            _DATE_MONTH_RE.search(cleaned)
+            or extract_chronological_years(cleaned, exclude_contextual_mentions=True)
+        )
         date_str = ""
         if explicit_scene_date:
             date_str = explicit_scene_date
@@ -3089,6 +3273,7 @@ def extract_documentary_overlay(
                         historical_card=historical_card,
                         blueprint=blueprint,
                         story_bible=effective_bible,
+                        language=language,
                     )
             else:
                 date_str = unified_date
@@ -3101,7 +3286,7 @@ def extract_documentary_overlay(
                 return DocumentaryOverlay(
                     kind="dateline",
                     primary_text=primary,
-                    secondary_text="ARCHIVE LOG",
+                    secondary_text=archive_log_lbl,
                 )
 
     return None
@@ -4185,6 +4370,7 @@ def _build_dynamic_card_header(
     theme: str = "generic_archive",
     fallback_suffix: str = "",
     scene_date_override: str | None = None,
+    language: str = "en",
 ) -> str:
     """Construye un encabezado/subtítulo dinámico exclusivamente desde el JSON del guion/blueprint."""
     parts: list[str] = []
@@ -4197,15 +4383,19 @@ def _build_dynamic_card_header(
         if diegetic:
             parts.append(diegetic.upper())
         else:
-            parts.append(theme.replace("_", " ").upper())
+            parts.append(
+                t("labels.archival_field", language)
+                if is_spanish_language(language)
+                else theme.replace("_", " ").upper()
+            )
 
     period_or_loc = ""
     if scene_date_override and scene_date_override.strip():
-        period_or_loc = sanitize_archival_date(scene_date_override).upper()
+        period_or_loc = sanitize_archival_date(scene_date_override, language=language).upper()
     elif historical_card is not None and historical_card.thumbnail_date_label.strip():
-        period_or_loc = historical_card.thumbnail_date_label.strip().upper()
+        period_or_loc = sanitize_archival_date(historical_card.thumbnail_date_label, language=language).upper()
     elif historical_card is not None and historical_card.exact_period.strip():
-        period_or_loc = historical_card.exact_period.strip().upper()
+        period_or_loc = sanitize_archival_date(historical_card.exact_period, language=language).upper()
     elif blueprint is not None and blueprint.era_and_setting.strip():
         period_or_loc = blueprint.era_and_setting.strip().upper()
 
@@ -4220,6 +4410,21 @@ def _build_dynamic_card_header(
 _ARCHIVAL_ISO_JAN1_RE = re.compile(r"\b(\d{4})-01-01\b")
 _ARCHIVAL_ISO_FULL_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
 _ARCHIVAL_ISO_YM_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])(?:-00)?$")
+_ARCHIVAL_EN_MDY_RE = re.compile(
+    r"^(January|February|March|April|May|June|July|August|September|October|November|December)"
+    r"\s+(\d{1,2}),?\s+(\d{3,4})$",
+    re.IGNORECASE,
+)
+_ARCHIVAL_EN_DMY_RE = re.compile(
+    r"^(\d{1,2})\s+(January|February|March|April|May|June|July|August|September|October|November|December)"
+    r",?\s+(\d{3,4})$",
+    re.IGNORECASE,
+)
+_ARCHIVAL_EN_MY_RE = re.compile(
+    r"^(January|February|March|April|May|June|July|August|September|October|November|December)"
+    r",?\s+(\d{3,4})$",
+    re.IGNORECASE,
+)
 _ARCHIVAL_MONTHS: dict[str, str] = {
     "01": "JANUARY",
     "02": "FEBRUARY",
@@ -4234,32 +4439,54 @@ _ARCHIVAL_MONTHS: dict[str, str] = {
     "11": "NOVEMBER",
     "12": "DECEMBER",
 }
+_EN_MONTH_TO_NUM: dict[str, int] = {v.lower(): int(k) for k, v in _ARCHIVAL_MONTHS.items()}
 DEFAULT_EVIDENCE_CARD_TEMPLATE = Path(__file__).resolve().parent.parent / "templates" / "cards" / "evidence_card.html"
 
 
-def sanitize_archival_date(raw_date: str | None) -> str:
-    """Formatea fechas documentales eliminando placeholders `YYYY-01-01`.
+def sanitize_archival_date(raw_date: str | None, *, language: str = "en") -> str:
+    """Formatea fechas documentales localizadas eliminando placeholders `YYYY-01-01`.
 
-    - `"1966-01-01"` -> `"1966"`
-    - `"1966-08"` / `"1966-08-00"` -> `"AUGUST 1966"`
-    - `"1966-08-20"` -> `"AUGUST 20, 1966"`
-    - `"1966-08-01"` -> `"AUGUST 1966"` (evita día placeholder 01 cuando solo se conoce mes/año)
+    - En inglés (`en`): `"1966-08-20"` -> `"AUGUST 20, 1966"`, `"1966-08-01"` / `"1966-08"` -> `"AUGUST 1966"`.
+    - En español (`es` / `es-419` / `es-AR`): `"1948-12-01"` -> `"1 DE DICIEMBRE DE 1948"`,
+      `"1966-08"` -> `"AGOSTO DE 1966"`, `"December 1, 1948"` -> `"1 DE DICIEMBRE DE 1948"`.
     """
     if not raw_date or not raw_date.strip():
         return ""
     cleaned = " ".join(raw_date.strip().split())
     cleaned = _ARCHIVAL_ISO_JAN1_RE.sub(r"\1", cleaned)
+    is_es = is_spanish_language(language)
+
     m_full = _ARCHIVAL_ISO_FULL_RE.match(cleaned)
     if m_full:
         year, month, day = m_full.group(1), m_full.group(2), m_full.group(3)
-        month_name = _ARCHIVAL_MONTHS.get(month, month)
-        if day == "01":
-            return f"{month_name} {year}"
-        return f"{month_name} {int(day)}, {year}"
+        if not is_es and day == "01":
+            return format_localized_date(year, int(month), None, language=language, uppercase=True)
+        return format_localized_date(year, int(month), int(day), language=language, uppercase=True)
+
     m_ym = _ARCHIVAL_ISO_YM_RE.match(cleaned)
     if m_ym:
         year, month = m_ym.group(1), m_ym.group(2)
-        return f"{_ARCHIVAL_MONTHS.get(month, month)} {year}"
+        return format_localized_date(year, int(month), None, language=language, uppercase=True)
+
+    if is_es:
+        m_en_mdy = _ARCHIVAL_EN_MDY_RE.match(cleaned)
+        if m_en_mdy:
+            m_num = _EN_MONTH_TO_NUM.get(m_en_mdy.group(1).lower())
+            if m_num:
+                return format_localized_date(m_en_mdy.group(3), m_num, int(m_en_mdy.group(2)), language="es", uppercase=True)
+        m_en_dmy = _ARCHIVAL_EN_DMY_RE.match(cleaned)
+        if m_en_dmy:
+            m_num = _EN_MONTH_TO_NUM.get(m_en_dmy.group(2).lower())
+            if m_num:
+                return format_localized_date(m_en_dmy.group(3), m_num, int(m_en_dmy.group(1)), language="es", uppercase=True)
+        m_en_my = _ARCHIVAL_EN_MY_RE.match(cleaned)
+        if m_en_my:
+            m_num = _EN_MONTH_TO_NUM.get(m_en_my.group(1).lower())
+            if m_num:
+                return format_localized_date(m_en_my.group(2), m_num, None, language="es", uppercase=True)
+        cleaned = re.sub(r"\b(\d{1,4})\s*(?:B\.?C\.?E?\.?)\b", r"\1 A. C.", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\b(\d{1,4})\s*(?:A\.?D\.?|C\.?E\.?)\b", r"\1 D. C.", cleaned, flags=re.IGNORECASE)
+
     return cleaned.upper()
 
 
@@ -4282,15 +4509,18 @@ class EvidenceCardData:
 _LEADING_CONNECTOR_RE = re.compile(
     r"^(?:on\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*\d{3,4})?\s*,\s*"
     r"|in\s+(?:(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+)?\d{3,4}\s*,\s*"
-    r"|(?:however|meanwhile|later|soon|shortly\s+after|days\s+later|months\s+later|years\s+later|according\s+to\s+records|by\s+contrast|furthermore|in\s+addition)\s*,\s*)",
+    r"|el\s+\d{1,2}(?:°|º)?\s+de\s+(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)(?:\s+de\s+\d{3,4})?\s*,\s*"
+    r"|en\s+(?:(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)\s+de\s+)?\d{3,4}\s*,\s*"
+    r"|(?:however|meanwhile|later|soon|shortly\s+after|days\s+later|months\s+later|years\s+later|according\s+to\s+records|by\s+contrast|furthermore|in\s+addition|"
+    r"sin\s+embargo|mientras\s+tanto|m[aá]s\s+tarde|poco\s+despu[eé]s|d[ií]as\s+despu[eé]s|meses\s+despu[eé]s|a[ñn]os\s+despu[eé]s|seg[uú]n\s+los\s+registros|adem[aá]s)\s*,\s*)",
     re.IGNORECASE,
 )
 
 
 _INCOMPLETE_LIST_TAIL_RE = re.compile(
     r"(?:"
-    r",\s*(?:and|or|including|such\s+as|like|etc\.?|and\s+more|among\s+others)\s*[.!?]?$"
-    r"|\b(?:including|such\s+as|for\s+example|e\.g\.|i\.e\.|consisting\s+of|composed\s+of)\s*[:,-]?\s*$"
+    r",\s*(?:and|or|including|such\s+as|like|etc\.?|and\s+more|among\s+others|y|o|incluyendo|tales\s+como|como|entre\s+otros|entre\s+otras)\s*[.!?]?$"
+    r"|\b(?:including|such\s+as|for\s+example|e\.g\.|i\.e\.|consisting\s+of|composed\s+of|incluyendo|tales\s+como|por\s+ejemplo|compuesto\s+por)\s*[:,-]?\s*$"
     r"|,\s*$"
     r"|;\s*$"
     r"|:\s*$"
@@ -4566,7 +4796,8 @@ def validate_card_year_consistency(
 ) -> list[str]:
     """Bloquea discrepancias de año dentro de una misma ficha (header/date vs bullets/excerpt/HUD/narración)."""
     reasons: list[str] = []
-    date_bounds = _extract_year_bounds(card.date)
+    card_era = infer_default_era(card.date, card.title, scene_text)
+    date_bounds = _extract_year_bounds(card.date, default_era=card_era)
     if date_bounds is None:
         return reasons
     lo, hi = date_bounds
@@ -4575,11 +4806,10 @@ def validate_card_year_consistency(
         if not text or not text.strip():
             return
         norm = sanitize_display_text(text, drop_heading_lines=False)
-        found_bc = [-int(m.group(1)) for m in _BC_ERA_RE.finditer(norm)]
-        found_ad = [int(y) for y in _YEAR_FOUR_DIGIT_RE.findall(norm) if 1000 <= int(y) <= 2099]
-        for yr in sorted(set(found_bc + found_ad)):
+        found_years = parse_year_mentions(norm, default_era=card_era, exclude_contextual_mentions=True)
+        for yr in sorted(set(found_years)):
             if not (lo <= yr <= hi):
-                yr_disp = f"{abs(yr)} BC" if yr < 0 else str(yr)
+                yr_disp = format_signed_year(yr)
                 reasons.append(
                     f"year discrepancy inside evidence_card: card.date={card.date!r} conflicts with {label} year {yr_disp}"
                 )
@@ -4593,10 +4823,11 @@ def validate_card_year_consistency(
         _check_text_years("hud.primary_text", hud_overlay.primary_text)
         _check_text_years("hud.secondary_text", hud_overlay.secondary_text)
     if scene_text and scene_text.strip():
-        scene_bounds = _extract_year_bounds(scene_text)
+        scene_bounds = _extract_year_bounds(scene_text, default_era=card_era)
         if scene_bounds is not None and not (lo <= scene_bounds[0] <= hi and lo <= scene_bounds[1] <= hi):
             reasons.append(
-                f"year discrepancy between evidence_card ({card.date!r}) and scene narration ({scene_bounds[0]}–{scene_bounds[1]})"
+                f"year discrepancy between evidence_card ({card.date!r}) and scene narration "
+                f"({format_signed_year_range(scene_bounds[0], scene_bounds[1])})"
             )
     return reasons
 
@@ -4611,19 +4842,311 @@ def validate_hud_card_date_consistency(
     reasons: list[str] = []
     if hud_overlay is None:
         return True, reasons
-    ref_bounds = _extract_year_bounds(canonical_date) or _extract_year_bounds(scene_text)
+    eff_era = infer_default_era(canonical_date, scene_text)
+    ref_bounds = _extract_year_bounds(canonical_date, default_era=eff_era) or _extract_year_bounds(
+        scene_text, default_era=eff_era
+    )
     if ref_bounds is None:
         return True, reasons
     lo, hi = ref_bounds
     for label, text in (("hud.primary_text", hud_overlay.primary_text), ("hud.secondary_text", hud_overlay.secondary_text)):
         norm = sanitize_display_text(text or "", drop_heading_lines=False)
-        for y_str in _YEAR_FOUR_DIGIT_RE.findall(norm):
-            yr = int(y_str)
-            if 1000 <= yr <= 2099 and not (lo <= yr <= hi):
+        for yr in parse_year_mentions(norm, default_era=eff_era, exclude_contextual_mentions=True):
+            if not (lo <= yr <= hi):
                 reasons.append(
-                    f"HUD year discrepancy: {label} cites {yr}, outside segment date range {lo}–{hi}"
+                    f"HUD year discrepancy: {label} cites {format_signed_year(yr)}, "
+                    f"outside segment date range {format_signed_year_range(lo, hi)}"
                 )
     return (len(reasons) == 0), reasons
+
+
+def _resolve_scene_outline_bounds(
+    scene: Scene,
+    pos_0based: int,
+    *,
+    story_bible: StoryBible | None = None,
+    blueprint: ScriptBlueprint | None = None,
+    default_era: str | None = None,
+) -> tuple[tuple[int, int] | None, str | None, bool]:
+    """Devuelve `(bounds, label, is_intro_or_epilogue_from_blueprint)` para la escena según outline/blueprint."""
+    is_intro_or_epilogue = False
+    if blueprint is not None and 0 <= pos_0based < len(blueprint.blocks):
+        purpose = str(getattr(blueprint.blocks[pos_0based], "purpose", "") or "").lower()
+        if purpose in {"hook", "hook_paradox", "conclusion", "epilogue", "legacy", "reflection_outro"}:
+            is_intro_or_epilogue = True
+
+    effective_bible = story_bible or (blueprint.story_bible if blueprint is not None else None)
+    if effective_bible is not None and effective_bible.scene_outline:
+        matched_item = None
+        for item in effective_bible.scene_outline:
+            if item.scene_index == scene.scene_id:
+                matched_item = item
+                break
+        if matched_item is None and 0 <= pos_0based < len(effective_bible.scene_outline):
+            matched_item = effective_bible.scene_outline[pos_0based]
+        if matched_item is not None:
+            raw_win = getattr(matched_item, "time_window", None) or getattr(
+                matched_item, "primary_milestone_date", None
+            )
+            if raw_win:
+                b = parse_time_window(raw_win, default_era=default_era)
+                if b is not None:
+                    return b, raw_win, is_intro_or_epilogue
+    return None, None, is_intro_or_epilogue
+
+
+def _has_fake_code_year_in_date_field(date_val: str | None, narration_text: str | None = None) -> str | None:
+    """Detecta códigos falsos tipo `1171/7` o rangos contaminados con números de código (ej. `1171-1948`
+    cuando `1171/7` aparece en `narration_text`) dentro de `date_label`/`primary_year`.
+    """
+    if not date_val or not date_val.strip():
+        return None
+    if re.search(r"\b\d{3,4}/\d+\b", date_val):
+        return f"date metadata {date_val!r} contains code-like fake year"
+    if narration_text:
+        code_nums = set(re.findall(r"\b(\d{3,4})/\d+\b", narration_text))
+        if code_nums:
+            for num in code_nums:
+                if re.search(rf"(?<!\d){re.escape(num)}(?!\d)", date_val):
+                    return (
+                        f"date metadata {date_val!r} uses code identifier '{num}' "
+                        f"from slash code in narration_text"
+                    )
+    return None
+
+
+def _is_epilogue_scene_from_outline(
+    scene: Scene,
+    pos_0based: int,
+    *,
+    story_bible: StoryBible | None = None,
+    blueprint: ScriptBlueprint | None = None,
+) -> bool:
+    """Devuelve True si la escena está marcada explícitamente como epílogo/legado (`is_epilogue`/`open_end`)."""
+    if blueprint is not None and 0 <= pos_0based < len(blueprint.blocks):
+        purpose = str(getattr(blueprint.blocks[pos_0based], "purpose", "") or "").lower()
+        if purpose in {"epilogue", "legacy", "reflection_outro", "conclusion"}:
+            return True
+    effective_bible = story_bible or (blueprint.story_bible if blueprint is not None else None)
+    if effective_bible is not None and effective_bible.scene_outline:
+        matched_item = next(
+            (item for item in effective_bible.scene_outline if item.scene_index == scene.scene_id),
+            None,
+        )
+        if matched_item is None and 0 <= pos_0based < len(effective_bible.scene_outline):
+            matched_item = effective_bible.scene_outline[pos_0based]
+        if matched_item is not None and (
+            bool(getattr(matched_item, "is_epilogue", False))
+            or bool(getattr(matched_item, "open_end", False))
+        ):
+            return True
+    return False
+
+
+def validate_scenes_visual_payload(
+    script: ScriptDocument,
+    *,
+    channel_mode: str = "archive_documentary",
+    map_nodes: list[dict[str, Any]] | None = None,
+    brief_corpus: str = "",
+    timeline_years: Sequence[int] = (),
+    story_bible: StoryBible | None = None,
+    blueprint: ScriptBlueprint | None = None,
+    requested_topic: str | None = None,
+) -> list[str]:
+    """Validador determinístico único compartido entre `01_script` y `03_video`.
+
+    Bloquea:
+    - Títulos truncados, genéricos vacíos (`Events of 1874`) o contaminados de subgénero (`Disappearance Investigation`).
+    - Nodos de mapa inválidos.
+    - Discrepancias temporales entre `primary_year`/`date_label`, `chapter_title`, `visual_prompt`,
+      `evidence_bullets` y `narration_text` (excluyendo falsos años como `1171/7`).
+    - Escenas no intro/epílogo que mezclen dos épocas distantes (`span > 5` años sin rango asignado).
+    - Saltos cronológicos fuertes hacia atrás o rebobinados de eventos ya resueltos entre escenas consecutivas
+      (salvo `is_flashback: true` en el outline).
+    - Anacronismos o inconsistencias históricas contra el brief verificado.
+    """
+    errors: list[str] = []
+
+    if map_nodes is not None:
+        ok_map, _valid_nodes, map_reasons = validate_map_route_node_specs(map_nodes)
+        if not ok_map:
+            errors.extend(f"map_nodes: {r}" for r in map_reasons)
+
+    if channel_mode != "archive_documentary":
+        return errors
+
+    effective_bible = story_bible or (blueprint.story_bible if blueprint is not None else None)
+    topic_ctx = " ".join(p for p in (requested_topic, script.title) if p).strip()
+    total_scenes = len(script.scenes)
+    story_default_era = infer_default_era(
+        getattr(effective_bible, "canonical_timeframe", None) if effective_bible is not None else None,
+        getattr(blueprint, "era_and_setting", None) if blueprint is not None else None,
+        *(str(sc.date_label or sc.primary_year or "") for sc in script.scenes),
+    )
+
+    for pos, scene in enumerate(script.scenes):
+        outline_bounds, outline_label, bp_intro_or_epilogue = _resolve_scene_outline_bounds(
+            scene,
+            pos,
+            story_bible=effective_bible,
+            blueprint=blueprint,
+            default_era=story_default_era,
+        )
+        is_intro_or_epilogue = bp_intro_or_epilogue or (pos == 0) or (pos == total_scenes - 1)
+        is_epilogue_scene = _is_epilogue_scene_from_outline(
+            scene,
+            pos,
+            story_bible=effective_bible,
+            blueprint=blueprint,
+        )
+
+        if scene.chapter_title:
+            title_err = is_truncated_or_broken_title(scene.chapter_title, max_words=5)
+            if title_err is not None:
+                errors.append(f"scene {scene.scene_id} chapter_title: {title_err}")
+            else:
+                unnatural_err = is_unnatural_or_ungrammatical_chapter_title(
+                    scene.chapter_title,
+                    topic=topic_ctx or None,
+                    brief_text=brief_corpus or None,
+                )
+                if unnatural_err is not None:
+                    errors.append(f"scene {scene.scene_id} chapter_title: {unnatural_err}")
+
+        ref_date = scene.date_label or scene.primary_year
+        for df_val in (scene.date_label, scene.primary_year):
+            fake_code_err = _has_fake_code_year_in_date_field(df_val, scene.narration_text)
+            if fake_code_err is not None:
+                errors.append(f"scene {scene.scene_id} fake_code_date: {fake_code_err}")
+        scene_era = infer_default_era(ref_date, outline_label, scene.chapter_title) or story_default_era
+        ref_bounds = _extract_year_bounds(ref_date, default_era=scene_era) if ref_date else None
+        if ref_bounds is not None and ref_bounds[0] < 0 < ref_bounds[1]:
+            errors.append(
+                f"scene {scene.scene_id} cross_era_range: scene date {ref_date!r} "
+                f"forms an invalid cross-millennium BC–AD range ({format_signed_year_range(*ref_bounds)})"
+            )
+        chapter_bounds = (
+            _extract_year_bounds(scene.chapter_title, default_era=scene_era) if scene.chapter_title else None
+        )
+        ref_years = list(ref_bounds) if ref_bounds is not None else []
+
+        effective_ref_bounds = ref_bounds or chapter_bounds or outline_bounds
+        effective_ref_label = (
+            ref_date
+            or (scene.chapter_title if chapter_bounds is not None else None)
+            or outline_label
+        )
+
+        # 1) Consistencia de año en `chapter_title` vs `primary_year`/`date_label`
+        if ref_bounds is not None and chapter_bounds is not None:
+            if not (
+                ref_bounds[0] <= chapter_bounds[0] <= ref_bounds[1]
+                and ref_bounds[0] <= chapter_bounds[1] <= ref_bounds[1]
+            ):
+                errors.append(
+                    f"scene {scene.scene_id} year discrepancy: scene date {ref_date!r} "
+                    f"conflicts with chapter_title ({format_signed_year_range(*chapter_bounds)})"
+                )
+
+        # 2) Consistencia de año en `visual_prompt` vs `primary_year`/`date_label`/`chapter_title`/`narration_text`
+        vp_bounds = (
+            _extract_year_bounds(scene.visual_prompt, default_era=scene_era) if scene.visual_prompt else None
+        )
+        narr_years = parse_year_mentions(
+            scene.narration_text or "", default_era=scene_era, exclude_contextual_mentions=True
+        )
+        if vp_bounds is not None:
+            if effective_ref_bounds is not None:
+                if not (
+                    effective_ref_bounds[0] <= vp_bounds[0] <= effective_ref_bounds[1]
+                    and effective_ref_bounds[0] <= vp_bounds[1] <= effective_ref_bounds[1]
+                ):
+                    errors.append(
+                        f"scene {scene.scene_id} year discrepancy: scene date {effective_ref_label!r} "
+                        f"conflicts with visual_prompt ({format_signed_year_range(*vp_bounds)})"
+                    )
+            elif narr_years:
+                narr_lo, narr_hi = min(narr_years), max(narr_years)
+                if vp_bounds[1] < narr_lo - 2 or vp_bounds[0] > narr_hi + 2:
+                    errors.append(
+                        f"scene {scene.scene_id} year discrepancy: visual_prompt "
+                        f"({format_signed_year_range(*vp_bounds)}) conflicts with narration_text "
+                        f"({format_signed_year_range(narr_lo, narr_hi)})"
+                    )
+
+        # 3) Coherencia de span temporal en `narration_text` (bloquear mezcla de épocas distantes > 5 años
+        #    en escenas no intro/epílogo cuando la escena tiene año único o sin rango multi-año asignado)
+        if narr_years and not is_intro_or_epilogue and total_scenes >= 3:
+            narr_min, narr_max = min(narr_years), max(narr_years)
+            narr_span = narr_max - narr_min
+            has_assigned_range = (
+                (ref_bounds is not None and ref_bounds[1] > ref_bounds[0])
+                or (outline_bounds is not None and outline_bounds[1] > outline_bounds[0])
+            )
+            if ref_bounds is not None and ref_bounds[0] == ref_bounds[1] and narr_span > 5:
+                errors.append(
+                    f"scene {scene.scene_id} temporal span discrepancy: scene date {ref_date!r} "
+                    f"is a single year but narration_text spans {format_signed_year_range(narr_min, narr_max)} "
+                    f"({narr_span} years > 5)"
+                )
+            elif ref_bounds is None and not has_assigned_range and narr_span > 5:
+                errors.append(
+                    f"scene {scene.scene_id} temporal span discrepancy: narration_text mixes distant eras "
+                    f"{format_signed_year_range(narr_min, narr_max)} ({narr_span} years > 5) without an assigned multi-year range"
+                )
+
+        # 4) Consistencia de `evidence_bullets` (excluyendo falsos años como `1171/7`)
+        for b_idx, bullet in enumerate(scene.evidence_bullets, start=1):
+            b_err = is_broken_or_incomplete_bullet(bullet)
+            if b_err is not None:
+                errors.append(f"scene {scene.scene_id} evidence_bullets[{b_idx}]: {b_err}")
+            b_bounds = _extract_year_bounds(bullet, default_era=scene_era)
+            if b_bounds is not None and not is_epilogue_scene:
+                if b_bounds[0] < 0 < b_bounds[1]:
+                    errors.append(
+                        f"scene {scene.scene_id} cross_era_range: evidence_bullets[{b_idx}] "
+                        f"mixes BC and AD eras ({format_signed_year_range(*b_bounds)})"
+                    )
+                elif ref_bounds is not None and not (
+                    ref_bounds[0] <= b_bounds[0] <= ref_bounds[1]
+                    and ref_bounds[0] <= b_bounds[1] <= ref_bounds[1]
+                ):
+                    errors.append(
+                        f"scene {scene.scene_id} year discrepancy: scene date {ref_date!r} "
+                        f"conflicts with evidence_bullets[{b_idx}] ({format_signed_year_range(*b_bounds)})"
+                    )
+                elif ref_bounds is None and chapter_bounds is not None:
+                    if b_bounds[1] < chapter_bounds[0] - 5 or b_bounds[0] > chapter_bounds[1] + 5:
+                        errors.append(
+                            f"scene {scene.scene_id} year discrepancy: chapter_title {scene.chapter_title!r} "
+                            f"conflicts with evidence_bullets[{b_idx}] ({format_signed_year_range(*b_bounds)})"
+                        )
+            for hc_issue in check_historical_temporal_consistency(
+                bullet,
+                scene_id=scene.scene_id,
+                source="evidence_bullet",
+                reference_years=ref_years,
+                brief_corpus=brief_corpus,
+                timeline_years=timeline_years,
+            ):
+                errors.append(
+                    f"scene {scene.scene_id} evidence_bullets[{b_idx}] ({hc_issue.kind}): {hc_issue.reason}"
+                )
+
+    # 5) Progresión cronológica entre escenas consecutivas (solo bloquea HARD FAIL `severity == "error"`)
+    if total_scenes >= 3:
+        for prog_issue in detect_consecutive_chronological_progression_issues(
+            script.scenes,
+            story_bible=effective_bible,
+            blueprint=blueprint,
+        ):
+            if prog_issue.severity == "error":
+                errors.append(
+                    f"scene {prog_issue.scene_index} chronological_progression ({prog_issue.kind}): {prog_issue.reason}"
+                )
+
+    return errors
 
 
 def validate_evidence_card(
@@ -4725,6 +5248,137 @@ def validate_evidence_card(
     return (len(reasons) == 0), reasons
 
 
+_PROPER_PHRASE_SPOILER_RE = re.compile(
+    r'(?:"([^"\n]{3,48})"|“([^”\n]{3,48})”|\b([A-ZÀ-Ý][a-zà-ÿ]{2,}(?:\s+[A-ZÀ-Ý][a-zà-ÿ]{2,}){1,3})\b|\b([A-Z]{5,})\b)'
+)
+
+
+def collect_future_only_spoiler_terms(
+    *,
+    all_scenes: Sequence[Scene],
+    current_scene_id: int,
+) -> set[str]:
+    """Recopila términos/entidades/frases citadas que solo aparecen en escenas futuras (`scene_id > current_scene_id`).
+
+    Evita spoilers (ej. `"Tamám Shud"`, `"Rubáiyát"`, `"ITTMTSAMSTGAB"`) en tarjetas o timelines
+    renderizados antes del timestamp en que el guion los menciona por primera vez.
+    """
+    if not all_scenes:
+        return set()
+    revealed_text = " ".join(
+        sanitize_display_text(s.narration_text, drop_heading_lines=False)
+        for s in all_scenes
+        if s.scene_id <= current_scene_id
+    )
+    revealed_low = revealed_text.casefold()
+    future_scenes = [s for s in all_scenes if s.scene_id > current_scene_id]
+    if not future_scenes:
+        return set()
+
+    future_terms: set[str] = set()
+    _GENERIC_PHRASE_STOP = frozenset(
+        {
+            "the", "this", "that", "these", "those", "following", "despite", "however",
+            "initial", "police", "south australia", "adelaide", "somerton park",
+            "somerton man", "december", "january", "february", "march", "april",
+            "may", "june", "july", "august", "september", "october", "november",
+        }
+    )
+
+    for sc in future_scenes:
+        txt = sanitize_display_text(sc.narration_text, drop_heading_lines=False)
+        for m in _PROPER_PHRASE_SPOILER_RE.finditer(txt):
+            cand = next((g for g in m.groups() if g), "").strip(" ,.;:!?\"'“”()")
+            if len(cand) < 4:
+                continue
+            low = cand.casefold()
+            if low in _GENERIC_PHRASE_STOP:
+                continue
+            if low not in revealed_low:
+                future_terms.add(low)
+    return future_terms
+
+
+def _contains_spoiler_term(text: str, future_spoiler_terms: set[str] | None) -> bool:
+    """Devuelve True si `text` contiene algún término exclusivo de escenas futuras."""
+    if not text or not future_spoiler_terms:
+        return False
+    low = text.casefold()
+    for term in future_spoiler_terms:
+        if len(term) >= 4 and re.search(rf"(?<!\w){re.escape(term)}(?!\w)", low):
+            return True
+    return False
+
+
+def filter_timeline_entries_without_spoilers(
+    entries: Sequence[tuple[str, str]],
+    *,
+    all_scenes: Sequence[Scene] | None = None,
+    current_scene_id: int | None = None,
+    future_spoiler_terms: set[str] | None = None,
+) -> list[tuple[str, str]]:
+    """Filtra hitos de línea de tiempo para no mostrar años ni revelaciones futuras antes de su timestamp."""
+    if not entries:
+        return []
+    if not all_scenes or current_scene_id is None:
+        return list(entries)
+
+    revealed_text = " ".join(
+        sanitize_display_text(s.narration_text, drop_heading_lines=False)
+        for s in all_scenes
+        if s.scene_id <= current_scene_id
+    )
+    revealed_years = extract_chronological_years(revealed_text, exclude_contextual_mentions=True)
+    max_revealed_year = max(revealed_years) if revealed_years else None
+    spoilers = (
+        future_spoiler_terms
+        if future_spoiler_terms is not None
+        else collect_future_only_spoiler_terms(all_scenes=all_scenes, current_scene_id=current_scene_id)
+    )
+
+    kept: list[tuple[str, str]] = []
+    for dt_label, ev_text in entries:
+        if _contains_spoiler_term(ev_text, spoilers):
+            continue
+        norm_dt = normalize_timeline_date_label(dt_label) or dt_label
+        sy, _sm, _sd, _ey = _parse_timeline_date_span(norm_dt)
+        if sy == 999999:
+            bounds = _extract_year_bounds(norm_dt)
+            if bounds is not None:
+                sy = bounds[0]
+        if max_revealed_year is not None and sy != 999999 and sy > 0 and sy > max_revealed_year:
+            continue
+        kept.append((dt_label, ev_text))
+    return kept
+
+
+def compute_timeline_node_layout(
+    n_pts: int,
+    width: int = 1920,
+    height: int = 1080,
+) -> tuple[int, int, list[tuple[int, int, int]]]:
+    """Calcula `(safe_margin_x, col_w, [(col_left, px, col_right), ...])` asegurando que ningún nodo se recorte.
+
+    Mantiene un margen horizontal seguro del 8% a izquierda y derecha (154 px en 1920x1080),
+    incluso bajo zoom suave de cámara en FFmpeg.
+    """
+    count = max(1, int(n_pts))
+    scale = height / 1080.0
+    safe_margin_x = max(int(round(width * 0.08)), int(round(120 * scale)))
+    inner_w = max(int(round(200 * scale)), width - 2 * safe_margin_x)
+    col_gap = int(round(20 * scale)) if count > 1 else 0
+    col_w = max(int(round(120 * scale)), (inner_w - col_gap * max(0, count - 1)) // count)
+    total_used = col_w * count + col_gap * max(0, count - 1)
+    start_x = max(safe_margin_x, (width - total_used) // 2)
+    nodes: list[tuple[int, int, int]] = []
+    for i in range(count):
+        col_left = start_x + i * (col_w + col_gap)
+        col_right = col_left + col_w
+        px = col_left + col_w // 2
+        nodes.append((col_left, px, col_right))
+    return safe_margin_x, col_w, nodes
+
+
 def build_evidence_card_data(
     *,
     file_number: int,
@@ -4739,9 +5393,11 @@ def build_evidence_card_data(
     story_bible: StoryBible | None = None,
     used_excerpts: set[str] | None = None,
     used_evidence_bullets: set[str] | None = None,
+    future_spoiler_terms: set[str] | None = None,
     video_title: str | None = None,
     theme: str = "generic_archive",
     segment_index: int = 0,
+    language: str = "en",
 ) -> EvidenceCardData:
     """Construye los campos estructurados de una Evidence Card sincronizados con `story_bible` y la escena actual."""
     effective_bible = story_bible or (blueprint.story_bible if blueprint is not None else None)
@@ -4750,6 +5406,7 @@ def build_evidence_card_data(
     eff_chapter_title = chapter_title if chapter_title is not None else (scene.chapter_title if scene is not None else None)
     eff_bullets = evidence_bullets if evidence_bullets is not None else (scene.evidence_bullets if scene is not None else None)
     scene_lower = (eff_scene_text or "").casefold()
+    archival_record_lbl = t("labels.archival_record", language)
 
     # 1) Subject header (máx. 6 palabras, sin subtítulos de YouTube ni tags con comas)
     raw_subject = (
@@ -4757,18 +5414,21 @@ def build_evidence_card_data(
         or (fs.canonical_subject.strip() if fs is not None and fs.canonical_subject else "")
         or (historical_card.canonical_subject.strip() if historical_card is not None and historical_card.canonical_subject else "")
         or (blueprint.working_topic.strip() if blueprint is not None and blueprint.working_topic.strip() else "")
-        or theme.replace("_", " ")
+        or (t("labels.archival_field", language) if is_spanish_language(language) else theme.replace("_", " "))
     )
-    subject_header = sanitize_card_subject(raw_subject, max_words=6) or theme.replace("_", " ").upper()
+    subject_header = sanitize_card_subject(raw_subject, max_words=6) or (
+        t("labels.archival_field", language) if is_spanish_language(language) else theme.replace("_", " ").upper()
+    )
 
     # 2) Date canónica única (fuente única de verdad compartida por HUD, DATE, título y filtro de KEY EVIDENCE)
     timeline_entries = extract_distinct_timeline_entries(
         blueprint=blueprint,
         historical_card=historical_card,
         story_bible=effective_bible,
+        language=language,
     )
     if canonical_date_override and canonical_date_override.strip():
-        matched_date = sanitize_archival_date(canonical_date_override) or "ARCHIVAL RECORD"
+        matched_date = sanitize_archival_date(canonical_date_override, language=language) or archival_record_lbl
     else:
         _primary_yr, matched_date = resolve_scene_date_truth(
             scene=scene,
@@ -4779,6 +5439,7 @@ def build_evidence_card_data(
             blueprint=blueprint,
             story_bible=effective_bible,
             segment_index=segment_index,
+            language=language,
         )
 
     # 3) Location (priorizar canonical_location de story_bible)
@@ -4789,7 +5450,7 @@ def build_evidence_card_data(
         or (historical_card.real_location.strip() if historical_card is not None and historical_card.real_location else "")
         or (historical_card.specific_location.strip() if historical_card is not None and historical_card.specific_location.strip() else "")
         or (blueprint.era_and_setting.strip() if blueprint is not None and blueprint.era_and_setting.strip() else "")
-        or theme.replace("_", " ").title()
+        or (t("labels.archival_field", language).title() if is_spanish_language(language) else theme.replace("_", " ").title())
     )
 
     # 4) Subjects / Key People (priorizar entidades mencionadas en la escena actual; NUNCA pegar `video_title` completo)
@@ -4812,6 +5473,8 @@ def build_evidence_card_data(
         cleaned_p = p.strip()
         if not cleaned_p or _matches_full_video_title(cleaned_p, video_title):
             continue
+        if _contains_spoiler_term(cleaned_p, future_spoiler_terms):
+            continue
         if cleaned_p.casefold() not in seen_p:
             seen_p.add(cleaned_p.casefold())
             dedup_people.append(cleaned_p)
@@ -4824,17 +5487,23 @@ def build_evidence_card_data(
     chosen_people = (in_scene or dedup_people)[:2]
     subjects = ", ".join(chosen_people) if chosen_people else subject_header.title()
 
-    # 5) Status
+    # 5) Status (localizado según `language`)
     if fs is not None and (fs.core_mysteries or fs.disputed_or_unknown):
         status = (
-            "UNRESOLVED"
-            if any(k in scene_lower for k in ("mystery", "unknown", "unexplained", "theory", "theories", "disputed", "unresolved"))
-            else "OPEN DOSSIER"
+            t("labels.unresolved", language)
+            if any(
+                k in scene_lower
+                for k in (
+                    "mystery", "unknown", "unexplained", "theory", "theories", "disputed", "unresolved",
+                    "misterio", "desconocido", "inexplicable", "teoría", "teorías", "disputado", "sin resolver", "incógnita",
+                )
+            )
+            else t("labels.open_dossier", language)
         )
     elif historical_card is not None and historical_card.legend_or_unconfirmed:
-        status = "UNDER REVIEW"
+        status = t("labels.under_review", language)
     else:
-        status = "CONFIRMED RECORD"
+        status = t("labels.confirmed_record", language)
 
     # 6) Title (diegético, completo <= 5 palabras y estrictamente consistente con `matched_date`)
     title = build_diegetic_card_title(
@@ -4846,6 +5515,7 @@ def build_evidence_card_data(
         canonical_date=matched_date,
         theme=theme,
         card_index=max(0, file_number - 1),
+        language=language,
     )
     title = _ARCHIVAL_ISO_JAN1_RE.sub(r"\1", title)
 
@@ -4862,6 +5532,8 @@ def build_evidence_card_data(
     if eff_bullets:
         for bullet in validate_evidence_bullets(eff_bullets, min_words=8, max_words=18):
             if contains_hardcoded_evidence_placeholder(bullet, eff_scene_text):
+                continue
+            if _contains_spoiler_term(bullet, future_spoiler_terms):
                 continue
             if matched_date and _contains_conflicting_date(bullet, matched_date):
                 continue
@@ -4909,6 +5581,8 @@ def build_evidence_card_data(
         for fb in validate_evidence_bullets(fallback_bullets, min_words=8, max_words=18):
             if contains_hardcoded_evidence_placeholder(fb, eff_scene_text):
                 continue
+            if _contains_spoiler_term(fb, future_spoiler_terms):
+                continue
             if _is_bullet_already_used(fb):
                 continue
             if any(_bullet_token_overlap(fb, existing) >= 0.55 for existing in key_evidence):
@@ -4933,25 +5607,25 @@ def build_evidence_card_data(
         used_quotes=used_excerpts,
         segment_index=segment_index,
     )
-    if fresh_quote:
+    if fresh_quote and not _contains_spoiler_term(fresh_quote, future_spoiler_terms):
         if used_excerpts is not None:
             used_excerpts.add(fresh_quote.casefold())
-        excerpt_label = "ARCHIVE EXCERPT"
+        excerpt_label = t("labels.archive_excerpt", language)
         excerpt_text = f'"{fresh_quote}"'
 
     return EvidenceCardData(
         file_number=file_number,
-        subject_header=sanitize_display_text(subject_header, drop_heading_lines=False) or subject_header,
-        title=sanitize_display_text(title, drop_heading_lines=False) or title,
-        date=sanitize_display_text(matched_date, drop_heading_lines=False) or matched_date,
-        location=sanitize_display_text(location, drop_heading_lines=False) or location,
-        subjects=sanitize_display_text(subjects, drop_heading_lines=False) or subjects,
-        status=sanitize_display_text(status, drop_heading_lines=False) or status,
+        subject_header=sanitize_display_text(subject_header, language=language, drop_heading_lines=False) or subject_header,
+        title=sanitize_display_text(title, language=language, drop_heading_lines=False) or title,
+        date=sanitize_display_text(matched_date, language=language, drop_heading_lines=False) or matched_date,
+        location=sanitize_display_text(location, language=language, drop_heading_lines=False) or location,
+        subjects=sanitize_display_text(subjects, language=language, drop_heading_lines=False) or subjects,
+        status=sanitize_display_text(status, language=language, drop_heading_lines=False) or status,
         key_evidence=[
-            sanitize_display_text(b, drop_heading_lines=False) or b for b in key_evidence
+            sanitize_display_text(b, language=language, drop_heading_lines=False) or b for b in key_evidence
         ],
-        excerpt_label=sanitize_display_text(excerpt_label, drop_heading_lines=False) if excerpt_label else "",
-        excerpt_text=sanitize_display_text(excerpt_text, drop_heading_lines=False) if excerpt_text else "",
+        excerpt_label=sanitize_display_text(excerpt_label, language=language, drop_heading_lines=False) if excerpt_label else "",
+        excerpt_text=sanitize_display_text(excerpt_text, language=language, drop_heading_lines=False) if excerpt_text else "",
     )
 
 
@@ -4959,6 +5633,7 @@ def render_evidence_card_html(
     card: EvidenceCardData,
     *,
     template_path: str | Path | None = None,
+    language: str = "en",
 ) -> str:
     """Renderiza el HTML/CSS proporcional de una Evidence Card desde `templates/cards/evidence_card.html`."""
     tpl_path = Path(template_path) if template_path is not None else DEFAULT_EVIDENCE_CARD_TEMPLATE
@@ -4975,6 +5650,14 @@ def render_evidence_card_html(
             flags=re.DOTALL,
         )
     replacements = {
+        "{{html_lang}}": html.escape(t("html_lang", language)),
+        "{{page_title}}": html.escape(t("labels.evidence_card_page_title", language)),
+        "{{evidence_file_prefix}}": html.escape(t("labels.evidence_file_prefix", language)),
+        "{{label_date}}": html.escape(t("labels.date", language)),
+        "{{label_location}}": html.escape(t("labels.location", language)),
+        "{{label_subjects}}": html.escape(t("labels.subjects", language)),
+        "{{label_status}}": html.escape(t("labels.status", language)),
+        "{{label_key_evidence}}": html.escape(t("labels.key_evidence", language)),
         "{{file_number}}": f"{card.file_number:02d}",
         "{{subject_header}}": html.escape(card.subject_header),
         "{{title}}": html.escape(card.title),
@@ -5013,10 +5696,13 @@ def render_documentary_plate(
     primary_quote: str | None = None,
     used_excerpts: set[str] | None = None,
     used_evidence_bullets: set[str] | None = None,
+    future_spoiler_terms: set[str] | None = None,
+    timeline_entries_override: Sequence[tuple[str, str]] | None = None,
     video_title: str | None = None,
     prev_evidence_card: EvidenceCardData | None = None,
     active_timeline_index: int | None = None,
     total_segments: int = 1,
+    language: str = "en",
 ) -> Path:
     """Genera una escena documental 16:9 variada acorde al plano, `story_bible` y escena actual."""
     validate_visual_template_for_channel("archive_documentary", shot_type)
@@ -5025,10 +5711,15 @@ def render_documentary_plate(
     scale = height / 1080.0
 
     # Solo permitir `timeline_card` cuando hay >= 3 fechas distintas Y pasan validación cronológica/story_bible; si no, fallback.
-    distinct_timeline_entries = extract_distinct_timeline_entries(
-        blueprint,
-        historical_card,
-        story_bible=effective_bible,
+    distinct_timeline_entries = (
+        list(timeline_entries_override)
+        if timeline_entries_override is not None
+        else extract_distinct_timeline_entries(
+            blueprint,
+            historical_card,
+            story_bible=effective_bible,
+            language=language,
+        )
     )
     if shot_type == "timeline_card":
         tl_valid, _tl_reasons = validate_timeline_entries(
@@ -5102,9 +5793,11 @@ def render_documentary_plate(
             story_bible=effective_bible,
             used_excerpts=preview_excerpts,
             used_evidence_bullets=preview_bullets,
+            future_spoiler_terms=future_spoiler_terms,
             video_title=video_title,
             theme=theme,
             segment_index=segment_index,
+            language=language,
         )
         card_valid, _card_reasons = validate_evidence_card(
             candidate_card,
@@ -5147,9 +5840,9 @@ def render_documentary_plate(
         p2 = (int(width * 0.80), int(height * (0.30 if segment_index % 2 == 0 else 0.66)))
         route_pts = []
         for t_i in range(41):
-            t = t_i / 40.0
-            rx = (1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * p1[0] + t**2 * p2[0]
-            ry = (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * p1[1] + t**2 * p2[1]
+            bezier_t = t_i / 40.0
+            rx = (1 - bezier_t) ** 2 * p0[0] + 2 * (1 - bezier_t) * bezier_t * p1[0] + bezier_t**2 * p2[0]
+            ry = (1 - bezier_t) ** 2 * p0[1] + 2 * (1 - bezier_t) * bezier_t * p1[1] + bezier_t**2 * p2[1]
             route_pts.append((rx, ry))
         for i in range(0, len(route_pts) - 1, 2):
             draw.line([route_pts[i], route_pts[i + 1]], fill=(232, 162, 62, 225), width=max(2, width // 360))
@@ -5325,7 +6018,7 @@ def render_documentary_plate(
 
         hdr_lines, hdr_font, hdr_step = _fit_wrapped_text(
             draw,
-            f"EVIDENCE FILE #{card_data.file_number:02d}  ·  {card_data.subject_header}",
+            f"{t('labels.evidence_file_prefix', language)}{card_data.file_number:02d}  ·  {card_data.subject_header}",
             _FONT_CANDIDATES_MONO,
             start_size=max(12, int(round(19 * scale))),
             min_size=max(10, int(round(13 * scale))),
@@ -5359,10 +6052,10 @@ def render_documentary_plate(
         cell_w = (inner_w - grid_gap * 3) // 4
         cell_h = int(96 * scale)
         meta_fields = (
-            ("DATE", card_data.date, False),
-            ("LOCATION", card_data.location, False),
-            ("SUBJECTS", card_data.subjects, False),
-            ("STATUS", card_data.status, True),
+            (t("labels.date", language), card_data.date, False),
+            (t("labels.location", language), card_data.location, False),
+            (t("labels.subjects", language), card_data.subjects, False),
+            (t("labels.status", language), card_data.status, True),
         )
         label_font = _load_ttf(_FONT_CANDIDATES_MONO, max(10, int(round(13 * scale))))
         for col_i, (label, val, is_status) in enumerate(meta_fields):
@@ -5399,7 +6092,7 @@ def render_documentary_plate(
         ev_y0 = ty
         ev_y1 = max(ev_y0 + int(90 * scale), (ex_y0 - int(18 * scale)) if has_excerpt else (card_y1 - int(24 * scale)))
         draw.rectangle([tx, ev_y0, right_x, ev_y1], fill=(19, 26, 38, 208), outline=(148, 163, 184, 58), width=1)
-        draw.text((tx + int(20 * scale), ev_y0 + int(14 * scale)), "KEY EVIDENCE", fill=(232, 178, 96, 240), font=label_font)
+        draw.text((tx + int(20 * scale), ev_y0 + int(14 * scale)), t("labels.key_evidence", language), fill=(232, 178, 96, 240), font=label_font)
         ev_cur_y = ev_y0 + int(42 * scale)
         avail_ev_h = max(int(48 * scale), ev_y1 - ev_cur_y - int(14 * scale))
         per_bullet_h = max(int(26 * scale), avail_ev_h // max(1, len(card_data.key_evidence)))
@@ -5454,6 +6147,7 @@ def render_documentary_plate(
             chapter_title=chapter_title,
             theme=theme,
             fallback_suffix=f"{entries[0][0]} – {entries[-1][0]}",
+            language=language,
         )
         th_lines, th_font, th_step = _fit_wrapped_text(
             draw,
@@ -5470,10 +6164,12 @@ def render_documentary_plate(
             th_y += th_step
 
         line_y = int(height * 0.44)
-        x_start, x_end = int(width * 0.12), int(width * 0.88)
+        n_pts = len(entries)
+        safe_margin_x, col_w, node_boxes = compute_timeline_node_layout(n_pts, width=width, height=height)
+        x_start = node_boxes[0][1]
+        x_end = node_boxes[-1][1] if n_pts > 1 else (width - safe_margin_x)
         draw.line([(x_start, line_y), (x_end, line_y)], fill=(217, 155, 68, 120), width=max(2, int(3 * scale)))
 
-        n_pts = len(entries)
         active_i = (
             max(0, min(n_pts - 1, active_timeline_index))
             if active_timeline_index is not None
@@ -5486,10 +6182,10 @@ def render_documentary_plate(
                 total_segments=total_segments,
             )
         )
-        col_w = max(int(150 * scale), int((x_end - x_start) / float(max(1, n_pts))) - int(18 * scale))
+        text_pad = int(round(8 * scale))
+        text_max_w = max(int(round(80 * scale)), col_w - 2 * text_pad)
         for i, (dt_label, ev_text) in enumerate(entries):
-            frac = 0.14 + 0.72 * (i / float(max(1, n_pts - 1)))
-            px = int(width * frac)
+            col_left, px, col_right = node_boxes[i]
             r = int((14 if i == active_i else 9) * scale)
             node_fill = (245, 166, 35, 245) if i == active_i else (150, 170, 195, 200)
             if i == active_i:
@@ -5503,12 +6199,14 @@ def render_documentary_plate(
                 _FONT_CANDIDATES_BOLD,
                 start_size=max(15, int(round(24 * scale))),
                 min_size=max(11, int(round(14 * scale))),
-                max_width_px=col_w,
+                max_width_px=text_max_w,
                 max_height_px=int(64 * scale),
             )
             dt_y = line_y - int(28 * scale) - dt_step * len(dt_lines)
             for dln in dt_lines:
-                draw.text((px - col_w // 2, dt_y), dln, fill=(244, 246, 250, 240 if i == active_i else 175), font=dt_font)
+                lw = int(round(draw.textlength(dln, font=dt_font)))
+                tx_d = max(safe_margin_x, min(width - safe_margin_x - lw, px - lw // 2))
+                draw.text((tx_d, dt_y), dln, fill=(244, 246, 250, 240 if i == active_i else 175), font=dt_font)
                 dt_y += dt_step
 
             ev_lines, ev_font, ev_step = _fit_wrapped_text(
@@ -5517,12 +6215,14 @@ def render_documentary_plate(
                 _FONT_CANDIDATES_SERIF,
                 start_size=max(12, int(round(19 * scale))),
                 min_size=max(10, int(round(13 * scale))),
-                max_width_px=col_w,
+                max_width_px=text_max_w,
                 max_height_px=int(height * 0.24),
             )
             ev_y = line_y + int(32 * scale)
             for ln in ev_lines:
-                draw.text((px - col_w // 2, ev_y), ln, fill=(208, 218, 232, 225 if i == active_i else 160), font=ev_font)
+                lw = int(round(draw.textlength(ln, font=ev_font)))
+                tx_e = max(safe_margin_x, min(width - safe_margin_x - lw, px - lw // 2))
+                draw.text((tx_e, ev_y), ln, fill=(208, 218, 232, 225 if i == active_i else 160), font=ev_font)
                 ev_y += ev_step
 
         canvas.alpha_composite(overlay)
@@ -5545,7 +6245,7 @@ def render_documentary_plate(
         ty = by0 + int(34 * scale)
         max_q_w = (bx1 - bx0) - int(96 * scale)
         scene_quote_date = (
-            sanitize_archival_date(canonical_date_override)
+            sanitize_archival_date(canonical_date_override, language=language)
             if canonical_date_override and canonical_date_override.strip()
             else resolve_scene_date_truth(
                 scene=scene,
@@ -5556,9 +6256,10 @@ def render_documentary_plate(
                 blueprint=blueprint,
                 story_bible=effective_bible,
                 segment_index=segment_index,
+                language=language,
             )[1]
         )
-        if scene_quote_date == "ARCHIVAL RECORD":
+        if scene_quote_date.upper() in {"ARCHIVAL RECORD", t("labels.archival_record", language).upper()}:
             scene_quote_date = ""
         excerpt_header = _build_dynamic_card_header(
             historical_card=historical_card,
@@ -5566,6 +6267,7 @@ def render_documentary_plate(
             chapter_title=chapter_title,
             theme=theme,
             scene_date_override=scene_quote_date or None,
+            language=language,
         )
         eh_lines, eh_font, eh_step = _fit_wrapped_text(
             draw,
@@ -5628,7 +6330,7 @@ def render_documentary_plate(
             if y_max <= y_min:
                 y_max = y_min + 1.0
         else:
-            primary_unit = "INDEX"
+            primary_unit = t("labels.index", language)
             vals = []
             y_min, y_max = 0.0, 100.0
 
@@ -5650,7 +6352,7 @@ def render_documentary_plate(
         elif historical_card is not None and historical_card.exact_period.strip():
             x_labels = [historical_card.exact_period.strip()[:14]]
         else:
-            x_labels = ["RECORD"]
+            x_labels = [t("labels.record", language)]
 
         for col_i, x_lbl in enumerate(x_labels):
             denom = max(1, len(x_labels) - 1)
@@ -5688,6 +6390,7 @@ def render_documentary_plate(
             blueprint=blueprint,
             chapter_title=chapter_title,
             theme=theme,
+            language=language,
         )
         ce_lines, ce_font, ce_step = _fit_wrapped_text(
             draw,
@@ -5710,6 +6413,7 @@ def render_documentary_plate(
             blueprint=blueprint,
             theme=theme,
             card_index=segment_index,
+            language=language,
         )
         ct_lines, ct_font, ct_step = _fit_wrapped_text(
             draw,
@@ -5764,6 +6468,7 @@ def render_documentary_plate(
             blueprint=blueprint,
             chapter_title=chapter_title,
             theme=theme,
+            language=language,
         )
         ledger_title = build_diegetic_card_title(
             scene_text=scene_text,
@@ -5772,6 +6477,7 @@ def render_documentary_plate(
             blueprint=blueprint,
             theme=theme,
             card_index=segment_index,
+            language=language,
         )
         tx = lx0 + int(42 * scale)
         ty = ly0 + int(28 * scale)
@@ -5808,18 +6514,18 @@ def render_documentary_plate(
 
         rows: list[tuple[str, str]] = []
         if historical_card is not None and historical_card.specific_location.strip():
-            rows.append(("LOCATION", historical_card.specific_location.strip()))
+            rows.append((t("labels.location", language), historical_card.specific_location.strip()))
         if historical_card is not None and historical_card.exact_period.strip():
-            rows.append(("PERIOD", historical_card.exact_period.strip()))
+            rows.append((t("labels.period", language), sanitize_archival_date(historical_card.exact_period, language=language) or historical_card.exact_period.strip()))
         if blueprint is not None and blueprint.fact_sheet.entities:
             ent = blueprint.fact_sheet.entities[segment_index % len(blueprint.fact_sheet.entities)]
-            rows.append(("SUBJECT", f"{ent.name} — {ent.verified_role_or_detail}"))
+            rows.append((t("labels.subject", language), f"{ent.name} — {ent.verified_role_or_detail}"))
         if historical_card is not None and historical_card.verifiable_facts:
             fact = historical_card.verifiable_facts[segment_index % len(historical_card.verifiable_facts)]
-            rows.append(("RECORD", fact))
+            rows.append((t("labels.record", language), fact))
         elif blueprint is not None and blueprint.fact_sheet.confirmed_facts:
             fact = blueprint.fact_sheet.confirmed_facts[segment_index % len(blueprint.fact_sheet.confirmed_facts)]
-            rows.append(("RECORD", fact))
+            rows.append((t("labels.record", language), fact))
 
         col_val_x = tx + int(170 * scale)
         val_max_w = max(int(200 * scale), (lx1 - int(40 * scale)) - col_val_x)
@@ -5888,6 +6594,7 @@ def render_documentary_plate(
             blueprint=blueprint,
             chapter_title=chapter_title,
             theme=theme,
+            language=language,
         )
         rh_lines, rh_font, rh_step = _fit_wrapped_text(
             draw,
@@ -5902,7 +6609,7 @@ def render_documentary_plate(
         for rln in rh_lines:
             draw.text((int(width * 0.10), ry), rln, fill=(156, 226, 206, 210), font=rh_font)
             ry += rh_step
-        draw.text((int(width * 0.10), ry + int(8 * scale)), f"BEARING {sweep_deg:03d}°", fill=(235, 184, 98, 195), font=rh_font)
+        draw.text((int(width * 0.10), ry + int(8 * scale)), f"{t('labels.bearing', language)} {sweep_deg:03d}°", fill=(235, 184, 98, 195), font=rh_font)
         canvas.alpha_composite(overlay)
 
     else:
@@ -6312,6 +7019,203 @@ def _draw_soft_water_reflections(
     canvas.alpha_composite(refl.filter(ImageFilter.GaussianBlur(radius=max(3.0, w / 280.0))))
 
 
+SleepThematicMode = Literal[
+    "space_station",
+    "rain_cabin",
+    "ocean_night",
+    "night_window",
+    "nocturnal_landscape",
+]
+
+SLEEP_THEMATIC_MODES: tuple[SleepThematicMode, ...] = (
+    "space_station",
+    "rain_cabin",
+    "ocean_night",
+    "night_window",
+    "nocturnal_landscape",
+)
+
+_SLEEP_SPACE_STATION_RE = re.compile(
+    r"\b(?:space\s+station|orbital\s+station|orbital|spacecraft|starship|spaceship|viewport|cupola|"
+    r"observation\s+deck|zero\s+gravity|airlock|deep\s+space|nebula|lunar\s+base|mars\s+habitat|orbit)\b",
+    re.IGNORECASE,
+)
+_SLEEP_CABIN_RE = re.compile(
+    r"\b(?:cabin|cottage|lodge|chalet|hearth|fireplace|woodstove|timber\s+walls|chimney|hearthside)\b",
+    re.IGNORECASE,
+)
+_SLEEP_OCEAN_RE = re.compile(
+    r"\b(?:ocean|open\s+water|waves|surf|shoreline|seaside|lighthouse|pier|dock|harbor|harbour|tide|deep\s+sea|coastline|vessel|ship)\b",
+    re.IGNORECASE,
+)
+_SLEEP_NIGHT_WINDOW_RE = re.compile(
+    r"\b(?:window|windowpane|apartment|bedroom|sleeper\s+car|train\s+window|balcony|rain\s+on\s+glass|study\s+window|hotel\s+room)\b",
+    re.IGNORECASE,
+)
+_SLEEP_RAIN_TEXT_RE = re.compile(
+    r"\b(?:rain|rainy|drizzle|downpour|rainfall|raindrops?|storm)\b",
+    re.IGNORECASE,
+)
+
+
+def resolve_sleep_thematic_mode(
+    theme: str,
+    *,
+    scene: Scene | None = None,
+    blueprint: ScriptBlueprint | None = None,
+    environment_lock: EnvironmentLock | None = None,
+    sleep_scene_bible: SleepSceneBible | None = None,
+) -> SleepThematicMode:
+    """Resuelve el modo temático oscuro de Bedtime Stories (`space_station`, `rain_cabin`, `ocean_night`, `night_window`, `nocturnal_landscape`)."""
+    eff_lock = environment_lock or (blueprint.environment_lock if blueprint is not None else None)
+    eff_bible = sleep_scene_bible or (blueprint.sleep_scene_bible if blueprint is not None else None)
+
+    parts: list[str] = [theme.replace("_", " ")]
+    if eff_bible is not None:
+        parts.append(eff_bible.historical_setting)
+        parts.extend(eff_bible.location_progression)
+        parts.extend(eff_bible.sensory_palette)
+    if eff_lock is not None:
+        parts.append(eff_lock.weather)
+        parts.append(eff_lock.ambient_sound_profile)
+    if blueprint is not None:
+        parts.append(blueprint.working_topic)
+        parts.append(blueprint.era_and_setting)
+    if scene is not None:
+        if scene.chapter_title:
+            parts.append(scene.chapter_title)
+        if scene.visual_prompt:
+            parts.append(scene.visual_prompt)
+        if scene.narration_text:
+            parts.append(scene.narration_text[:450])
+
+    corpus = " ".join(p for p in parts if p)
+    rainy = is_sleep_rainy_weather(eff_lock) or bool(_SLEEP_RAIN_TEXT_RE.search(corpus))
+
+    if theme == "space_station" or _SLEEP_SPACE_STATION_RE.search(corpus):
+        return "space_station"
+    if (theme in {"cabin_woods", "interior_apothecary"} or _SLEEP_CABIN_RE.search(corpus)) and rainy:
+        return "rain_cabin"
+    if theme in _WATER_SLEEP_THEMES or _SLEEP_OCEAN_RE.search(corpus):
+        return "ocean_night"
+    if theme == "night_window" or _SLEEP_NIGHT_WINDOW_RE.search(corpus):
+        return "night_window"
+    return "nocturnal_landscape"
+
+
+def _draw_space_station_viewport_layer(
+    canvas: Image.Image,
+    *,
+    rng: random.Random,
+    width: int,
+    height: int,
+    variant_idx: int,
+) -> None:
+    """Dibuja una ventana nocturna orbital / estación espacial ultra oscura (paleta baja, cero flashes)."""
+    # 1. Horizonte planetario curvo muy tenue en el borde inferior (azul pizarra / teal apagado)
+    limb = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    ldraw = ImageDraw.Draw(limb)
+    arc_top = int(height * (0.72 + (variant_idx % 3) * 0.03))
+    ldraw.ellipse(
+        [-int(width * 0.35), arc_top, int(width * 1.35), int(height * 2.15)],
+        fill=(18, 42, 68, 72),
+        outline=(64, 118, 158, 78),
+        width=max(4, height // 110),
+    )
+    canvas.alpha_composite(limb.filter(ImageFilter.GaussianBlur(radius=max(16, width // 46))))
+
+    # 2. Silueta oscura del marco del viewport/ventanal orbital con bordes muy difuminados
+    frame = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    fdraw = ImageDraw.Draw(frame)
+    pad_x = int(width * 0.075)
+    pad_y = int(height * 0.085)
+    fdraw.rectangle([0, 0, width, pad_y], fill=(5, 7, 13, 185))
+    fdraw.rectangle([0, height - pad_y, width, height], fill=(5, 7, 13, 200))
+    fdraw.rectangle([0, 0, pad_x, height], fill=(5, 7, 13, 185))
+    fdraw.rectangle([width - pad_x, 0, width, height], fill=(5, 7, 13, 185))
+    # Refuerzo suave en esquinas como ventanal de cúpula
+    corner_r = int(min(width, height) * 0.14)
+    for cx, cy in (
+        (pad_x, pad_y),
+        (width - pad_x, pad_y),
+        (pad_x, height - pad_y),
+        (width - pad_x, height - pad_y),
+    ):
+        fdraw.ellipse([cx - corner_r, cy - corner_r, cx + corner_r, cy + corner_r], fill=(5, 7, 13, 125))
+    canvas.alpha_composite(frame.filter(ImageFilter.GaussianBlur(radius=max(10, width // 80))))
+
+    # 3. Bokeh instrumental casi imperceptible en la parte inferior (calma absoluta, cero destellos)
+    _draw_soft_bokeh_layer(
+        canvas,
+        rng=rng,
+        count=6,
+        color=(86, 138, 168),
+        max_alpha=28,
+        y_min_ratio=0.76,
+        y_max_ratio=0.92,
+    )
+
+
+def _draw_rain_cabin_window_layer(
+    canvas: Image.Image,
+    *,
+    rng: random.Random,
+    width: int,
+    height: int,
+    warm_rgb: tuple[int, int, int],
+) -> None:
+    """Dibuja una atmósfera de cabaña cálida con lluvia suave tras la ventana (paleta baja, cero flashes)."""
+    # Lluvia y cielo nublado tenue detrás del cristal
+    _draw_overcast_and_rain_atmosphere(canvas, rng=rng, rainy=True, width=width, height=height)
+
+    # Marco interior de madera muy oscuro y difuso
+    frame = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    fdraw = ImageDraw.Draw(frame)
+    border_x = int(width * 0.065)
+    border_y = int(height * 0.075)
+    wood_rgba = (12, 9, 11, 175)
+    fdraw.rectangle([0, 0, width, border_y], fill=wood_rgba)
+    fdraw.rectangle([0, height - border_y, width, height], fill=(12, 9, 11, 195))
+    fdraw.rectangle([0, 0, border_x, height], fill=wood_rgba)
+    fdraw.rectangle([width - border_x, 0, width, height], fill=wood_rgba)
+    # Parteluz sutil desenfocado
+    mullion_w = max(6, width // 110)
+    fdraw.rectangle(
+        [width // 2 - mullion_w // 2, border_y, width // 2 + mullion_w // 2, height - border_y],
+        fill=(14, 10, 12, 110),
+    )
+    canvas.alpha_composite(frame.filter(ImageFilter.GaussianBlur(radius=max(8, width // 96))))
+
+    # Resplandor cálido tenue de hogar/lámpara interior en esquina inferior
+    _draw_radial_glow(canvas, width * 0.22, height * 0.80, width * 0.28, warm_rgb, 84)
+    _draw_soft_bokeh_layer(canvas, rng=rng, count=10, color=warm_rgb, max_alpha=38, y_min_ratio=0.45, y_max_ratio=0.86)
+
+
+def _draw_night_window_layer(
+    canvas: Image.Image,
+    *,
+    rng: random.Random,
+    width: int,
+    height: int,
+    warm_rgb: tuple[int, int, int],
+    rainy: bool,
+) -> None:
+    """Dibuja una ventana nocturna serena con horizonte lejano desenfocado y paleta baja."""
+    if rainy:
+        _draw_overcast_and_rain_atmosphere(canvas, rng=rng, rainy=True, width=width, height=height)
+    # Luces distantes muy suaves y desenfocadas en la parte inferior
+    _draw_soft_bokeh_layer(canvas, rng=rng, count=10, color=warm_rgb, max_alpha=36, y_min_ratio=0.64, y_max_ratio=0.88)
+    frame = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    fdraw = ImageDraw.Draw(frame)
+    bx = int(width * 0.055)
+    by = int(height * 0.065)
+    fdraw.rectangle([0, 0, width, by], fill=(7, 9, 16, 170))
+    fdraw.rectangle([0, height - by, width, height], fill=(7, 9, 16, 190))
+    fdraw.rectangle([0, 0, bx, height], fill=(7, 9, 16, 170))
+    fdraw.rectangle([width - bx, 0, width, height], fill=(7, 9, 16, 170))
+    canvas.alpha_composite(frame.filter(ImageFilter.GaussianBlur(radius=max(9, width // 88))))
+
+
 def render_sleep_atmosphere_plate(
     output_path: str | Path,
     *,
@@ -6323,12 +7227,13 @@ def render_sleep_atmosphere_plate(
     environment_lock: EnvironmentLock | None = None,
     sleep_scene_bible: SleepSceneBible | None = None,
     scene_visual_type: Literal["exterior_moon", "warm_hearth_interior", "dim_bedroom"] | None = None,
+    thematic_mode: SleepThematicMode | None = None,
 ) -> Path:
     """Genera una de 6 capas atmosféricas nocturnas minimalistas y homogéneas (20%–30% luminancia).
 
-    Vincula sutilmente la paleta y capas oscuras al tipo de escena (`exterior_moon`,
-    `warm_hearth_interior`, `dim_bedroom`) manteniendo brillo bajo apto para dormir y
-    evitando apariciones/desapariciones bruscas de la luna entre segmentos exteriores.
+    Vincula la paleta y capas oscuras tanto al modo temático (`space_station`, `rain_cabin`,
+    `ocean_night`, `night_window`, `nocturnal_landscape`) como al tipo de escena
+    (`exterior_moon`, `warm_hearth_interior`, `dim_bedroom`), manteniendo paleta baja y cero flashes.
     """
     _ = modern_era
     variant_idx = scene_index % SLEEP_VARIANT_COUNT
@@ -6337,8 +7242,15 @@ def render_sleep_atmosphere_plate(
     validate_visual_template_for_channel("sleep_history", composition)
     rng = random.Random(scene_index * 4999 + hash(theme) % 991)
 
+    resolved_mode: SleepThematicMode = thematic_mode or resolve_sleep_thematic_mode(
+        theme,
+        environment_lock=environment_lock,
+        sleep_scene_bible=sleep_scene_bible,
+    )
     sky_obscured = is_sleep_sky_obscured(environment_lock)
-    rainy = is_sleep_rainy_weather(environment_lock)
+    rainy = is_sleep_rainy_weather(environment_lock) or resolved_mode == "rain_cabin"
+    if resolved_mode == "rain_cabin":
+        sky_obscured = True
 
     amber_xy = spec["amber_xy"]  # type: ignore[assignment]
     cool_xy = spec["cool_xy"]  # type: ignore[assignment]
@@ -6350,6 +7262,35 @@ def render_sleep_atmosphere_plate(
         sky_obscured,
         scene_visual_type=scene_visual_type,
     )
+    if resolved_mode == "space_station":
+        top_rgb = (6, 9, 20)
+        bottom_rgb = (13, 21, 37)
+        warm_rgb = (122, 162, 198)
+        cool_rgb = (68, 114, 168)
+        mist_rgb = (78, 112, 152)
+        is_water = False
+        sky_obscured = False
+    elif resolved_mode == "rain_cabin":
+        top_rgb = (13, 14, 23)
+        bottom_rgb = (31, 22, 25)
+        warm_rgb = (224, 150, 78)
+        cool_rgb = (74, 96, 134)
+        mist_rgb = (118, 126, 148)
+        is_water = False
+    elif resolved_mode == "ocean_night":
+        top_rgb = (7, 15, 31)
+        bottom_rgb = (16, 30, 49)
+        warm_rgb = (188, 156, 108)
+        cool_rgb = (78, 124, 178)
+        mist_rgb = (104, 138, 176)
+        is_water = True
+    elif resolved_mode == "night_window":
+        top_rgb = (9, 13, 27)
+        bottom_rgb = (21, 25, 40)
+        warm_rgb = (204, 154, 94)
+        cool_rgb = (76, 104, 154)
+        mist_rgb = (104, 122, 156)
+        is_water = False
 
     canvas = _vertical_gradient(width, height, top_rgb, bottom_rgb)
 
@@ -6490,7 +7431,32 @@ def render_sleep_atmosphere_plate(
         _draw_radial_glow(canvas, width * 0.50, height * 0.78, width * 0.36, warm_rgb, 92)
         _draw_mist_bands(canvas, y_ratios=(0.64, 0.76, 0.86), color=mist_rgb, alpha=40)
 
-    if sky_obscured:
+    if resolved_mode == "space_station":
+        _draw_space_station_viewport_layer(
+            canvas,
+            rng=rng,
+            width=width,
+            height=height,
+            variant_idx=variant_idx,
+        )
+    elif resolved_mode == "rain_cabin":
+        _draw_rain_cabin_window_layer(
+            canvas,
+            rng=rng,
+            width=width,
+            height=height,
+            warm_rgb=warm_rgb,
+        )
+    elif resolved_mode == "night_window":
+        _draw_night_window_layer(
+            canvas,
+            rng=rng,
+            width=width,
+            height=height,
+            warm_rgb=warm_rgb,
+            rainy=rainy,
+        )
+    elif sky_obscured:
         _draw_overcast_and_rain_atmosphere(
             canvas,
             rng=rng,
@@ -6508,6 +7474,16 @@ def render_sleep_atmosphere_plate(
             radius_ratio=0.030,
             sky_rgb=top_rgb,
             alpha=118,
+        )
+
+    if resolved_mode == "ocean_night" and composition not in {"wide_landscape", "mist_reflection", "distant_silhouette"}:
+        _draw_soft_water_reflections(
+            canvas,
+            rng=rng,
+            horizon_ratio=0.68,
+            color=warm_rgb,
+            cx_ratio=0.50,
+            strength=82,
         )
 
     _draw_vignette(canvas, strength=124 if scene_visual_type == "dim_bedroom" else 115)

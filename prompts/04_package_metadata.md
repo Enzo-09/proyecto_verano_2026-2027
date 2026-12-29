@@ -29,7 +29,8 @@ REGLAS CRÍTICAS:
    - En `sleep_history`:
      * Incluí `| Sleep History` al final de LAS 5 OPCIONES, dejando clara la época/tema.
 2. EYEBROW (`thumbnail_eyebrow`):
-   - 2 a 5 palabras MÁXIMO (`<MES AÑO> · <LUGAR REAL>`, `<LUGAR REAL> · <AÑO>` o `<AÑO> · <CIFRA> <UNIDAD>`), usando `{{historical_card_date_label}}`.
+   - Entre 2 y 4 palabras (MÁXIMO absoluto 5 palabras), en formato ultracorto `AÑO/ERA · LUGAR` (ej.: `1250 BC · AEGEAN`, `BRONZE AGE · CYPRUS`), usando `{{historical_card_date_label}}`.
+   - PROHIBIDO combinar nombre de era + siglo + BC/AD en el mismo campo (ej. PROHIBIDO `'Late Bronze Age · 13th Century BC'`). Elegí SOLO año/siglo o SOLO nombre corto de era junto al lugar.
    - PROHIBIDO números sueltos sin unidad (`<AÑO> · <NÚMERO> · <NOMBRE>`), rangos de siglos (`<AÑO_INICIO> - <AÑO_FIN>`), o nombre/eslogan/nicho del canal.
 3. HOOK DE MINIATURA (`thumbnail_hook`):
    - ESTRICTAMENTE entre 2 y 4 palabras en MAYÚSCULAS (nunca 1 palabra ni 5+).

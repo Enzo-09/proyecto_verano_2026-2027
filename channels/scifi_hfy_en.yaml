@@ -69,7 +69,7 @@ audio:
   voice_postprocess_profile: sleep_warm
   flatten_music_dynamics: true
   ambient_bed_track: auto
-  ambient_bed_db: -28.0
+  ambient_bed_db: -26.0
   music_style_hint: calm_constant_pad_no_crescendo
 visual:
   mode: atmosphere

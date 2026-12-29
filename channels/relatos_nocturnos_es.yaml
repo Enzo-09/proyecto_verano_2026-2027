@@ -15,9 +15,10 @@ source:
   max_age_days: null
 
 script:
+  # Calibrado a WPM efectivo en español pausado (~118 WPM con es-MX-JorgeNeural @ 0.95x y pausas nocturnas)
   target_duration_sec: 1200
-  min_words: 3000
-  max_words: 3600
+  min_words: 2300
+  max_words: 2700
   min_scenes: 8
   max_scenes: 12
   banned_cliches:
@@ -56,6 +57,8 @@ llm:
 
 tts_provider: edge
 tts:
+  # Voz grave y pausada para relatos nocturnos (fallback offline Kokoro ONNX: es_nocturno_grave = 0.70*em_santa + 0.30*em_alex @ 0.90x)
+  # Velocidad 0.95x + pausas naturales 520-820ms (oración), 1100-1600ms (párrafo) y 850-1250ms (escena) sin arrastre robótico
   provider: edge
   voice: es-MX-JorgeNeural
   speed: 0.95
@@ -89,8 +92,9 @@ visual:
   mode: atmosphere
   resolution: 1920x1080
   fps: 30
-  enable_subtitles: true
-  burn_subtitles: true
+  subtitles_enabled: false
+  enable_subtitles: false
+  burn_subtitles: false
   subtitle_style: clean_bottom
   image_provider: null
   fallback_loop_asset: assets/loops/synthetic_dark_loop.mp4

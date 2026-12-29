@@ -245,6 +245,7 @@ def test_stage_01_injects_custom_topic_and_tone_from_job_config(tmp_path: Path) 
         narration_text=(
             "Clara stepped off the subway train onto the quiet station platform built in 1924. "
             + " ".join(["word"] * 80)
+            + "."
         ),
         updated_rolling_summary="Clara steps onto the quiet 1924 platform.",
         updated_active_props_and_setting="Tiled platform, midnight, brass gas lamps, Clara.",

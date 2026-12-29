@@ -336,12 +336,14 @@ def collect_zocalo_texts(
     *,
     historical_card: Any | None = None,
     blueprint: Any | None = None,
+    language: str = "en",
 ) -> list[str]:
-    """Reproduce los zócalos (`ARCHIVE LOG`) que renderizará la Etapa 03 y devuelve sus textos + su fuente.
+    """Reproduce los zócalos (`ARCHIVE LOG` / `REGISTRO DE ARCHIVO`) que renderizará la Etapa 03 y devuelve sus textos + su fuente.
 
     Si ningún párrafo dispara un overlay dinámico pero existe `historical_card`, incluye igualmente
     el zócalo base derivado de la ficha histórica para impedir que una ficha contaminada pase al TTS.
     """
+    from src.i18n import t
     from src.visual_scenes import extract_documentary_overlay
 
     used: set[str] = set()
@@ -352,6 +354,7 @@ def collect_zocalo_texts(
             historical_card=historical_card,
             blueprint=blueprint,
             used_overlays=used,
+            language=language,
         )
         if overlay is not None:
             rendered_overlays.append(f"{overlay.primary_text} {overlay.secondary_text}".strip())
@@ -360,7 +363,7 @@ def collect_zocalo_texts(
     if historical_card is not None:
         if not texts:
             texts.append(
-                f"{historical_card.exact_period} · {historical_card.specific_location} ARCHIVE LOG".strip()
+                f"{historical_card.exact_period} · {historical_card.specific_location} {t('labels.archive_log', language)}".strip()
             )
         texts.extend(
             [

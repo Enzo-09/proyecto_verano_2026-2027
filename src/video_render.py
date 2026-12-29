@@ -35,10 +35,12 @@ from src.visual_scenes import (
     build_evidence_card_data,
     classify_documentary_shot,
     classify_sleep_scene_visual_type,
+    collect_future_only_spoiler_terms,
     extract_distinct_timeline_entries,
     extract_documentary_overlay,
     extract_map_place_labels,
     extract_primary_quote,
+    filter_timeline_entries_without_spoilers,
     get_compatible_shot_types,
     has_real_numeric_data,
     infer_environment,
@@ -51,6 +53,7 @@ from src.visual_scenes import (
     resolve_active_timeline_index,
     resolve_scene_date_truth,
     resolve_sleep_segment_theme,
+    resolve_sleep_thematic_mode,
     validate_evidence_card,
     validate_hud_card_date_consistency,
     validate_timeline_entries,
@@ -262,6 +265,22 @@ class RenderResult:
     clips_skipped: int = 0
 
 
+NVENC_DEBAND_DITHER_FILTER = "gradfun=strength=1.2:radius=16,noise=alls=2:allf=t+u"
+NVENC_DEBAND_INTERMEDIATE_FILTER = "gradfun=strength=1.2:radius=16,noise=alls=1:allf=t+u"
+
+
+def build_anti_banding_filter(
+    encoder: str,
+    *,
+    for_dark_gradients: bool = False,
+    intermediate: bool = False,
+) -> str:
+    """Devuelve el filtro suave de deband/dithering previo a `yuv420p` para evitar banding en degradés oscuros."""
+    if encoder == "h264_nvenc" or for_dark_gradients:
+        return NVENC_DEBAND_INTERMEDIATE_FILTER if intermediate else NVENC_DEBAND_DITHER_FILTER
+    return ""
+
+
 def get_encoder_args(encoder: str) -> list[str]:
     """Devuelve los flags de codec, preset, calidad y `yuv420p` para el encoder elegido."""
     if encoder == "h264_nvenc":
@@ -388,6 +407,7 @@ def _build_ken_burns_filter(
     fade_sec: float,
     zoom_max: float,
     upscale_factor: int,
+    center_pan: bool = False,
 ) -> str:
     scale_w = width * max(1, upscale_factor)
     scale_h = height * max(1, upscale_factor)
@@ -400,20 +420,24 @@ def _build_ken_burns_filter(
     else:
         z_expr = f"{zoom_max:.6f}-{zoom_delta:.6f}*on/{denom}"
 
-    # Paneo sutil dentro del margen disponible de zoom (sin bordes negros).
-    pan_variant = scene_id % 4
-    if pan_variant == 1:
-        x_expr = f"(iw-iw/zoom)*(0.35+0.30*on/{denom})"
+    # Paneo sutil dentro del margen disponible de zoom (o centrado estricto en tarjetas/timelines para nunca recortar extremos).
+    if center_pan:
+        x_expr = "(iw-iw/zoom)*0.5"
         y_expr = "(ih-ih/zoom)*0.5"
-    elif pan_variant == 2:
-        x_expr = f"(iw-iw/zoom)*(0.65-0.30*on/{denom})"
-        y_expr = "(ih-ih/zoom)*0.5"
-    elif pan_variant == 3:
-        x_expr = f"(iw-iw/zoom)*(0.40+0.20*on/{denom})"
-        y_expr = f"(ih-ih/zoom)*(0.42+0.16*on/{denom})"
     else:
-        x_expr = f"(iw-iw/zoom)*(0.60-0.20*on/{denom})"
-        y_expr = f"(ih-ih/zoom)*(0.58-0.16*on/{denom})"
+        pan_variant = scene_id % 4
+        if pan_variant == 1:
+            x_expr = f"(iw-iw/zoom)*(0.35+0.30*on/{denom})"
+            y_expr = "(ih-ih/zoom)*0.5"
+        elif pan_variant == 2:
+            x_expr = f"(iw-iw/zoom)*(0.65-0.30*on/{denom})"
+            y_expr = "(ih-ih/zoom)*0.5"
+        elif pan_variant == 3:
+            x_expr = f"(iw-iw/zoom)*(0.40+0.20*on/{denom})"
+            y_expr = f"(ih-ih/zoom)*(0.42+0.16*on/{denom})"
+        else:
+            x_expr = f"(iw-iw/zoom)*(0.60-0.20*on/{denom})"
+            y_expr = f"(ih-ih/zoom)*(0.58-0.16*on/{denom})"
 
     clip_dur = total_frames / float(fps)
     fade_d = min(max(0.0, fade_sec), clip_dur / 3.0)
@@ -1322,6 +1346,28 @@ def _scene_for_time_window(
     return script.scenes[idx]
 
 
+def build_sleep_shader_filter(
+    thematic_mode: str | None,
+    *,
+    subtle_hearth_pulse: bool = False,
+) -> str:
+    """Construye un shader/post-filtro FFmpeg oscuro temático para Bedtime Stories (paleta baja, cero flashes)."""
+    if thematic_mode == "space_station":
+        return "vignette=PI/3.6,eq=contrast=1.02:saturation=0.92"
+    if thematic_mode == "rain_cabin":
+        if subtle_hearth_pulse:
+            # Respiración cálida ultra lenta (±1.0% cada 7.5s, cero flashes)
+            return "vignette=PI/4,eq=saturation=0.94:brightness=0.010*sin(2*PI*t/7.5):eval=frame"
+        return "vignette=PI/4,eq=saturation=0.94"
+    if thematic_mode == "ocean_night":
+        return "vignette=PI/4,eq=contrast=1.01:saturation=0.90"
+    if thematic_mode == "night_window":
+        return "vignette=PI/3.8,eq=saturation=0.92"
+    if subtle_hearth_pulse:
+        return "vignette=PI/4,eq=brightness=0.012*sin(2*PI*t/6.8):eval=frame"
+    return "vignette=PI/4"
+
+
 def _render_segment_for_rotation(
     src: Path,
     dst: Path,
@@ -1333,10 +1379,12 @@ def _render_segment_for_rotation(
     fps: int,
     encoder: str,
     zoom_max: float = 1.06,
+    center_pan: bool = False,
     overlay_png: Path | None = None,
     crossfade_sec: float = 0.0,
     allow_hflip: bool = False,
     subtle_hearth_pulse: bool = False,
+    sleep_thematic_mode: str | None = None,
     logger: Any,
 ) -> Path:
     """Renderiza un segmento individual (imagen con Ken Burns lento o clip de video con offset variado)."""
@@ -1353,11 +1401,13 @@ def _render_segment_for_rotation(
             fade_sec=0.0,
             zoom_max=zoom_max,
             upscale_factor=DEFAULT_UPSCALE_FACTOR,
+            center_pan=center_pan,
         )
-        base_vf = f"{kb_vf},vignette=PI/4"
-        if subtle_hearth_pulse:
-            # Pulso cálido ultra tenue tipo chimenea (±1.6% cada ~5.8s, brillo bajo apto para dormir)
-            base_vf = f"{base_vf},eq=brightness=0.016*sin(2*PI*t/5.8):eval=frame"
+        shader_vf = build_sleep_shader_filter(
+            sleep_thematic_mode,
+            subtle_hearth_pulse=subtle_hearth_pulse,
+        )
+        base_vf = f"{kb_vf},{shader_vf}"
         base_inputs = ["-i", str(src)]
     else:
         src_dur = get_media_duration_sec(src, logger=logger)
@@ -1394,6 +1444,9 @@ def _render_segment_for_rotation(
         *base_inputs,
     ]
 
+    anti_band = build_anti_banding_filter(encoder, intermediate=True)
+    final_fmt = f"{anti_band},format=yuv420p" if anti_band else "format=yuv420p"
+
     if overlay_png is not None and overlay_png.is_file():
         ov_fade = 0.35
         safe_margin = max(0.0, crossfade_sec) + 0.15
@@ -1406,11 +1459,11 @@ def _render_segment_for_rotation(
             f"[0:v]{base_vf}[base];"
             f"[1:v]format=rgba,fade=t=in:st={ov_in:.3f}:d={ov_fade:.3f}:alpha=1,"
             f"fade=t=out:st={ov_out:.3f}:d={ov_fade:.3f}:alpha=1[ov];"
-            f"[base][ov]overlay=0:0:shortest=1,format=yuv420p[vout]"
+            f"[base][ov]overlay=0:0:shortest=1,{final_fmt}[vout]"
         )
         cmd.extend(["-filter_complex", fc, "-map", "[vout]"])
     else:
-        cmd.extend(["-vf", f"{base_vf},format=yuv420p"])
+        cmd.extend(["-vf", f"{base_vf},{final_fmt}"])
 
     cmd.extend(
         [
@@ -1441,6 +1494,7 @@ def _xfade_segment_group(
     dst: Path,
     *,
     crossfade_sec: float,
+    xfade_transition: str = "fade",
     fps: int,
     encoder: str,
     audio: Path | None = None,
@@ -1479,7 +1533,7 @@ def _xfade_segment_group(
             effective_fade = min(crossfade_sec, max(0.25, acc_dur * 0.45), max(0.25, segment_durations[idx] * 0.45))
             offset = max(0.05, acc_dur - effective_fade)
             filter_parts.append(
-                f"[{prev_label}][in{idx}]xfade=transition=fade:"
+                f"[{prev_label}][in{idx}]xfade=transition={xfade_transition}:"
                 f"duration={effective_fade:.4f}:offset={offset:.4f}[{out_label}]"
             )
             acc_dur = offset + segment_durations[idx]
@@ -1506,6 +1560,13 @@ def _xfade_segment_group(
             filter_parts.extend(dim_filters)
             current_label = "vdim"
 
+    anti_band = build_anti_banding_filter(
+        encoder,
+        for_dark_gradients=(sleep_dim_params is not None),
+        intermediate=False,
+    )
+    final_fmt = f"{anti_band},format=yuv420p" if anti_band else "format=yuv420p"
+
     if enable_waveform and audio_idx is not None:
         wave_w = max(160, int(width * 0.5))
         wave_h = max(36, int(height * 0.08))
@@ -1515,10 +1576,10 @@ def _xfade_segment_group(
             f"showwaves=s={wave_w}x{wave_h}:mode=cline:rate={fps}:colors=white@0.55[wave]"
         )
         filter_parts.append(
-            f"[{current_label}][wave]overlay=(W-w)/2:H-h-{wave_margin}:shortest=1,format=yuv420p[vout]"
+            f"[{current_label}][wave]overlay=(W-w)/2:H-h-{wave_margin}:shortest=1,{final_fmt}[vout]"
         )
     else:
-        filter_parts.append(f"[{current_label}]format=yuv420p[vout]")
+        filter_parts.append(f"[{current_label}]{final_fmt}[vout]")
 
     cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[vout]"])
     if include_audio and audio_idx is not None:
@@ -1558,6 +1619,7 @@ def _compose_crossfaded_segments(
     audio_duration: float,
     segment_duration: float,
     crossfade_sec: float,
+    xfade_transition: str = "fade",
     width: int,
     height: int,
     fps: int,
@@ -1575,6 +1637,7 @@ def _compose_crossfaded_segments(
             durations,
             dst,
             crossfade_sec=crossfade_sec,
+            xfade_transition=xfade_transition,
             fps=fps,
             encoder=encoder,
             audio=audio,
@@ -1607,6 +1670,7 @@ def _compose_crossfaded_segments(
                     sub_durs,
                     chunk_out,
                     crossfade_sec=crossfade_sec,
+                    xfade_transition=xfade_transition,
                     fps=fps,
                     encoder=encoder,
                     width=width,
@@ -1626,6 +1690,7 @@ def _compose_crossfaded_segments(
             current_durs,
             dst,
             crossfade_sec=crossfade_sec,
+            xfade_transition=xfade_transition,
             fps=fps,
             encoder=encoder,
             audio=audio,
@@ -1654,6 +1719,7 @@ def render_atmosphere_video(
     script: ScriptDocument | None = None,
     audio_manifest: AudioManifest | None = None,
     channel_mode: str = "sleep_history",
+    language: str | None = None,
     rotation_clip_count: int | None = None,
     crossfade_sec: float = DEFAULT_CROSSFADE_SEC,
     doc_segment_min_sec: float = DEFAULT_DOC_SEGMENT_MIN_SEC,
@@ -1690,6 +1756,11 @@ def render_atmosphere_video(
     width, height = parse_resolution(resolution)
     selected_encoder = encoder or detect_video_encoder(logger=log)
     audio_duration = get_media_duration_sec(audio, logger=log)
+    effective_language = (
+        language
+        or (script.language if script is not None and script.language else None)
+        or "en"
+    )
 
     episode_env = infer_environment(
         script.title if script is not None else None,
@@ -1805,6 +1876,7 @@ def render_atmosphere_video(
             used_excerpts: set[str] = set()
             used_evidence_bullets: set[str] = set()
             used_evidence_signatures: set[str] = set()
+            used_evidence_scene_ids: set[int] = set()
             used_map_signatures: set[str] = set()
             used_timeline_signatures: set[str] = set()
             last_evidence_card: Any = None
@@ -1815,6 +1887,7 @@ def render_atmosphere_video(
                 blueprint,
                 historical_card,
                 story_bible=effective_bible,
+                language=effective_language,
             )
 
             timeline_is_valid, _timeline_err = validate_timeline_entries(
@@ -1858,8 +1931,13 @@ def render_atmosphere_video(
                     blueprint=blueprint,
                     story_bible=effective_bible,
                     segment_index=idx,
+                    language=effective_language,
                 )
-                canonical_seg_date = seg_date_label if seg_date_label != "ARCHIVAL RECORD" else ""
+                canonical_seg_date = (
+                    seg_date_label
+                    if seg_date_label.upper() not in {"ARCHIVAL RECORD", "REGISTRO DE ARCHIVO"}
+                    else ""
+                )
 
                 # Intercalar B-roll / metraje atmosférico al menos cada 2–3 planos vectoriales
                 chosen_src: Path | None = None
@@ -1888,8 +1966,27 @@ def render_atmosphere_video(
                         segment_index=idx,
                         require_scene_match=True,
                     )
+                    # Filtrar spoilers futuros (ej. "Tamám Shud" o años posteriores) antes del timestamp donde el guion los menciona
+                    seg_future_spoilers: set[str] = (
+                        collect_future_only_spoiler_terms(
+                            all_scenes=script.scenes,
+                            current_scene_id=scene.scene_id,
+                        )
+                        if script is not None and scene is not None
+                        else set()
+                    )
+                    seg_timeline_entries = filter_timeline_entries_without_spoilers(
+                        timeline_entries,
+                        all_scenes=script.scenes if script is not None else None,
+                        current_scene_id=scene.scene_id if scene is not None else None,
+                        future_spoiler_terms=seg_future_spoilers,
+                    )
+                    seg_tl_count = len(seg_timeline_entries)
+                    seg_max_tl_nodes = min(5, seg_tl_count)
                     can_advance_timeline = (
-                        distinct_timeline_count >= 3 and last_timeline_node < max_timeline_nodes - 1
+                        seg_tl_count >= 3
+                        and last_timeline_node < seg_max_tl_nodes - 1
+                        and "timeline_card" not in recent_shots[-3:]
                     )
                     has_numeric = has_real_numeric_data(
                         paragraph_text,
@@ -1904,7 +2001,7 @@ def render_atmosphere_video(
                         theme=episode_theme,
                         theme_category=episode_theme_category,
                         has_primary_quote=bool(primary_quote),
-                        distinct_date_count=distinct_timeline_count if can_advance_timeline else 0,
+                        distinct_date_count=seg_tl_count if can_advance_timeline else 0,
                         has_numeric_data=has_numeric,
                     )
 
@@ -1923,7 +2020,7 @@ def render_atmosphere_video(
                             compat = get_compatible_shot_types(
                                 episode_theme_category,
                                 has_primary_quote=bool(primary_quote),
-                                distinct_date_count=distinct_timeline_count if can_advance_timeline else 0,
+                                distinct_date_count=seg_tl_count if can_advance_timeline else 0,
                                 has_numeric_data=has_numeric,
                             )
                             alt = next(
@@ -1934,21 +2031,11 @@ def render_atmosphere_video(
                         else:
                             used_map_signatures.add(map_sig)
 
-                    # Evitar repetir exactamente el mismo gráfico de `timeline_card` en beats seguidos o posteriores
+                    # Evitar repetir exactamente el mismo gráfico de `timeline_card` en los últimos bloques
                     planned_active_tl_idx: int | None = None
                     if shot_type == "timeline_card":
-                        tl_slice = timeline_entries[:max_timeline_nodes]
-                        planned_active_tl_idx = resolve_active_timeline_index(
-                            tl_slice,
-                            scene_text=scene.narration_text if scene else None,
-                            chapter_title=chapter_title or None,
-                            story_bible=effective_bible,
-                            segment_index=idx,
-                            total_segments=segment_count,
-                            min_index=last_timeline_node + 1,
-                        )
-                        tl_sig = "|".join(dt for dt, _ in tl_slice) + f"#active={planned_active_tl_idx}"
-                        if tl_sig in used_timeline_signatures or prev_shot == "timeline_card":
+                        tl_slice = seg_timeline_entries[:seg_max_tl_nodes]
+                        if len(tl_slice) < 3 or "timeline_card" in recent_shots[-3:]:
                             compat = get_compatible_shot_types(
                                 episode_theme_category,
                                 has_primary_quote=bool(primary_quote),
@@ -1961,12 +2048,38 @@ def render_atmosphere_video(
                             )
                             planned_active_tl_idx = None
                         else:
-                            used_timeline_signatures.add(tl_sig)
+                            planned_active_tl_idx = resolve_active_timeline_index(
+                                tl_slice,
+                                scene_text=scene.narration_text if scene else None,
+                                chapter_title=chapter_title or None,
+                                story_bible=effective_bible,
+                                segment_index=idx,
+                                total_segments=segment_count,
+                                min_index=last_timeline_node + 1,
+                            )
+                            tl_sig = "|".join(dt for dt, _ in tl_slice) + f"#active={planned_active_tl_idx}"
+                            if tl_sig in used_timeline_signatures or prev_shot == "timeline_card":
+                                compat = get_compatible_shot_types(
+                                    episode_theme_category,
+                                    has_primary_quote=bool(primary_quote),
+                                    distinct_date_count=0,
+                                    has_numeric_data=has_numeric,
+                                )
+                                shot_type = next(
+                                    (s for s in compat if s != "timeline_card" and s != prev_shot and s not in recent_shots[-3:]),
+                                    next((s for s in compat if s != "timeline_card" and s != prev_shot), "evidence_dossier"),
+                                )
+                                planned_active_tl_idx = None
+                            else:
+                                used_timeline_signatures.add(tl_sig)
 
-                    # Evitar repetir Evidence File con el mismo header/date consecutivo, video_title en subject,
-                    # títulos truncados, bullets rotos o discrepancias de año
+                    # Evitar repetir Evidence File con el mismo header/date consecutivo, escena ya cubierta,
+                    # video_title en subject, títulos truncados, bullets rotos, spoilers o discrepancias de año
                     planned_evidence_card: Any = None
                     if shot_type == "evidence_dossier":
+                        scene_already_carded = (
+                            scene is not None and scene.scene_id in used_evidence_scene_ids
+                        ) or ("evidence_dossier" in recent_shots[-2:])
                         preview_card = build_evidence_card_data(
                             file_number=evidence_card_counter + 1,
                             scene=scene,
@@ -1980,9 +2093,11 @@ def render_atmosphere_video(
                             story_bible=effective_bible,
                             used_excerpts=set(used_excerpts),
                             used_evidence_bullets=set(used_evidence_bullets),
+                            future_spoiler_terms=seg_future_spoilers,
                             video_title=script.title if script else None,
                             theme=episode_theme,
                             segment_index=idx,
+                            language=effective_language,
                         )
                         card_ok, _card_reasons = validate_evidence_card(
                             preview_card,
@@ -1993,11 +2108,16 @@ def render_atmosphere_video(
                             f"{preview_card.title.casefold()}|{preview_card.date.casefold()}|"
                             + "||".join(b.casefold() for b in preview_card.key_evidence)
                         )
-                        if not card_ok or not preview_card.key_evidence or ev_sig in used_evidence_signatures:
+                        if (
+                            scene_already_carded
+                            or not card_ok
+                            or not preview_card.key_evidence
+                            or ev_sig in used_evidence_signatures
+                        ):
                             compat = get_compatible_shot_types(
                                 episode_theme_category,
                                 has_primary_quote=bool(primary_quote),
-                                distinct_date_count=distinct_timeline_count if can_advance_timeline else 0,
+                                distinct_date_count=seg_tl_count if can_advance_timeline else 0,
                                 has_numeric_data=has_numeric,
                             )
                             shot_type = next(
@@ -2006,6 +2126,8 @@ def render_atmosphere_video(
                             )
                         else:
                             used_evidence_signatures.add(ev_sig)
+                            if scene is not None:
+                                used_evidence_scene_ids.add(scene.scene_id)
                             planned_evidence_card = preview_card
 
                     # Garantía estricta anti-repetición en dos beats gráficos seguidos
@@ -2033,7 +2155,7 @@ def render_atmosphere_video(
                             planned_active_tl_idx
                             if planned_active_tl_idx is not None
                             else resolve_active_timeline_index(
-                                timeline_entries[:max_timeline_nodes],
+                                seg_timeline_entries[:seg_max_tl_nodes],
                                 scene_text=scene.narration_text if scene else None,
                                 chapter_title=chapter_title or None,
                                 story_bible=effective_bible,
@@ -2066,10 +2188,13 @@ def render_atmosphere_video(
                         primary_quote=primary_quote if shot_type == "transmission_excerpt" else None,
                         used_excerpts=used_excerpts,
                         used_evidence_bullets=used_evidence_bullets,
+                        future_spoiler_terms=seg_future_spoilers,
+                        timeline_entries_override=seg_timeline_entries[:seg_max_tl_nodes] if shot_type == "timeline_card" else None,
                         video_title=script.title if script else None,
                         prev_evidence_card=last_evidence_card,
                         active_timeline_index=active_tl_idx,
                         total_segments=segment_count,
+                        language=effective_language,
                     )
                     if shot_type == "evidence_dossier" and planned_evidence_card is not None:
                         last_evidence_card = planned_evidence_card
@@ -2108,6 +2233,7 @@ def render_atmosphere_video(
                         chapter_changed=chapter_changed,
                         theme=episode_theme,
                         segment_index=idx,
+                        language=effective_language,
                     )
                     if ov is not None:
                         hud_ok, hud_reasons = validate_hud_card_date_consistency(
@@ -2130,6 +2256,7 @@ def render_atmosphere_video(
                             )
 
                 seg_out = tmp_dir / f"seg_{idx:03d}.mp4"
+                is_text_graphic_plate = used_plate_shot in _HEADERED_DOC_PLATES
                 segment_paths.append(
                     _render_segment_for_rotation(
                         chosen_src,
@@ -2140,7 +2267,8 @@ def render_atmosphere_video(
                         height=height,
                         fps=fps,
                         encoder=selected_encoder,
-                        zoom_max=1.06,
+                        zoom_max=1.02 if is_text_graphic_plate else 1.06,
+                        center_pan=is_text_graphic_plate,
                         overlay_png=overlay_png,
                         crossfade_sec=fade_d,
                         logger=log,
@@ -2154,13 +2282,17 @@ def render_atmosphere_video(
             if not plan_ok:
                 log.warning("Auditoría de ritmo visual documental reportó advertencias: %s", "; ".join(plan_reasons))
 
+            # Transición limpia con fade-out completo a negro (250ms) + fade-in (250ms) para evitar
+            # texto superpuesto/fantasma entre tarjetas y timelines documentales.
+            doc_xfade_sec = min(fade_d, 0.50)
             _compose_crossfaded_segments(
                 segment_paths,
                 audio,
                 dst,
                 audio_duration=audio_duration,
                 segment_duration=seg_dur,
-                crossfade_sec=fade_d,
+                crossfade_sec=doc_xfade_sec,
+                xfade_transition="fadeblack",
                 width=width,
                 height=height,
                 fps=fps,
@@ -2244,6 +2376,13 @@ def render_atmosphere_video(
                     segment_index=idx,
                     total_segments=segment_count,
                 )
+                thematic_mode = resolve_sleep_thematic_mode(
+                    seg_theme,
+                    scene=active_scene,
+                    blueprint=blueprint,
+                    environment_lock=blueprint.environment_lock if blueprint is not None else None,
+                    sleep_scene_bible=blueprint.sleep_scene_bible if blueprint is not None else None,
+                )
                 plate_path = render_sleep_atmosphere_plate(
                     tmp_dir / f"sleep_plate_{idx:03d}.png",
                     theme=seg_theme,
@@ -2254,6 +2393,7 @@ def render_atmosphere_video(
                     environment_lock=blueprint.environment_lock if blueprint is not None else None,
                     sleep_scene_bible=blueprint.sleep_scene_bible if blueprint is not None else None,
                     scene_visual_type=scene_visual_type,
+                    thematic_mode=thematic_mode,
                 )
                 seg_out = tmp_dir / f"sleep_seg_{idx:03d}.mp4"
                 segment_paths.append(
@@ -2269,7 +2409,11 @@ def render_atmosphere_video(
                         zoom_max=SLEEP_KEN_BURNS_ZOOM_MAX,
                         overlay_png=None,
                         allow_hflip=False,
-                        subtle_hearth_pulse=(scene_visual_type == "warm_hearth_interior"),
+                        subtle_hearth_pulse=(
+                            scene_visual_type == "warm_hearth_interior"
+                            and thematic_mode not in {"space_station", "ocean_night", "night_window"}
+                        ),
+                        sleep_thematic_mode=thematic_mode,
                         logger=log,
                     )
                 )
@@ -2367,6 +2511,13 @@ def render_atmosphere_video(
             else []
         )
 
+        anti_band = build_anti_banding_filter(
+            selected_encoder,
+            for_dark_gradients=(channel_mode == "sleep_history"),
+            intermediate=False,
+        )
+        final_fmt = f"{anti_band},format=yuv420p" if anti_band else "format=yuv420p"
+
         if enable_waveform or dim_filters:
             fc_parts = ["[0:v]vignette=PI/4[bg]"]
             v_cur = "bg"
@@ -2382,13 +2533,13 @@ def render_atmosphere_video(
                     f"showwaves=s={wave_w}x{wave_h}:mode=cline:rate={fps}:colors=white@0.55[wave]"
                 )
                 fc_parts.append(
-                    f"[{v_cur}][wave]overlay=(W-w)/2:H-h-{wave_margin}:shortest=1,format=yuv420p[v]"
+                    f"[{v_cur}][wave]overlay=(W-w)/2:H-h-{wave_margin}:shortest=1,{final_fmt}[v]"
                 )
             else:
-                fc_parts.append(f"[{v_cur}]format=yuv420p[v]")
+                fc_parts.append(f"[{v_cur}]{final_fmt}[v]")
             cmd.extend(["-filter_complex", ";".join(fc_parts), "-map", "[v]"])
         else:
-            cmd.extend(["-vf", "vignette=PI/4,format=yuv420p", "-map", "0:v:0"])
+            cmd.extend(["-vf", f"vignette=PI/4,{final_fmt}", "-map", "0:v:0"])
 
         if include_audio:
             cmd.extend(["-map", "1:a:0"])

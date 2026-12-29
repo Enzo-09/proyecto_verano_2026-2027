@@ -417,7 +417,7 @@ def test_audio_pipeline_strips_numbered_headers_before_tts(tmp_path: Path) -> No
                 scene_id=2,
                 narration_text=(
                     "Scene 2: Final Log\n"
-                    '2. No official record confirms the rumor. [music] "Unclosed quote'
+                    '2. No official record confirms the rumor. [music] "Unclosed quote.'
                 ),
                 visual_prompt="Old logbook",
                 mood="somber",

@@ -67,9 +67,11 @@ assets:
     tags:
       - cozy_rain
       - modern_window
+      - night_window
       - rain
       - night_city
-    environments: []
+    environments:
+      - night_window
     exclude_eras:
       - ancient_rome
       - ancient_greece
@@ -80,6 +82,7 @@ assets:
       - 18th_century
       - 19th_century
     exclude_environments:
+      - space_station
       - snow_mountains
       - volcanic_climate
       - cabin_woods
@@ -98,8 +101,10 @@ assets:
       - cozy_rain
       - night_rain
       - modern_window
+      - night_window
       - rain
-    environments: []
+    environments:
+      - night_window
     exclude_eras:
       - ancient_rome
       - ancient_greece
@@ -108,6 +113,7 @@ assets:
       - medieval
       - renaissance
     exclude_environments:
+      - space_station
       - snow_mountains
       - volcanic_climate
       - cabin_woods

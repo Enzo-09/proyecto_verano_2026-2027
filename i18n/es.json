@@ -1,0 +1,85 @@
+{
+  "html_lang": "es",
+  "labels": {
+    "archive_log": "REGISTRO DE ARCHIVO",
+    "evidence_file_prefix": "EXPEDIENTE #",
+    "key_evidence": "EVIDENCIA CLAVE",
+    "date": "FECHA",
+    "location": "UBICACIÓN",
+    "period": "PERÍODO",
+    "subject": "ASUNTO",
+    "subjects": "ASUNTO",
+    "status": "ESTADO",
+    "record": "REGISTRO",
+    "unresolved": "SIN RESOLVER",
+    "open_dossier": "EXPEDIENTE ABIERTO",
+    "under_review": "EN REVISIÓN",
+    "confirmed_record": "REGISTRO CONFIRMADO",
+    "archival_record": "REGISTRO DE ARCHIVO",
+    "archive_excerpt": "EXTRACTO DE ARCHIVO",
+    "core_mystery": "MISTERIO CENTRAL",
+    "radio_transmission": "TRANSMISIÓN DE RADIO",
+    "field_log": "REGISTRO DE CAMPO",
+    "archival_field_log": "REGISTRO DE ARCHIVO",
+    "archival_field": "ARCHIVO HISTÓRICO",
+    "bearing": "RUMBO",
+    "index": "ÍNDICE",
+    "evidence_card_page_title": "Expediente de Evidencia",
+    "chapters_header": "Capítulos:",
+    "chapter_intro": "Introducción",
+    "chapter_part": "Parte",
+    "sleep_history_suffix": "| Historia para Dormir"
+  },
+  "months": {
+    "full": {
+      "01": "enero",
+      "02": "febrero",
+      "03": "marzo",
+      "04": "abril",
+      "05": "mayo",
+      "06": "junio",
+      "07": "julio",
+      "08": "agosto",
+      "09": "septiembre",
+      "10": "octubre",
+      "11": "noviembre",
+      "12": "diciembre"
+    },
+    "upper": {
+      "01": "ENERO",
+      "02": "FEBRERO",
+      "03": "MARZO",
+      "04": "ABRIL",
+      "05": "MAYO",
+      "06": "JUNIO",
+      "07": "JULIO",
+      "08": "AGOSTO",
+      "09": "SEPTIEMBRE",
+      "10": "OCTUBRE",
+      "11": "NOVIEMBRE",
+      "12": "DICIEMBRE"
+    },
+    "title": {
+      "01": "Enero",
+      "02": "Febrero",
+      "03": "Marzo",
+      "04": "Abril",
+      "05": "Mayo",
+      "06": "Junio",
+      "07": "Julio",
+      "08": "Agosto",
+      "09": "Septiembre",
+      "10": "Octubre",
+      "11": "Noviembre",
+      "12": "Diciembre"
+    }
+  },
+  "era": {
+    "bc": "a. C.",
+    "ad": "d. C."
+  },
+  "date_formats": {
+    "full_date": "{day} de {month} de {year}",
+    "month_year": "{month} de {year}"
+  }
+}

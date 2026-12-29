@@ -1,0 +1,85 @@
+{
+  "html_lang": "en",
+  "labels": {
+    "archive_log": "ARCHIVE LOG",
+    "evidence_file_prefix": "EVIDENCE FILE #",
+    "key_evidence": "KEY EVIDENCE",
+    "date": "DATE",
+    "location": "LOCATION",
+    "period": "PERIOD",
+    "subject": "SUBJECT",
+    "subjects": "SUBJECTS",
+    "status": "STATUS",
+    "record": "RECORD",
+    "unresolved": "UNRESOLVED",
+    "open_dossier": "OPEN DOSSIER",
+    "under_review": "UNDER REVIEW",
+    "confirmed_record": "CONFIRMED RECORD",
+    "archival_record": "ARCHIVAL RECORD",
+    "archive_excerpt": "ARCHIVE EXCERPT",
+    "core_mystery": "CORE MYSTERY",
+    "radio_transmission": "RADIO TRANSMISSION",
+    "field_log": "FIELD LOG",
+    "archival_field_log": "ARCHIVAL FIELD LOG",
+    "archival_field": "ARCHIVAL FIELD",
+    "bearing": "BEARING",
+    "index": "INDEX",
+    "evidence_card_page_title": "Evidence Card",
+    "chapters_header": "Chapters:",
+    "chapter_intro": "Introduction",
+    "chapter_part": "Part",
+    "sleep_history_suffix": "| Sleep History"
+  },
+  "months": {
+    "full": {
+      "01": "January",
+      "02": "February",
+      "03": "March",
+      "04": "April",
+      "05": "May",
+      "06": "June",
+      "07": "July",
+      "08": "August",
+      "09": "September",
+      "10": "October",
+      "11": "November",
+      "12": "December"
+    },
+    "upper": {
+      "01": "JANUARY",
+      "02": "FEBRUARY",
+      "03": "MARCH",
+      "04": "APRIL",
+      "05": "MAY",
+      "06": "JUNE",
+      "07": "JULY",
+      "08": "AUGUST",
+      "09": "SEPTEMBER",
+      "10": "OCTOBER",
+      "11": "NOVEMBER",
+      "12": "DECEMBER"
+    },
+    "title": {
+      "01": "January",
+      "02": "February",
+      "03": "March",
+      "04": "April",
+      "05": "May",
+      "06": "June",
+      "07": "July",
+      "08": "August",
+      "09": "September",
+      "10": "October",
+      "11": "November",
+      "12": "December"
+    }
+  },
+  "era": {
+    "bc": "BC",
+    "ad": "AD"
+  },
+  "date_formats": {
+    "full_date": "{month} {day}, {year}",
+    "month_year": "{month} {year}"
+  }
+}

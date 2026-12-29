@@ -18,6 +18,7 @@ from typing import Annotated, Any
 from pydantic import AfterValidator, Field, ValidationError, model_validator
 
 from src.db import create_job, get_job, init_db, update_job_stage
+from src.i18n import is_spanish_language, normalize_language_code, t
 from src.models import (
     AudioManifest,
     ChannelConfig,
@@ -27,6 +28,7 @@ from src.models import (
     NonBlankStr,
     ScriptBlueprint,
     ScriptDocument,
+    StoryBible,
     StrictModel,
     load_json_model,
     save_json_model,
@@ -36,6 +38,7 @@ from src.utils import get_logger, load_effective_channel_config
 
 SCRIPT_FILENAME = "02_script.json"
 HISTORICAL_CARD_FILENAME = "02a_historical_card.json"
+STORY_BIBLE_FILENAME = "02a_story_bible.json"
 BLUEPRINT_FILENAME = "02a_blueprint.json"
 AUDIO_MANIFEST_FILENAME = "03_audio_manifest.json"
 METADATA_FILENAME = "06_metadata.json"
@@ -45,6 +48,7 @@ PROMPT_PACKAGING_METADATA_RETRY = "04_package_metadata_retry.md"
 
 DEFAULT_AUTO_CHAPTER_INTERVAL_SEC = 300
 MIN_EYEBROW_WORDS = 2
+IDEAL_MAX_EYEBROW_WORDS = 4
 MAX_EYEBROW_WORDS = 5
 MIN_HOOK_WORDS = 2
 MAX_HOOK_WORDS = 4
@@ -408,6 +412,8 @@ class PackageMetadataLLMOutput(StrictModel):
 
 
 _WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9À-ÿ]+(?:['’][A-Za-z0-9À-ÿ]+)?")
+_TYPOGRAPHIC_SEPARATOR_RE = re.compile(r"[·•|/\-–—]+")
+_EYEBROW_REDUNDANT_TEMPORAL_FILLERS = frozenset({"late", "early", "mid", "century", "the"})
 _EYEBROW_SEGMENT_SPLIT_RE = re.compile(r"\s*(?:[·•|/]|\s[-–—]\s)\s*")
 _BARE_NUMBER_SEGMENT_RE = re.compile(r"^#?\s*(\d+(?:[.,]\d+)?)\s*$")
 _BC_TO_AD_RANGE_RE = re.compile(
@@ -557,6 +563,250 @@ def _truncate_eyebrow_safely(eyebrow: str, max_words: int = MAX_EYEBROW_WORDS) -
     return _truncate_eyebrow_words(cleaned, max_words).upper()
 
 
+def _strip_eyebrow_redundant_fillers(segment: str) -> str:
+    """Elimina relleno temporal redundante (`Late`, `Early`, `Mid`, `Century`, `The`) de un segmento."""
+    tokens = _extract_word_tokens(segment)
+    kept = [tok for tok in tokens if tok.casefold() not in _EYEBROW_REDUNDANT_TEMPORAL_FILLERS]
+    while len(kept) > 1 and kept[-1].casefold() in _EYEBROW_DANGLING_TOKENS:
+        kept.pop()
+    return " ".join(kept)
+
+
+def _eyebrow_segment_specificity_score(segment: str) -> tuple[int, int, int]:
+    """Puntúa la especificidad de una mitad de eyebrow (prioriza año/era + ubicación concreta)."""
+    tokens = _extract_word_tokens(segment)
+    has_year_or_ordinal = int(any(any(ch.isdigit() for ch in tok) for tok in tokens))
+    has_era_marker = int(any(tok.casefold() in {"bc", "bce", "ad", "ce"} for tok in tokens))
+    ideal_len_bonus = int(MIN_EYEBROW_WORDS <= len(tokens) <= IDEAL_MAX_EYEBROW_WORDS)
+    return (has_year_or_ordinal, has_era_marker, ideal_len_bonus)
+
+
+def _extract_short_period_from_timeframe(timeframe: str) -> str:
+    """Extrae un año o período ultracorto (1–2 palabras) desde `StoryBible.canonical_timeframe`."""
+    cleaned = " ".join(timeframe.strip().split())
+    if not cleaned:
+        return ""
+    # Ej.: "1250-1150 BC" / "1250–1150 BC" -> "1250 BC"
+    m_bc_range = re.search(
+        r"\b(\d{1,4})\s*[-–—]\s*\d{1,4}\s*(BC|BCE|AD|CE)\b",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m_bc_range:
+        return f"{m_bc_range.group(1)} {m_bc_range.group(2).upper()}"
+    # Ej.: "1250 BC" / "48 BCE"
+    m_single_era = re.search(r"\b(\d{1,4})\s*(BC|BCE|AD|CE)\b", cleaned, re.IGNORECASE)
+    if m_single_era:
+        return f"{m_single_era.group(1)} {m_single_era.group(2).upper()}"
+    # Ej.: "13th Century BC" -> "13TH BC"
+    m_century = re.search(
+        r"\b(\d{1,2}(?:st|nd|rd|th)?)\s*(?:century\s*)?(BC|BCE|AD|CE)\b",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m_century:
+        return f"{m_century.group(1).upper()} {m_century.group(2).upper()}"
+    # Ej.: "1828-1833" -> "1828"
+    m_year = _FOUR_DIGIT_YEAR_RE.search(cleaned)
+    if m_year:
+        return m_year.group(1)
+    # Fallback: nombre de período sin relleno temporal, máx. 2 palabras
+    stripped = _strip_eyebrow_redundant_fillers(cleaned) or cleaned
+    words = _extract_word_tokens(stripped)[:2]
+    while len(words) > 1 and words[-1].casefold() in _EYEBROW_DANGLING_TOKENS:
+        words.pop()
+    return " ".join(words).upper()
+
+
+def _extract_short_location_from_story_bible(location: str) -> str:
+    """Extrae el lugar principal corto (1–2 palabras) desde `StoryBible.canonical_location`."""
+    cleaned = " ".join(location.strip().split())
+    if not cleaned:
+        return ""
+    first_part = re.split(r"[,/|·•]+", cleaned)[0].strip()
+    stripped = _strip_eyebrow_redundant_fillers(first_part) or first_part
+    words = _extract_word_tokens(stripped)
+    if not words:
+        return ""
+    kept = words[:2]
+    while len(kept) > 1 and kept[-1].casefold() in _EYEBROW_DANGLING_TOKENS:
+        kept.pop()
+    return " ".join(kept).upper()
+
+
+def build_story_bible_eyebrow(story_bible: StoryBible) -> str:
+    """Construye un eyebrow ultracorto (2–4 palabras) `<año_o_periodo_corto> · <lugar_principal_corto>` desde `StoryBible`."""
+    period = _extract_short_period_from_timeframe(story_bible.canonical_timeframe)
+    location = _extract_short_location_from_story_bible(story_bible.canonical_location)
+
+    if period and location:
+        period_words = _extract_word_tokens(period)
+        loc_words = _extract_word_tokens(location)
+        if len(period_words) + len(loc_words) > IDEAL_MAX_EYEBROW_WORDS:
+            budget_loc = max(1, IDEAL_MAX_EYEBROW_WORDS - len(period_words))
+            loc_words = loc_words[:budget_loc]
+            while len(loc_words) > 1 and loc_words[-1].casefold() in _EYEBROW_DANGLING_TOKENS:
+                loc_words.pop()
+            location = " ".join(loc_words).upper()
+        if location and location.casefold() != period.casefold():
+            combined = f"{period} · {location}"
+            if MIN_EYEBROW_WORDS <= count_eyebrow_words(combined) <= IDEAL_MAX_EYEBROW_WORDS:
+                return combined
+
+    for single in (period, location):
+        if single and MIN_EYEBROW_WORDS <= count_eyebrow_words(single) <= IDEAL_MAX_EYEBROW_WORDS:
+            return single
+
+    subj_words = _extract_word_tokens(
+        _strip_eyebrow_redundant_fillers(story_bible.canonical_subject) or story_bible.canonical_subject
+    )
+    if period and subj_words:
+        budget = max(1, IDEAL_MAX_EYEBROW_WORDS - count_eyebrow_words(period))
+        short_subj = " ".join(subj_words[:budget]).upper()
+        candidate = f"{period} · {short_subj}"
+        if MIN_EYEBROW_WORDS <= count_eyebrow_words(candidate) <= IDEAL_MAX_EYEBROW_WORDS:
+            return candidate
+    if len(subj_words) >= MIN_EYEBROW_WORDS:
+        return " ".join(subj_words[:IDEAL_MAX_EYEBROW_WORDS]).upper()
+    return period or location
+
+
+def compact_thumbnail_eyebrow(
+    eyebrow: str,
+    *,
+    story_bible: StoryBible | None = None,
+    historical_card: HistoricalCard | None = None,
+    blueprint: ScriptBlueprint | None = None,
+    script_title: str = "",
+) -> str:
+    """Compacta determinísticamente `thumbnail_eyebrow` a 2–5 palabras (ideal 2–4) antes de fallar el job.
+
+    Estrategia en cascada:
+    1. Elimina relleno temporal redundante (`Late`, `Early`, `Mid`, `Century`, `The`) si supera 5 palabras.
+    2. Si tiene separador `·` (o `•`), recorta cada lado a un máximo de 2 palabras (o conserva la mitad más específica).
+    3. Como último recurso, construye `<año_o_periodo_corto> · <lugar_principal_corto>` desde `StoryBible`
+       (o `HistoricalCard` / `ScriptBlueprint` / título) truncado limpiamente a 2–4 palabras.
+    """
+    cleaned = " ".join((eyebrow or "").strip().strip(_ENCLOSING_QUOTES).split())
+    if cleaned and _has_bare_number_without_unit(cleaned) is not None:
+        cleaned = _strip_bare_number_segments(cleaned)
+
+    effective_story_bible = story_bible or (blueprint.story_bible if blueprint is not None else None)
+    word_count = count_eyebrow_words(cleaned)
+
+    if (
+        MIN_EYEBROW_WORDS <= word_count <= MAX_EYEBROW_WORDS
+        and not _has_dangling_eyebrow_ending(cleaned)
+        and not _has_broad_date_range(cleaned)
+    ):
+        return cleaned
+
+    if word_count > MAX_EYEBROW_WORDS:
+        has_middot = "·" in cleaned or "•" in cleaned
+        if has_middot:
+            raw_segments = [seg.strip() for seg in re.split(r"\s*[·•]\s*", cleaned) if seg.strip()]
+            # Paso 1: eliminar relleno temporal redundante por segmento
+            stripped_segments = [
+                seg_clean for seg in raw_segments if (seg_clean := _strip_eyebrow_redundant_fillers(seg))
+            ]
+            candidate_step1 = " · ".join(stripped_segments)
+            if (
+                MIN_EYEBROW_WORDS <= count_eyebrow_words(candidate_step1) <= MAX_EYEBROW_WORDS
+                and not _has_dangling_eyebrow_ending(candidate_step1)
+                and not _has_broad_date_range(candidate_step1)
+            ):
+                return candidate_step1
+
+            # Paso 2: recortar cada lado a un máximo de 2 palabras
+            base_segments = stripped_segments or raw_segments
+            trimmed_sides: list[str] = []
+            for seg in base_segments:
+                seg_tokens = _extract_word_tokens(seg)
+                if not seg_tokens:
+                    continue
+                kept = list(seg_tokens[:2])
+                while len(kept) > 1 and kept[-1].casefold() in _EYEBROW_DANGLING_TOKENS:
+                    kept.pop()
+                if kept:
+                    trimmed_sides.append(" ".join(kept))
+
+            if len(trimmed_sides) > 2:
+                ranked = sorted(
+                    enumerate(trimmed_sides),
+                    key=lambda item: _eyebrow_segment_specificity_score(item[1]),
+                    reverse=True,
+                )
+                top_two = [seg for _, seg in sorted(ranked[:2], key=lambda item: item[0])]
+                trimmed_sides = top_two
+
+            candidate_step2 = " · ".join(trimmed_sides)
+            if (
+                MIN_EYEBROW_WORDS <= count_eyebrow_words(candidate_step2) <= MAX_EYEBROW_WORDS
+                and not _has_dangling_eyebrow_ending(candidate_step2)
+                and not _has_broad_date_range(candidate_step2)
+            ):
+                return candidate_step2
+
+            # Si sigue excediendo o quedó inválido, quedarse con la mitad más específica
+            best_half = max(
+                base_segments,
+                key=_eyebrow_segment_specificity_score,
+                default="",
+            )
+            if best_half:
+                best_trimmed = _truncate_eyebrow_words(best_half, IDEAL_MAX_EYEBROW_WORDS)
+                if (
+                    MIN_EYEBROW_WORDS <= count_eyebrow_words(best_trimmed) <= MAX_EYEBROW_WORDS
+                    and not _has_dangling_eyebrow_ending(best_trimmed)
+                    and not _has_broad_date_range(best_trimmed)
+                ):
+                    return best_trimmed
+        else:
+            step1_plain = _strip_eyebrow_redundant_fillers(cleaned)
+            if (
+                MIN_EYEBROW_WORDS <= count_eyebrow_words(step1_plain) <= MAX_EYEBROW_WORDS
+                and not _has_dangling_eyebrow_ending(step1_plain)
+                and not _has_broad_date_range(step1_plain)
+            ):
+                return step1_plain
+            trimmed_plain = _truncate_eyebrow_words(step1_plain or cleaned, IDEAL_MAX_EYEBROW_WORDS)
+            if (
+                MIN_EYEBROW_WORDS <= count_eyebrow_words(trimmed_plain) <= MAX_EYEBROW_WORDS
+                and not _has_dangling_eyebrow_ending(trimmed_plain)
+                and not _has_broad_date_range(trimmed_plain)
+            ):
+                return trimmed_plain
+
+    # Último recurso: construir desde StoryBible -> HistoricalCard -> ScriptBlueprint -> script_title
+    if effective_story_bible is not None:
+        sb_eyebrow = build_story_bible_eyebrow(effective_story_bible)
+        if MIN_EYEBROW_WORDS <= count_eyebrow_words(sb_eyebrow) <= MAX_EYEBROW_WORDS:
+            return sb_eyebrow
+
+    if historical_card is not None:
+        hc_eyebrow = build_historical_eyebrow(historical_card)
+        if MIN_EYEBROW_WORDS <= count_eyebrow_words(hc_eyebrow) <= MAX_EYEBROW_WORDS:
+            return hc_eyebrow
+
+    if blueprint is not None and blueprint.era_and_setting.strip():
+        era_eyebrow = _truncate_eyebrow_safely(
+            _strip_eyebrow_redundant_fillers(blueprint.era_and_setting) or blueprint.era_and_setting,
+            IDEAL_MAX_EYEBROW_WORDS,
+        )
+        if MIN_EYEBROW_WORDS <= count_eyebrow_words(era_eyebrow) <= MAX_EYEBROW_WORDS:
+            return era_eyebrow
+
+    if script_title.strip():
+        title_eyebrow = _truncate_eyebrow_safely(
+            _strip_eyebrow_redundant_fillers(script_title) or script_title,
+            IDEAL_MAX_EYEBROW_WORDS,
+        )
+        if MIN_EYEBROW_WORDS <= count_eyebrow_words(title_eyebrow) <= MAX_EYEBROW_WORDS:
+            return title_eyebrow
+
+    return cleaned
+
+
 def build_historical_eyebrow(historical_card: HistoricalCard) -> str:
     """Construye un badge superior verificado (2–5 palabras) desde `02a_historical_card.json`.
 
@@ -566,6 +816,10 @@ def build_historical_eyebrow(historical_card: HistoricalCard) -> str:
     date_label = " ".join(historical_card.thumbnail_date_label.strip().split())
     if not date_label or _has_broad_date_range(date_label):
         date_label = " ".join(historical_card.exact_period.strip().split())
+    if count_eyebrow_words(date_label) > MAX_EYEBROW_WORDS:
+        date_label = _strip_eyebrow_redundant_fillers(date_label) or _truncate_eyebrow_words(
+            date_label, IDEAL_MAX_EYEBROW_WORDS
+        )
 
     loc_parts = [part.strip() for part in historical_card.specific_location.split(",") if part.strip()]
     date_words = _extract_word_tokens(date_label)
@@ -670,16 +924,33 @@ def resolve_verified_eyebrow(
     return cleaned
 
 
-def _ensure_sleep_history_suffix(title: str) -> str:
-    """Garantiza que un título de `sleep_history` termine consistentemente en `| Sleep History`."""
+def _sleep_history_suffix_for_language(language: str | None = "en") -> str:
+    return t("labels.sleep_history_suffix", language)
+
+
+def _has_sleep_history_suffix(title: str, language: str | None = "en") -> bool:
+    if _SLEEP_HISTORY_SUFFIX_RE.search(title):
+        return True
+    if is_spanish_language(language):
+        return bool(re.search(r"\|\s*(?:historia(?:s)?\s+para\s+dormir|relatos?\s+para\s+dormir)\s*$", title, re.IGNORECASE))
+    return False
+
+
+def _strip_sleep_history_suffix(title: str) -> str:
+    cleaned = _SLEEP_HISTORY_SUFFIX_RE.sub("", title)
+    cleaned = re.sub(r"\|\s*(?:historia(?:s)?\s+para\s+dormir|relatos?\s+para\s+dormir)\s*$", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
+
+
+def _ensure_sleep_history_suffix(title: str, *, language: str | None = "en") -> str:
+    """Garantiza que un título de `sleep_history` termine consistentemente en el sufijo del idioma."""
     cleaned = " ".join(title.strip().split())
     if not cleaned:
         return cleaned
-    if _SLEEP_HISTORY_SUFFIX_RE.search(cleaned):
-        base = _SLEEP_HISTORY_SUFFIX_RE.sub("", cleaned).strip(" |-—–:")
-        return f"{base} {_SLEEP_HISTORY_SUFFIX}" if base else cleaned
-    base = _SLEEP_ALT_SUFFIX_RE.sub("", cleaned).strip(" |-—–:")
-    return f"{base} {_SLEEP_HISTORY_SUFFIX}" if base else cleaned
+    suffix = _sleep_history_suffix_for_language(language)
+    base = _strip_sleep_history_suffix(cleaned)
+    base = _SLEEP_ALT_SUFFIX_RE.sub("", base).strip(" |-—–:")
+    return f"{base} {suffix}" if base else cleaned
 
 
 def _strip_trailing_dash_year_range(title: str) -> str:
@@ -902,7 +1173,7 @@ def validate_titles_individually(
                 "escribí un título real de YouTube orientado a CTR y búsqueda."
             )
 
-        title_without_sleep = _SLEEP_HISTORY_SUFFIX_RE.sub("", title).strip()
+        title_without_sleep = _strip_sleep_history_suffix(title)
         norm_title = normalize_entity_text(title_without_sleep)
         if norm_eyebrow and norm_title == norm_eyebrow:
             item_errors.append(
@@ -922,9 +1193,10 @@ def validate_titles_individually(
                     "concreto del episodio."
                 )
 
-        if channel_cfg.channel_mode == "sleep_history" and not _SLEEP_HISTORY_SUFFIX_RE.search(title):
+        if channel_cfg.channel_mode == "sleep_history" and not _has_sleep_history_suffix(title, channel_cfg.language):
+            expected_suffix = _sleep_history_suffix_for_language(channel_cfg.language)
             item_errors.append(
-                f"El título #{idx + 1} ({title!r}) debe terminar en `| Sleep History` de forma consistente "
+                f"El título #{idx + 1} ({title!r}) debe terminar en `{expected_suffix}` de forma consistente "
                 "para el canal `sleep_history`."
             )
 
@@ -961,8 +1233,15 @@ def validate_title_options(
 
 
 def _extract_word_tokens(text: str) -> list[str]:
-    normalized = re.sub(r"_+", " ", text.strip().strip(_ENCLOSING_QUOTES))
+    """Extrae palabras reales ignorando separadores tipográficos (`·`, `|`, `-`, `—`, `/`)."""
+    cleaned = _TYPOGRAPHIC_SEPARATOR_RE.sub(" ", text.strip().strip(_ENCLOSING_QUOTES))
+    normalized = re.sub(r"_+", " ", cleaned)
     return _WORD_TOKEN_RE.findall(normalized)
+
+
+def count_eyebrow_words(text: str) -> int:
+    """Cuenta palabras en un eyebrow ignorando separadores tipográficos (`·`, `|`, `-`, `—`, `/`)."""
+    return len(_extract_word_tokens(text))
 
 
 def _normalize_match_text(text: str) -> str:
@@ -979,11 +1258,18 @@ def validate_thumbnail_eyebrow(
 ) -> list[str]:
     """Valida determinísticamente `thumbnail_eyebrow` contra largo, ficha histórica y eslóganes del canal."""
     errors: list[str] = []
-    words = _extract_word_tokens(eyebrow)
-    if len(words) < MIN_EYEBROW_WORDS or len(words) > MAX_EYEBROW_WORDS:
+    word_count = count_eyebrow_words(eyebrow)
+    if word_count < MIN_EYEBROW_WORDS:
+        missing = MIN_EYEBROW_WORDS - word_count
         errors.append(
             f"`thumbnail_eyebrow` debe tener entre {MIN_EYEBROW_WORDS} y {MAX_EYEBROW_WORDS} palabras "
-            f"(recibido: {len(words)} en {eyebrow!r})."
+            f"(recibido: {word_count} en {eyebrow!r}; faltan {missing} palabra(s))."
+        )
+    elif word_count > MAX_EYEBROW_WORDS:
+        excess = word_count - MAX_EYEBROW_WORDS
+        errors.append(
+            f"`thumbnail_eyebrow` debe tener entre {MIN_EYEBROW_WORDS} y {MAX_EYEBROW_WORDS} palabras "
+            f"(recibido: {word_count} en {eyebrow!r}; sobran {excess} palabra(s))."
         )
 
     if _has_broad_date_range(eyebrow):
@@ -1141,10 +1427,17 @@ def validate_thumbnail_hook(
     """Valida determinísticamente `thumbnail_hook` (largo, lista negra, contradicciones y entidades ancla)."""
     errors: list[str] = []
     words = _extract_word_tokens(hook)
-    if len(words) < MIN_HOOK_WORDS or len(words) > MAX_HOOK_WORDS:
+    if len(words) < MIN_HOOK_WORDS:
+        missing = MIN_HOOK_WORDS - len(words)
         errors.append(
             f"`thumbnail_hook` debe tener entre {MIN_HOOK_WORDS} y {MAX_HOOK_WORDS} palabras "
-            f"(recibido: {len(words)} en {hook!r})."
+            f"(recibido: {len(words)} en {hook!r}; faltan {missing} palabra(s))."
+        )
+    elif len(words) > MAX_HOOK_WORDS:
+        excess = len(words) - MAX_HOOK_WORDS
+        errors.append(
+            f"`thumbnail_hook` debe tener entre {MIN_HOOK_WORDS} y {MAX_HOOK_WORDS} palabras "
+            f"(recibido: {len(words)} en {hook!r}; sobran {excess} palabra(s))."
         )
 
     norm_hook = _normalize_match_text(hook)
@@ -1233,9 +1526,13 @@ def _truncate_title_cleanly(title: str, max_chars: int = MAX_YOUTUBE_TITLE_CHARS
 
     suffix = ""
     base = cleaned
+    m_es_sleep = re.search(r"\|\s*(?:historia(?:s)?\s+para\s+dormir|relatos?\s+para\s+dormir)\s*$", cleaned, re.IGNORECASE)
     if _SLEEP_HISTORY_SUFFIX_RE.search(cleaned):
         suffix = f" {_SLEEP_HISTORY_SUFFIX}"
         base = _SLEEP_HISTORY_SUFFIX_RE.sub("", cleaned).strip(" |-—–:")
+    elif m_es_sleep:
+        suffix = f" {m_es_sleep.group(0).strip()}"
+        base = cleaned[: m_es_sleep.start()].strip(" |-—–:")
 
     budget = max(12, max_chars - len(suffix))
     words = base.split()
@@ -1259,6 +1556,7 @@ def _sanitize_package_output_after_retry(
     channel_cfg: ChannelConfig,
     blueprint: ScriptBlueprint | None = None,
     historical_card: HistoricalCard | None = None,
+    story_bible: StoryBible | None = None,
     script_title: str = "",
 ) -> PackageMetadataLLMOutput:
     """Sanitiza automáticamente límites de longitud/formato en `PackageMetadataLLMOutput` tras agotar reintento.
@@ -1269,37 +1567,56 @@ def _sanitize_package_output_after_retry(
     """
     logger = get_logger(__name__)
     updates: dict[str, Any] = {}
+    effective_story_bible = story_bible or (blueprint.story_bible if blueprint is not None else None)
 
-    # 1. `thumbnail_eyebrow`: asegurar 2-5 palabras, sin números sueltos sin unidad, sin cortar ciudades y con fecha verificada
+    # 1. `thumbnail_eyebrow`: compactar determinísticamente (2–5 palabras, ideal 2–4) antes de fallar el job
     eyebrow_errors = validate_thumbnail_eyebrow(
         candidate.thumbnail_eyebrow,
         channel_cfg,
         historical_card=historical_card,
     )
     if eyebrow_errors:
-        fallback_eyebrow = ""
+        eyebrow_candidates: list[str] = []
+        compacted = compact_thumbnail_eyebrow(
+            candidate.thumbnail_eyebrow,
+            story_bible=effective_story_bible,
+            historical_card=historical_card,
+            blueprint=blueprint,
+            script_title=script_title or candidate.title,
+        )
+        if compacted:
+            eyebrow_candidates.append(compacted)
         if historical_card is not None:
-            fallback_eyebrow = build_historical_eyebrow(historical_card)
-        else:
-            cleaned_no_bare = _strip_bare_number_segments(candidate.thumbnail_eyebrow)
-            words = _extract_word_tokens(cleaned_no_bare)
-            if MIN_EYEBROW_WORDS <= len(words) <= MAX_EYEBROW_WORDS:
-                fallback_eyebrow = cleaned_no_bare
-            elif len(words) > MAX_EYEBROW_WORDS:
-                fallback_eyebrow = _truncate_eyebrow_safely(cleaned_no_bare, MAX_EYEBROW_WORDS)
-            elif blueprint is not None and blueprint.era_and_setting.strip():
-                era_trimmed = _truncate_eyebrow_safely(blueprint.era_and_setting, MAX_EYEBROW_WORDS)
-                if len(_extract_word_tokens(era_trimmed)) >= MIN_EYEBROW_WORDS:
-                    fallback_eyebrow = era_trimmed
-            if not fallback_eyebrow:
-                title_trimmed = _truncate_eyebrow_safely(script_title or candidate.title, MAX_EYEBROW_WORDS)
-                if len(_extract_word_tokens(title_trimmed)) >= MIN_EYEBROW_WORDS:
-                    fallback_eyebrow = title_trimmed
-        if fallback_eyebrow and not validate_thumbnail_eyebrow(
-            fallback_eyebrow, channel_cfg, historical_card=historical_card
-        ):
+            hc_eyebrow = build_historical_eyebrow(historical_card)
+            if hc_eyebrow:
+                eyebrow_candidates.append(hc_eyebrow)
+        if effective_story_bible is not None:
+            sb_eyebrow = build_story_bible_eyebrow(effective_story_bible)
+            if sb_eyebrow:
+                eyebrow_candidates.append(sb_eyebrow)
+        if blueprint is not None and blueprint.era_and_setting.strip():
+            era_trimmed = _truncate_eyebrow_safely(blueprint.era_and_setting, IDEAL_MAX_EYEBROW_WORDS)
+            if era_trimmed:
+                eyebrow_candidates.append(era_trimmed)
+        title_trimmed = _truncate_eyebrow_safely(script_title or candidate.title, IDEAL_MAX_EYEBROW_WORDS)
+        if title_trimmed:
+            eyebrow_candidates.append(title_trimmed)
+
+        fallback_eyebrow = ""
+        for cand in eyebrow_candidates:
+            if not validate_thumbnail_eyebrow(cand, channel_cfg, historical_card=historical_card):
+                fallback_eyebrow = cand
+                break
+        if not fallback_eyebrow:
+            # Si la única discrepancia fue con `historical_card` pero el eyebrow compactado/Story Bible es válido en largo/formato:
+            for cand in eyebrow_candidates:
+                if not validate_thumbnail_eyebrow(cand, channel_cfg, historical_card=None):
+                    fallback_eyebrow = cand
+                    break
+
+        if fallback_eyebrow:
             logger.warning(
-                "Sanitizando `thumbnail_eyebrow` tras reintento: %r -> %r",
+                "Compactando/sanitizando `thumbnail_eyebrow` tras reintento (sin abortar `package`): %r -> %r",
                 candidate.thumbnail_eyebrow,
                 fallback_eyebrow,
             )
@@ -1315,7 +1632,7 @@ def _sanitize_package_output_after_retry(
             text = _ESSAY_DOCUMENTARY_TITLE_RE.sub("", text).strip(" :-—–")
             text = _strip_trailing_dash_year_range(text)
         elif channel_cfg.channel_mode == "sleep_history":
-            text = _ensure_sleep_history_suffix(text)
+            text = _ensure_sleep_history_suffix(text, language=channel_cfg.language)
         return _truncate_title_cleanly(text, MAX_YOUTUBE_TITLE_CHARS)
 
     def _rebuild_unique_title(base_seed: str, seen_keys: set[str], slot_idx: int) -> str:
@@ -1555,7 +1872,7 @@ def _generate_deterministic_fallback_titles(
             candidate = _ESSAY_DOCUMENTARY_TITLE_RE.sub("", candidate).strip(" :-—–")
             candidate = _strip_trailing_dash_year_range(candidate)
         elif channel_cfg.channel_mode == "sleep_history":
-            candidate = _ensure_sleep_history_suffix(candidate)
+            candidate = _ensure_sleep_history_suffix(candidate, language=channel_cfg.language)
         candidate = _truncate_title_cleanly(candidate, MAX_YOUTUBE_TITLE_CHARS)
         if not candidate or "·" in candidate or "•" in candidate:
             continue
@@ -1575,13 +1892,50 @@ def _build_retry_user_prompt(
     title_errors_by_idx: dict[int, list[str]],
     other_errors: list[str],
     allowed_entities: list[str],
+    rejected_eyebrow: str | None = None,
+    eyebrow_errors: list[str] | None = None,
+    rejected_hook: str | None = None,
+    hook_errors: list[str] | None = None,
+    language: str = "en",
 ) -> str:
-    """Construye el prompt de reintento desde `prompts/04_package_metadata_retry.md`, soportando reparación parcial de títulos."""
+    """Construye el prompt de reintento desde `prompts/04_package_metadata_retry.md`, guiando solo campos inválidos."""
     all_violations: list[str] = []
     for idx in sorted(title_errors_by_idx):
         all_violations.extend(title_errors_by_idx[idx])
     all_violations.extend(other_errors)
     violations_block = "\n".join(f"- {v}" for v in all_violations)
+
+    guided_lines: list[str] = []
+    if eyebrow_errors and rejected_eyebrow is not None:
+        ew_count = count_eyebrow_words(rejected_eyebrow)
+        delta_note = ""
+        if ew_count > MAX_EYEBROW_WORDS:
+            delta_note = f" (sobran {ew_count - MAX_EYEBROW_WORDS} palabra(s); objetivo: 2 a 4 palabras, máximo 5)"
+        elif ew_count < MIN_EYEBROW_WORDS:
+            delta_note = f" (faltan {MIN_EYEBROW_WORDS - ew_count} palabra(s); objetivo: 2 a 4 palabras, máximo 5)"
+        guided_lines.append(
+            f"- Campo inválido `thumbnail_eyebrow`: valor rechazado={rejected_eyebrow!r} "
+            f"({ew_count} palabras{delta_note}). Motivo: {'; '.join(eyebrow_errors)}"
+        )
+    if hook_errors and rejected_hook is not None:
+        hw_count = len(_extract_word_tokens(rejected_hook))
+        delta_note = ""
+        if hw_count > MAX_HOOK_WORDS:
+            delta_note = f" (sobran {hw_count - MAX_HOOK_WORDS} palabra(s); objetivo: 2 a 4 palabras)"
+        elif hw_count < MIN_HOOK_WORDS:
+            delta_note = f" (faltan {MIN_HOOK_WORDS - hw_count} palabra(s); objetivo: 2 a 4 palabras)"
+        guided_lines.append(
+            f"- Campo inválido `thumbnail_hook`: valor rechazado={rejected_hook!r} "
+            f"({hw_count} palabras{delta_note}). Motivo: {'; '.join(hook_errors)}"
+        )
+
+    invalid_fields_guidance = ""
+    if guided_lines:
+        invalid_fields_guidance = (
+            "DETALLE DE CAMPOS INVÁLIDOS A REESCRIBIR (reescribí SOLO estos campos y conservá intactos los demás):\n"
+            + "\n".join(guided_lines)
+            + "\n"
+        )
 
     valid_indices = [i for i in range(len(all_titles)) if i not in title_errors_by_idx]
     invalid_indices = sorted(title_errors_by_idx)
@@ -1608,20 +1962,24 @@ def _build_retry_user_prompt(
             + "\n"
         )
 
-    retry_template_path = prompts_dir / PROMPT_PACKAGING_METADATA_RETRY
+    retry_template_path = prompts_dir / _resolve_localized_prompt_file(
+        prompts_dir, PROMPT_PACKAGING_METADATA_RETRY, language
+    )
     if retry_template_path.is_file():
         return _render_prompt(
             prompts_dir,
             PROMPT_PACKAGING_METADATA_RETRY,
+            language=language,
             violations_block=violations_block,
+            invalid_fields_guidance=invalid_fields_guidance,
             partial_title_instructions=partial_title_instructions,
             allowed_entities_block=allowed_entities_block,
         )
 
     return (
         f"Tu respuesta anterior violó estas reglas obligatorias:\n{violations_block}\n"
-        f"{partial_title_instructions}\n{allowed_entities_block}"
-        "Corregí únicamente esos errores y devolvé el JSON válido completo."
+        f"{invalid_fields_guidance}{partial_title_instructions}\n{allowed_entities_block}"
+        "Reescribí únicamente los campos inválidos y devolvé el JSON válido completo."
     )
 
 
@@ -1863,9 +2221,7 @@ def format_timestamp(seconds: int | float) -> str:
 
 
 def _default_chapter_labels(language: str) -> tuple[str, str]:
-    if language.strip().lower().startswith("en"):
-        return "Introduction", "Part"
-    return "Introducción", "Parte"
+    return t("labels.chapter_intro", language), t("labels.chapter_part", language)
 
 
 def compute_chapters(
@@ -1963,7 +2319,7 @@ def build_description_with_chapters(
     body = _strip_trailing_chapters(raw_description)
     if not chapters:
         return body or raw_description.strip()
-    header = "Chapters:" if language.strip().lower().startswith("en") else "Capítulos:"
+    header = t("labels.chapters_header", language)
     block = format_chapters_block(chapters)
     if not body:
         return f"{header}\n{block}"
@@ -1993,8 +2349,23 @@ def merge_tags(
     return merged
 
 
+def _resolve_localized_prompt_file(prompts_dir: Path, filename: str, language: str | None) -> str:
+    lang_code = normalize_language_code(language) if language else "en"
+    if lang_code != "en":
+        localized = f"{lang_code}/{filename}"
+        if (prompts_dir / localized).is_file():
+            return localized
+    return filename
+
+
 def _render_prompt(prompts_dir: Path, filename: str, **variables: object) -> str:
-    path = prompts_dir / filename
+    lang_val = variables.get("language")
+    resolved_file = _resolve_localized_prompt_file(
+        prompts_dir,
+        filename,
+        lang_val if isinstance(lang_val, str) else None,
+    )
+    path = prompts_dir / resolved_file
     if not path.is_file():
         raise FileNotFoundError(f"Prompt no encontrado: {path}")
     text = path.read_text(encoding="utf-8")
@@ -2131,11 +2502,12 @@ def _build_five_title_options(
     story_title: str = "",
     era_and_setting: str = "",
     channel_mode: str = "archive_documentary",
+    language: str = "en",
 ) -> list[str]:
     """Normaliza `title` + `title_variants` a una lista exacta de 5 opciones limpias para `MetadataDocument`.
 
     Nunca concatena metadata con guiones largos y rangos de años (`— 1845–1848`), y en
-    `sleep_history` asegura el sufijo consistente `| Sleep History` en las 5 opciones.
+    `sleep_history` asegura el sufijo consistente del idioma en las 5 opciones.
     """
     del era_and_setting  # Nunca concatenar `era_and_setting` como sufijo de metadata en títulos.
     options: list[str] = []
@@ -2148,7 +2520,7 @@ def _build_five_title_options(
         if channel_mode == "archive_documentary":
             cleaned = _strip_trailing_dash_year_range(cleaned)
         elif channel_mode == "sleep_history":
-            cleaned = _ensure_sleep_history_suffix(cleaned)
+            cleaned = _ensure_sleep_history_suffix(cleaned, language=language)
         return _truncate_title_cleanly(cleaned, MAX_YOUTUBE_TITLE_CHARS)
 
     def _push(candidate: str) -> None:
@@ -2196,6 +2568,7 @@ def generate_metadata(
     run_dir = Path(runs_dir) / job_id
     script_path = run_dir / SCRIPT_FILENAME
     historical_card_path = run_dir / HISTORICAL_CARD_FILENAME
+    story_bible_path = run_dir / STORY_BIBLE_FILENAME
     blueprint_path = run_dir / BLUEPRINT_FILENAME
     audio_manifest_path = run_dir / AUDIO_MANIFEST_FILENAME
     metadata_path = run_dir / METADATA_FILENAME
@@ -2249,6 +2622,15 @@ def generate_metadata(
             historical_card = load_json_model(HistoricalCard, historical_card_path)
         except ValidationError as exc:
             logger.warning("`%s` inválido; se continuará sin ficha histórica: %s", historical_card_path, exc)
+
+    story_bible: StoryBible | None = None
+    if story_bible_path.is_file():
+        try:
+            story_bible = load_json_model(StoryBible, story_bible_path)
+        except ValidationError as exc:
+            logger.warning("`%s` inválido; se continuará sin Story Bible: %s", story_bible_path, exc)
+    if story_bible is None and blueprint is not None and blueprint.story_bible is not None:
+        story_bible = blueprint.story_bible
 
     chapters = compute_chapters(script, audio_manifest, auto_interval_sec=auto_interval_sec)
     chapters_block = format_chapters_block(chapters)
@@ -2340,24 +2722,20 @@ def generate_metadata(
             historical_card=historical_card,
             script_title=script.title,
         )
-        other_errors: list[str] = []
-        other_errors.extend(
-            validate_thumbnail_eyebrow(
-                candidate.thumbnail_eyebrow,
-                resolved_channel,
-                historical_card=historical_card,
-            )
+        eyebrow_errors = validate_thumbnail_eyebrow(
+            candidate.thumbnail_eyebrow,
+            resolved_channel,
+            historical_card=historical_card,
         )
-        other_errors.extend(
-            validate_thumbnail_hook(
-                candidate.thumbnail_hook,
-                anchor_entities=candidate.thumbnail_anchor_entities,
-                blueprint=blueprint,
-                historical_card=historical_card,
-                title=candidate.title,
-                script_title=script.title,
-            )
+        hook_errors = validate_thumbnail_hook(
+            candidate.thumbnail_hook,
+            anchor_entities=candidate.thumbnail_anchor_entities,
+            blueprint=blueprint,
+            historical_card=historical_card,
+            title=candidate.title,
+            script_title=script.title,
         )
+        other_errors: list[str] = [*eyebrow_errors, *hook_errors]
         violations: list[str] = []
         for idx in sorted(title_errors_by_idx):
             violations.extend(title_errors_by_idx[idx])
@@ -2380,6 +2758,7 @@ def generate_metadata(
                 channel_cfg=resolved_channel,
                 blueprint=blueprint,
                 historical_card=historical_card,
+                story_bible=story_bible,
                 script_title=script.title,
             )
             sanitized_candidate = _recover_titles_with_deterministic_fallback(
@@ -2397,6 +2776,23 @@ def generate_metadata(
                 historical_card=historical_card,
                 script_title=script.title,
             )
+            # Si tras compactar/reconstruir el eyebrow la única diferencia restante es el token de fecha de `historical_card`
+            # pero el eyebrow cumple 2–5 palabras y formato limpio, loguear WARNING sin abortar `package`.
+            if remaining_violations and all(
+                v.startswith("`thumbnail_eyebrow`") and "no incluye la fecha verificada" in v
+                for v in remaining_violations
+            ) and not validate_thumbnail_eyebrow(
+                sanitized_candidate.thumbnail_eyebrow,
+                resolved_channel,
+                historical_card=None,
+            ):
+                logger.warning(
+                    "Job %s: usando `thumbnail_eyebrow` compactado/fallback %r pese a diferencia de formato con `historical_card`: %s",
+                    job_id,
+                    sanitized_candidate.thumbnail_eyebrow,
+                    "; ".join(remaining_violations),
+                )
+                remaining_violations = []
             if not remaining_violations:
                 package_output = sanitized_candidate
                 break
@@ -2422,6 +2818,11 @@ def generate_metadata(
             title_errors_by_idx=title_errors_by_idx,
             other_errors=other_errors,
             allowed_entities=allowed_entities,
+            rejected_eyebrow=candidate.thumbnail_eyebrow,
+            eyebrow_errors=eyebrow_errors,
+            rejected_hook=candidate.thumbnail_hook,
+            hook_errors=hook_errors,
+            language=resolved_channel.language,
         )
 
     resolved_thumb = (
@@ -2434,6 +2835,7 @@ def generate_metadata(
             package_output.title_variants,
             story_title=script.title,
             channel_mode=resolved_channel.channel_mode,
+            language=resolved_channel.language,
         )
         final_description = build_description_with_chapters(
             package_output.description,

@@ -1,4 +1,4 @@
-Estás escribiendo el Bloque {{block_index}}/{{total_blocks}} para "{{channel_name}}" (modo: {{channel_mode}}, idioma: {{language}}, español fluido y evocador para escuchar de noche).
+Estás escribiendo el Bloque {{block_index}}/{{total_blocks}} para "{{channel_name}}" (modo: {{channel_mode}}, idioma: {{language}}, español neutro latinoamericano fluido y pausado para escuchar de noche).
 
 ANCLAJE Y BEAT DE ESTE BLOQUE:
 - Tema: "{{topic}}" | Protagonista: "{{protagonist_entity}}" | Escenario/momento: "{{era_and_setting}}"
@@ -6,23 +6,24 @@ ANCLAJE Y BEAT DE ESTE BLOQUE:
 - Detalles clave: {{scene_key_facts}}
 - Detalles exclusivos de esta escena: {{assigned_exclusive_facts}}
 
-CONTINUIDAD COMPACTA:
+CONTINUIDAD FÍSICA Y LEDGER ANTI-REPETICIÓN:
 - Resumen previo (1 línea): {{last_two_sentences}}
-- Escenario/objetos activos: {{active_props_and_setting}}
-- Ya cubierto (NO repetir): {{covered_facts}}
-- Imágenes ya usadas: {{used_imagery}}
+- Estado físico y escenario activo (ubicación, postura, ropa, luz, clima y objetos): {{active_props_and_setting}}
+- Ya cubierto (NO repetir ni reiniciar): {{covered_facts}}
+- Últimas imágenes, metáforas y adjetivos sensoriales usados (NO reutilizar en bloques consecutivos): {{used_imagery}}
 
-REGLAS COMPACTAS ("RELATOS NOCTURNOS"):
-1. Suspenso y terror psicológico suave, ritmo pausado y atmósfera sensorial nítida; mantené la misma perspectiva (1.ª o 3.ª persona cercana) desde el Bloque 1.
-2. En Bloque 1, gancho inmediato en los primeros 15 segundos sin revelar el giro final; en bloques posteriores, continuá sin reiniciar ni volver a presentar personajes o lugares.
-3. Prohibido gore o violencia gráfica explícita; el miedo nace de lo sugerido y la incertidumbre.
-4. Español oral natural para TTS (frases de 10–24 palabras, sin markdown ni corchetes, sin clichés de IA como "el silencio era ensordecedor" o "en el corazón de..."). Extensión: {{target_words}} palabras (+/- 10%).
+REGLAS OBLIGATORIAS ("RELATOS NOCTURNOS"):
+1. ESPAÑOL NATIVO NEUTRO LATINOAMERICANO: sin modismos forzados ni español de España salvo que el perfil lo pida. PROHIBIDOS calcos del inglés ("tomas un paso", "en el sentido tradicional", "una elección sartorial poco común", "haciendo su camino") y clichés de IA ("el aire era denso", "un silencio ensordecedor", "sin embargo, el destino...", "el silencio era ensordecedor", "en el corazón de...").
+2. PERSPECTIVA Y RITMO: segunda persona inmersiva o primera persona cercana, manteniendo estrictamente la misma perspectiva elegida en el Bloque 1. Ritmo pausado, vocabulario sensorial variado y cero gore o violencia gráfica explícita.
+3. CONTINUIDAD FÍSICA ESTRICTA: respeta exactamente el estado físico del bloque previo (ubicación, postura, prendas, luz, clima y objetos). Si cambia la ubicación o la luz, escribe una transición física clara y creíble. No repitas las últimas 3 metáforas, adjetivos sensoriales ni verbos de apertura en bloques consecutivos.
+4. PUNTUACIÓN AMIGABLE PARA TTS: oraciones claras de 10 a 24 palabras; evita paréntesis anidados, exceso de rayas (—) y abreviaturas ambiguas (escribe "número", "kilómetros", "metros", "años", "doctor"). Sin Markdown ni corchetes.
+5. CIERRE OBLIGATORIO: el bloque DEBE cerrar en oración completa terminada en punto (.), signo de interrogación (?) o exclamación (!), respetando siempre los signos de apertura ¿ y ¡ cuando corresponda. Extensión objetivo: {{target_words}} palabras (+/- 10%).
 
-Devolvé ÚNICAMENTE JSON válido:
+Devuelve ÚNICAMENTE JSON válido:
 {
   "narration_text": "string",
   "updated_rolling_summary": "1 oración breve (<= 25 palabras) resumiendo hasta este bloque",
-  "updated_active_props_and_setting": "lugar, hora, clima/luz y objetos activos",
+  "updated_active_props_and_setting": "ubicación exacta, postura, prendas, fuente de luz, clima y objetos activos al cierre",
   "new_facts_or_names_introduced": ["personajes, lugares o pistas nuevas"],
-  "used_imagery": ["imágenes sensoriales nocturnas usadas aquí"]
+  "used_imagery": ["metáforas, adjetivos sensoriales y verbos de apertura usados aquí para el ledger anti-repetición"]
 }

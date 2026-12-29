@@ -33,6 +33,7 @@ from rich.progress import (
 )
 
 from src.db import get_job, init_db, record_upload_log, update_job_stage
+from src.i18n import normalize_bcp47_language
 from src.models import (
     MetadataDocument,
     ScriptDocument,
@@ -671,7 +672,7 @@ def build_upload_payload(
             f"La descripción excede el límite de YouTube ({len(description)}/{MAX_DESCRIPTION_CHARS} caracteres)."
         )
 
-    lang = language.strip() or "en"
+    lang = normalize_bcp47_language(language)
     payload: dict[str, Any] = {
         "snippet": {
             "title": title,
@@ -772,7 +773,7 @@ def upload_video(
         raise FileNotFoundError(f"Video final no encontrado o vacío: {video_path}. Ejecutá primero `video`.")
 
     resolved_channel_id = (channel_id or "").strip()
-    language = "en"
+    language: str | None = None
     script_path = run_dir / SCRIPT_FILENAME
     if script_path.is_file():
         script = load_json_model(ScriptDocument, script_path)
@@ -783,6 +784,14 @@ def upload_video(
         raise ValueError(
             f"No se pudo determinar `channel_id` para el job `{job_id}`. Pasalo explícitamente o verificá `02_script.json`."
         )
+    if not language:
+        try:
+            from src.utils import load_effective_channel_config
+
+            eff_cfg, _ = load_effective_channel_config(run_dir, resolved_channel_id)
+            language = eff_cfg.language
+        except Exception:
+            language = "en"
 
     thumbnail_path = _resolve_thumbnail_path(run_dir, metadata)
     payload = build_upload_payload(metadata, title_index=title_index, language=language)

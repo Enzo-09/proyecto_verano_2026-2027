@@ -1,4 +1,4 @@
-Estás escribiendo el Bloque {{block_index}}/{{total_blocks}} para "{{channel_name}}" (modo: {{channel_mode}}, idioma: {{language}}, español natural y directo como confesión real).
+Estás escribiendo el Bloque {{block_index}}/{{total_blocks}} para "{{channel_name}}" (modo: {{channel_mode}}, idioma: {{language}}, español neutro latinoamericano conversacional, ágil y natural).
 
 ANCLAJE Y BEAT DE ESTE BLOQUE:
 - Tema: "{{topic}}" | Protagonista ("yo"): "{{protagonist_entity}}" | Entorno: "{{era_and_setting}}"
@@ -8,17 +8,18 @@ ANCLAJE Y BEAT DE ESTE BLOQUE:
 
 CONTINUIDAD COMPACTA:
 - Resumen previo (1 línea): {{last_two_sentences}}
-- Escenario/objetos activos: {{active_props_and_setting}}
-- Ya cubierto (NO repetir): {{covered_facts}}
-- Imágenes ya usadas: {{used_imagery}}
+- Escenario y pruebas activas: {{active_props_and_setting}}
+- Ya cubierto (NO repetir ni resumir otra vez): {{covered_facts}}
+- Detalles visuales ya usados: {{used_imagery}}
 
-REGLAS COMPACTAS ("CONFESIONES DE VENGANZA"):
-1. Primera persona obligatoria ("yo", "me", "mi"), ritmo ágil, tensión emocional real y diálogo natural; cada bloque avanza la escalada o el karma legal/social sin repetir lo ya contado.
-2. En Bloque 1, gancho directo en los primeros 10 segundos exponiendo la traición; en el bloque final, cierre claro con desenlace de cada persona.
-3. Prohibido incitar a delitos o violencia física; revancha basada en pruebas, contratos, reglas legales o karma social.
-4. Español oral natural para TTS (frases de 10–24 palabras, sin markdown ni corchetes, sin clichés de IA como "el silencio era ensordecedor" o "en el corazón de..."). Extensión: {{target_words}} palabras (+/- 10%).
+REGLAS OBLIGATORIAS ("CONFESIONES DE VENGANZA"):
+1. ESPAÑOL NATIVO CONVERSACIONAL: español neutro latinoamericano, ágil y directo (sin modismos forzados ni español de España salvo que el perfil lo pida). PROHIBIDOS calcos del inglés ("tomas un paso", "en el sentido tradicional", "una elección sartorial poco común", "haciendo su camino") y clichés de IA ("el aire era denso", "un silencio ensordecedor", "el silencio era ensordecedor", "sin embargo, el destino...", "en el corazón de...").
+2. PRIMERA PERSONA Y GANCHO: primera persona obligatoria ("yo", "me", "mi"). En el Bloque 1, abre con un gancho fuerte en los primeros 10 a 15 segundos exponiendo la traición exacta; en bloques posteriores, avanza la historia sin repetir hechos ni re-presentar personajes. En el último bloque, cierra con el desenlace claro de cada persona.
+3. CONTENIDO SEGURO: prohibido incitar a delitos o violencia física; toda revancha se apoya en pruebas, contratos, normas legales o karma social.
+4. PUNTUACIÓN AMIGABLE PARA TTS: frases naturales de 10 a 22 palabras; evita paréntesis anidados, exceso de rayas (—) que corten la cadencia o el subtítulo, y abreviaturas ambiguas (escribe "número", "kilómetros", "metros", "años", "doctor"). Sin Markdown ni corchetes.
+5. CIERRE OBLIGATORIO: el bloque DEBE terminar en oración completa con punto (.), signo de interrogación (?) o exclamación (!), respetando siempre los signos de apertura ¿ y ¡ cuando corresponda. Extensión objetivo: {{target_words}} palabras (+/- 10%).
 
-Devolvé ÚNICAMENTE JSON válido:
+Devuelve ÚNICAMENTE JSON válido:
 {
   "narration_text": "string",
   "updated_rolling_summary": "1 oración breve (<= 25 palabras) resumiendo hasta este bloque",

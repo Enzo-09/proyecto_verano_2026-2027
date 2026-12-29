@@ -1,8 +1,8 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="{{html_lang}}">
 <head>
   <meta charset="UTF-8" />
-  <title>Evidence Card — {{subject_header}}</title>
+  <title>{{page_title}} — {{subject_header}}</title>
   <style>
     * {
       box-sizing: border-box;
@@ -18,7 +18,7 @@
         radial-gradient(circle at 50% 42%, rgba(217, 145, 58, 0.16), transparent 52%),
         linear-gradient(180deg, #0c1016 0%, #161b24 100%);
       color: #f4f6fa;
-      font-family: "DejaVu Sans", "Liberation Sans", sans-serif;
+      font-family: "DejaVu Sans", "Liberation Sans", "Noto Sans", sans-serif;
     }
 
     .frame {
@@ -197,7 +197,7 @@
   <main class="frame">
     <section class="evidence-card" data-file-number="{{file_number}}">
       <header class="card-header">
-        <div class="file-tag">EVIDENCE FILE #{{file_number}} &middot; {{subject_header}}</div>
+        <div class="file-tag">{{evidence_file_prefix}}{{file_number}} &middot; {{subject_header}}</div>
         <div class="date-stamp">{{date}}</div>
       </header>
 
@@ -205,25 +205,25 @@
 
       <div class="meta-grid">
         <div class="meta-cell">
-          <span class="meta-label">DATE</span>
+          <span class="meta-label">{{label_date}}</span>
           <span class="meta-value">{{date}}</span>
         </div>
         <div class="meta-cell">
-          <span class="meta-label">LOCATION</span>
+          <span class="meta-label">{{label_location}}</span>
           <span class="meta-value">{{location}}</span>
         </div>
         <div class="meta-cell">
-          <span class="meta-label">SUBJECTS</span>
+          <span class="meta-label">{{label_subjects}}</span>
           <span class="meta-value">{{subjects}}</span>
         </div>
         <div class="meta-cell">
-          <span class="meta-label">STATUS</span>
+          <span class="meta-label">{{label_status}}</span>
           <span class="status-badge">{{status}}</span>
         </div>
       </div>
 
       <div class="evidence-section">
-        <div class="section-kicker">KEY EVIDENCE</div>
+        <div class="section-kicker">{{label_key_evidence}}</div>
         <ul class="evidence-list">
           {{key_evidence_items}}
         </ul>

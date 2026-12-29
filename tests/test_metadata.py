@@ -12,7 +12,10 @@ from src.metadata_gen import (
     MetadataLLMOutput,
     PackageMetadataLLMOutput,
     build_description_with_chapters,
+    build_story_bible_eyebrow,
+    compact_thumbnail_eyebrow,
     compute_chapters,
+    count_eyebrow_words,
     format_chapters_block,
     format_timestamp,
     generate_metadata,
@@ -41,6 +44,9 @@ from src.models import (
     ScriptBlueprint,
     ScriptDocument,
     SourceConfig,
+    StoryBible,
+    StoryBibleSceneOutlineItem,
+    StoryBibleTimelineEntry,
     TTSConfig,
     VisualConfig,
     load_json_model,
@@ -1584,6 +1590,224 @@ def test_partial_title_repair_and_fallback_when_one_of_five_titles_fails(
     # 3. `thumbnail_hook` de 5 palabras cayó en fallback limpio de 2 a 4 palabras
     assert result.metadata.thumbnail_hook is not None
     assert 2 <= len(result.metadata.thumbnail_hook.split()) <= 4
+
+
+def _bronze_age_story_bible() -> StoryBible:
+    return StoryBible(
+        canonical_subject="Late Bronze Age Collapse",
+        canonical_location="Aegean Sea, Eastern Mediterranean",
+        canonical_timeframe="1250-1150 BC",
+        verified_timeline=[
+            StoryBibleTimelineEntry(date="1250 BC", event="Mycenaean palaces fortify citadels."),
+            StoryBibleTimelineEntry(date="1177 BC", event="Sea Peoples clash with Egypt."),
+        ],
+        canonical_entities=["Aegean Sea", "Cyprus", "Mycenae", "Hittite Empire"],
+        scene_outline=[
+            StoryBibleSceneOutlineItem(
+                scene_index=1,
+                scene_title="Collapse of the Aegean Palaces",
+                narrative_focus="The sudden fall of Bronze Age kingdoms.",
+                time_window="1250 BC-1150 BC",
+            ),
+        ],
+    )
+
+
+def test_eyebrow_word_counter_ignores_typographic_separators() -> None:
+    """El contador de palabras ignora separadores tipográficos (`·`, `|`, `-`, `—`, `/`)."""
+    assert count_eyebrow_words("Late Bronze Age · 13th Century BC") == 6
+    assert count_eyebrow_words("1250 BC · AEGEAN") == 3
+    assert count_eyebrow_words("1250 BC | AEGEAN") == 3
+    assert count_eyebrow_words("1250 BC - AEGEAN") == 3
+    assert count_eyebrow_words("1250 BC — AEGEAN") == 3
+    assert count_eyebrow_words("1250 BC / AEGEAN") == 3
+    assert count_eyebrow_words("1250 BC · AEGEAN SEA") == 4
+    assert count_eyebrow_words("AEGEAN") == 1
+    assert count_eyebrow_words(" · | - — / ") == 0
+
+
+def test_validate_and_compact_eyebrow_six_words_one_word_and_valid_four_words() -> None:
+    """Cubre 'Late Bronze Age · 13th Century BC' (6 palabras), 1 palabra y 4 palabras válidas."""
+    channel = _sample_channel().model_copy(update={"channel_mode": "archive_documentary"})
+    story_bible = _bronze_age_story_bible()
+
+    # 1. Caso de 6 palabras: 'Late Bronze Age · 13th Century BC'
+    errs_six = validate_thumbnail_eyebrow("Late Bronze Age · 13th Century BC", channel)
+    assert errs_six
+    assert any("recibido: 6" in e and "sobran 1 palabra(s)" in e for e in errs_six)
+
+    compacted_six = compact_thumbnail_eyebrow(
+        "Late Bronze Age · 13th Century BC",
+        story_bible=story_bible,
+    )
+    assert compacted_six == "Bronze Age · 13th BC"
+    assert count_eyebrow_words(compacted_six) == 4
+    assert validate_thumbnail_eyebrow(compacted_six, channel) == []
+
+    # 1b. Caso donde tras quitar relleno aún excede 5 palabras -> recorta cada lado de `·` a máx. 2 palabras
+    compacted_long_middot = compact_thumbnail_eyebrow(
+        "Ancient Mediterranean Bronze Collapse · Eastern Aegean Sea Empire",
+        story_bible=story_bible,
+    )
+    assert count_eyebrow_words(compacted_long_middot) <= 4
+    assert "·" in compacted_long_middot
+    assert validate_thumbnail_eyebrow(compacted_long_middot, channel) == []
+
+    # 2. Caso de 1 palabra: 'AEGEAN' -> rechazado con faltan 1 palabra(s) y reconstruido desde Story Bible (2-4 palabras)
+    errs_one = validate_thumbnail_eyebrow("AEGEAN", channel)
+    assert errs_one
+    assert any("recibido: 1" in e and "faltan 1 palabra(s)" in e for e in errs_one)
+
+    compacted_one = compact_thumbnail_eyebrow("AEGEAN", story_bible=story_bible)
+    assert compacted_one == "1250 BC · AEGEAN SEA"
+    assert 2 <= count_eyebrow_words(compacted_one) <= 4
+    assert validate_thumbnail_eyebrow(compacted_one, channel) == []
+
+    # 3. Caso válido de 4 palabras: '1250 BC · AEGEAN SEA' -> pasa intacto
+    assert validate_thumbnail_eyebrow("1250 BC · AEGEAN SEA", channel) == []
+    assert compact_thumbnail_eyebrow("1250 BC · AEGEAN SEA", story_bible=story_bible) == "1250 BC · AEGEAN SEA"
+    assert build_story_bible_eyebrow(story_bible) == "1250 BC · AEGEAN SEA"
+
+
+def test_generate_metadata_guided_retry_and_deterministic_eyebrow_fallback_no_abort(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Si `thumbnail_eyebrow` excede 5 palabras o tiene 1 palabra tras reintento, compacta/reconstruye con WARNING sin abortar."""
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test.db"
+    init_db(db_path)
+    doc_channel = _sample_channel().model_copy(update={"channel_mode": "archive_documentary"})
+    story_bible = _bronze_age_story_bible()
+
+    def _seed_job(job_id: str) -> None:
+        run_dir = runs_dir / job_id
+        save_json_model(story_bible, run_dir / "02a_story_bible.json")
+        save_json_model(
+            ScriptDocument(
+                job_id=job_id,
+                channel_id=doc_channel.channel_id,
+                title="The Late Bronze Age Collapse in the Aegean",
+                language="en",
+                target_duration_sec=60,
+                scenes=[
+                    Scene(
+                        scene_id=1,
+                        chapter_title="Palaces in Flames",
+                        narration_text="Around 1250 BC, kingdoms across the Aegean Sea and Cyprus began to collapse.",
+                        visual_prompt="Bronze Age Aegean citadel at dusk",
+                        mood="mysterious",
+                    )
+                ],
+            ),
+            run_dir / "02_script.json",
+        )
+        save_json_model(
+            AudioManifest(
+                voice_clean_path="v.wav",
+                master_audio_path="m.wav",
+                duration_sec=60.0,
+                lufs_measured=-15.0,
+                scene_timings=[SceneTiming(scene_id=1, start_ms=0, end_ms=60_000)],
+            ),
+            run_dir / "03_audio_manifest.json",
+        )
+
+    base_payload = {
+        "title": "Why Did the Aegean Bronze Age Collapse Overnight?",
+        "title_variants": [
+            "The Late Bronze Age Collapse: How Aegean Kingdoms Fell",
+            "What Destroyed the Mycenaean Palaces Around 1250 BC?",
+            "1250 BC: The Silent Fall of the Aegean Sea",
+            "The Collapse of the Bronze Age",
+        ],
+        "thumbnail_eyebrow": "Late Bronze Age · 13th Century BC",
+        "thumbnail_hook": "EMPIRES VANISHED",
+        "thumbnail_anchor_entities": ["Aegean", "Bronze Age"],
+        "thumbnail_bg_prompt": "Ancient Bronze Age Aegean palace on coastal cliff at dusk on the right, dark shadow on the left, no text",
+        "description": "Around 1250 BC, civilizations across the Aegean Sea collapsed in a single generation.",
+        "tags": ["bronze age collapse", "aegean", "ancient history"],
+    }
+
+    # Caso A: 6 palabras persistentes tras reintento -> reintento guiado + compactación determinista + WARNING (NO aborta)
+    _seed_job("20261229_eyebrow_6w")
+    fake_llm_6w = FakeLLM(
+        [
+            LLMResponse(content=base_payload, input_tokens=200, output_tokens=100, model="local", estimated_cost_usd=0.0),  # type: ignore[arg-type]
+            LLMResponse(content=base_payload, input_tokens=200, output_tokens=100, model="local", estimated_cost_usd=0.0),  # type: ignore[arg-type]
+        ]
+    )
+    with caplog.at_level("WARNING"):
+        res_6w = generate_metadata(
+            "20261229_eyebrow_6w",
+            channel_cfg=doc_channel,
+            runs_dir=runs_dir,
+            prompts_dir=PROMPTS_DIR,
+            db_path=db_path,
+            llm=fake_llm_6w,
+        )
+
+    assert len(fake_llm_6w.calls) == 2
+    system_prompt = str(fake_llm_6w.calls[0]["system"])
+    assert "1250 BC · AEGEAN" in system_prompt
+    assert "BRONZE AGE · CYPRUS" in system_prompt
+
+    retry_prompt = str(fake_llm_6w.calls[1]["prompt"])
+    assert "Late Bronze Age · 13th Century BC" in retry_prompt
+    assert "sobran 1 palabra(s)" in retry_prompt
+    assert "reescribí SOLO estos campos" in retry_prompt
+
+    assert res_6w.metadata.thumbnail_eyebrow == "Bronze Age · 13th BC"
+    assert 2 <= count_eyebrow_words(res_6w.metadata.thumbnail_eyebrow or "") <= 5
+    assert any("Compactando/sanitizando `thumbnail_eyebrow`" in rec.message for rec in caplog.records)
+
+    # Caso B: 1 palabra persistente tras reintento -> reintento guiado + fallback Story Bible + WARNING (NO aborta)
+    caplog.clear()
+    _seed_job("20261229_eyebrow_1w")
+    payload_1w = {**base_payload, "thumbnail_eyebrow": "AEGEAN"}
+    fake_llm_1w = FakeLLM(
+        [
+            LLMResponse(content=payload_1w, input_tokens=200, output_tokens=100, model="local", estimated_cost_usd=0.0),  # type: ignore[arg-type]
+            LLMResponse(content=payload_1w, input_tokens=200, output_tokens=100, model="local", estimated_cost_usd=0.0),  # type: ignore[arg-type]
+        ]
+    )
+    with caplog.at_level("WARNING"):
+        res_1w = generate_metadata(
+            "20261229_eyebrow_1w",
+            channel_cfg=doc_channel,
+            runs_dir=runs_dir,
+            prompts_dir=PROMPTS_DIR,
+            db_path=db_path,
+            llm=fake_llm_1w,
+        )
+
+    assert len(fake_llm_1w.calls) == 2
+    retry_prompt_1w = str(fake_llm_1w.calls[1]["prompt"])
+    assert "'AEGEAN'" in retry_prompt_1w
+    assert "faltan 1 palabra(s)" in retry_prompt_1w
+    assert res_1w.metadata.thumbnail_eyebrow == "1250 BC · AEGEAN SEA"
+    assert 2 <= count_eyebrow_words(res_1w.metadata.thumbnail_eyebrow or "") <= 4
+    assert any("Compactando/sanitizando `thumbnail_eyebrow`" in rec.message for rec in caplog.records)
+
+    # Caso C: eyebrow válido de 4 palabras -> pasa en intento 1 sin reintento ni fallback
+    _seed_job("20261229_eyebrow_4w")
+    payload_4w = {**base_payload, "thumbnail_eyebrow": "1250 BC · AEGEAN SEA"}
+    fake_llm_4w = FakeLLM(
+        [
+            LLMResponse(content=payload_4w, input_tokens=200, output_tokens=100, model="local", estimated_cost_usd=0.0),  # type: ignore[arg-type]
+        ]
+    )
+    res_4w = generate_metadata(
+        "20261229_eyebrow_4w",
+        channel_cfg=doc_channel,
+        runs_dir=runs_dir,
+        prompts_dir=PROMPTS_DIR,
+        db_path=db_path,
+        llm=fake_llm_4w,
+    )
+    assert len(fake_llm_4w.calls) == 1
+    assert res_4w.metadata.thumbnail_eyebrow == "1250 BC · AEGEAN SEA"
+
 
 
 

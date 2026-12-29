@@ -279,14 +279,33 @@ class StoryBibleTimelineEntry(StrictModel):
         return sanitize_placeholder_date(value)
 
 
+class StoryBibleVerifiedFactGroup(StrictModel):
+    """Bloque de hechos verificados agrupados por evento o expedición para evitar mezclar listas/tripulaciones."""
+
+    event_or_expedition: NonBlankStr
+    date_range: NonBlankStr | None = None
+    people: list[NonBlankStr] = Field(default_factory=list)
+    places_and_ships: list[NonBlankStr] = Field(default_factory=list)
+    confirmed_facts: list[NonBlankStr] = Field(default_factory=list)
+
+
 class StoryBibleSceneOutlineItem(StrictModel):
     """Plan explícito escena por escena dentro de `StoryBible`."""
 
     scene_index: int = Field(ge=1)
     scene_title: NonBlankStr
     narrative_focus: NonBlankStr
+    time_window: NonBlankStr | None = None
+    events_covered: list[NonBlankStr] = Field(default_factory=list)
+    do_not_cover_yet: list[NonBlankStr] = Field(default_factory=list)
     primary_milestone_date: NonBlankStr | None = None
     primary_milestone: NonBlankStr | None = None
+    is_flashback: bool = False
+    allow_overview: bool = False
+    parallel_era: bool = False
+    is_parallel_thread: bool = False
+    is_epilogue: bool = False
+    open_end: bool = False
 
     @field_validator("primary_milestone_date")
     @classmethod
@@ -302,14 +321,19 @@ class StoryBible(StrictModel):
     canonical_timeframe: NonBlankStr
     verified_timeline: list[StoryBibleTimelineEntry] = Field(min_length=1)
     canonical_entities: list[NonBlankStr] = Field(min_length=1)
+    verified_facts: list[StoryBibleVerifiedFactGroup] = Field(default_factory=list)
     scene_outline: list[StoryBibleSceneOutlineItem] = Field(min_length=1)
 
 
 class SceneRegenerationOutput(StrictModel):
-    """Salida JSON estructurada al regenerar una sola escena que falló el QA contra `StoryBible`."""
+    """Salida JSON estructurada al regenerar una sola escena que falló el QA contra `StoryBible` o `VISUAL_PAYLOAD_VALIDATION`."""
 
     narration_text: NonBlankStr
     chapter_title: NonBlankStr | None = None
+    visual_prompt: NonBlankStr | None = None
+    evidence_bullets: list[NonBlankStr] | None = None
+    primary_year: NonBlankStr | None = None
+    date_label: NonBlankStr | None = None
 
 
 class BlueprintBlock(StrictModel):
@@ -323,6 +347,7 @@ class BlueprintBlock(StrictModel):
     exclusive_facts: list[NonBlankStr] = Field(default_factory=list)
     do_not_reveal_yet: list[NonBlankStr] = Field(default_factory=list)
     visual_mood: NonBlankStr | None = None
+    is_flashback: bool = False
 
 
 class ScriptBlueprint(StrictModel):
@@ -708,6 +733,7 @@ class VisualConfig(StrictModel):
     mode: VisualMode
     resolution: ResolutionStr
     fps: int = Field(default=30, ge=1, le=120)
+    subtitles_enabled: bool | None = None
     enable_subtitles: bool = True
     burn_subtitles: bool | None = None
     subtitle_style: NonBlankStr | None = None
@@ -725,6 +751,8 @@ class VisualConfig(StrictModel):
 
     @property
     def should_burn_subtitles(self) -> bool:
+        if self.subtitles_enabled is not None:
+            return self.subtitles_enabled
         return self.burn_subtitles if self.burn_subtitles is not None else self.enable_subtitles
 
     @model_validator(mode="after")

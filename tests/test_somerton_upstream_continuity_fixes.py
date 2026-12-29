@@ -43,6 +43,9 @@ from src.script_guards import (
     detect_mixed_language,
     detect_scene_continuity_or_restart,
     detect_simultaneity_across_different_years,
+    detect_unbalanced_quotes,
+    detect_unverified_quotes_against_fact_pack,
+    extract_chronological_years,
     is_unnatural_or_ungrammatical_chapter_title,
     run_script_console_qa_gate,
 )
@@ -385,3 +388,77 @@ def test_continuity_gate_remains_strict_and_localized_retry_injects_scope_and_co
 
     final_report = run_script_console_qa_gate(repaired, channel_cfg=channel_cfg)
     assert not any(e.category == "scene_continuity_or_restart" for e in final_report.errors)
+
+
+def test_chronological_discipline_ignores_laundry_codes_identifiers_and_biographical_context() -> None:
+    # Caso exacto de 20261227_007 (Somerton Man): 1948 + marca 1171/7 + born in 1905 + edición de libro
+    somerton_scene_1_para = (
+        "On December 1, 1948, an unidentified man was found on Somerton Park beach in Adelaide. "
+        "Inside his suitcase, detectives logged the dry-cleaning mark 1171/7 alongside tags 4393/7 and 3053/7, "
+        "plus a 1941 edition of The Rubáiyát, originally published in 1859. "
+        "Decades later, genetic research linked the case to Carl Webb, born in 1905."
+    )
+    assert detect_intra_scene_chronological_chaos(somerton_scene_1_para, is_final_scene=False) == []
+    assert extract_chronological_years(somerton_scene_1_para, exclude_contextual_mentions=True) == [1948]
+
+    # Códigos, horarios, identificadores y números < 1500 sin contexto temporal no son años
+    non_year_codes = (
+        "Detectives checked ticket 1948, room 1905, flight 1492, code #1171, "
+        "time 19:05, mark 1171, label 1234-5, and $1850 on 1905 King Street."
+    )
+    assert extract_chronological_years(non_year_codes, exclude_contextual_mentions=True) == []
+
+    # Números < 1500 CON contexto temporal explícito sí se reconocen como años
+    medieval_text = "In 1171, chroniclers recorded the charter, and by 1181 AD construction resumed."
+    assert extract_chronological_years(medieval_text, exclude_contextual_mentions=False) == [1171, 1181]
+
+
+def test_unverified_quote_handles_apostrophes_multiple_short_labels_typographic_and_unbalanced_quotes() -> None:
+    fp = FactPack(
+        topic="Somerton Man",
+        source_title="Somerton Man",
+        verified_summary=(
+            "The Somerton Man was an unidentified man found dead on 1 December 1948 on Somerton Park beach "
+            "in Adelaide. Investigators found a suitcase with T. Keane and Kean on a tie and laundry bag, "
+            "dry-cleaning marks 1171/7, and a scrap reading Tamám Shud."
+        ),
+        verified_entities=["Somerton Man", "T. Keane", "Kean", "Adelaide", "Somerton Park"],
+        key_facts=[
+            "Suitcase contained items marked T. Keane, Kean, and laundry mark 1171/7.",
+            "A scrap of paper reading Tamám Shud was found in a hidden trousers pocket.",
+        ],
+        verified_quotes=[],
+    )
+
+    # Caso exacto de 20261227_007: apóstrofes posesivos + múltiples etiquetas cortas entrecomilladas
+    # (sin exigir comillas literales en fact_pack y sin emparejar el texto del medio como cita)
+    valid_sentence = (
+        'In December 1948, the man\'s suitcase had "T. Keane" printed on a tie and laundry bag, '
+        'along with "1171/7" and "Kean", while the trousers\' pocket held "Tamám Shud".'
+    )
+    assert detect_unverified_quotes_against_fact_pack(valid_sentence, fp) == []
+
+    # Comillas tipográficas (“ ”) y apóstrofes tipográficos (’) normalizados antes de parsear
+    typographic_sentence = (
+        "The man’s suitcase had “T. Keane” printed on a tie and laundry bag, along with “1171/7”."
+    )
+    assert detect_unverified_quotes_against_fact_pack(typographic_sentence, fp) == []
+
+    # Comillas dobles impares: reporta `unbalanced_quote` específico en vez de acusar el texto del medio
+    unbalanced_sentence = (
+        'The suitcase had "T. Keane printed on a tie and laundry bag, along with "1171/7".'
+    )
+    unbalanced_hits = detect_unverified_quotes_against_fact_pack(unbalanced_sentence, fp)
+    assert len(unbalanced_hits) == 1
+    assert unbalanced_hits[0].startswith("unbalanced_quote:")
+    assert "printed on a tie and laundry bag" not in unbalanced_hits[0]
+    assert detect_unbalanced_quotes(unbalanced_sentence)
+
+    # Citas directas largas realmente inventadas y códigos/etiquetas inventados siguen bloqueándose
+    invented_quote = (
+        'A witness allegedly declared, "He arrived on the midnight train carrying a secret briefcase from Moscow."'
+    )
+    assert detect_unverified_quotes_against_fact_pack(invented_quote, fp)
+
+    invented_code = 'The suitcase had the laundry mark "9999/9" printed on a tie.'
+    assert detect_unverified_quotes_against_fact_pack(invented_code, fp) == ["9999/9"]

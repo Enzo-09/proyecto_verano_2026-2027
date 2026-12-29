@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 import importlib
 import os
@@ -13,6 +14,7 @@ from typing import Any
 import numpy as np
 from dotenv import load_dotenv
 
+from src.i18n import normalize_language_code
 from src.models import ScriptDocument, TimestampsDocument, WordTimestamp, save_json_model
 from src.tts_text_normalizer import (
     detect_markdown_syntax,
@@ -41,15 +43,23 @@ DEFAULT_PAUSE_BREAK_MS = 400
 DEFAULT_SRT_MAX_WORDS = 10
 DEFAULT_SRT_MAX_CHARS = 44
 DEFAULT_SRT_PAUSE_BREAK_MS = 500
+DEFAULT_MAX_CUE_DURATION_MS = 4500
 DEFAULT_LEXICAL_MIN_SIMILARITY = 0.72
+DEFAULT_SUBTITLE_MAX_MISSING_RATIO = 0.02
+DEFAULT_SUBTITLE_MAX_CONSECUTIVE_MISSING = 3
+
+_ALIGNMENT_COMPOUND_SPLIT_RE = re.compile(r"[—–\-/]+")
+_SRT_TIMING_LINE_RE = re.compile(
+    r"^(\d{2}:\d{2}:\d{2},\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2},\d{3})"
+)
 
 _EDGE_PUNCT_RE = re.compile(r"^[^\w]+|[^\w]+$", re.UNICODE)
 _ASS_TAG_RE = re.compile(r"\{[^}]*\}")
 _ASS_DIALOGUE_LINE_RE = re.compile(
     r"^Dialogue:\s*\d+,([^,]+),([^,]+),[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,(.*)$"
 )
-_DASH_COMPOUND_TRAILING_RE = re.compile(r"^(.+[—–])([A-Za-zÀ-ÿ]+)$")
-_TERMINAL_SENTENCE_PUNCT_RE = re.compile(r'[.!?…]["”’\'\)\]]*$')
+_DASH_COMPOUND_TRAILING_RE = re.compile(r"^(.+[—–])([¿¡]?[A-Za-zÀ-ÿáéíóúüñÁÉÍÓÚÜÑ]+)$")
+_TERMINAL_SENTENCE_PUNCT_RE = re.compile(r'[.!?…]["”’\'\)\]»]*$')
 
 # Artículos, preposiciones y determinantes que NO deben quedar huérfanos al final de un cue de subtítulo.
 _ORPHAN_CUE_TRAILING_WORDS: frozenset[str] = frozenset(
@@ -169,7 +179,7 @@ def check_subtitles_file_for_markdown(path: str | Path) -> list[str]:
 
 DEFAULT_STYLE: dict[str, Any] = {
     "style_name": "Default",
-    "font_name": "Arial",
+    "font_name": "Liberation Sans",
     "font_size": 68,
     # En ASS el formato es &HAABBGGRR. Con \kf, SecondaryColour es el estado inicial y PrimaryColour el resaltado.
     "primary_color": "&H0000FFFF",
@@ -353,14 +363,19 @@ def align_audio_with_whisper(
         ) from exc
 
     audio_array = _load_audio_16k_mono(voice_path, logger=logger)
-    whisper_lang = language.split("-")[0].strip().lower()
+    if not language or not language.strip():
+        raise ValueError(
+            "El parámetro `language` es obligatorio para faster-whisper (no se permite autodetección)."
+        )
+    whisper_lang = normalize_language_code(language)
 
     resolved_model = _select_whisper_model(test_mode, model_name=model_name)
     device, compute_type = _detect_whisper_device()
     cpu_threads = _detect_whisper_cpu_threads()
     logger.info(
-        "Cargando faster-whisper (model=%s, device=%s, compute_type=%s, cpu_threads=%s)...",
+        "Cargando faster-whisper (model=%s, language=%s, device=%s, compute_type=%s, cpu_threads=%s)...",
         resolved_model,
+        whisper_lang,
         device,
         compute_type,
         cpu_threads if (device == "cpu" and cpu_threads > 0) else "auto",
@@ -444,8 +459,9 @@ def group_words_for_subtitles(
     max_words: int = DEFAULT_MAX_WORDS_PER_LINE,
     max_chars: int = DEFAULT_MAX_CHARS_PER_LINE,
     pause_break_ms: int = DEFAULT_PAUSE_BREAK_MS,
+    max_duration_ms: int = DEFAULT_MAX_CUE_DURATION_MS,
 ) -> list[list[WordTimestamp]]:
-    """Agrupa palabras en bloques legibles cortando por cantidad, longitud o pausas largas."""
+    """Agrupa palabras en bloques legibles cortando por cantidad, longitud, duración máxima o pausas largas."""
     if not words:
         return []
     if max_words <= 0:
@@ -468,8 +484,9 @@ def group_words_for_subtitles(
         too_many_words = len(current) >= max_words
         too_long = (current_len + 1 + token_len) > max_chars
         long_pause = gap_ms > pause_break_ms
+        too_slow = max_duration_ms > 0 and (word.end_ms - current[0].start_ms) > max_duration_ms
 
-        if too_many_words or too_long or long_pause:
+        if too_many_words or too_long or long_pause or too_slow:
             groups.append(current)
             current = [word]
             current_len = token_len
@@ -546,8 +563,9 @@ def group_words_for_documentary_ass(
     max_lines: int = DEFAULT_DOC_MAX_LINES,
     max_words: int = 14,
     pause_break_ms: int = 450,
+    max_duration_ms: int = DEFAULT_MAX_CUE_DURATION_MS,
 ) -> list[list[WordTimestamp]]:
-    """Agrupa palabras en bloques documentales de 1 a 2 líneas cortas (32–40 chars/línea)."""
+    """Agrupa palabras en bloques documentales de 1 a 2 líneas cortas (<=42 chars/línea y <=4.5s)."""
     if not words:
         return []
     max_total_chars = max_chars_per_line * max(1, max_lines)
@@ -567,8 +585,9 @@ def group_words_for_documentary_ass(
         too_many_words = len(current) >= max_words
         too_long = (current_len + 1 + token_len) > max_total_chars
         long_pause = gap_ms > pause_break_ms
+        too_slow = max_duration_ms > 0 and (word.end_ms - current[0].start_ms) > max_duration_ms
 
-        if prev_ended_sentence or too_many_words or too_long or long_pause:
+        if prev_ended_sentence or too_many_words or too_long or long_pause or too_slow:
             groups.append(current)
             current = [word]
             current_len = token_len
@@ -895,6 +914,54 @@ def _align_replace_span(
     return _distribute_span_to_script_tokens(whisper_span, script_span)
 
 
+def _expand_script_tokens_for_alignment(
+    script_tokens: list[str],
+) -> tuple[list[str], list[str], list[int]]:
+    """Expande tokens compuestos con raya/guion (`tie—an`, `post-war`) para alineación 1-a-1 con Whisper.
+
+    Devuelve `(expanded_display_parts, expanded_norms, orig_token_indices)` manteniendo el mapeo
+    exacto a cada índice de `script_tokens` para que ninguna palabra se pierda ni colapse.
+    """
+    parts: list[str] = []
+    norms: list[str] = []
+    orig_indices: list[int] = []
+    for idx, tok in enumerate(script_tokens):
+        raw_pieces = [p for p in _ALIGNMENT_COMPOUND_SPLIT_RE.split(tok) if _normalize_lexical_token(p)]
+        if len(raw_pieces) > 1:
+            for piece in raw_pieces:
+                parts.append(piece)
+                norms.append(_normalize_lexical_token(piece))
+                orig_indices.append(idx)
+        else:
+            parts.append(tok)
+            norms.append(_normalize_lexical_token(tok))
+            orig_indices.append(idx)
+    return parts, norms, orig_indices
+
+
+def _merge_adjacent_delete_insert_opcodes(
+    opcodes: list[tuple[str, int, int, int, int]],
+) -> list[tuple[str, int, int, int, int]]:
+    """Fusiona opcodes adyacentes `delete`+`insert` (o `insert`+`delete`) en un único `replace`.
+
+    Evita que `SequenceMatcher` descarte palabras del guion o estire el cue anterior sobre
+    un bloque desalineado (ej. tras un em-dash `tie—an`).
+    """
+    merged: list[tuple[str, int, int, int, int]] = []
+    idx = 0
+    while idx < len(opcodes):
+        tag, i1, i2, j1, j2 = opcodes[idx]
+        if idx + 1 < len(opcodes):
+            ntag, ni1, ni2, nj1, nj2 = opcodes[idx + 1]
+            if (tag == "delete" and ntag == "insert") or (tag == "insert" and ntag == "delete"):
+                merged.append(("replace", min(i1, ni1), max(i2, ni2), min(j1, nj1), max(j2, nj2)))
+                idx += 2
+                continue
+        merged.append((tag, i1, i2, j1, j2))
+        idx += 1
+    return merged
+
+
 def align_timestamps_with_script(
     timestamps: TimestampsDocument,
     script: ScriptDocument | str,
@@ -903,8 +970,10 @@ def align_timestamps_with_script(
 ) -> TimestampsDocument:
     """Alinea forzosamente los timestamps de Whisper contra el texto normalizado de `02_script.json`.
 
-    Garantiza que el texto impreso en subtítulos respete siempre el guion real (nunca errores
-    ASR crudos como `"made of light"` en vez de `"made of lead"`), preservando el timing de Whisper.
+    Garantiza que:
+    - Ninguna palabra del guion se descarte ni colapse (incluso en spans largos o con em-dashes `—`).
+    - El texto impreso respete siempre el guion real (nunca errores ASR crudos).
+    - Los timestamps sean estrictamente monótonos y sin congelamientos artificiales de varios segundos.
     """
     if isinstance(script, ScriptDocument):
         script_text = " ".join(
@@ -924,64 +993,114 @@ def align_timestamps_with_script(
 
     whisper_words = timestamps.words
     whisper_norms = [_normalize_lexical_token(w.word) for w in whisper_words]
-    script_norms = [_normalize_lexical_token(s) for s in script_tokens]
+    expanded_parts, expanded_norms, expanded_orig_idx = _expand_script_tokens_for_alignment(script_tokens)
 
-    matcher = SequenceMatcher(None, whisper_norms, script_norms, autojunk=False)
-    aligned: list[WordTimestamp] = []
+    matcher = SequenceMatcher(None, whisper_norms, expanded_norms, autojunk=False)
+    opcodes = _merge_adjacent_delete_insert_opcodes(list(matcher.get_opcodes()))
+    aligned_expanded: list[tuple[int, WordTimestamp]] = []
 
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+    for tag, i1, i2, j1, j2 in opcodes:
         if tag == "equal":
-            for w, s in zip(whisper_words[i1:i2], script_tokens[j1:j2]):
-                aligned.append(
-                    WordTimestamp(
-                        word=s,
-                        start_ms=w.start_ms,
-                        end_ms=w.end_ms,
-                        probability=w.probability,
+            for w, part, orig_i in zip(
+                whisper_words[i1:i2],
+                expanded_parts[j1:j2],
+                expanded_orig_idx[j1:j2],
+            ):
+                aligned_expanded.append(
+                    (
+                        orig_i,
+                        WordTimestamp(
+                            word=part,
+                            start_ms=w.start_ms,
+                            end_ms=w.end_ms,
+                            probability=w.probability,
+                        ),
                     )
                 )
         elif tag == "replace":
-            aligned.extend(
-                _align_replace_span(
-                    whisper_words[i1:i2],
-                    script_tokens[j1:j2],
-                    min_similarity=min_similarity,
-                )
+            rep_ts = _align_replace_span(
+                whisper_words[i1:i2],
+                expanded_parts[j1:j2],
+                min_similarity=min_similarity,
             )
+            for orig_i, wt in zip(expanded_orig_idx[j1:j2], rep_ts):
+                aligned_expanded.append((orig_i, wt))
         elif tag == "delete":
-            if aligned and i2 > i1:
+            # Extensión acotada (máx. 400ms) para nunca congelar un cue varios segundos por ruido ASR extra.
+            if aligned_expanded and i2 > i1:
                 extra_end = whisper_words[i2 - 1].end_ms
-                prev = aligned[-1]
-                if extra_end > prev.end_ms:
-                    aligned[-1] = WordTimestamp(
-                        word=prev.word,
-                        start_ms=prev.start_ms,
-                        end_ms=extra_end,
-                        probability=prev.probability,
+                prev_orig, prev = aligned_expanded[-1]
+                capped_end = min(extra_end, prev.end_ms + 400)
+                if capped_end > prev.end_ms:
+                    aligned_expanded[-1] = (
+                        prev_orig,
+                        WordTimestamp(
+                            word=prev.word,
+                            start_ms=prev.start_ms,
+                            end_ms=capped_end,
+                            probability=prev.probability,
+                        ),
                     )
             continue
         elif tag == "insert":
-            ins_tokens = script_tokens[j1:j2]
-            if len(ins_tokens) <= 8:
-                prev_end = aligned[-1].end_ms if aligned else (whisper_words[i1].start_ms if i1 < len(whisper_words) else 0)
-                next_start = whisper_words[i1].start_ms if i1 < len(whisper_words) else prev_end
-                span_start = min(prev_end, next_start)
-                span_end = max(prev_end, next_start)
-                aligned.extend(
-                    _distribute_span_to_script_tokens(
-                        [WordTimestamp(word="x", start_ms=span_start, end_ms=span_end, probability=0.8)],
-                        ins_tokens,
-                    )
-                )
+            # Nunca descartar tokens del guion (sin importar cuántos sean): distribuir en el hueco temporal.
+            ins_parts = expanded_parts[j1:j2]
+            ins_origs = expanded_orig_idx[j1:j2]
+            prev_end = (
+                aligned_expanded[-1][1].end_ms
+                if aligned_expanded
+                else (whisper_words[i1].start_ms if i1 < len(whisper_words) else 0)
+            )
+            next_start = whisper_words[i1].start_ms if i1 < len(whisper_words) else prev_end
+            span_start = min(prev_end, next_start)
+            span_end = max(prev_end, next_start)
+            ins_ts = _distribute_span_to_script_tokens(
+                [WordTimestamp(word="x", start_ms=span_start, end_ms=span_end, probability=0.8)],
+                ins_parts,
+            )
+            for orig_i, wt in zip(ins_origs, ins_ts):
+                aligned_expanded.append((orig_i, wt))
             continue
 
-    if not aligned:
+    if not aligned_expanded:
         return timestamps
+
+    # Recombinar sub-tokens expandidos (ej. `tie—an`) a los tokens exactos de `script_tokens` sin perder ninguno.
+    buckets: dict[int, list[WordTimestamp]] = {}
+    for orig_i, wt in aligned_expanded:
+        buckets.setdefault(orig_i, []).append(wt)
+
+    collapsed: list[WordTimestamp] = []
+    last_end_ms = 0
+    for idx, tok in enumerate(script_tokens):
+        items = buckets.get(idx)
+        if items:
+            s_ms = min(it.start_ms for it in items)
+            e_ms = max(it.end_ms for it in items)
+            prob = sum(it.probability for it in items) / len(items)
+            collapsed.append(
+                WordTimestamp(
+                    word=tok,
+                    start_ms=s_ms,
+                    end_ms=max(s_ms, e_ms),
+                    probability=min(1.0, max(0.0, prob)),
+                )
+            )
+            last_end_ms = max(last_end_ms, e_ms)
+        else:
+            collapsed.append(
+                WordTimestamp(
+                    word=tok,
+                    start_ms=last_end_ms,
+                    end_ms=last_end_ms,
+                    probability=0.8,
+                )
+            )
 
     # Garantizar invariante monótona estricta del contrato TimestampsDocument.
     sanitized: list[WordTimestamp] = []
     prev_start = 0
-    for item in aligned:
+    for item in collapsed:
         start_ms = max(prev_start, item.start_ms)
         end_ms = max(start_ms, item.end_ms)
         sanitized.append(
@@ -1012,8 +1131,9 @@ def group_words_for_srt(
     max_words: int = DEFAULT_SRT_MAX_WORDS,
     max_chars: int = DEFAULT_SRT_MAX_CHARS,
     pause_break_ms: int = DEFAULT_SRT_PAUSE_BREAK_MS,
+    max_duration_ms: int = DEFAULT_MAX_CUE_DURATION_MS,
 ) -> list[list[WordTimestamp]]:
-    """Agrupa palabras en bloques SRT limpios, respetando pausas y signos de puntuación final."""
+    """Agrupa palabras en bloques SRT limpios, respetando pausas, duración máxima y puntuación final."""
     if not words:
         return []
     groups: list[list[WordTimestamp]] = []
@@ -1032,8 +1152,9 @@ def group_words_for_srt(
         too_many_words = len(current) >= max_words
         too_long = (current_len + 1 + token_len) > max_chars
         long_pause = gap_ms > pause_break_ms
+        too_slow = max_duration_ms > 0 and (word.end_ms - current[0].start_ms) > max_duration_ms
 
-        if prev_ended_sentence or too_many_words or too_long or long_pause:
+        if prev_ended_sentence or too_many_words or too_long or long_pause or too_slow:
             groups.append(current)
             current = [word]
             current_len = token_len
@@ -1080,3 +1201,178 @@ def compile_srt_captions(
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("\n\n".join(blocks) + ("\n" if blocks else ""), encoding="utf-8")
     return target
+
+
+class SubtitleCoverageError(RuntimeError):
+    """Error lanzado cuando los subtítulos generados omiten demasiados tokens del guion TTS o tienen saltos consecutivos."""
+
+
+@dataclass
+class SubtitleCoverageReport:
+    """Resultado de la auditoría post-generación/post-render de cobertura de tokens y duración de cues."""
+
+    subtitle_path: str
+    script_token_count: int
+    subtitle_token_count: int
+    missing_token_count: int
+    missing_ratio: float
+    max_consecutive_missing: int
+    missing_spans: list[str] = field(default_factory=list)
+    max_cue_duration_ms: int = 0
+    overlong_cues: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return len(self.errors) == 0
+
+
+def _parse_srt_ts_to_ms(ts: str) -> int:
+    hours, mins, rest = ts.strip().split(":")
+    secs, millis = rest.split(",")
+    return int(hours) * 3_600_000 + int(mins) * 60_000 + int(secs) * 1000 + int(millis)
+
+
+def _extract_subtitle_cues(subtitle_path: Path) -> list[tuple[int, int, str]]:
+    """Extrae `(start_ms, end_ms, plain_text)` de un archivo `.ass` o `.srt`."""
+    content = subtitle_path.read_text(encoding="utf-8")
+    suffix = subtitle_path.suffix.lower()
+    cues: list[tuple[int, int, str]] = []
+
+    if suffix == ".ass":
+        for line in content.splitlines():
+            m = _ASS_DIALOGUE_LINE_RE.match(line)
+            if not m:
+                continue
+            start_ms = _parse_ass_ts_to_ms(m.group(1))
+            end_ms = _parse_ass_ts_to_ms(m.group(2))
+            plain = _ASS_TAG_RE.sub("", m.group(3)).replace("\\N", " ").replace("\\n", " ")
+            plain = " ".join(plain.split())
+            if plain:
+                cues.append((start_ms, end_ms, plain))
+    else:
+        for block in re.split(r"\r?\n\s*\r?\n", content.strip()):
+            lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+            if len(lines) < 2:
+                continue
+            timing_idx = next((i for i, ln in enumerate(lines) if "-->" in ln), None)
+            if timing_idx is None:
+                continue
+            tm = _SRT_TIMING_LINE_RE.match(lines[timing_idx])
+            if not tm:
+                continue
+            start_ms = _parse_srt_ts_to_ms(tm.group(1))
+            end_ms = _parse_srt_ts_to_ms(tm.group(2))
+            plain = " ".join(lines[timing_idx + 1 :])
+            plain = " ".join(plain.split())
+            if plain:
+                cues.append((start_ms, end_ms, plain))
+
+    return cues
+
+
+def _tokenize_for_coverage(text: str) -> list[str]:
+    """Tokeniza `text` separando compuestos con raya/guion para comparar cobertura real palabra por palabra."""
+    out: list[str] = []
+    for raw_tok in text.split():
+        pieces = _ALIGNMENT_COMPOUND_SPLIT_RE.split(raw_tok)
+        for piece in pieces:
+            norm = _normalize_lexical_token(piece)
+            if norm:
+                out.append(norm)
+    return out
+
+
+def validate_subtitle_token_coverage(
+    script: ScriptDocument | str,
+    subtitle_path: str | Path,
+    *,
+    max_missing_ratio: float = DEFAULT_SUBTITLE_MAX_MISSING_RATIO,
+    max_consecutive_missing: int = DEFAULT_SUBTITLE_MAX_CONSECUTIVE_MISSING,
+    max_cue_duration_ms: int = 5500,
+    language: str = "en",
+    raise_on_error: bool = False,
+) -> SubtitleCoverageReport:
+    """Valida cobertura de tokens entre el guion TTS y los subtítulos generados (`.ass`/`.srt`).
+
+    Detecta:
+    - Pérdida de tokens > `max_missing_ratio` (2% por defecto).
+    - Saltos consecutivos de >= `max_consecutive_missing` palabras omitidas (ej. cláusulas enteras
+      descartadas tras un em-dash).
+    - Cues congelados por encima de `max_cue_duration_ms` (salvo silencio).
+    """
+    sub_file = Path(subtitle_path)
+    if isinstance(script, ScriptDocument):
+        script_text = " ".join(
+            sanitize_display_text(scene.narration_text, language=script.language, drop_heading_lines=True)
+            for scene in script.scenes
+        )
+    else:
+        script_text = sanitize_display_text(str(script), language=language, drop_heading_lines=True)
+
+    script_tokens = _tokenize_for_coverage(script_text)
+    cues = _extract_subtitle_cues(sub_file) if sub_file.is_file() else []
+    sub_text = " ".join(text for _, _, text in cues)
+    subtitle_tokens = _tokenize_for_coverage(sub_text)
+
+    max_dur = 0
+    overlong: list[str] = []
+    for s_ms, e_ms, txt in cues:
+        dur = max(0, e_ms - s_ms)
+        if dur > max_dur:
+            max_dur = dur
+        if max_cue_duration_ms > 0 and dur > max_cue_duration_ms and len(txt.split()) >= 2:
+            overlong.append(f"{dur / 1000.0:.2f}s: {txt[:60]!r}")
+
+    matcher = SequenceMatcher(None, script_tokens, subtitle_tokens, autojunk=False)
+    missing_count = 0
+    max_consec = 0
+    missing_spans: list[str] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag in ("delete", "replace"):
+            span_len = i2 - i1
+            if tag == "replace":
+                # Si Whisper/subtítulo tuvo menos tokens en un replace, contar la diferencia real faltante
+                # y si el contenido es completamente distinto, contar los tokens no cubiertos.
+                sub_set = set(subtitle_tokens[j1:j2])
+                uncovered = [tok for tok in script_tokens[i1:i2] if tok not in sub_set]
+                miss_here = len(uncovered)
+            else:
+                uncovered = script_tokens[i1:i2]
+                miss_here = span_len
+            if miss_here > 0:
+                missing_count += miss_here
+                if miss_here > max_consec:
+                    max_consec = miss_here
+                if miss_here >= max_consecutive_missing:
+                    missing_spans.append(" ".join(uncovered[:16]))
+
+    missing_ratio = (missing_count / float(len(script_tokens))) if script_tokens else 0.0
+    errors: list[str] = []
+    if script_tokens and missing_ratio > max_missing_ratio:
+        errors.append(
+            f"SUBTITLE_TOKEN_COVERAGE_LOW ({sub_file.name}): faltan {missing_count}/{len(script_tokens)} "
+            f"tokens ({missing_ratio * 100:.2f}% > {max_missing_ratio * 100:.1f}%)"
+        )
+    if max_consec >= max_consecutive_missing:
+        sample_str = "; ".join(f"'{s}'" for s in missing_spans[:3])
+        errors.append(
+            f"SUBTITLE_CONSECUTIVE_SKIP ({sub_file.name}): salto consecutivo de {max_consec} palabras "
+            f"(>= {max_consecutive_missing}): {sample_str}"
+        )
+
+    report = SubtitleCoverageReport(
+        subtitle_path=str(sub_file),
+        script_token_count=len(script_tokens),
+        subtitle_token_count=len(subtitle_tokens),
+        missing_token_count=missing_count,
+        missing_ratio=missing_ratio,
+        max_consecutive_missing=max_consec,
+        missing_spans=missing_spans,
+        max_cue_duration_ms=max_dur,
+        overlong_cues=overlong,
+        errors=errors,
+    )
+    if raise_on_error and not report.ok:
+        raise SubtitleCoverageError(" | ".join(report.errors))
+    return report

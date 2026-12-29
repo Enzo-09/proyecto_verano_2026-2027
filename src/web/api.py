@@ -948,6 +948,7 @@ _FLAT_OVERRIDE_MAP: dict[str, tuple[str, ...]] = {
     "tts_speed": ("tts", "speed"),
     "tts_pacing_profile": ("tts", "pacing_profile"),
     "visual_mode": ("visual", "mode"),
+    "subtitles_enabled": ("visual", "subtitles_enabled"),
     "enable_subtitles": ("visual", "enable_subtitles"),
     "burn_subtitles": ("visual", "burn_subtitles"),
     "subtitle_style": ("visual", "subtitle_style"),

@@ -2594,6 +2594,22 @@ def run_script_console_qa_gate(
                 )
             )
 
+        trunc_reason = detect_truncated_block_ending(text, language=language)
+        if trunc_reason is not None:
+            tail_sample = " ".join(text.strip().split()[-8:])
+            report.findings.append(
+                ScriptQAFinding(
+                    severity="error",
+                    category="truncated_block_ending",
+                    scene_id=scene_id,
+                    samples=(tail_sample,) if tail_sample else (),
+                    message=(
+                        f"Escena {scene_id}: TRUNCATED_BLOCK_ENDING — {trunc_reason} "
+                        f"(final: {tail_sample!r}). Completá la última oración con puntuación de cierre (. ? ! ”)."
+                    ),
+                )
+            )
+
         glued = detect_suspicious_glued_tokens(text)
         if glued:
             report.findings.append(
@@ -2789,7 +2805,22 @@ def run_script_console_qa_gate(
                     )
                 )
 
-            simultaneity_hits = detect_simultaneity_across_different_years(text)
+            story_era_qa = _infer_story_bible_default_era(
+                getattr(blueprint, "story_bible", None) if blueprint is not None else None,
+                blueprint,
+            )
+            scene_tw_qa: str | None = None
+            sb_qa = getattr(blueprint, "story_bible", None) if blueprint is not None else None
+            if sb_qa is not None and scene_id is not None:
+                for ol_item in getattr(sb_qa, "scene_outline", ()) or ():
+                    if int(getattr(ol_item, "scene_index", 0) or 0) == int(scene_id):
+                        scene_tw_qa = getattr(ol_item, "time_window", None)
+                        break
+            simultaneity_hits = detect_simultaneity_across_different_years(
+                text,
+                default_era=infer_default_era(scene_tw_qa) or story_era_qa,
+                time_window=scene_tw_qa,
+            )
             if simultaneity_hits:
                 report.findings.append(
                     ScriptQAFinding(
@@ -2804,10 +2835,15 @@ def run_script_console_qa_gate(
                     )
                 )
 
+            is_first_scene = bool(scenes) and (scene is scenes[0])
             is_final_scene = bool(scenes) and (scene is scenes[-1])
             chaos_hits = detect_intra_scene_chronological_chaos(
                 text,
+                is_first_scene=is_first_scene,
                 is_final_scene=is_final_scene,
+                scene_index=scene_id,
+                default_era=infer_default_era(scene_tw_qa) or story_era_qa,
+                time_window=scene_tw_qa,
             )
             if chaos_hits:
                 report.findings.append(
@@ -2824,7 +2860,19 @@ def run_script_console_qa_gate(
                 )
 
             if chapter_title:
-                bad_title_reason = is_unnatural_or_ungrammatical_chapter_title(chapter_title)
+                title_topic_ctx = " ".join(
+                    p for p in (requested_topic, str(getattr(script, "title", "") or "")) if p
+                )
+                title_brief_ctx = collect_verified_brief_corpus(
+                    fact_pack=fact_pack,
+                    blueprint=blueprint,
+                    historical_card=historical_card,
+                )
+                bad_title_reason = is_unnatural_or_ungrammatical_chapter_title(
+                    chapter_title,
+                    topic=title_topic_ctx or None,
+                    brief_text=title_brief_ctx or None,
+                )
                 if bad_title_reason:
                     report.findings.append(
                         ScriptQAFinding(
@@ -2947,6 +2995,25 @@ def run_script_console_qa_gate(
                     ),
                 )
             )
+
+        if effective_mode == "archive_documentary":
+            prog_story_bible = getattr(blueprint, "story_bible", None) if blueprint is not None else None
+            for prog_issue in detect_consecutive_chronological_progression_issues(
+                scenes,
+                story_bible=prog_story_bible,
+                blueprint=blueprint,
+            ):
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity=prog_issue.severity,
+                        category="chronological_discipline",
+                        scene_id=prog_issue.scene_index,
+                        samples=tuple(str(y) for y in prog_issue.regressed_years[:4]),
+                        message=(
+                            f"Escena {prog_issue.scene_index} ({prog_issue.kind}): {prog_issue.reason}"
+                        ),
+                    )
+                )
 
         continuity_excluded = collect_overlap_excluded_entities(
             story_bible=getattr(blueprint, "story_bible", None) if blueprint is not None else None,
@@ -3134,9 +3201,116 @@ def log_script_console_qa_report(
     )
 
 
+DANGLING_BLOCK_END_WORDS: frozenset[str] = frozenset(
+    {
+        # Artículos, preposiciones, conjunciones y relativos (EN)
+        "a", "an", "the", "of", "in", "on", "at", "to", "for", "from", "with", "by",
+        "as", "into", "onto", "upon", "about", "after", "before", "between", "through",
+        "during", "under", "over", "without", "within", "along", "across", "behind",
+        "beside", "beneath", "beyond", "near", "and", "or", "but", "nor", "yet", "so",
+        "that", "which", "who", "whom", "whose", "where", "when", "while", "because",
+        "although", "though", "if", "unless", "until", "than", "whether",
+        # Participios y verbos transitivos/auxiliares colgando al corte (EN)
+        "labeled", "labelled", "marked", "named", "called", "titled", "entitled",
+        "bearing", "containing", "including", "featuring", "showing", "reading",
+        "saying", "wearing", "carrying", "holding", "using", "making", "taking",
+        "giving", "having", "being", "was", "were", "is", "are", "be", "been",
+        "had", "has", "have", "would", "could", "should", "might", "may", "must",
+        "will", "shall", "its", "his", "her", "their", "our", "your", "my",
+        # Equivalentes en español
+        "de", "del", "la", "el", "los", "las", "un", "una", "unos", "unas",
+        "en", "con", "por", "para", "sin", "sobre", "entre", "hacia", "desde",
+        "hasta", "y", "e", "o", "u", "pero", "que", "como", "cuando", "donde",
+        "etiquetado", "etiquetada", "marcado", "marcada", "llamado", "llamada",
+        "llevando", "portando", "conteniendo",
+    }
+)
+
+_TERMINAL_BLOCK_CLOSING_RE = re.compile(r'(?:[.!?…]|[.!?…]["”’\'\)\»]+|["”»])$')
+_DANGLING_PUNCT_END_RE = re.compile(r"[,;:\-–—(]$")
+
+
+def detect_unbalanced_spanish_punctuation(text: str) -> str | None:
+    """Detecta signos invertidos de español (`¿`...`?`, `¡`...`!`) desbalanceados o sin abrir."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return None
+    if cleaned.count("¿") != cleaned.count("?"):
+        return f"signos de interrogación desbalanceados (¿={cleaned.count('¿')}, ?={cleaned.count('?')})"
+    if cleaned.count("¡") != cleaned.count("!"):
+        return f"signos de exclamación desbalanceados (¡={cleaned.count('¡')}, !={cleaned.count('!')})"
+    return None
+
+
+def detect_truncated_block_ending(text: str, *, language: str | None = None) -> str | None:
+    """Detecta truncamiento mid-sentence al final de un bloque antes de enviarlo a TTS.
+
+    Rechaza bloques que:
+    - No terminan en puntuación de cierre válida (`.`, `?`, `!`, `…`, `”`).
+    - Terminan en coma, punto y coma, dos puntos o guion/raya.
+    - Terminan con preposición, artículo, conjunción o participio colgando (`labeled`, `marked`, `of`, `and`, `the`, etc.).
+    - En español, tienen signos invertidos (`¿...?`, `¡...!`) sin abrir o sin cerrar.
+    """
+    cleaned = (text or "").strip()
+    cleaned = re.sub(r"(?:\s*\[[^\]]{1,30}\])+\s*$", "", cleaned).strip()
+    if not cleaned:
+        return "el bloque está vacío"
+
+    if _DANGLING_PUNCT_END_RE.search(cleaned):
+        return f"termina en puntuación inconclusa ({cleaned[-1]!r})"
+
+    words = cleaned.split()
+    last_raw = words[-1] if words else ""
+    last_word = re.sub(r'^[^\w]+|[^\w]+$', '', last_raw, flags=re.UNICODE).casefold()
+
+    if not _TERMINAL_BLOCK_CLOSING_RE.search(cleaned):
+        if last_word in DANGLING_BLOCK_END_WORDS:
+            return f"termina mid-sentence sin puntuación de cierre en palabra colgante '{last_word}'"
+        return "termina sin puntuación de cierre (. ? ! ”)"
+
+    # Incluso con punto/comilla final, rechazar artículos/preposiciones/conjunciones puras colgando (ej. "... of.")
+    _STRICT_FUNCTION_END_WORDS = frozenset(
+        {
+            "a", "an", "the", "of", "and", "or", "but", "nor", "to", "for", "from",
+            "with", "by", "into", "onto", "that", "which", "whose", "because", "although",
+            "de", "del", "el", "la", "los", "las", "un", "una", "y", "pero", "que", "con", "por", "para",
+            "etiquetado", "etiquetada", "rotulado", "rotulada", "marcado", "marcada",
+        }
+    )
+    if last_word in _STRICT_FUNCTION_END_WORDS and not cleaned.endswith(('"', "”", "»")):
+        return f"termina en palabra funcional colgante '{last_word}'"
+
+    if language and language.strip().lower().startswith("es"):
+        es_punct_err = detect_unbalanced_spanish_punctuation(cleaned)
+        if es_punct_err:
+            return es_punct_err
+
+    return None
+
+
+def trim_to_last_complete_sentence(text: str, *, min_remaining_words: int = 20) -> str:
+    """Recorta determinísticamente un bloque truncado hasta el último fin de oración completo.
+
+    Solo recorta si el bloque actual falla `detect_truncated_block_ending` y el resultado
+    conserva al menos `min_remaining_words` palabras y pasa `detect_truncated_block_ending`.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned or detect_truncated_block_ending(cleaned) is None:
+        return cleaned
+
+    # Buscar el último cierre de oración (. ? ! opcionalmente seguido de comilla de cierre)
+    matches = list(re.finditer(r'[.!?](?:["”’\'\)\»]+)?(?=\s+|$)', cleaned))
+    for m in reversed(matches):
+        candidate = cleaned[: m.end()].strip()
+        if len(candidate.split()) >= min_remaining_words and detect_truncated_block_ending(candidate) is None:
+            return candidate
+    return cleaned
+
+
 _BLOCKING_QA_GATE_CATEGORIES: frozenset[str] = frozenset(
     {
         "markdown_syntax",
+        "truncated_block_ending",
         "meta_commentary",
         "scene_continuity_or_restart",
         "banned_llm_name",
@@ -3597,6 +3771,9 @@ class SceneStoryBibleIssue:
         "foreign_location",
         "out_of_timeframe_year",
         "timeline_date_contradiction",
+        "time_window_violation",
+        "anachronistic_modern_reference",
+        "chronological_arithmetic_error",
     ]
     quote: str
     reason: str
@@ -3787,9 +3964,20 @@ def _collect_story_bible_corpus(story_bible: Any) -> str:
         parts.append(str(ent))
     for item in getattr(story_bible, "verified_timeline", ()) or ():
         parts.append(f"{getattr(item, 'date', '')} {getattr(item, 'event', '')}")
+    for group in getattr(story_bible, "verified_facts", ()) or ():
+        parts.append(str(getattr(group, "event_or_expedition", "") or ""))
+        parts.append(str(getattr(group, "date_range", "") or ""))
+        for person in getattr(group, "people", ()) or ():
+            parts.append(str(person))
+        for place_or_ship in getattr(group, "places_and_ships", ()) or ():
+            parts.append(str(place_or_ship))
+        for fact in getattr(group, "confirmed_facts", ()) or ():
+            parts.append(str(fact))
     for outline in getattr(story_bible, "scene_outline", ()) or ():
         parts.append(
             f"{getattr(outline, 'scene_title', '')} {getattr(outline, 'narrative_focus', '')} "
+            f"{getattr(outline, 'time_window', '') or ''} "
+            f"{' '.join(str(ev) for ev in (getattr(outline, 'events_covered', ()) or ()))} "
             f"{getattr(outline, 'primary_milestone_date', '') or ''} "
             f"{getattr(outline, 'primary_milestone', '') or ''}"
         )
@@ -3864,49 +4052,291 @@ def format_date_matching_style(
     return f"{en_month} {day}"
 
 
-_BC_YEAR_RANGE_RE = re.compile(
-    r"\b(\d{1,4})\s*(?:–|-|to)\s*(\d{1,4})\s*(?:BC|BCE)\b",
+_ERA_BC_SUFFIX_RE_STR = r"(?:B\.?\s*C\.?\s*E\.?|B\.?\s*C\.?|a\.?\s*C\.?)"
+_ERA_AD_SUFFIX_RE_STR = r"(?:C\.?\s*E\.?|A\.?\s*D\.?|d\.?\s*C\.?)"
+
+_BC_YEAR_GROUP_RE = re.compile(
+    r"(?<![\d/#:\-$£€A-Za-z])"
+    r"(\d{1,4}(?:\s*(?:–|—|-|\bto\b|\band\b|\by\b|\bhasta\b|,|,\s*and\b|,\s*y\b)\s*(?:circa\s+|c\.\s+|ca\.\s+|around\s+)?\d{1,4})+)"
+    r"\s*" + _ERA_BC_SUFFIX_RE_STR + r"(?![A-Za-z])",
     re.IGNORECASE,
 )
+_BC_YEAR_RANGE_RE = _BC_YEAR_GROUP_RE
 _BC_YEAR_SINGLE_RE = re.compile(
-    r"\b(\d{1,4})\s*(?:BC|BCE)\b",
+    r"(?<![\d/#:\-$£€A-Za-z])(\d{1,4})\s*" + _ERA_BC_SUFFIX_RE_STR + r"(?![A-Za-z])",
     re.IGNORECASE,
+)
+_AD_YEAR_GROUP_RE = re.compile(
+    r"(?<![\d/#:\-$£€A-Za-z])"
+    r"(\d{1,4}(?:\s*(?:–|—|-|\bto\b|\band\b|\by\b|\bhasta\b)\s*(?:circa\s+|c\.\s+|ca\.\s+|around\s+)?\d{1,4})+)"
+    r"\s*" + _ERA_AD_SUFFIX_RE_STR + r"(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_AD_YEAR_SINGLE_RE = re.compile(
+    r"(?<![\d/#:\-$£€A-Za-z])(\d{1,4})\s*" + _ERA_AD_SUFFIX_RE_STR + r"(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_AD_YEAR_PREFIX_RE = re.compile(
+    r"\b" + _ERA_AD_SUFFIX_RE_STR + r"\s*(\d{1,4})(?![\d/#:\-A-Za-z])",
+    re.IGNORECASE,
+)
+_BC_SHORT_YEAR_CANDIDATE_RE = re.compile(
+    r"(?<![\d/#:\-$£€A-Za-z])(\d{2,3})(?![\d/#:\-A-Za-z])"
 )
 
 
-def extract_signed_years(text: str) -> list[int]:
-    """Extrae años con signo (`BC`/`BCE` negativos, 4 dígitos modernos positivos) de un texto."""
-    if not text:
+def format_signed_year(year: int) -> str:
+    """Formatea un año con signo para mensajes humanos (`-1200` -> `'1200 BC'`, `1817` -> `'1817'`)."""
+    if year < 0:
+        return f"{abs(year)} BC"
+    return str(year)
+
+
+def format_signed_year_range(lo: int, hi: int) -> str:
+    """Formatea un rango `(lo, hi)` de años con signo de forma legible."""
+    if lo == hi:
+        return format_signed_year(lo)
+    return f"{format_signed_year(lo)}–{format_signed_year(hi)}"
+
+
+def infer_default_era(*texts: str | None) -> str | None:
+    """Infiere `'BC'` si alguno de los textos contiene años explícitos `BC`/`BCE`/`a. C.`."""
+    for raw in texts:
+        if not raw:
+            continue
+        if _BC_YEAR_SINGLE_RE.search(raw) or _BC_YEAR_GROUP_RE.search(raw):
+            return "BC"
+    return None
+
+
+def _infer_story_bible_default_era(story_bible: Any = None, blueprint: Any = None) -> str | None:
+    """Infiere la era por defecto (`'BC'` o `None`) desde `StoryBible` y/o `ScriptBlueprint`."""
+    texts: list[str] = []
+    sb = story_bible or (getattr(blueprint, "story_bible", None) if blueprint is not None else None)
+    if sb is not None:
+        tf = getattr(sb, "canonical_timeframe", None)
+        if tf:
+            texts.append(str(tf))
+        for item in getattr(sb, "scene_outline", ()) or ():
+            for attr in ("time_window", "primary_milestone_date", "scene_title"):
+                val = getattr(item, attr, None)
+                if val:
+                    texts.append(str(val))
+        for entry in getattr(sb, "verified_timeline", ()) or ():
+            val = getattr(entry, "date", None)
+            if val:
+                texts.append(str(val))
+    if blueprint is not None:
+        era = getattr(blueprint, "era_and_setting", None)
+        if era:
+            texts.append(str(era))
+        fs = getattr(blueprint, "fact_sheet", None)
+        if fs is not None:
+            ry = getattr(fs, "real_year", None)
+            if ry:
+                texts.append(str(ry))
+    return infer_default_era(*texts)
+
+
+def parse_year_mentions(
+    text: str,
+    default_era: str | None = None,
+    *,
+    exclude_contextual_mentions: bool = False,
+) -> list[int]:
+    """Parser único y compartido de años con signo (`BC`/`BCE`/`a. C.` negativos, `AD`/`CE` positivos).
+
+    - Propaga sufijos `BC`/`BCE`/`a. C.` en rangos y listas (`'between 1237 and 1209 BC'` -> `[-1237, -1209]`).
+    - Si `default_era == 'BC'`, años antiguos sin sufijo (`< 1500`) en contexto temporal o ventanas cortas
+      se interpretan como negativos (`'around 1200'` -> `-1200`), mientras que años modernos (`>= 1500`)
+      sin sufijo `BC` permanecen positivos (`'1817'` -> `1817`).
+    - Excluye códigos/fracciones/medidas (`1171/7`, `mark 1171`, `1200 meters`) y, si
+      `exclude_contextual_mentions=True`, menciones biográficas/de publicación (`born in 1905`, `1941 edition`).
+    - Preserva el orden exacto de aparición en el texto.
+    """
+    if not text or not text.strip():
         return []
-    years: list[int] = []
-    # 1) Rangos BC/BCE (ej. "150-100 BC" -> -150, -100)
+
+    era_norm = default_era.strip().upper() if isinstance(default_era, str) and default_era.strip() else None
+    is_bc_default = era_norm in {"BC", "BCE", "B.C.", "B.C.E.", "A.C.", "A. C."}
+    is_short_label = len(text.split()) <= 6
+
     consumed_spans: list[tuple[int, int]] = []
-    for match in _BC_YEAR_RANGE_RE.finditer(text):
-        consumed_spans.append(match.span())
-        for grp in (match.group(1), match.group(2)):
-            val = int(grp)
-            if 1 <= val <= 5000:
-                years.append(-val)
+    positioned_years: list[tuple[int, int]] = []
 
     def _in_consumed(start: int, end: int) -> bool:
         return any(s <= start and end <= e for s, e in consumed_spans)
 
-    # 2) Años individuales BC/BCE (ej. "205 BC" -> -205)
-    for match in _BC_YEAR_SINGLE_RE.finditer(text):
-        if _in_consumed(*match.span()):
+    def _has_non_temporal_context(start: int, end: int) -> bool:
+        prefix = text[max(0, start - 60) : start]
+        suffix = text[end : min(len(text), end + 40)]
+        return bool(
+            _YEAR_NON_TEMPORAL_PREFIX_RE.search(prefix)
+            or _YEAR_NON_TEMPORAL_SUFFIX_RE.search(suffix)
+        )
+
+    def _is_excluded_contextual(start: int, end: int) -> bool:
+        if not exclude_contextual_mentions:
+            return False
+        prefix = text[max(0, start - 60) : start]
+        suffix = text[end : min(len(text), end + 40)]
+        return bool(
+            _YEAR_BIOGRAPHICAL_PREFIX_RE.search(prefix)
+            or _YEAR_PUBLICATION_PREFIX_RE.search(prefix)
+            or _YEAR_PUBLICATION_SUFFIX_RE.search(suffix)
+        )
+
+    # 1) Grupos/rangos BC/BCE/a.C. con propagación del sufijo a TODOS los años del grupo
+    for match in _BC_YEAR_GROUP_RE.finditer(text):
+        m_start, m_end = match.span()
+        if _in_consumed(m_start, m_end):
             continue
-        consumed_spans.append(match.span())
+        if _YEAR_NON_TEMPORAL_PREFIX_RE.search(text[max(0, m_start - 60) : m_start]):
+            continue
+        if _is_excluded_contextual(m_start, m_end):
+            consumed_spans.append((m_start, m_end))
+            continue
+        consumed_spans.append((m_start, m_end))
+        group_str = match.group(1)
+        group_offset = match.start(1)
+        for num_m in re.finditer(r"\d{1,4}", group_str):
+            val = int(num_m.group(0))
+            if 1 <= val <= 5000:
+                positioned_years.append((group_offset + num_m.start(), -val))
+
+    # 2) Años individuales BC/BCE/a.C.
+    for match in _BC_YEAR_SINGLE_RE.finditer(text):
+        m_start, m_end = match.span()
+        if _in_consumed(m_start, m_end):
+            continue
+        if _YEAR_NON_TEMPORAL_PREFIX_RE.search(text[max(0, m_start - 60) : m_start]):
+            continue
+        consumed_spans.append((m_start, m_end))
+        if _is_excluded_contextual(m_start, m_end):
+            continue
         val = int(match.group(1))
         if 1 <= val <= 5000:
-            years.append(-val)
+            positioned_years.append((match.start(1), -val))
 
-    # 3) Años modernos de 4 dígitos (1000..2099) que no fueron parte de una mención BC/BCE
-    for match in _FOUR_DIGIT_YEAR_RE.finditer(text):
-        if _in_consumed(*match.span()):
+    # 3) Grupos/rangos y años individuales explícitos AD/CE/d.C.
+    for match in _AD_YEAR_GROUP_RE.finditer(text):
+        m_start, m_end = match.span()
+        if _in_consumed(m_start, m_end):
             continue
-        years.append(int(match.group(0)))
+        if _YEAR_NON_TEMPORAL_PREFIX_RE.search(text[max(0, m_start - 60) : m_start]):
+            continue
+        consumed_spans.append((m_start, m_end))
+        if _is_excluded_contextual(m_start, m_end):
+            continue
+        group_str = match.group(1)
+        group_offset = match.start(1)
+        for num_m in re.finditer(r"\d{1,4}", group_str):
+            val = int(num_m.group(0))
+            if 1 <= val <= 2099:
+                positioned_years.append((group_offset + num_m.start(), val))
 
-    return years
+    for match in _AD_YEAR_SINGLE_RE.finditer(text):
+        m_start, m_end = match.span()
+        if _in_consumed(m_start, m_end):
+            continue
+        if _YEAR_NON_TEMPORAL_PREFIX_RE.search(text[max(0, m_start - 60) : m_start]):
+            continue
+        consumed_spans.append((m_start, m_end))
+        if _is_excluded_contextual(m_start, m_end):
+            continue
+        val = int(match.group(1))
+        if 1 <= val <= 2099:
+            positioned_years.append((match.start(1), val))
+
+    for match in _AD_YEAR_PREFIX_RE.finditer(text):
+        m_start, m_end = match.span()
+        if _in_consumed(m_start, m_end):
+            continue
+        consumed_spans.append((m_start, m_end))
+        if _is_excluded_contextual(m_start, m_end):
+            continue
+        val = int(match.group(1))
+        if 1 <= val <= 2099:
+            positioned_years.append((match.start(1), val))
+
+    # 4) Años de 4 dígitos sin sufijo explícito (1000..2099)
+    for match in _CHRONO_YEAR_CANDIDATE_RE.finditer(text):
+        grp_idx = 1 if match.group(1) is not None else 2
+        start, end = match.start(grp_idx), match.end(grp_idx)
+        if _in_consumed(start, end):
+            continue
+        if _has_non_temporal_context(start, end):
+            continue
+        if _is_excluded_contextual(start, end):
+            continue
+
+        year = int(match.group(grp_idx))
+        prefix = text[max(0, start - 60) : start]
+        suffix = text[end : min(len(text), end + 40)]
+
+        if year < 1500:
+            has_temporal_ctx = bool(
+                _YEAR_EXPLICIT_TEMPORAL_PREFIX_RE.search(prefix)
+                or _YEAR_EXPLICIT_TEMPORAL_SUFFIX_RE.search(suffix)
+                or (is_bc_default and is_short_label)
+            )
+            if not has_temporal_ctx:
+                continue
+            signed = -year if is_bc_default else year
+            consumed_spans.append((start, end))
+            positioned_years.append((start, signed))
+        else:
+            consumed_spans.append((start, end))
+            positioned_years.append((start, year))
+
+    # 5) Si default_era == "BC", años cortos (50..999) con contexto temporal explícito o en ventana corta
+    if is_bc_default:
+        for match in _BC_SHORT_YEAR_CANDIDATE_RE.finditer(text):
+            start, end = match.start(1), match.end(1)
+            if _in_consumed(start, end):
+                continue
+            if _has_non_temporal_context(start, end):
+                continue
+            if _is_excluded_contextual(start, end):
+                continue
+            val = int(match.group(1))
+            if val < 50:
+                continue
+            prefix = text[max(0, start - 60) : start]
+            suffix = text[end : min(len(text), end + 40)]
+            if (
+                _YEAR_EXPLICIT_TEMPORAL_PREFIX_RE.search(prefix)
+                or _YEAR_EXPLICIT_TEMPORAL_SUFFIX_RE.search(suffix)
+                or is_short_label
+            ):
+                consumed_spans.append((start, end))
+                positioned_years.append((start, -val))
+
+    positioned_years.sort(key=lambda item: item[0])
+    return [yr for _, yr in positioned_years]
+
+
+def parse_time_window(
+    window_str: str | None,
+    default_era: str | None = None,
+) -> tuple[int, int] | None:
+    """Parsea una ventana temporal (`time_window`, `date_label`, `primary_year`) a `(min_year, max_year)` con signo."""
+    if not window_str or not str(window_str).strip():
+        return None
+    raw = str(window_str).strip()
+    eff_era = infer_default_era(raw) or default_era
+    years = parse_year_mentions(raw, default_era=eff_era, exclude_contextual_mentions=False)
+    if not years:
+        return None
+    return (min(years), max(years))
+
+
+def extract_signed_years(text: str, *, default_era: str | None = None) -> list[int]:
+    """Extrae años con signo (`BC`/`BCE`/`a. C.` negativos, `AD`/`CE` positivos) usando `parse_year_mentions`."""
+    if not text:
+        return []
+    eff_era = infer_default_era(text) or default_era
+    return parse_year_mentions(text, default_era=eff_era, exclude_contextual_mentions=False)
 
 
 def _collect_fact_pack_corpus(fact_pack: Any) -> str:
@@ -3928,6 +4358,52 @@ def _collect_fact_pack_corpus(fact_pack: Any) -> str:
         if isinstance(fact, str) and fact.strip():
             parts.append(fact.strip())
     return " ".join(parts)
+
+
+_NEXT_YEAR_CONNECTOR_RE = re.compile(
+    r"\b(?:the\s+(?:subsequent|following|next)\s+year|a\s+year\s+later|"
+    r"(?:al|el)\s+año\s+siguiente|un\s+año\s+después)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_chronological_arithmetic_errors(
+    text: str,
+    *,
+    default_era: str | None = None,
+) -> list[tuple[str, int, int]]:
+    """Detecta conectores '+1 año' ('the subsequent year', 'the following year', 'al año siguiente')
+    cuando el año explícito inmediato NO cumple `año_nuevo == año_anterior + 1`."""
+    if not text or not text.strip():
+        return []
+    eff_era = infer_default_era(text) or default_era
+    hits: list[tuple[str, int, int]] = []
+    seen: set[tuple[str, int, int]] = set()
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
+    prev_years: list[int] = []
+
+    for sent in sentences:
+        sent_years = parse_year_mentions(sent, default_era=eff_era, exclude_contextual_mentions=True)
+        for match in _NEXT_YEAR_CONNECTOR_RE.finditer(sent):
+            connector = match.group(0).strip()
+            before_years = parse_year_mentions(
+                sent[: match.start()], default_era=eff_era, exclude_contextual_mentions=True
+            )
+            after_years = parse_year_mentions(
+                sent[match.end() :], default_era=eff_era, exclude_contextual_mentions=True
+            )
+            anchor_prev = before_years[-1] if before_years else (prev_years[-1] if prev_years else None)
+            if anchor_prev is not None and after_years:
+                curr_yr = after_years[0]
+                if curr_yr != anchor_prev + 1:
+                    item = (connector, anchor_prev, curr_yr)
+                    if item not in seen:
+                        seen.add(item)
+                        hits.append(item)
+        if sent_years:
+            prev_years = sent_years[-2:]
+
+    return hits
 
 
 def validate_scene_against_story_bible(
@@ -4002,18 +4478,19 @@ def validate_scene_against_story_bible(
             )
 
     # b.2) No debe introducir años fuera de canonical_timeframe (salvo los explícitos en story_bible o fact_pack)
-    timeframe_years = extract_signed_years(canonical_timeframe)
-    explicit_allowed_years = set(extract_signed_years(combined_corpus))
+    story_era = _infer_story_bible_default_era(story_bible) or infer_default_era(combined_corpus)
+    timeframe_years = parse_year_mentions(canonical_timeframe, default_era=story_era)
+    explicit_allowed_years = set(parse_year_mentions(combined_corpus, default_era=story_era))
     if timeframe_years or explicit_allowed_years:
         tf_min = min(timeframe_years) if timeframe_years else None
         tf_max = max(timeframe_years) if timeframe_years else None
         bad_years: list[str] = []
-        for y_val in extract_signed_years(scene_text):
+        for y_val in parse_year_mentions(scene_text, default_era=story_era):
             if y_val in explicit_allowed_years:
                 continue
             if tf_min is not None and tf_max is not None and tf_min <= y_val <= tf_max:
                 continue
-            y_label = f"{abs(y_val)} BC" if y_val < 0 else str(y_val)
+            y_label = format_signed_year(y_val)
             if y_label not in bad_years:
                 bad_years.append(y_label)
         if bad_years:
@@ -4135,6 +4612,142 @@ def validate_scene_against_story_bible(
                         canonical_day=c_dy,
                     )
                 )
+
+    # d) Ventana temporal cerrada (`time_window`) por escena: prohibido saltar hacia años futuros
+    #    o inyectar años modernos/arqueológicos (salto BC->AD o distancia > 200 años) en escenas antiguas no finales.
+    outline_items = list(getattr(story_bible, "scene_outline", ()) or ())
+    curr_outline = next(
+        (item for item in outline_items if int(getattr(item, "scene_index", 0) or 0) == scene_id),
+        None,
+    )
+    max_outline_scene_id = max(
+        (int(getattr(item, "scene_index", 0) or 0) for item in outline_items),
+        default=0,
+    )
+    is_final_outline_scene = (
+        curr_outline is not None and len(outline_items) >= 2 and max_outline_scene_id > 0 and scene_id >= max_outline_scene_id
+    )
+    is_epilogue_scene = is_final_outline_scene or bool(getattr(curr_outline, "is_epilogue", False))
+    is_open_end_scene = is_epilogue_scene or bool(getattr(curr_outline, "open_end", False))
+    is_scene1_overview = (scene_id == 1) and bool(getattr(curr_outline, "allow_overview", False))
+    is_flashback_scene = bool(getattr(curr_outline, "is_flashback", False)) if curr_outline is not None else False
+    scene_era = story_era
+    raw_window = ""
+    if curr_outline is not None:
+        raw_window = str(getattr(curr_outline, "time_window", "") or "").strip()
+        scene_era = infer_default_era(raw_window) or story_era
+
+    if not is_flashback_scene:
+        window_bounds = parse_time_window(raw_window, default_era=scene_era) if raw_window else None
+        scene_years = parse_year_mentions(
+            scene_text,
+            default_era=scene_era,
+            exclude_contextual_mentions=True,
+        )
+        leaked_future_years: list[str] = []
+        modern_historiographic_years: list[str] = []
+
+        if window_bounds is not None:
+            win_min, win_max = window_bounds
+            is_ancient_window = (win_max < 0) or (scene_era == "BC" and win_max < 1500)
+            is_single_year_ancient = is_ancient_window and (win_min == win_max)
+            has_approx_cue = bool(
+                _APPROX_YEAR_QUALIFIER_RE.search(raw_window) or _APPROX_YEAR_QUALIFIER_RE.search(scene_text)
+            )
+            # Tolerancia calibrada para historia antigua: una ventana de un solo año (ej. '1200 BC')
+            # o con lenguaje aproximado ('circa') tolera ±35 años (acepta 1180 BC en 1200 BC, rechaza 800 BC).
+            if is_single_year_ancient:
+                ancient_tolerance = 35
+            elif is_ancient_window and has_approx_cue:
+                ancient_tolerance = 25
+            else:
+                ancient_tolerance = 0
+            effective_win_max = win_max + ancient_tolerance
+
+            for y_val in scene_years:
+                # Salto de era BC -> AD o referencia moderna/arqueológica (> 200 años desde ventana antigua)
+                is_bc_to_ad_jump = (win_max < 0) and (y_val > 0)
+                is_modern_in_ancient = (
+                    win_max < 1500
+                    and not is_epilogue_scene
+                    and (is_bc_to_ad_jump or (y_val >= 1700 and (y_val - win_max) > 200))
+                )
+                if is_modern_in_ancient:
+                    y_lbl = format_signed_year(y_val)
+                    if y_lbl not in modern_historiographic_years:
+                        modern_historiographic_years.append(y_lbl)
+                elif y_val > effective_win_max and not is_open_end_scene and not is_scene1_overview:
+                    y_lbl = format_signed_year(y_val)
+                    if y_lbl not in leaked_future_years:
+                        leaked_future_years.append(y_lbl)
+        elif scene_era == "BC" and not is_epilogue_scene:
+            # Incluso si la escena no tiene `time_window` explícito, en episodios BC no finales
+            # cualquier año moderno/AD dispara `anachronistic_modern_reference`, salvo que el propio
+            # ítem del outline asigne explícitamente ese año moderno (ej. `primary_milestone_date="1901"`).
+            outline_assigned_modern_years: set[int] = set()
+            if curr_outline is not None:
+                assigned_probe = " ".join(
+                    [
+                        str(getattr(curr_outline, "primary_milestone_date", "") or ""),
+                        str(getattr(curr_outline, "primary_milestone", "") or ""),
+                        str(getattr(curr_outline, "narrative_focus", "") or ""),
+                        *(str(e) for e in (getattr(curr_outline, "events_covered", ()) or ())),
+                    ]
+                )
+                outline_assigned_modern_years = {
+                    y for y in parse_year_mentions(assigned_probe, default_era=None) if y > 0
+                }
+            for y_val in scene_years:
+                if y_val > 0 and y_val not in outline_assigned_modern_years:
+                    y_lbl = format_signed_year(y_val)
+                    if y_lbl not in modern_historiographic_years:
+                        modern_historiographic_years.append(y_lbl)
+
+        if modern_historiographic_years:
+            win_desc = raw_window or (f"{scene_era} ancient scene" if scene_era else "ancient scene")
+            issues.append(
+                SceneStoryBibleIssue(
+                    scene_id=scene_id,
+                    kind="anachronistic_modern_reference",
+                    quote=", ".join(modern_historiographic_years[:4]),
+                    reason=(
+                        f"Scene {scene_id} (ancient time_window '{win_desc}') introduces modern "
+                        f"archaeological/historiographical year(s): {', '.join(modern_historiographic_years[:4])}. "
+                        "Remove modern excavation/historiography references from intermediate ancient scenes "
+                        "and reserve them strictly for the final legacy/archaeology scene."
+                    ),
+                )
+            )
+        if leaked_future_years:
+            issues.append(
+                SceneStoryBibleIssue(
+                    scene_id=scene_id,
+                    kind="time_window_violation",
+                    quote=", ".join(leaked_future_years[:4]),
+                    reason=(
+                        f"Scene {scene_id} jumps forward beyond its closed time_window ('{raw_window}') "
+                        f"to future year(s): {', '.join(leaked_future_years[:4])}. Keep this scene strictly "
+                        "within its assigned time window and reserve later events for future scenes."
+                    ),
+                )
+            )
+
+    # e) Sanidad cronológica/aritmética ('the subsequent year' / 'the following year' solo si año_nuevo == año_anterior + 1)
+    for connector, y_prev, y_curr in detect_chronological_arithmetic_errors(scene_text, default_era=scene_era):
+        prev_lbl = format_signed_year(y_prev)
+        curr_lbl = format_signed_year(y_curr)
+        expected_lbl = format_signed_year(y_prev + 1)
+        issues.append(
+            SceneStoryBibleIssue(
+                scene_id=scene_id,
+                kind="chronological_arithmetic_error",
+                quote=f"{connector} ({prev_lbl} -> {curr_lbl})",
+                reason=(
+                    f"Scene {scene_id} uses '{connector}' between {prev_lbl} and {curr_lbl}, "
+                    f"which is not +1 year ({expected_lbl}). Use exact elapsed duration or explicit year."
+                ),
+            )
+        )
 
     return issues
 
@@ -4531,10 +5144,74 @@ def detect_scene_continuity_or_restart(
     return issues
 
 
+_FORBIDDEN_ENTITY_TOKEN_RE = re.compile(
+    r"\b([A-Z][a-z]{2,}(?:\s+(?:of\s+|the\s+)?[A-Z][a-z]{2,}){0,2})\b"
+)
+_FORBIDDEN_ENTITY_NON_PROPER: frozenset[str] = frozenset(
+    {
+        "the", "this", "that", "these", "those", "their", "there", "however", "meanwhile",
+        "although", "because", "before", "after", "during", "between", "around", "about",
+        "approximately", "circa", "scene", "chapter", "later", "earlier", "today", "still",
+        "many", "some", "most", "several", "another", "further", "across", "within", "without",
+    }
+)
+
+
+def extract_forbidden_entities_and_years_from_continuity_issues(
+    issues: Sequence[SceneContinuityIssue],
+    *,
+    scene_index: int | None = None,
+    default_era: str | None = None,
+) -> tuple[list[str], list[str], list[int]]:
+    """Extrae `(entidades_prohibidas, años_prohibidos, escenas_fuente)` de reportes `SCENE_CONTINUITY_OR_RESTART_ERROR`.
+
+    Se inyecta explícitamente en prompts de reintento cuando una escena falla por `facts` overlap
+    (aunque `3-gram=0.00`), evitando que el LLM local parafrasee el mismo dato repetido.
+    """
+    entities: list[str] = []
+    seen_ent: set[str] = set()
+    years: list[str] = []
+    seen_yr: set[str] = set()
+    source_scenes: list[int] = []
+
+    raw_items: list[str] = []
+    for issue in issues:
+        if scene_index is not None and issue.scene_index != scene_index:
+            continue
+        if issue.compared_scene_index is not None and issue.compared_scene_index not in source_scenes:
+            source_scenes.append(issue.compared_scene_index)
+        raw_items.extend(issue.repeated_facts)
+
+    if not raw_items:
+        return [], [], source_scenes
+
+    eff_era = default_era or infer_default_era(*raw_items)
+    for item in raw_items:
+        for y_val in parse_year_mentions(item, default_era=eff_era, exclude_contextual_mentions=False):
+            y_lbl = format_signed_year(y_val)
+            if y_lbl not in seen_yr:
+                seen_yr.add(y_lbl)
+                years.append(y_lbl)
+        for match in _FORBIDDEN_ENTITY_TOKEN_RE.finditer(item):
+            cand = match.group(1).strip()
+            low = cand.casefold()
+            if low in _FORBIDDEN_ENTITY_NON_PROPER or low in seen_ent:
+                continue
+            # Evitar capturar la primera palabra genérica si está en stopwords
+            first_word = cand.split()[0].casefold()
+            if len(cand.split()) == 1 and first_word in _FORBIDDEN_ENTITY_NON_PROPER:
+                continue
+            seen_ent.add(low)
+            entities.append(cand)
+
+    return entities[:10], years[:8], source_scenes
+
+
 def build_forbidden_repeated_facts_block(
     issues: Sequence[SceneContinuityIssue],
     *,
     scene_index: int | None = None,
+    default_era: str | None = None,
 ) -> str:
     """Construye el bloque explícito `forbidden_repeated_facts` para pasar al prompt de regeneración."""
     facts: list[str] = []
@@ -4549,7 +5226,26 @@ def build_forbidden_repeated_facts_block(
                 facts.append(item)
     if not facts:
         return "(none)"
-    lines = ["forbidden_repeated_facts (DO NOT REPEAT OR PARAPHRASE ANY OF THESE FACTS/PHRASES):"]
+    ent_list, yr_list, src_scenes = extract_forbidden_entities_and_years_from_continuity_issues(
+        issues, scene_index=scene_index, default_era=default_era
+    )
+    lines: list[str] = []
+    if ent_list or yr_list:
+        src_desc = (
+            ", ".join(f"Scene {s}" for s in src_scenes)
+            if src_scenes
+            else "an earlier scene"
+        )
+        parts: list[str] = []
+        if ent_list:
+            parts.append(f"FORBIDDEN ENTITIES: {', '.join(ent_list)}")
+        if yr_list:
+            parts.append(f"FORBIDDEN YEARS: {', '.join(yr_list)}")
+        lines.append(
+            f"STRICTLY FORBIDDEN IN THIS RETRY ({' | '.join(parts)}) — already used in {src_desc}. "
+            "DO NOT mention or paraphrase ANY of these entities or years; focus this scene EXCLUSIVELY on its own assigned exclusive facts."
+        )
+    lines.append("forbidden_repeated_facts (DO NOT REPEAT OR PARAPHRASE ANY OF THESE FACTS/PHRASES):")
     for fact in facts:
         lines.append(f"- {fact}")
     return "\n".join(lines)
@@ -4560,6 +5256,87 @@ _FLASHBACK_FRAMING_RE = re.compile(
     re.IGNORECASE,
 )
 _CHRONO_YEAR_RE = re.compile(r"\b(1[0-9]{3}|20[0-2][0-9])\b")
+_CHRONO_YEAR_CANDIDATE_RE = re.compile(
+    r"(?<![\d/#:\-$£€A-Za-z])(1[0-9]{3}|20[0-2][0-9])"
+    r"(?=(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?(?![\d/#\-A-Za-z])|"
+    r"-(?:1[0-9]{3}|20[0-2][0-9])(?![\d/#\-A-Za-z])|"
+    r"(?!(?:[\d/#\-A-Za-z]|:\d))))"
+    r"|(?<=(?:1[0-9]{3}|20[0-2][0-9])-)(1[0-9]{3}|20[0-2][0-9])(?!(?:[\d/#\-A-Za-z]|:\d))"
+)
+_YEAR_NON_TEMPORAL_PREFIX_RE = re.compile(
+    r"(?:\b(?:mark|marks|tag|tags|label|labels|code|codes|number|numbers|num|no|id|"
+    r"ticket|flight|room|suite|apt|apartment|street|st|avenue|ave|road|rd|route|"
+    r"highway|hwy|box|file|folio|page|pages|pp|item|lot|model|serial|patent|unit|"
+    r"building|house|address|phone|tel|ext|zip|postcode|isbn|issn|ref|reference|"
+    r"badge|license|plate|hull|usd|aud|gbp|eur|dollars?|pounds?|"
+    r"marca|marcas|etiqueta|etiquetas|c[oó]digo|c[oó]digos|n[uú]mero|n[uú]meros|n[uú]m|nro|"
+    r"boleto|vuelo|habitaci[oó]n|cuarto|departamento|calle|avenida|av|ruta|carretera|"
+    r"caja|expediente|archivo|p[aá]gina|p[aá]ginas|p[aá]g|lote|modelo|serie|patente|"
+    r"tel[eé]fono|direcci[oó]n|referencia|placa|matr[ií]cula|pesos|d[oó]lares|euros|libras)"
+    r"\.?\s*(?:is|was|of|reading|labeled|labelled|marked|numbered|stamped|"
+    r"es|era|de|con|rotulado|rotulada|etiquetado|etiquetada|marcado|marcada|numerado|numerada|sellado|sellada)?\s*[:#\"'“‘«(]?\s*|"
+    r"[$£€]\s*)$",
+    re.IGNORECASE,
+)
+_YEAR_NON_TEMPORAL_SUFFIX_RE = re.compile(
+    r"^\s*(?:(?:meters?|metres?|metros?|feet|ft\.?|pies|miles?|millas?|km|kilometers?|kilometres?|kil[oó]metros?|yards?|"
+    r"tons?|tonnes?|toneladas?|lbs\.?|kg|kilos?|kilogramos?|grams?|gramos?|dollars?|d[oó]lares?|pesos?|euros?|pounds?|libras?|"
+    r"hours?|horas?|hrs\.?|minutos?|am|pm|a\.m\.|p\.m\.)\b|"
+    r"(?:[A-Z][a-z]+\s+)?(?:Street|Avenue|Road|Boulevard|Lane|Drive)\b)",
+)
+_YEAR_EXPLICIT_TEMPORAL_PREFIX_RE = re.compile(
+    r"(?:\b(?:in|year|around|circa|c\.|ca\.|about|approximately|roughly|by|from|until|since|before|after|during|"
+    r"between|to|and|late|early|mid-?|dated|dating\s+to|of\s+the\s+year|"
+    r"en|a[ñn]o|hacia|alrededor\s+de|entre|desde|hasta|antes\s+de|despu[eé]s\s+de|durante|del\s+a[ñn]o|fechado\s+en|"
+    r"january|february|march|april|may|june|july|august|september|october|november|december|"
+    r"enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)"
+    r"(?:\s+(?:the\s+year|el\s+a[ñn]o|de))?\s+)$",
+    re.IGNORECASE,
+)
+_YEAR_EXPLICIT_TEMPORAL_SUFFIX_RE = re.compile(
+    r"^\s*(?:AD|A\.D\.|BC|B\.C\.|BCE|B\.C\.E\.|CE|C\.E\.|a\.?\s*C\.?|d\.?\s*C\.?|century|siglo)\b",
+    re.IGNORECASE,
+)
+_YEAR_BIOGRAPHICAL_PREFIX_RE = re.compile(
+    r"(?:\b(?:born(?:\s+(?:in|on|around|circa|c\.))?|b\.|"
+    r"nacid[oa](?:\s+(?:en|el|hacia|alrededor\s+de|c\.))?|naci[oó](?:\s+(?:en|el|hacia|alrededor\s+de))?)\s+"
+    r"(?:(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2},?\s+|"
+    r"\d{1,2}\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+|"
+    r"\d{1,2}(?:°|º)?\s+de\s+(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)\s+de\s+)?|"
+    r"\(\s*b\.\s*)$",
+    re.IGNORECASE,
+)
+_YEAR_PUBLICATION_PREFIX_RE = re.compile(
+    r"\b(?:(?:first|originally|originalmente)\s+)?(?:published|printed|translated|written|composed|released|issued|copyrighted|"
+    r"(?:date\s+)?stamp(?:ed)?|postmarked|dated\s+copy|"
+    r"publicad[oa]|impres[oa]|traducid[oa]|escrit[oa]|editad[oa]|reimpres[oa]|"
+    r"traducci[oó]n|edici[oó]n|publicaci[oó]n|reimpresi[oó]n|ejemplar|copia|versi[oó]n|"
+    r"sello(?:\s+de\s+fecha)?|matasellos|fechad[oa])"
+    r"(?:\s+(?:in|from|of|circa|around|c\.|en|de|del|desde|hacia))?\s+$",
+    re.IGNORECASE,
+)
+_YEAR_PUBLICATION_SUFFIX_RE = re.compile(
+    r"^\s*(?:(?:first|second|third|pocket|revised|original|primera|segunda|tercera|de\s+bolsillo|revisada)\s+)?"
+    r"(?:edition|printing|reprint|translation|publication|volume|copy|imprint|release|version|paperback|hardcover|"
+    r"edici[oó]n|impresi[oó]n|reimpresi[oó]n|traducci[oó]n|publicaci[oó]n|volumen|ejemplar|copia|versi[oó]n)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_chronological_years(
+    text: str,
+    *,
+    exclude_contextual_mentions: bool = False,
+    default_era: str | None = None,
+) -> list[int]:
+    """Extrae años cronológicos reales con signo (`BC`/`BCE` negativos, `AD`/`CE` positivos) excluyendo códigos y menciones contextuales."""
+    if not text:
+        return []
+    return parse_year_mentions(
+        text,
+        default_era=default_era,
+        exclude_contextual_mentions=exclude_contextual_mentions,
+    )
 
 
 def detect_premature_wrapup_cliches(text: str, *, is_final_scene: bool = False) -> list[str]:
@@ -4578,12 +5355,861 @@ def detect_premature_wrapup_cliches(text: str, *, is_final_scene: bool = False) 
     return hits
 
 
-def detect_chronological_regression(block_texts: Sequence[str]) -> list[tuple[int, int, int]]:
+@dataclass(frozen=True)
+class ChronologicalProgressionIssue:
+    """Fallo de progresión cronológica entre escenas consecutivas en un outline cronológico."""
+
+    scene_index: int
+    prev_scene_index: int
+    kind: str  # "backward_year_jump" | "resolved_event_rewind"
+    reason: str
+    regressed_years: tuple[int, ...] = ()
+    severity: Literal["error", "warning"] = "error"
+
+
+_RESOLVED_EVENT_RE = re.compile(
+    r"\b(?:"
+    r"rescue\s+mission\s+(?:then\s+|finally\s+)?(?:departed|launched|set\s+out|reached|arrived)|"
+    r"(?:were|was)\s+(?:finally\s+)?rescued|"
+    r"survivors?\s+(?:were\s+)?(?:finally\s+)?rescued|"
+    r"reached\s+(?:safety|civilization|land|stromness|whaling\s+station)|"
+    r"upon\s+landing\s+at|"
+    r"arrived\s+safely|"
+    r"evacuation\s+(?:was\s+)?completed|"
+    r"case\s+(?:was\s+)?(?:finally\s+)?solved|"
+    r"misi[oó]n\s+de\s+rescate\s+(?:parti[oó]|zarp[oó]|lleg[oó])|"
+    r"fueron\s+(?:finalmente\s+)?rescatados|"
+    r"llegaron\s+a\s+salvo"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_EARLIER_CRISIS_REWIND_RE = re.compile(
+    r"\b(?:"
+    r"following\s+the\s+(?:disastrous\s+|catastrophic\s+|tragic\s+)?(?:loss|sinking|destruction)\s+of|"
+    r"sought\s+refuge\s+on|"
+    r"trapped\s+in\s+(?:the\s+)?pack\s+ice|"
+    r"abandoned\s+(?:the\s+)?(?:ship|vessel)|"
+    r"(?:ship|vessel)\s+(?:sank|was\s+crushed)|"
+    r"tras\s+(?:el\s+hundimiento|la\s+p[eé]rdida)\s+de|"
+    r"buscaron\s+refugio\s+en"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class OutlineValidationIssue:
+    """Violación determinista detectada en el outline/Story Bible ANTES de expandir escenas."""
+
+    scene_index: int
+    kind: Literal[
+        "non_monotonic_time_window",
+        "duplicate_or_overlapping_window",
+        "modern_archaeology_not_at_end",
+    ]
+    reason: str
+
+
+_MODERN_ARCHAEOLOGY_CUE_RE = re.compile(
+    r"\b(?:archaeolog\w*|excavat\w*|rediscover\w*|historiograph\w*|modern\s+research|"
+    r"modern\s+scholar\w*|museum|decipher\w*|arqueolog\w*|excavaci[oó]n\w*|redescubr\w*)\b",
+    re.IGNORECASE,
+)
+
+_EPILOGUE_CUE_RE = re.compile(
+    r"\b(?:legacy|epilogue|aftermath|long[- ]term|centuries\s+later|dark\s+age|iron\s+age|"
+    r"enduring|conclusion|reflection|outro|echoes|modern|legado|ep[ií]logo|secuelas|cierre)\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_story_bible_outline(
+    story_bible: Any,
+    *,
+    blueprint: Any = None,
+) -> tuple[Any, bool]:
+    """Normaliza la escena final (epílogo/legado) del `StoryBible.scene_outline` antes de expandir escenas.
+
+    Garantiza que la última escena:
+    - Nunca tenga un `time_window` anterior al cierre de la penúltima escena (ej. `'1200 BC'`
+      cuando la Escena 7 terminó en `'1180 BC'`).
+    - Se marque automáticamente con `is_epilogue=True` y `open_end=True` cuando corresponde a
+      cierre/legado o su ventana queda por detrás del cierre previo, ajustando `time_window` a
+      una ventana abierta hacia adelante (`'<prev_end>+'` o `'<prev_end>–<end>'`).
+    """
+    if story_bible is None:
+        return story_bible, False
+    outline_items = list(getattr(story_bible, "scene_outline", ()) or ())
+    if len(outline_items) < 2:
+        return story_bible, False
+
+    default_era = _infer_story_bible_default_era(story_bible, blueprint)
+    changed = False
+    new_outline = list(outline_items)
+
+    # 1) Hilos paralelos regionales en historia antigua (BC):
+    #    Si dos escenas consecutivas tienen ventanas antiguas que se solapan o presentan un desfase
+    #    pequeño dentro del mismo macro-período (<= 150 años, ej. Scene 4: 1250 BC–1190 BC -> Scene 5: 1237 BC–1209 BC),
+    #    marcar automáticamente `is_parallel_thread=True` y `parallel_era=True` en la escena paralela.
+    if default_era == "BC":
+        prev_ancient_bounds: tuple[int, int] | None = None
+        for idx, item in enumerate(new_outline):
+            if bool(getattr(item, "is_flashback", False)) or bool(getattr(item, "allow_overview", False)):
+                continue
+            raw_tw = str(
+                getattr(item, "time_window", None) or getattr(item, "primary_milestone_date", None) or ""
+            ).strip()
+            b = parse_time_window(raw_tw, default_era=infer_default_era(raw_tw) or default_era) if raw_tw else None
+            if b is None or b[1] >= 0:
+                continue
+            if prev_ancient_bounds is not None and idx < len(new_outline) - 1:
+                prev_lo, prev_hi = prev_ancient_bounds
+                curr_lo, curr_hi = b
+                overlaps_or_small_step_back = (
+                    curr_lo < prev_hi
+                    and (prev_hi - curr_lo) <= 150
+                    and (prev_hi - curr_hi) <= 150
+                )
+                if overlaps_or_small_step_back:
+                    p_updates: dict[str, Any] = {}
+                    if not bool(getattr(item, "is_parallel_thread", False)):
+                        p_updates["is_parallel_thread"] = True
+                    if not bool(getattr(item, "parallel_era", False)):
+                        p_updates["parallel_era"] = True
+                    if p_updates:
+                        new_outline[idx] = item.model_copy(update=p_updates)
+                        changed = True
+            prev_ancient_bounds = (
+                (min(prev_ancient_bounds[0], b[0]), max(prev_ancient_bounds[1], b[1]))
+                if prev_ancient_bounds is not None
+                else b
+            )
+
+    # 2) Escena final (epílogo / legado): nunca puede tener `time_window` anterior al cierre de la previa.
+    last_item = new_outline[-1]
+    if not bool(getattr(last_item, "is_flashback", False)):
+        prev_bounds_list: list[tuple[int, int]] = []
+        for item in new_outline[:-1]:
+            if bool(getattr(item, "is_flashback", False)) or bool(getattr(item, "allow_overview", False)):
+                continue
+            raw_tw = str(getattr(item, "time_window", None) or getattr(item, "primary_milestone_date", None) or "").strip()
+            if not raw_tw:
+                continue
+            b = parse_time_window(raw_tw, default_era=infer_default_era(raw_tw) or default_era)
+            if b is not None:
+                if default_era == "BC" and b[0] >= 1700:
+                    continue
+                prev_bounds_list.append(b)
+
+        prev_end: int | None = max((b[1] for b in prev_bounds_list), default=None)
+
+        raw_last_tw = str(getattr(last_item, "time_window", None) or "").strip()
+        last_era = infer_default_era(raw_last_tw) or default_era
+        last_bounds = parse_time_window(raw_last_tw, default_era=last_era) if raw_last_tw else None
+
+        last_title_focus = (
+            f"{getattr(last_item, 'scene_title', '') or ''} {getattr(last_item, 'narrative_focus', '') or ''}"
+        ).strip()
+        last_block_purpose = ""
+        if blueprint is not None:
+            bp_blocks = list(getattr(blueprint, "blocks", ()) or ())
+            if bp_blocks:
+                last_block_purpose = str(getattr(bp_blocks[-1], "purpose", "") or "").strip().lower()
+
+        is_closing_epilogue = (
+            bool(getattr(last_item, "is_epilogue", False))
+            or bool(getattr(last_item, "open_end", False))
+            or last_block_purpose in {"reflection_outro", "aftermath"}
+            or bool(_EPILOGUE_CUE_RE.search(last_title_focus))
+            or (prev_end is not None and last_bounds is not None and last_bounds[0] < prev_end)
+        )
+        if is_closing_epilogue:
+            updates: dict[str, Any] = {}
+            if not bool(getattr(last_item, "is_epilogue", False)):
+                updates["is_epilogue"] = True
+            if not bool(getattr(last_item, "open_end", False)):
+                updates["open_end"] = True
+
+            if prev_end is not None:
+                if last_bounds is None or last_bounds[1] < prev_end:
+                    updates["time_window"] = f"{format_signed_year(prev_end)}+"
+                elif last_bounds[0] < prev_end:
+                    updates["time_window"] = f"{format_signed_year(prev_end)}–{format_signed_year(last_bounds[1])}"
+
+            # Limpiar `primary_milestone_date` obsoleto del epílogo si apunta a una ventana anterior
+            raw_last_pmd = str(getattr(last_item, "primary_milestone_date", None) or "").strip()
+            if raw_last_pmd and prev_end is not None:
+                pmd_b = parse_time_window(raw_last_pmd, default_era=last_era)
+                if pmd_b is not None and pmd_b[1] < prev_end:
+                    updates["primary_milestone_date"] = updates.get("time_window") or None
+
+            if updates:
+                new_outline[-1] = last_item.model_copy(update=updates)
+                changed = True
+
+    # 3) Sincronizar beats/resúmenes (`events_covered`, `narrative_focus`, `primary_milestone`,
+    #    `primary_milestone_date`) de cada escena no-final con su `time_window` cerrado:
+    #    mover eventos cuyos años caen fuera de la ventana a escenas posteriores o al epílogo,
+    #    y limpiar años fuera de ventana de `narrative_focus` / `primary_milestone`.
+    def _find_target_later_idx(from_idx: int, yrs: list[int]) -> int:
+        for cand_idx in range(from_idx + 1, len(new_outline)):
+            cand_item = new_outline[cand_idx]
+            if (
+                cand_idx == len(new_outline) - 1
+                or bool(getattr(cand_item, "is_epilogue", False))
+                or bool(getattr(cand_item, "open_end", False))
+            ):
+                return cand_idx
+            cand_tw = str(getattr(cand_item, "time_window", None) or "").strip()
+            if not cand_tw:
+                continue
+            cand_era = infer_default_era(cand_tw) or default_era
+            cand_b = parse_time_window(cand_tw, default_era=cand_era)
+            if cand_b is not None and all(cand_b[0] <= y <= cand_b[1] for y in yrs):
+                return cand_idx
+        return len(new_outline) - 1
+
+    moved_events_by_idx: dict[int, list[str]] = {}
+    for idx in range(len(new_outline) - 1):
+        item = new_outline[idx]
+        if (
+            bool(getattr(item, "is_epilogue", False))
+            or bool(getattr(item, "open_end", False))
+            or bool(getattr(item, "allow_overview", False))
+            or bool(getattr(item, "is_flashback", False))
+        ):
+            continue
+        raw_tw = str(getattr(item, "time_window", None) or "").strip()
+        if not raw_tw:
+            continue
+        item_era = infer_default_era(raw_tw) or default_era
+        tw_b = parse_time_window(raw_tw, default_era=item_era)
+        if tw_b is None:
+            continue
+        tw_lo, tw_hi = tw_b
+        item_updates: dict[str, Any] = {}
+
+        # 3a) `events_covered`: mover hechos fuera de ventana a una escena posterior o al epílogo
+        raw_events = list(getattr(item, "events_covered", ()) or ())
+        if raw_events:
+            kept_events: list[str] = []
+            removed_any_event = False
+            for ev in raw_events:
+                ev_yrs = parse_year_mentions(str(ev), default_era=item_era, exclude_contextual_mentions=True)
+                if ev_yrs and any(y < tw_lo or y > tw_hi for y in ev_yrs):
+                    target_idx = _find_target_later_idx(idx, ev_yrs)
+                    moved_events_by_idx.setdefault(target_idx, []).append(str(ev))
+                    removed_any_event = True
+                else:
+                    kept_events.append(str(ev))
+            if removed_any_event:
+                item_updates["events_covered"] = kept_events
+
+        # 3b) `primary_milestone_date`: si cae fuera de ventana, alinear a `raw_tw`
+        raw_pmd = str(getattr(item, "primary_milestone_date", None) or "").strip()
+        if raw_pmd:
+            pmd_yrs = parse_year_mentions(raw_pmd, default_era=item_era, exclude_contextual_mentions=True)
+            if pmd_yrs and any(y < tw_lo or y > tw_hi for y in pmd_yrs):
+                item_updates["primary_milestone_date"] = raw_tw
+
+        # 3c) `narrative_focus` y `primary_milestone`: limpiar menciones explícitas de años fuera de ventana
+        raw_focus = str(getattr(item, "narrative_focus", None) or "").strip()
+        if raw_focus:
+            cleaned_focus = strip_out_of_window_years_from_beat(
+                raw_focus, tw_lo, tw_hi, default_era=item_era
+            )
+            if cleaned_focus != raw_focus:
+                item_updates["narrative_focus"] = cleaned_focus or str(
+                    getattr(item, "scene_title", "") or raw_tw
+                ).strip()
+
+        raw_pm = str(getattr(item, "primary_milestone", None) or "").strip()
+        if raw_pm:
+            cleaned_pm = strip_out_of_window_years_from_beat(
+                raw_pm, tw_lo, tw_hi, default_era=item_era
+            )
+            if cleaned_pm != raw_pm:
+                item_updates["primary_milestone"] = cleaned_pm or None
+
+        if item_updates:
+            new_outline[idx] = item.model_copy(update=item_updates)
+            changed = True
+
+    for target_idx, moved_list in moved_events_by_idx.items():
+        if 0 <= target_idx < len(new_outline) and moved_list:
+            target_item = new_outline[target_idx]
+            existing_evs = list(getattr(target_item, "events_covered", ()) or ())
+            seen_ev_keys = {e.strip().casefold() for e in existing_evs if e.strip()}
+            added = False
+            for mv in moved_list:
+                key = mv.strip().casefold()
+                if key and key not in seen_ev_keys:
+                    seen_ev_keys.add(key)
+                    existing_evs.append(mv)
+                    added = True
+            if added:
+                new_outline[target_idx] = target_item.model_copy(update={"events_covered": existing_evs})
+                changed = True
+
+    if not changed:
+        return story_bible, False
+    return story_bible.model_copy(update={"scene_outline": new_outline}), True
+
+
+def strip_out_of_window_years_from_beat(
+    text: str,
+    tw_lo: int,
+    tw_hi: int,
+    *,
+    default_era: str | None = None,
+) -> str:
+    """Limpia menciones explícitas de años fuera de `[tw_lo, tw_hi]` en un beat/resumen de outline."""
+    if not text or not text.strip():
+        return text
+    yrs = parse_year_mentions(text, default_era=default_era, exclude_contextual_mentions=True)
+    out_years = [y for y in yrs if y < tw_lo or y > tw_hi]
+    if not out_years:
+        return text
+
+    cleaned = text
+    for y in sorted(set(out_years), key=lambda v: -abs(v)):
+        abs_y = abs(y)
+        era_pat = r"(?:\s*(?:B\.?C\.?E?\.?|a\.?\s*C\.?|A\.?D\.?|C\.?E\.?))?"
+        # Eliminar primero parentéticos que contengan el año fuera de ventana, ej. "(1180 BC)" o "(1180–800 BC)"
+        cleaned = re.sub(
+            rf"\s*\([^)]*\b{abs_y}\b[^)]*\)",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        # Eliminar cláusulas cortas conectadas por "and"/"to"/"through"/"until"/"by"/"in" + año fuera de ventana
+        cleaned = re.sub(
+            rf"(?:,\s*|\s+)(?:and|or|to|through|until|by|in|circa|c\.|around|after|before)\s+(?:circa\s+|c\.\s*|around\s+)?\b{abs_y}\b{era_pat}",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        # Eliminar el token de año restante (con posible rango previo/posterior)
+        cleaned = re.sub(
+            rf"(?:[–—-]\s*)?\b{abs_y}\b{era_pat}",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+
+    cleaned = re.sub(r"\s+([,.;:])", r"\1", cleaned)
+    cleaned = re.sub(r"([,;:])\s*([,.;:])", r"\2", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,;:-–—")
+    return cleaned
+
+
+def validate_story_bible_outline(
+    story_bible: Any,
+    *,
+    blueprint: Any = None,
+) -> list[OutlineValidationIssue]:
+    """Valida deterministamente el outline (`StoryBible.scene_outline`) ANTES de expandir escenas.
+
+    Verifica:
+    a) Orden cronológico monotónico de los `time_window` (respetando signo BC/AD), salvo escenas
+       marcadas explícitamente con `is_flashback: true` o Escena 1 con `allow_overview: true`.
+    b) Ventanas temporales sin duplicados ni solapamientos absurdos entre escenas distintas.
+    c) Escenas sobre arqueología moderna, excavaciones o historiografía (ej. siglo XIX/XX, `1817`)
+       ubicadas SIEMPRE al final del outline, nunca en el medio antes de escenas antiguas (`1180 BC`).
+    """
+    if story_bible is None:
+        return []
+    outline_items = list(getattr(story_bible, "scene_outline", ()) or ())
+    if len(outline_items) < 2:
+        return []
+
+    default_era = _infer_story_bible_default_era(story_bible, blueprint)
+
+    parsed_items: list[dict[str, Any]] = []
+    for pos, item in enumerate(outline_items):
+        sid = int(getattr(item, "scene_index", pos + 1) or (pos + 1))
+        is_flashback = bool(getattr(item, "is_flashback", False))
+        allow_overview = bool(getattr(item, "allow_overview", False)) and (pos == 0 or sid == 1)
+        parallel_era = bool(getattr(item, "parallel_era", False)) or bool(getattr(item, "is_parallel_thread", False))
+        is_epilogue = bool(getattr(item, "is_epilogue", False))
+        open_end = bool(getattr(item, "open_end", False))
+        raw_window = str(
+            getattr(item, "time_window", None)
+            or getattr(item, "primary_milestone_date", None)
+            or ""
+        ).strip()
+        scene_era = infer_default_era(raw_window) or default_era
+        bounds = parse_time_window(raw_window, default_era=scene_era)
+        title_and_focus = (
+            f"{getattr(item, 'scene_title', '') or ''} {getattr(item, 'narrative_focus', '') or ''}"
+        ).strip()
+        events_text = " ".join(str(e) for e in (getattr(item, "events_covered", ()) or ()))
+        item_all_years = parse_year_mentions(
+            f"{raw_window} {title_and_focus} {events_text}",
+            default_era=scene_era,
+            exclude_contextual_mentions=True,
+        )
+        parsed_items.append(
+            {
+                "pos": pos,
+                "sid": sid,
+                "is_flashback": is_flashback,
+                "allow_overview": allow_overview,
+                "parallel_era": parallel_era,
+                "is_epilogue": is_epilogue,
+                "open_end": open_end,
+                "raw_window": raw_window,
+                "bounds": bounds,
+                "title_and_focus": title_and_focus,
+                "item_all_years": item_all_years,
+            }
+        )
+
+    all_bounds = [p["bounds"] for p in parsed_items if p["bounds"] is not None]
+    has_ancient_scenes = any(b[1] < 1500 for b in all_bounds) or default_era == "BC"
+
+    issues: list[OutlineValidationIssue] = []
+
+    # c) Arqueología moderna / excavaciones / historiografía SIEMPRE al final del outline
+    if has_ancient_scenes:
+        for idx, p in enumerate(parsed_items):
+            if p["is_flashback"] or p["allow_overview"]:
+                continue
+            b = p["bounds"]
+            modern_years_in_item = [y for y in p["item_all_years"] if y >= 1700]
+            is_modern_scene = (
+                (b is not None and b[0] >= 1700)
+                or (b is not None and b[0] >= 1600 and bool(_MODERN_ARCHAEOLOGY_CUE_RE.search(p["title_and_focus"])))
+                or (bool(modern_years_in_item) and idx < len(parsed_items) - 1)
+            )
+            if not is_modern_scene:
+                continue
+            later_ancient = [
+                q
+                for q in parsed_items[idx + 1 :]
+                if not q["is_flashback"] and q["bounds"] is not None and q["bounds"][1] < 1500
+            ]
+            if later_ancient:
+                first_later = later_ancient[0]
+                mod_desc = (
+                    format_signed_year_range(*b)
+                    if (b is not None and b[0] >= 1600)
+                    else ", ".join(format_signed_year(y) for y in modern_years_in_item[:3])
+                )
+                issues.append(
+                    OutlineValidationIssue(
+                        scene_index=p["sid"],
+                        kind="modern_archaeology_not_at_end",
+                        reason=(
+                            f"Scene {p['sid']} covers modern archaeology/historiography "
+                            f"({mod_desc}) before ancient Scene {first_later['sid']} "
+                            f"({format_signed_year_range(*first_later['bounds'])}). Move all modern "
+                            "excavation/historiography scenes to the very end of the outline."
+                        ),
+                    )
+                )
+
+    # a) Orden cronológico monotónico de `time_window`
+    prev_entry: dict[str, Any] | None = None
+    for p in parsed_items:
+        if p["is_flashback"] or p["allow_overview"] or p["bounds"] is None:
+            continue
+        curr_lo, curr_hi = p["bounds"]
+        if prev_entry is not None:
+            prev_lo, prev_hi = prev_entry["bounds"]
+            # Si la escena está marcada como hilo paralelo (`parallel_era` / `is_parallel_thread`) dentro
+            # del mismo macro-período antiguo (<= 150 años), permitir el solapamiento regional.
+            is_allowed_parallel_step = (
+                p["parallel_era"]
+                and prev_hi < 0
+                and curr_hi < 0
+                and (prev_hi - curr_lo) <= 150
+            )
+            # Retroceso cronológico real: la escena actual inicia o termina antes que la anterior
+            if not is_allowed_parallel_step and (curr_lo < prev_lo or curr_hi < prev_lo):
+                issues.append(
+                    OutlineValidationIssue(
+                        scene_index=p["sid"],
+                        kind="non_monotonic_time_window",
+                        reason=(
+                            f"Scene {p['sid']} time_window ({format_signed_year_range(curr_lo, curr_hi)}) "
+                            f"moves backward relative to Scene {prev_entry['sid']} "
+                            f"({format_signed_year_range(prev_lo, prev_hi)}) without `is_flashback: true`."
+                        ),
+                    )
+                )
+        prev_entry = p
+
+    # b) Ventanas temporales sin duplicados ni solapamientos absurdos entre escenas distintas
+    #    (Si todo el episodio ocurre en un único año, o si la escena está marcada `parallel_era: true`
+    #     para capítulos paralelos por región dentro de la misma crisis, compartir ventana es válido.)
+    distinct_years_in_outline = {yr for b in all_bounds for yr in b}
+    if len(distinct_years_in_outline) >= 2:
+        seen_windows: list[dict[str, Any]] = []
+        for p in parsed_items:
+            if p["is_flashback"] or p["allow_overview"] or p["is_epilogue"] or p["open_end"] or p["bounds"] is None:
+                continue
+            curr_lo, curr_hi = p["bounds"]
+            for prior in seen_windows:
+                if p["parallel_era"] or prior["parallel_era"]:
+                    continue
+                prior_lo, prior_hi = prior["bounds"]
+                # Duplicado exacto de ventana entre escenas distintas (ej. Scene 1: 1200 BC y Scene 3: 1200 BC)
+                if (curr_lo, curr_hi) == (prior_lo, prior_hi):
+                    issues.append(
+                        OutlineValidationIssue(
+                            scene_index=p["sid"],
+                            kind="duplicate_or_overlapping_window",
+                            reason=(
+                                f"Scene {p['sid']} duplicates the exact time_window "
+                                f"({format_signed_year_range(curr_lo, curr_hi)}) already assigned to "
+                                f"Scene {prior['sid']}. Assign distinct, non-overlapping time windows."
+                            ),
+                        )
+                    )
+                    break
+                # Solapamiento real (no mero toque de frontera creciente A..B -> B..C)
+                overlaps_interior = curr_lo < prior_hi and curr_hi > prior_lo
+                contained_in_prior = prior_lo <= curr_lo and curr_hi <= prior_hi
+                contains_prior = curr_lo <= prior_lo and prior_hi <= curr_hi
+                if overlaps_interior or contained_in_prior or contains_prior:
+                    issues.append(
+                        OutlineValidationIssue(
+                            scene_index=p["sid"],
+                            kind="duplicate_or_overlapping_window",
+                            reason=(
+                                f"Scene {p['sid']} time_window ({format_signed_year_range(curr_lo, curr_hi)}) "
+                                f"overlaps with Scene {prior['sid']} ({format_signed_year_range(prior_lo, prior_hi)}). "
+                                "Keep every scene's time_window distinct and non-overlapping."
+                            ),
+                        )
+                    )
+                    break
+            seen_windows.append(p)
+
+    return issues
+
+
+def is_outline_chronological(
+    story_bible: Any = None,
+    blueprint: Any = None,
+) -> bool:
+    """Devuelve True si el outline/blueprint sigue progresión cronológica (por defecto True)."""
+    outline = getattr(story_bible, "scene_outline", None) if story_bible is not None else None
+    if outline is None and blueprint is not None:
+        sb = getattr(blueprint, "story_bible", None)
+        outline = getattr(sb, "scene_outline", None) if sb is not None else None
+    if not outline:
+        return True
+    default_era = _infer_story_bible_default_era(story_bible, blueprint)
+    dated_non_flashback: list[int] = []
+    for item in outline:
+        if getattr(item, "is_flashback", False):
+            continue
+        raw_dt = getattr(item, "time_window", None) or getattr(item, "primary_milestone_date", None)
+        if not raw_dt:
+            continue
+        bounds = parse_time_window(str(raw_dt), default_era=default_era)
+        if bounds is not None:
+            dated_non_flashback.append(bounds[0])
+    if len(dated_non_flashback) < 3:
+        return True
+    backward_steps = sum(
+        1 for i in range(1, len(dated_non_flashback)) if dated_non_flashback[i] < dated_non_flashback[i - 1]
+    )
+    # Solo consideramos un outline explícitamente no-cronológico si la mayoría de los pasos datados van hacia atrás
+    return backward_steps <= (len(dated_non_flashback) - 1) // 2
+
+
+def _is_scene_marked_flashback(
+    scene_id: int,
+    pos_0based: int,
+    *,
+    story_bible: Any = None,
+    blueprint: Any = None,
+) -> bool:
+    """Devuelve True solo si el outline (`StoryBible.scene_outline` o `ScriptBlueprint.blocks`) marca `is_flashback=True`."""
+    sb = story_bible or (getattr(blueprint, "story_bible", None) if blueprint is not None else None)
+    if sb is not None:
+        outline = getattr(sb, "scene_outline", None) or ()
+        for item in outline:
+            if getattr(item, "scene_index", None) == scene_id:
+                return bool(getattr(item, "is_flashback", False))
+        if 0 <= pos_0based < len(outline):
+            return bool(getattr(outline[pos_0based], "is_flashback", False))
+    if blueprint is not None:
+        blocks = getattr(blueprint, "blocks", None) or ()
+        for blk in blocks:
+            if getattr(blk, "block_index", None) == scene_id:
+                return bool(getattr(blk, "is_flashback", False))
+        if 0 <= pos_0based < len(blocks):
+            return bool(getattr(blocks[pos_0based], "is_flashback", False))
+    return False
+
+
+_FORESHADOW_YEAR_CLAUSE_RE = re.compile(
+    r",?\s*\b(?:foreshadow(?:ing|ed)?|anticipating|prefiguring|decades\s+later|centuries\s+later|would\s+later)\b[^.?!]{0,80}",
+    re.IGNORECASE,
+)
+
+
+def detect_consecutive_chronological_progression_issues(
+    scenes: Sequence[Any],
+    *,
+    story_bible: Any = None,
+    blueprint: Any = None,
+) -> list[ChronologicalProgressionIssue]:
+    """Detecta saltos cronológicos fuertes hacia atrás y rebobinados de eventos ya resueltos entre escenas consecutivas.
+
+    Respeta signo BC/AD (`-1250 < -1200 < -1180 < 1817`) e `is_flashback: true` en
+    `StoryBible.scene_outline` o `ScriptBlueprint.blocks`.
+    """
+    if len(scenes) < 2 or not is_outline_chronological(story_bible, blueprint):
+        return []
+
+    default_era = _infer_story_bible_default_era(story_bible, blueprint)
+    if default_era is None:
+        default_era = infer_default_era(
+            *(str(getattr(sc, "date_label", "") or getattr(sc, "primary_year", "") or "") for sc in scenes),
+            *(str(getattr(sc, "narration_text", "") or "") for sc in scenes),
+        )
+
+    sb = story_bible or (getattr(blueprint, "story_bible", None) if blueprint is not None else None)
+    outline_by_id: dict[int, Any] = {}
+    if sb is not None:
+        for item in getattr(sb, "scene_outline", ()) or ():
+            outline_by_id[int(getattr(item, "scene_index", 0) or 0)] = item
+
+    def _scene_era(sc_obj: Any, sid: int) -> str | None:
+        ol = outline_by_id.get(sid)
+        tw = str(getattr(ol, "time_window", "") or "") if ol is not None else ""
+        dt = str(getattr(sc_obj, "date_label", None) or getattr(sc_obj, "primary_year", None) or "")
+        return infer_default_era(tw, dt) or default_era
+
+    def _scene_outline_bounds(sid: int) -> tuple[int, int] | None:
+        ol = outline_by_id.get(sid)
+        if ol is None:
+            return None
+        tw = str(getattr(ol, "time_window", "") or "")
+        return parse_time_window(tw, default_era=infer_default_era(tw) or default_era) if tw else None
+
+    def _scene_outline_is_ancient(sid: int) -> bool:
+        b = _scene_outline_bounds(sid)
+        if b is not None:
+            return b[1] < 1500
+        return default_era == "BC"
+
+    def _strip_anachronistic_modern_years(years: list[int], sid: int, pos_0based: int) -> list[int]:
+        """Elimina años modernos anacrónicos (>= 1700 o salto BC->AD) en escenas con `time_window` antiguo explícito
+        para impedir que envenenen `prev_max_year` / `high_water_year` de escenas posteriores.
+        Si la escena previa tiene `time_window` moderno explícito (ej. `1817`), se conserva para detectar saltos AD -> BC."""
+        is_final = pos_0based >= len(scenes) - 1
+        if is_final:
+            return years
+        b = _scene_outline_bounds(sid)
+        if b is not None and b[1] < 1500:
+            if b[1] < 0:
+                return [y for y in years if y <= 0 or (y < 1700 and (y - b[1]) <= 200)]
+            return [y for y in years if y < 1700 or (y - b[1]) <= 200]
+        return years
+
+    issues: list[ChronologicalProgressionIssue] = []
+    high_water_year: int | None = None
+
+    for idx in range(len(scenes)):
+        sc = scenes[idx]
+        curr_sid = int(getattr(sc, "scene_id", idx + 1) or (idx + 1))
+        curr_era = _scene_era(sc, curr_sid)
+        curr_narr = str(getattr(sc, "narration_text", "") or "").strip()
+        curr_date_str = str(getattr(sc, "date_label", None) or getattr(sc, "primary_year", None) or "")
+        curr_vp = str(getattr(sc, "visual_prompt", "") or "")
+        curr_narr_no_foreshadow = _FORESHADOW_YEAR_CLAUSE_RE.sub("", curr_narr)
+        curr_narr_years = parse_year_mentions(
+            curr_narr_no_foreshadow, default_era=curr_era, exclude_contextual_mentions=True
+        )
+        curr_meta_years = parse_year_mentions(curr_date_str, default_era=curr_era, exclude_contextual_mentions=False)
+        curr_vp_years = parse_year_mentions(curr_vp, default_era=curr_era, exclude_contextual_mentions=False)
+        curr_all_years = curr_narr_years or curr_meta_years
+
+        if idx == 0:
+            # Escena 1 puede ser Hook; no bloqueamos Escena 1->2 por flash-forward del Hook.
+            continue
+
+        prev_sc = scenes[idx - 1]
+        prev_sid = int(getattr(prev_sc, "scene_id", idx) or idx)
+        prev_era = _scene_era(prev_sc, prev_sid)
+        prev_narr = str(getattr(prev_sc, "narration_text", "") or "").strip()
+        prev_narr_no_foreshadow = _FORESHADOW_YEAR_CLAUSE_RE.sub("", prev_narr)
+        prev_date_str = str(getattr(prev_sc, "date_label", None) or getattr(prev_sc, "primary_year", None) or "")
+        prev_vp = str(getattr(prev_sc, "visual_prompt", "") or "")
+        prev_years_raw = (
+            parse_year_mentions(prev_narr_no_foreshadow, default_era=prev_era, exclude_contextual_mentions=True)
+            + parse_year_mentions(prev_date_str, default_era=prev_era, exclude_contextual_mentions=False)
+            + parse_year_mentions(prev_vp, default_era=prev_era, exclude_contextual_mentions=False)
+        )
+        # Nunca permitir que años modernos anacrónicos (ej. 1817 en Escena 5 antigua) envenenen `high_water_year`
+        prev_years = _strip_anachronistic_modern_years(prev_years_raw, prev_sid, idx - 1)
+        prev_outline_bounds = _scene_outline_bounds(prev_sid)
+        if not prev_years and prev_outline_bounds is not None and prev_outline_bounds[1] < 1700:
+            prev_years = [prev_outline_bounds[0], prev_outline_bounds[1]]
+        prev_max_year = max(prev_years) if prev_years else high_water_year
+        prev_min_year = (
+            min(prev_outline_bounds[0], min(prev_years))
+            if (prev_outline_bounds is not None and prev_years)
+            else (prev_outline_bounds[0] if prev_outline_bounds is not None else (min(prev_years) if prev_years else None))
+        )
+        if prev_max_year is not None:
+            high_water_year = max(high_water_year, prev_max_year) if high_water_year is not None else prev_max_year
+
+        if _is_scene_marked_flashback(curr_sid, idx, story_bible=story_bible, blueprint=blueprint):
+            continue
+
+        # A partir de Escena 3 (idx >= 2), prev_sc ya no es el Hook inicial: validar progresión
+        if idx >= 2:
+            curr_ol = outline_by_id.get(curr_sid)
+            curr_is_parallel = (
+                bool(getattr(curr_ol, "parallel_era", False))
+                or bool(getattr(curr_ol, "is_parallel_thread", False))
+            ) if curr_ol is not None else False
+            curr_is_epilogue = (
+                (idx == len(scenes) - 1)
+                or bool(getattr(curr_ol, "is_epilogue", False))
+                or bool(getattr(curr_ol, "open_end", False))
+            )
+            curr_ol_bounds = _scene_outline_bounds(curr_sid)
+            if prev_max_year is not None and curr_all_years:
+                curr_max = max(curr_all_years)
+                curr_min = min(curr_all_years)
+                curr_first = curr_all_years[0]
+                curr_start = curr_ol_bounds[0] if curr_ol_bounds is not None else curr_min
+                is_era_change_ad_to_bc = prev_max_year > 0 and curr_max < 0
+                is_ancient_pair = prev_max_year < 0 and curr_max < 0
+                ancient_backward_gap = (prev_max_year - curr_min) if is_ancient_pair else 0
+                # Capítulos paralelos por región dentro del mismo período macro-histórico:
+                # si Escena N empieza en o después del inicio de Escena N-1 (`scene_start >= prev_scene_start`)
+                # y cubre el mismo tramo (o está marcada `parallel_era`/`is_parallel_thread`), NO es retroceso prohibido.
+                is_same_parallel_period = (
+                    not is_era_change_ad_to_bc
+                    and prev_min_year is not None
+                    and curr_start >= prev_min_year
+                    and curr_min >= prev_min_year
+                    and curr_max >= prev_max_year - 2
+                )
+                # Regla de no-contradicción Outline vs Scene QA: si la escena respeta estrictamente su
+                # propio `time_window` asignado en el outline en historia antigua dentro del mismo macro-período.
+                obeys_own_outline_window = (
+                    curr_ol_bounds is not None
+                    and curr_min >= curr_ol_bounds[0]
+                    and curr_max <= curr_ol_bounds[1]
+                )
+
+                issue_severity: Literal["error", "warning"] = "error"
+                if is_era_change_ad_to_bc:
+                    # Cambio de era AD -> BC (ej. 1817 AD -> 1180 BC): SIEMPRE HARD FAIL
+                    is_backward_jump = True
+                    issue_severity = "error"
+                elif curr_is_epilogue and curr_max >= prev_max_year - 2:
+                    # La escena final (epílogo/legado) puede referenciar brevemente la fecha central
+                    # del evento (ej. `1200 BC`) al resumir el legado hacia años posteriores (`720 BC`, `586 BC`).
+                    is_backward_jump = False
+                elif curr_is_parallel:
+                    # Con `parallel_era`/`is_parallel_thread`, solo fallar ante retroceso > 150 años
+                    if is_ancient_pair and ancient_backward_gap <= 150:
+                        is_backward_jump = False
+                    else:
+                        is_backward_jump = prev_min_year is not None and curr_max < prev_min_year - 150
+                        issue_severity = "error"
+                elif is_same_parallel_period:
+                    is_backward_jump = False
+                elif is_ancient_pair:
+                    # Historia antigua (BC/BCE):
+                    # - Retrocesos > 150 años sin `is_flashback`/`is_parallel_thread` -> HARD FAIL ("error")
+                    # - Solapamientos chicos <= 150 años dentro del mismo macro-período (ej. 1190 BC -> 1237 BC–1209 BC)
+                    #   -> solo WARNING (nunca HARD FAIL; si además respeta su `time_window` paralelo, nunca bloquea).
+                    if ancient_backward_gap > 150:
+                        is_backward_jump = True
+                        issue_severity = "error"
+                    elif curr_max < prev_max_year - 2 or (
+                        prev_min_year is not None
+                        and curr_min < prev_min_year
+                        and curr_min <= prev_max_year - 5
+                        and curr_first < prev_max_year - 2
+                    ):
+                        is_backward_jump = True
+                        issue_severity = "warning"
+                    else:
+                        is_backward_jump = False
+                else:
+                    # Historia moderna (AD): retroceso > 5 años sin `is_flashback: true` -> HARD FAIL
+                    modern_gap_max = prev_max_year - curr_max
+                    modern_gap_min = prev_max_year - curr_min
+                    is_backward_jump = modern_gap_max > 5 or (
+                        modern_gap_max > 2 and not obeys_own_outline_window
+                    ) or (
+                        prev_min_year is not None
+                        and curr_min < prev_min_year
+                        and modern_gap_min > 5
+                        and curr_first < prev_max_year - 2
+                    )
+                    issue_severity = "error"
+
+                if is_backward_jump:
+                    regressed = tuple(sorted({y for y in curr_all_years if y < prev_max_year}))
+                    curr_range_str = format_signed_year_range(curr_min, curr_max)
+                    prev_max_str = format_signed_year(prev_max_year)
+                    issues.append(
+                        ChronologicalProgressionIssue(
+                            scene_index=curr_sid,
+                            prev_scene_index=prev_sid,
+                            kind="backward_year_jump",
+                            reason=(
+                                f"Scene {curr_sid} jumps backward to {curr_range_str} after Scene {prev_sid} "
+                                f"already reached {prev_max_str} without `is_flashback: true` in outline"
+                            ),
+                            regressed_years=regressed,
+                            severity=issue_severity,
+                        )
+                    )
+
+            prev_resolved = _RESOLVED_EVENT_RE.search(prev_narr)
+            curr_rewind = _EARLIER_CRISIS_REWIND_RE.search(curr_narr)
+            if prev_resolved and curr_rewind:
+                issues.append(
+                    ChronologicalProgressionIssue(
+                        scene_index=curr_sid,
+                        prev_scene_index=prev_sid,
+                        kind="resolved_event_rewind",
+                        reason=(
+                            f"Scene {curr_sid} rewinds to an earlier crisis ({curr_rewind.group(0)!r}) "
+                            f"after Scene {prev_sid} already narrated a resolved/rescue milestone "
+                            f"({prev_resolved.group(0)!r}) without `is_flashback: true`"
+                        ),
+                        regressed_years=tuple(sorted(set(curr_all_years)))[:4],
+                    )
+                )
+
+        if curr_all_years:
+            cand_years = curr_all_years + curr_vp_years if curr_vp_years else curr_all_years
+            cand_years = _strip_anachronistic_modern_years(cand_years, curr_sid, idx)
+            if cand_years:
+                cand_max = max(cand_years)
+                high_water_year = max(high_water_year, cand_max) if high_water_year is not None else cand_max
+
+    return issues
+
+
+def detect_chronological_regression(
+    block_texts: Sequence[str],
+    *,
+    default_era: str | None = None,
+) -> list[tuple[int, int, int]]:
     """Detecta saltos cronológicos hacia atrás entre escenas consecutivas sin enmarcar flashback.
 
     Devuelve tuplas `(block_pos_1based, regressed_year, prior_max_year)`.
     Ignora el Bloque 1 (Hook) y bloques que incluyan encuadre explícito de flashback.
     """
+    eff_era = default_era or infer_default_era(*(t for t in block_texts if t))
     regressions: list[tuple[int, int, int]] = []
     high_water_year: int | None = None
 
@@ -4594,7 +6220,9 @@ def detect_chronological_regression(block_texts: Sequence[str]) -> list[tuple[in
         text = (raw_text or "").strip()
         if not text:
             continue
-        years = [int(y) for y in _CHRONO_YEAR_RE.findall(text)]
+        years = parse_year_mentions(text, default_era=eff_era, exclude_contextual_mentions=True)
+        if eff_era == "BC" and idx < len(block_texts) - 1:
+            years = [y for y in years if y <= 0]
         if not years:
             continue
         primary_year = years[0]
@@ -4611,8 +6239,12 @@ def detect_chronological_regression(block_texts: Sequence[str]) -> list[tuple[in
 
 
 _SIMULTANEITY_CONNECTOR_RE = re.compile(
-    r"\b(?:simultaneously|at\s+the\s+same\s+time|at\s+that\s+(?:exact\s+|very\s+)?moment|"
-    r"in\s+parallel|al\s+mismo\s+tiempo|simult[aá]neamente)\b",
+    r"\b(?:simultaneously|meanwhile|at\s+the\s+same\s+time|at\s+that\s+(?:exact\s+|very\s+)?moment|"
+    r"in\s+parallel|mientras\s+tanto|al\s+mismo\s+tiempo|simult[aá]neamente)\b",
+    re.IGNORECASE,
+)
+_APPROX_YEAR_QUALIFIER_RE = re.compile(
+    r"\b(?:circa|c\.|ca\.|around|about|approximately|roughly|hacia|alrededor\s+de|aproximadamente)\b",
     re.IGNORECASE,
 )
 
@@ -4637,15 +6269,55 @@ _TITLE_DANGLING_TAIL_WORDS: frozenset[str] = frozenset(
     {
         "of", "the", "in", "on", "at", "to", "for", "with", "by", "and", "or", "but",
         "a", "an", "from", "into", "onto", "upon", "as", "that", "which", "who",
+        "de", "del", "el", "la", "los", "las", "un", "una", "en", "con", "por", "para",
+        "y", "o", "pero", "sin", "sobre", "desde", "hasta", "hacia", "que",
     }
 )
 
 
-def is_unnatural_or_ungrammatical_chapter_title(title: str) -> str | None:
-    """Valida que `chapter_title` sea una frase natural y gramatical en inglés.
+_GENERIC_EMPTY_CHAPTER_TITLE_RE = re.compile(
+    r"^(?:(?:events|history|story|chronicle|timeline|overview|summary)\s+of\s+(?:1\d{3}|20\d{2})(?:\s+part\s+\d+)?|"
+    r"(?:eventos|historia|cr[oó]nica|resumen)\s+de\s+(?:1\d{3}|20\d{2})(?:\s+parte\s+\d+)?)$",
+    re.IGNORECASE,
+)
 
-    Rechaza artefactos truncados o gramaticalmente rotos como `"1978: Passed Record"`,
-    `"1978 Passed Record"`, `"Passed Record"`, finales colgantes o elipsis.
+_SUBGENRE_TITLE_CONTAMINATION_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "disappearance",
+        ("disappear", "vanish", "missing", "unaccounted", "lost without a trace", "desaparici"),
+    ),
+    (
+        "investigation",
+        (
+            "investigat", "police", "detective", "coroner", "inquest", "murder", "homicide",
+            "crime", "mystery", "unsolved", "unexplained", "disappear", "vanish", "missing",
+            "forensic", "autopsy", "suspect", "cold case",
+            "investigaci", "polic", "crimen", "misterio", "desaparici",
+        ),
+    ),
+    ("murder", ("murder", "homicide", "kill", "assassinat", "slaying", "asesinat", "homicidio")),
+    ("homicide", ("murder", "homicide", "kill", "slaying", "homicidio")),
+    ("coroner", ("coroner", "inquest", "autopsy", "body", "corpse", "morgue", "forensic")),
+    ("inquest", ("coroner", "inquest", "autopsy", "inquiry", "tribunal", "body", "corpse")),
+    ("autopsy", ("autopsy", "coroner", "forensic", "post-mortem", "postmortem", "body", "corpse")),
+    ("cold case", ("cold case", "unsolved", "police", "detective", "murder", "disappear")),
+    ("crime scene", ("crime", "murder", "homicide", "police", "detective", "forensic")),
+    ("suspect", ("suspect", "murder", "homicide", "police", "detective", "crime")),
+)
+
+
+def is_unnatural_or_ungrammatical_chapter_title(
+    title: str,
+    *,
+    topic: str | None = None,
+    brief_text: str | None = None,
+) -> str | None:
+    """Valida que `chapter_title` sea una frase natural, específica y coherente con el subgénero del tema.
+
+    Rechaza artefactos truncados o gramaticalmente rotos (`"1978: Passed Record"`), finales colgantes
+    sin recortar años finales (`"Events of 1874"` NO dispara `dangling tail word 'of'`), títulos genéricos
+    vacíos (`"Events of 1874"`, `"History of 1912"`) y contaminación de subgénero (`"Disappearance Investigation"`
+    en temas que no tratan sobre desapariciones ni investigaciones policiales).
     Devuelve una razón textual si es inválido, o `None` si es válido.
     """
     cleaned = " ".join((title or "").split()).strip()
@@ -4659,32 +6331,61 @@ def is_unnatural_or_ungrammatical_chapter_title(title: str) -> str | None:
     # Separar prefijo opcional de año (ej. "1978: Passed Record" o "1978 Passed Record")
     year_prefix_match = re.match(r"^(?:1\d{3}|20\d{2})(?:\s*[:–—-]\s*|\s+)(.+)$", cleaned)
     body = year_prefix_match.group(1).strip() if year_prefix_match else cleaned
-    body_tokens = [re.sub(r"^[^A-Za-zÀ-ÿ]+|[^A-Za-zÀ-ÿ'-]+$", "", tok) for tok in body.split()]
-    body_tokens = [tok for tok in body_tokens if tok]
-    if not body_tokens:
+
+    # Preservar dígitos/años en los tokens reales antes de chequear la última palabra
+    # para no generar falsos positivos como `dangling tail word 'of'` en `'Events of 1874'`.
+    raw_tokens = [re.sub(r"^[^A-Za-zÀ-ÿ0-9]+|[^A-Za-zÀ-ÿ0-9'-]+$", "", tok) for tok in body.split()]
+    raw_tokens = [tok for tok in raw_tokens if tok]
+    word_tokens = [re.sub(r"^[^A-Za-zÀ-ÿ]+|[^A-Za-zÀ-ÿ'-]+$", "", tok) for tok in body.split()]
+    word_tokens = [tok for tok in word_tokens if tok]
+    if not word_tokens:
         return f"chapter_title has no descriptive words: {cleaned!r}"
 
-    first_low = body_tokens[0].lower()
-    last_low = body_tokens[-1].lower()
-    if last_low in _TITLE_DANGLING_TAIL_WORDS:
-        return f"dangling tail word '{body_tokens[-1]}' in chapter_title: {cleaned!r}"
+    last_raw_low = raw_tokens[-1].lower()
+    if last_raw_low in _TITLE_DANGLING_TAIL_WORDS:
+        return f"dangling tail word '{raw_tokens[-1]}' in chapter_title: {cleaned!r}"
 
+    if _GENERIC_EMPTY_CHAPTER_TITLE_RE.match(cleaned):
+        return f"generic empty chapter_title: {cleaned!r}"
+
+    # Contaminación de subgénero (ej. "1907 Disappearance Investigation" en una historia de expedición/supervivencia)
+    context_cf = f"{topic or ''} {brief_text or ''}".casefold().strip()
+    if context_cf:
+        cleaned_cf = cleaned.casefold()
+        for subgenre_term, required_cues in _SUBGENRE_TITLE_CONTAMINATION_RULES:
+            if re.search(rf"\b{re.escape(subgenre_term)}\b", cleaned_cf):
+                if not any(cue in context_cf for cue in required_cues):
+                    return (
+                        f"off-genre subgenre contamination ({subgenre_term!r}) in chapter_title: {cleaned!r}"
+                    )
+
+    first_low = word_tokens[0].lower()
+    last_word_low = word_tokens[-1].lower()
     # Ej. "1978: Passed Record", "1978 Passed Findings", "Passed Record"
     if first_low in _UNGRAMMATICAL_TITLE_LEAD_WORDS:
-        if year_prefix_match or (len(body_tokens) <= 3 and last_low in _TITLE_GENERIC_SUFFIXES):
+        if year_prefix_match or (len(word_tokens) <= 3 and last_word_low in _TITLE_GENERIC_SUFFIXES):
             return (
-                f"ungrammatical lead token '{body_tokens[0]}' in chapter_title: {cleaned!r}"
+                f"ungrammatical lead token '{word_tokens[0]}' in chapter_title: {cleaned!r}"
             )
-        if len(body_tokens) == 1:
-            return f"single non-noun token '{body_tokens[0]}' in chapter_title: {cleaned!r}"
+        if len(word_tokens) == 1:
+            return f"single non-noun token '{word_tokens[0]}' in chapter_title: {cleaned!r}"
 
     return None
 
 
-def detect_simultaneity_across_different_years(text: str) -> list[str]:
-    """Detecta conectores de simultaneidad ('Simultaneously', 'At the same time') entre eventos de años distintos."""
+def detect_simultaneity_across_different_years(
+    text: str,
+    *,
+    default_era: str | None = None,
+    time_window: str | None = None,
+) -> list[str]:
+    """Detecta conectores de simultaneidad ('Simultaneously', 'Meanwhile', 'At the same time')
+    solo cuando unen directamente dos años distintos en la misma oración/cláusula, con tolerancia
+    para períodos aproximados de historia antigua (`circa`/`c.` o dentro del `time_window` asignado)."""
     if not text or not text.strip():
         return []
+    eff_era = infer_default_era(time_window, text) or default_era
+    window_bounds = parse_time_window(time_window, default_era=eff_era) if time_window else None
     hits: list[str] = []
     seen: set[str] = set()
 
@@ -4693,30 +6394,64 @@ def detect_simultaneity_across_different_years(text: str) -> list[str]:
         sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", para) if s.strip()]
         recent_years: list[int] = []
         for sent in sentences:
-            sent_years = [int(y) for y in _CHRONO_YEAR_RE.findall(sent)]
+            sent_years = parse_year_mentions(sent, default_era=eff_era, exclude_contextual_mentions=True)
+            has_approx_qualifier = bool(_APPROX_YEAR_QUALIFIER_RE.search(sent))
             for match in _SIMULTANEITY_CONNECTOR_RE.finditer(sent):
                 connector = match.group(0).strip()
                 before_text = sent[: match.start()]
                 after_text = sent[match.end() :]
-                before_years = [int(y) for y in _CHRONO_YEAR_RE.findall(before_text)]
-                after_years = [int(y) for y in _CHRONO_YEAR_RE.findall(after_text)]
+                before_years = parse_year_mentions(
+                    before_text, default_era=eff_era, exclude_contextual_mentions=True
+                )
+                after_years = parse_year_mentions(
+                    after_text, default_era=eff_era, exclude_contextual_mentions=True
+                )
 
-                # Caso 1: mismo enunciado une dos años distintos con 'Simultaneously' / 'At the same time'
+                # Caso 1: el conector une directamente dos años distintos en la misma oración/cláusula
                 if before_years and after_years:
                     y1, y2 = before_years[-1], after_years[0]
-                    if y1 != y2:
-                        msg = f"{connector!r} bridges different years ({y1} vs {y2})"
-                        if msg.casefold() not in seen:
-                            seen.add(msg.casefold())
-                            hits.append(msg)
+                    if y1 == y2:
                         continue
+                    # Tolerancia si ambos años pertenecen al time_window asignado a la escena
+                    if (
+                        window_bounds is not None
+                        and window_bounds[0] <= y1 <= window_bounds[1]
+                        and window_bounds[0] <= y2 <= window_bounds[1]
+                    ):
+                        continue
+                    # Tolerancia para períodos aproximados de historia antigua (BC con circa/c. o década aproximada)
+                    if y1 < 0 and y2 < 0:
+                        diff = abs(y2 - y1)
+                        if (has_approx_qualifier and diff <= 25) or diff <= 10:
+                            continue
+                    msg = (
+                        f"{connector!r} bridges different years "
+                        f"({format_signed_year(y1)} vs {format_signed_year(y2)})"
+                    )
+                    if msg.casefold() not in seen:
+                        seen.add(msg.casefold())
+                        hits.append(msg)
+                    continue
 
-                # Caso 2: oración abre con conector de simultaneidad y salta a un año distinto del activo en el párrafo
-                if match.start() <= 20 and after_years and recent_years:
-                    y_curr = after_years[0]
-                    if y_curr not in recent_years:
-                        y_prev = recent_years[-1]
-                        msg = f"{connector!r} bridges different years ({y_prev} vs {y_curr})"
+                # Caso 2: 'Simultaneously'/'At the same time' al inicio de oración salta entre años modernos muy distantes
+                if (
+                    match.start() <= 20
+                    and connector.casefold() not in {"meanwhile", "mientras tanto"}
+                    and after_years
+                    and recent_years
+                ):
+                    y_prev, y_curr = recent_years[-1], after_years[0]
+                    if y_prev > 0 and y_curr > 0 and abs(y_curr - y_prev) >= 5:
+                        if (
+                            window_bounds is not None
+                            and window_bounds[0] <= y_prev <= window_bounds[1]
+                            and window_bounds[0] <= y_curr <= window_bounds[1]
+                        ):
+                            continue
+                        msg = (
+                            f"{connector!r} bridges different years "
+                            f"({format_signed_year(y_prev)} vs {format_signed_year(y_curr)})"
+                        )
                         if msg.casefold() not in seen:
                             seen.add(msg.casefold())
                             hits.append(msg)
@@ -4731,15 +6466,24 @@ def detect_intra_scene_chronological_chaos(
     text: str,
     *,
     is_final_scene: bool = False,
+    is_first_scene: bool = False,
+    scene_index: int | None = None,
+    default_era: str | None = None,
+    time_window: str | None = None,
 ) -> list[str]:
-    """Detecta saltos caóticos entre múltiples décadas dentro de una misma escena no final.
+    """Detecta saltos caóticos entre múltiples décadas dentro de una misma escena intermedia.
 
-    Salvo en la escena final de cierre/legado (`is_final_scene=True`), una escena debe mantenerse
-    enfocada en su ventana temporal asignada y no saltar caóticamente entre 3–4 décadas (ej. 1978 -> 1948 -> 2022 -> 1959).
+    - Exime a la Escena 1 (`is_first_scene=True` / `scene_index == 1`, hook/introducción de contexto)
+      y a la escena final (`is_final_scene=True`, epílogo/legado).
+    - Para escenas intermedias en historia antigua (`BC` / `< 1500`), tolera 2–3 hitos dentro de una
+      misma ventana de ~50–100 años (`span <= 110`) y reserva el fallo para ping-pong real entre
+      siglos/eras fuera de la ventana (ej. `1180 BC -> 1200 BC -> 800 BC`).
     """
-    if is_final_scene or not text or not text.strip():
+    if is_final_scene or is_first_scene or scene_index == 1 or not text or not text.strip():
         return []
 
+    eff_era = infer_default_era(time_window, text) or default_era
+    tw_bounds = parse_time_window(time_window, default_era=eff_era) if time_window else None
     hits: list[str] = []
 
     def _ordered_unique_consecutive(years: list[int]) -> list[int]:
@@ -4756,34 +6500,52 @@ def detect_intra_scene_chronological_chaos(
         has_down = any(years[i] < years[i - 1] for i in range(1, len(years)))
         return has_up and has_down
 
+    def _triggers_chaos(years_seq: list[int]) -> tuple[bool, int]:
+        distinct_years = sorted(set(years_seq))
+        distinct_decades = {y // 10 for y in distinct_years}
+        if len(distinct_years) < 3:
+            return False, len(distinct_decades)
+        span = distinct_years[-1] - distinct_years[0]
+        is_ancient_context = (eff_era == "BC") or all(y < 1500 for y in distinct_years)
+        if is_ancient_context:
+            # Si todos los hitos están dentro de la ventana antigua asignada (±35 años), no es caos
+            if tw_bounds is not None and all((tw_bounds[0] - 35) <= y <= (tw_bounds[1] + 35) for y in distinct_years):
+                return False, len(distinct_decades)
+            # En historia antigua intermedia, tolerar 2–3 hitos dentro de ~100 años;
+            # disparar solo ante ping-pong real entre siglos/eras (> 110 años de span)
+            if span <= 110:
+                return False, len(distinct_decades)
+            triggered = len(distinct_decades) >= 4 or (
+                len(distinct_decades) >= 3 and _is_non_monotonic(years_seq)
+            )
+            return triggered, len(distinct_decades)
+        triggered = len(distinct_decades) >= 4 or (
+            len(distinct_decades) >= 3 and span >= 25 and _is_non_monotonic(years_seq)
+        )
+        return triggered, len(distinct_decades)
+
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
     for p_idx, para in enumerate(paragraphs, start=1):
-        p_years = _ordered_unique_consecutive([int(y) for y in _CHRONO_YEAR_RE.findall(para)])
-        distinct_years = sorted(set(p_years))
-        distinct_decades = {y // 10 for y in distinct_years}
-        if len(distinct_years) >= 3:
-            span = distinct_years[-1] - distinct_years[0]
-            if len(distinct_decades) >= 4 or (
-                len(distinct_decades) >= 3 and span >= 25 and _is_non_monotonic(p_years)
-            ):
-                seq = " -> ".join(str(y) for y in p_years[:6])
-                hits.append(
-                    f"paragraph {p_idx} jumps chaotically across {len(distinct_decades)} decades ({seq})"
-                )
+        p_years = _ordered_unique_consecutive(
+            parse_year_mentions(para, default_era=eff_era, exclude_contextual_mentions=True)
+        )
+        triggered, n_decades = _triggers_chaos(p_years)
+        if triggered:
+            seq = " -> ".join(format_signed_year(y) for y in p_years[:6])
+            hits.append(
+                f"paragraph {p_idx} jumps chaotically across {n_decades} decades ({seq})"
+            )
 
     if not hits:
-        all_years = _ordered_unique_consecutive([int(y) for y in _CHRONO_YEAR_RE.findall(text)])
-        distinct_all = sorted(set(all_years))
-        distinct_decades_all = {y // 10 for y in distinct_all}
-        if len(distinct_all) >= 3:
-            span = distinct_all[-1] - distinct_all[0]
-            if len(distinct_decades_all) >= 4 or (
-                len(distinct_decades_all) >= 3 and span >= 25 and _is_non_monotonic(all_years)
-            ):
-                seq = " -> ".join(str(y) for y in all_years[:6])
-                hits.append(
-                    f"scene jumps chaotically across {len(distinct_decades_all)} decades ({seq})"
-                )
+        all_years = _ordered_unique_consecutive(
+            parse_year_mentions(text, default_era=eff_era, exclude_contextual_mentions=True)
+        )
+        triggered, n_decades = _triggers_chaos(all_years)
+        if triggered:
+            seq = " -> ".join(format_signed_year(y) for y in all_years[:6])
+            hits.append(
+                f"scene jumps chaotically across {n_decades} decades ({seq})"
+            )
 
     return hits
 
@@ -5544,6 +7306,108 @@ def detect_unverified_person_entities(
 
 _LONG_SINGLE_QUOTE_RE = re.compile(r"(?<!\w)'([^'\n]{35,350})'(?!\w)")
 _DOUBLE_QUOTE_CONTENT_RE = re.compile(r'["“«]([^"”»\n]{20,350})["”»]')
+_TYPOGRAPHIC_DOUBLE_QUOTES_TRANS = str.maketrans(
+    {
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u201e": '"',
+        "\u201f": '"',
+        "\u00ab": '"',
+        "\u00bb": '"',
+    }
+)
+_TYPOGRAPHIC_SINGLE_QUOTES_TRANS = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+    }
+)
+_SHORT_LABEL_CONTEXT_PREFIX_RE = re.compile(
+    r"\b(?:marked|labeled|labelled|stamped|inscribed|printed|stenciled|stencilled|"
+    r"reading|reads|bearing|tagged|bearing\s+the\s+(?:words?|name|mark|code|label|inscription)|"
+    r"laundry\s+mark|dry[- ]cleaning\s+mark|code|tag|label|inscription)\s*[:\-]?\s*$",
+    re.IGNORECASE,
+)
+_SHORT_LABEL_CONTEXT_SUFFIX_RE = re.compile(
+    r"^\s*(?:printed|stamped|inscribed|written|stenciled|stencilled|sewn|stitched|marked)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_quotes_for_parsing(text: str) -> str:
+    return text.translate(_TYPOGRAPHIC_DOUBLE_QUOTES_TRANS).translate(_TYPOGRAPHIC_SINGLE_QUOTES_TRANS)
+
+
+def detect_unbalanced_quotes(text: str) -> list[str]:
+    """Detecta párrafos con número impar de comillas dobles (`\"`) tras normalizar comillas tipográficas."""
+    if not text:
+        return []
+    normalized = _normalize_quotes_for_parsing(text)
+    issues: list[str] = []
+    paragraphs = [p for p in re.split(r"\n\s*\n", normalized) if p.strip()]
+    for p_idx, para in enumerate(paragraphs, start=1):
+        count = para.count('"')
+        if count % 2 != 0:
+            issues.append(
+                f"unbalanced_quote: paragraph {p_idx} has an odd number of double quotes ({count})"
+            )
+    return issues
+
+
+def _extract_safe_single_quoted_speech(paragraph: str) -> list[str]:
+    """Extrae solo citas directas largas entre comillas simples sin colisionar con apóstrofes/posesivos."""
+    if "'" not in paragraph:
+        return []
+    # Enmascarar apóstrofes intra-palabra (man's, don't, curator's), posesivos plurales (trousers')
+    # y elisiones de décadas ('48) para que nunca se confundan con delimitadores de citas.
+    chars = list(paragraph)
+    n = len(chars)
+    for idx, ch in enumerate(chars):
+        if ch != "'":
+            continue
+        prev_ch = chars[idx - 1] if idx > 0 else ""
+        next_ch = chars[idx + 1] if idx + 1 < n else ""
+        # Contracción o posesivo intra-palabra: man's, don't, O'Brien
+        if prev_ch.isalnum() and next_ch.isalnum():
+            chars[idx] = "\x00"
+            continue
+        # Posesivo plural: trousers', detectives'
+        if prev_ch in ("s", "S") and idx >= 2 and chars[idx - 2].isalpha() and (not next_ch or not next_ch.isalnum()):
+            chars[idx] = "\x00"
+            continue
+        # Elisión de año/década: '48, '70s
+        if (not prev_ch or not prev_ch.isalnum()) and next_ch.isdigit():
+            chars[idx] = "\x00"
+            continue
+
+    masked = "".join(chars)
+    positions = [i for i, ch in enumerate(masked) if ch == "'"]
+    if len(positions) < 2 or len(positions) % 2 != 0:
+        return []
+
+    quotes: list[str] = []
+    for k in range(0, len(positions), 2):
+        start, end = positions[k], positions[k + 1]
+        prev_before_open = paragraph[start - 1] if start > 0 else ""
+        first_inside = paragraph[start + 1] if start + 1 < end else ""
+        last_inside = paragraph[end - 1] if end - 1 > start else ""
+        next_after_close = paragraph[end + 1] if end + 1 < n else ""
+
+        # Exigir límites estrictos de cita directa en inglés (apertura tras espacio/inicio/puntuación,
+        # interior iniciado en mayúscula y cierre tras puntuación final de oración o palabra).
+        if prev_before_open and prev_before_open not in " \t([—–:,":
+            continue
+        if not first_inside.isupper():
+            continue
+        if last_inside not in ".!?" and not last_inside.isalnum():
+            continue
+        if next_after_close and next_after_close not in " \t,.;:!?])—–":
+            continue
+
+        raw_quote = paragraph[start + 1 : end].strip()
+        if len(raw_quote.split()) >= 6:
+            quotes.append(raw_quote)
+    return quotes
 
 
 def _collect_fact_pack_corpus(fact_pack: Any) -> str:
@@ -5569,9 +7433,18 @@ def detect_unverified_quotes_against_fact_pack(
     text: str,
     fact_pack: Any,
 ) -> list[str]:
-    """Detecta citas textuales inventadas entre comillas que no existen en `fact_pack`."""
+    """Detecta citas textuales inventadas entre comillas que no existen en `fact_pack`.
+
+    - Normaliza primero comillas tipográficas (`“ ”` -> `"`).
+    - Verifica paridad de comillas dobles por párrafo: si es impar, reporta `unbalanced_quote`
+      en vez de emparejar el cierre de una etiqueta con la apertura de la siguiente.
+    - Extrae pares exactos de comillas dobles (consumiendo etiquetas cortas `<= 4` palabras
+      y validándolas contra el corpus de `fact_pack` sin exigir comillas literales en el brief).
+    - Para comillas simples, exige límites estrictos sin colisión con apóstrofes/posesivos.
+    """
     if not text or fact_pack is None:
         return []
+    normalized_text = _normalize_quotes_for_parsing(text)
     corpus_norm = re.sub(r"\W+", " ", _normalize_ascii_lower(_collect_fact_pack_corpus(fact_pack))).strip()
     verified_quotes_norm = [
         re.sub(r"\W+", " ", _normalize_ascii_lower(str(q))).strip()
@@ -5581,21 +7454,70 @@ def detect_unverified_quotes_against_fact_pack(
 
     fabricated: list[str] = []
     seen: set[str] = set()
-    for regex in (_DOUBLE_QUOTE_CONTENT_RE, _LONG_SINGLE_QUOTE_RE):
-        for match in regex.finditer(text):
-            raw_quote = match.group(1).strip()
-            if len(raw_quote.split()) < 6:
-                continue
-            q_norm = re.sub(r"\W+", " ", _normalize_ascii_lower(raw_quote)).strip()
-            if not q_norm:
-                continue
-            if any(q_norm in v or v in q_norm for v in verified_quotes_norm):
-                continue
-            if q_norm in corpus_norm:
+
+    def _is_verified_in_fact_pack(q_norm: str) -> bool:
+        if not q_norm:
+            return True
+        if any(q_norm in v or v in q_norm for v in verified_quotes_norm):
+            return True
+        if q_norm in corpus_norm:
+            return True
+        return False
+
+    paragraphs = [p for p in re.split(r"\n\s*\n", normalized_text) if p.strip()]
+    for p_idx, para in enumerate(paragraphs, start=1):
+        # 1) Comillas dobles: verificar paridad antes de emparejar
+        dquote_positions = [i for i, ch in enumerate(para) if ch == '"']
+        if len(dquote_positions) % 2 != 0:
+            msg = f"unbalanced_quote: paragraph {p_idx} has an odd number of double quotes ({len(dquote_positions)})"
+            if msg not in seen:
+                seen.add(msg)
+                fabricated.append(msg)
+        else:
+            for k in range(0, len(dquote_positions), 2):
+                start, end = dquote_positions[k], dquote_positions[k + 1]
+                raw_quote = para[start + 1 : end].strip()
+                if not raw_quote:
+                    continue
+                words = raw_quote.split()
+                q_norm = re.sub(r"\W+", " ", _normalize_ascii_lower(raw_quote)).strip()
+                if not q_norm:
+                    continue
+
+                if len(words) <= 4:
+                    # Etiqueta corta, inscripción, código o nombre propio: validar contra corpus de fact_pack
+                    # sin exigir comillas literales en el brief.
+                    if _is_verified_in_fact_pack(q_norm):
+                        continue
+                    prefix_ctx = para[max(0, start - 50) : start]
+                    suffix_ctx = para[end + 1 : min(len(para), end + 35)]
+                    is_code_or_label = (
+                        any(ch.isdigit() for ch in raw_quote)
+                        or bool(_SHORT_LABEL_CONTEXT_PREFIX_RE.search(prefix_ctx))
+                        or bool(_SHORT_LABEL_CONTEXT_SUFFIX_RE.search(suffix_ctx))
+                    )
+                    if is_code_or_label and q_norm not in seen:
+                        seen.add(q_norm)
+                        fabricated.append(raw_quote[:160])
+                    continue
+
+                if len(words) < 6:
+                    continue
+                if _is_verified_in_fact_pack(q_norm):
+                    continue
+                if q_norm not in seen:
+                    seen.add(q_norm)
+                    fabricated.append(raw_quote[:160])
+
+        # 2) Comillas simples: solo citas directas largas sin colisión con apóstrofes/posesivos
+        for raw_single in _extract_safe_single_quoted_speech(para):
+            q_norm = re.sub(r"\W+", " ", _normalize_ascii_lower(raw_single)).strip()
+            if not q_norm or _is_verified_in_fact_pack(q_norm):
                 continue
             if q_norm not in seen:
                 seen.add(q_norm)
-                fabricated.append(raw_quote[:160])
+                fabricated.append(raw_single[:160])
+
     return fabricated
 
 

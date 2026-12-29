@@ -42,13 +42,17 @@ DEFAULT_TARGET_LUFS = -14.0
 DEFAULT_TARGET_LRA = 11.0
 DEFAULT_TARGET_TP = -1.5
 DEFAULT_AMBIENT_DB = -24.0
-DEFAULT_AMBIENT_BED_DB = -28.0
+DEFAULT_AMBIENT_BED_DB = -26.0
 DEFAULT_AMBIENT_FADE_SEC = 2.0
 DEFAULT_AMBIENT_BED_CROSSFADE_SEC = 2.0
 DEFAULT_DUCKING_ATTACK_MS = 30.0
 DEFAULT_DUCKING_RELEASE_MS = 500.0
 DEFAULT_DUCKING_THRESHOLD = 0.015
 DEFAULT_DUCKING_RATIO = 8.0
+DEFAULT_AMBIENT_BED_DUCKING_ATTACK_MS = 80.0
+DEFAULT_AMBIENT_BED_DUCKING_RELEASE_MS = 700.0
+DEFAULT_AMBIENT_BED_DUCKING_THRESHOLD = 0.025
+DEFAULT_AMBIENT_BED_DUCKING_RATIO = 2.5
 DEFAULT_LIMITER_CEILING = 0.89125  # -1.0 dBFS
 
 SLEEP_SENTENCE_PAUSE_MS = (850, 1200)
@@ -65,19 +69,28 @@ DOC_SCENE_PAUSE_MS = (600, 900)
 DOC_CHAPTER_SCENE_PAUSE_MS = (750, 900)
 
 AMBIENT_BED_PRESETS: dict[str, str] = {
-    "wind": "anoisesrc=c=brown:r={sample_rate}:a=0.45,bandpass=f=220:width_type=q:w=0.6,lowpass=f=600:p=1,volume=+12dB",
-    "rain": "anoisesrc=c=pink:r={sample_rate}:a=0.35,highpass=f=220:p=1,lowpass=f=1800:p=1,highshelf=f=1400:t=q:w=0.7:g=-3.0,volume=+11dB",
-    "night": "anoisesrc=c=brown:r={sample_rate}:a=0.45,lowpass=f=450:p=1,volume=+10dB",
-    "fireplace": "anoisesrc=c=brown:r={sample_rate}:a=0.45,lowpass=f=350:p=1,tremolo=f=0.35:d=0.3,volume=+10dB",
+    # Calibrados alrededor de -12 a -13 LUFS previos a `volume={ambient_bed_db}dB` para que
+    # con -26 dB y ducking suave queden audibles y cálidos (-24 a -28 LUFS respecto a la voz).
+    "wind": "anoisesrc=c=brown:r={sample_rate}:a=0.45,bandpass=f=220:width_type=q:w=0.6,lowpass=f=600:p=1,volume=+15dB",
+    "rain": "anoisesrc=c=pink:r={sample_rate}:a=0.45,highpass=f=220:p=1,lowpass=f=1800:p=1,highshelf=f=1400:t=q:w=0.7:g=-3.0,volume=+16dB",
+    "night": "anoisesrc=c=brown:r={sample_rate}:a=0.45,lowpass=f=450:p=1,volume=+13dB",
+    "fireplace": "anoisesrc=c=brown:r={sample_rate}:a=0.45,lowpass=f=350:p=1,tremolo=f=0.35:d=0.3,volume=+14dB",
+    "hum": "anoisesrc=c=brown:r={sample_rate}:a=0.50,highpass=f=45:p=1,lowpass=f=280:p=1,equalizer=f=110:t=q:w=1.8:g=3.5,volume=+12dB",
+    "white_noise": "anoisesrc=c=pink:r={sample_rate}:a=0.40,highpass=f=120:p=1,lowpass=f=2200:p=1,highshelf=f=1500:t=q:w=0.7:g=-3.5,volume=+16dB",
+    "ocean": "anoisesrc=c=brown:r={sample_rate}:a=0.48,highpass=f=60:p=1,lowpass=f=900:p=1,tremolo=f=0.12:d=0.45,volume=+15dB",
 }
 
 _ENVIRONMENT_TO_AMBIENT_BED: dict[str, str] = {
+    "space_station": "hum",
+    "rain_cabin": "rain",
+    "night_window": "rain",
+    "ocean_night": "ocean",
     "cabin_woods": "fireplace",
     "interior_apothecary": "fireplace",
     "medieval_town": "fireplace",
     "great_lakes_storm": "rain",
-    "open_water": "rain",
-    "ancient_harbor": "rain",
+    "open_water": "ocean",
+    "ancient_harbor": "ocean",
     "renaissance_city": "rain",
     "snow_mountains": "wind",
     "arctic_ice": "wind",
@@ -89,6 +102,52 @@ _ENVIRONMENT_TO_AMBIENT_BED: dict[str, str] = {
 }
 
 _AMBIENT_BED_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "hum",
+        (
+            "space station",
+            "spacecraft",
+            "starship",
+            "spaceship",
+            "orbital",
+            "airlock",
+            "viewport",
+            "low hum",
+            "ambient hum",
+            "engine hum",
+            "ventilation hum",
+            "humming",
+            "hum",
+            "submarine",
+            "reactor",
+        ),
+    ),
+    (
+        "white_noise",
+        (
+            "white noise",
+            "pink noise",
+            "brown noise",
+            "soft static",
+            "gentle static",
+            "steady hiss",
+            "ambient noise",
+        ),
+    ),
+    (
+        "rain",
+        (
+            "rain",
+            "drizzle",
+            "downpour",
+            "storm",
+            "thunder",
+            "monsoon",
+            "cobblestone",
+            "wet street",
+            "umbrella",
+        ),
+    ),
     (
         "fireplace",
         (
@@ -109,18 +168,19 @@ _AMBIENT_BED_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     (
-        "rain",
+        "ocean",
         (
-            "rain",
-            "drizzle",
-            "downpour",
-            "storm",
-            "thunder",
-            "monsoon",
+            "ocean",
+            "waves",
+            "surf",
+            "shoreline",
+            "seaside",
+            "lighthouse",
+            "tide",
+            "deep sea",
+            "coastline",
             "harbor",
-            "cobblestone",
-            "wet street",
-            "umbrella",
+            "harbour",
         ),
     ),
     (
@@ -894,6 +954,14 @@ def _resolve_ambient_path(ambient_track: str | Path | None, ambient_dir: Path) -
     return None
 
 
+def _matches_ambient_keywords(text: str, keywords: tuple[str, ...]) -> bool:
+    normalized = re.sub(r"[_-]+", " ", text)
+    for kw in keywords:
+        if re.search(rf"\b{re.escape(kw)}\b", normalized):
+            return True
+    return False
+
+
 def resolve_scene_ambient_bed(
     ambient_bed_track: str | Path | None,
     *,
@@ -906,7 +974,8 @@ def resolve_scene_ambient_bed(
     """Resuelve el lecho ambiental coherente con la escena cuando se configura `"auto"`.
 
     Prioriza `ambient_sound_profile` y `weather_hint` (provenientes de `environment_lock`),
-    luego `environment` y finalmente palabras clave en `text_hint`.
+    luego menciones explícitas de lluvia/zumbido/ruido blanco en `text_hint`,
+    luego `environment` y finalmente palabras clave restantes en `text_hint`.
     """
     if ambient_bed_track is None:
         return None
@@ -919,7 +988,13 @@ def resolve_scene_ambient_bed(
     lock_hint = " ".join(part for part in (ambient_sound_profile, weather_hint) if part).lower()
     if lock_hint:
         for preset, keywords in _AMBIENT_BED_KEYWORDS:
-            if any(kw in lock_hint for kw in keywords):
+            if _matches_ambient_keywords(lock_hint, keywords):
+                return preset
+
+    lowered_hint = text_hint.lower() if text_hint else ""
+    if lowered_hint:
+        for preset, keywords in _AMBIENT_BED_KEYWORDS:
+            if preset in {"hum", "white_noise", "rain"} and _matches_ambient_keywords(lowered_hint, keywords):
                 return preset
 
     if environment:
@@ -927,10 +1002,9 @@ def resolve_scene_ambient_bed(
         if mapped:
             return mapped
 
-    if text_hint:
-        lowered_hint = text_hint.lower()
+    if lowered_hint:
         for preset, keywords in _AMBIENT_BED_KEYWORDS:
-            if any(kw in lowered_hint for kw in keywords):
+            if _matches_ambient_keywords(lowered_hint, keywords):
                 return preset
 
     return "night" if channel_mode == "sleep_history" else "wind"
@@ -1081,6 +1155,11 @@ def build_master_mix_filter(
     has_ambient_bed_file: bool = False,
     ambient_bed_db: float = DEFAULT_AMBIENT_BED_DB,
     soften_ambient_bed: bool = False,
+    enable_ambient_bed_ducking: bool = False,
+    ambient_bed_ducking_attack_ms: float = DEFAULT_AMBIENT_BED_DUCKING_ATTACK_MS,
+    ambient_bed_ducking_release_ms: float = DEFAULT_AMBIENT_BED_DUCKING_RELEASE_MS,
+    ambient_bed_ducking_threshold: float = DEFAULT_AMBIENT_BED_DUCKING_THRESHOLD,
+    ambient_bed_ducking_ratio: float = DEFAULT_AMBIENT_BED_DUCKING_RATIO,
 ) -> str:
     """Construye el grafo de filtros FFmpeg para mezclar voz + música + lecho ambiental opcional."""
     channel_layout = "mono" if channels == 1 else "stereo"
@@ -1091,11 +1170,19 @@ def build_master_mix_filter(
     parts: list[str] = []
     mix_inputs: list[str] = ["[voice_mix]"]
 
+    has_bed_layer = has_ambient_bed_file or (ambient_bed_preset is not None)
     use_ducking = has_music and enable_ducking
+    use_bed_ducking = has_bed_layer and enable_ambient_bed_ducking
+    voice_splits: list[str] = ["[voice_mix]"]
     if use_ducking:
+        voice_splits.append("[voice_sc]")
+    if use_bed_ducking:
+        voice_splits.append("[voice_bed_sc]")
+
+    if len(voice_splits) > 1:
         parts.append(
             f"[0:a]aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
-            f"asplit=2[voice_mix][voice_sc]"
+            f"asplit={len(voice_splits)}{''.join(voice_splits)}"
         )
     else:
         parts.append(
@@ -1143,18 +1230,27 @@ def build_master_mix_filter(
             f"afade=t=in:st=0:d={clamped_fade:.6f},"
             f"afade=t=out:st={fade_out_start:.6f}:d={clamped_fade:.6f}[bed_layer]"
         )
-        mix_inputs.append("[bed_layer]")
+        if use_bed_ducking:
+            parts.append(
+                f"[bed_layer][voice_bed_sc]sidechaincompress="
+                f"threshold={ambient_bed_ducking_threshold}:ratio={ambient_bed_ducking_ratio}:"
+                f"attack={ambient_bed_ducking_attack_ms}:release={ambient_bed_ducking_release_ms}:"
+                f"makeup=1:knee=6[bed_ducked]"
+            )
+            mix_inputs.append("[bed_ducked]")
+        else:
+            mix_inputs.append("[bed_layer]")
     elif ambient_bed_preset is not None:
         if ambient_bed_preset not in AMBIENT_BED_PRESETS:
             raise ValueError(f"Preset de lecho ambiental no soportado: {ambient_bed_preset!r}")
         if ambient_bed_preset == "fireplace":
             parts.append(
                 f"anoisesrc=c=brown:r={sample_rate}:a=0.45,"
-                f"lowpass=f=350:p=1,tremolo=f=0.35:d=0.3,volume=+10dB[bed_fire_low]"
+                f"lowpass=f=350:p=1,tremolo=f=0.35:d=0.3,volume=+14dB[bed_fire_low]"
             )
             parts.append(
                 f"anoisesrc=c=pink:r={sample_rate}:a=0.14,"
-                f"bandpass=f=2400:width_type=q:w=1.8,tremolo=f=6.5:d=0.85,volume=+4dB[bed_fire_crackle]"
+                f"bandpass=f=2400:width_type=q:w=1.8,tremolo=f=6.5:d=0.85,volume=+7dB[bed_fire_crackle]"
             )
             parts.append(
                 f"[bed_fire_low][bed_fire_crackle]amix=inputs=2:duration=shortest:normalize=0,"
@@ -1174,7 +1270,16 @@ def build_master_mix_filter(
                 f"afade=t=in:st=0:d={clamped_fade:.6f},"
                 f"afade=t=out:st={fade_out_start:.6f}:d={clamped_fade:.6f}[bed_layer]"
             )
-        mix_inputs.append("[bed_layer]")
+        if use_bed_ducking:
+            parts.append(
+                f"[bed_layer][voice_bed_sc]sidechaincompress="
+                f"threshold={ambient_bed_ducking_threshold}:ratio={ambient_bed_ducking_ratio}:"
+                f"attack={ambient_bed_ducking_attack_ms}:release={ambient_bed_ducking_release_ms}:"
+                f"makeup=1:knee=6[bed_ducked]"
+            )
+            mix_inputs.append("[bed_ducked]")
+        else:
+            mix_inputs.append("[bed_layer]")
 
     mix_labels = "".join(mix_inputs)
     parts.append(
@@ -1205,6 +1310,7 @@ def master_audio(
     ambient_bed_track: str | Path | None = None,
     ambient_bed_db: float = DEFAULT_AMBIENT_BED_DB,
     ambient_bed_crossfade_sec: float = DEFAULT_AMBIENT_BED_CROSSFADE_SEC,
+    enable_ambient_bed_ducking: bool | None = None,
     two_pass: bool = True,
     logger: Any = None,
 ) -> MasterResult:
@@ -1253,7 +1359,7 @@ def master_audio(
         bed_kind, bed_path = _resolve_ambient_bed(ambient_bed_track, amb_dir)
         if ambient_bed_track and bed_kind is None:
             log.warning(
-                "Lecho ambiental `%s` no encontrado ni reconocido como preset (`fireplace`/`wind`/`rain`/`night`); se omite.",
+                "Lecho ambiental `%s` no encontrado ni reconocido como preset (`fireplace`/`wind`/`rain`/`night`/`hum`/`white_noise`/`ocean`); se omite.",
                 ambient_bed_track,
             )
 
@@ -1318,6 +1424,11 @@ def master_audio(
             soften_ambient_bed=(
                 voice_postprocess_profile == "sleep_warm"
                 or (bed_path is not None and "rain" in bed_path.name.lower())
+            ),
+            enable_ambient_bed_ducking=(
+                enable_ambient_bed_ducking
+                if enable_ambient_bed_ducking is not None
+                else (voice_postprocess_profile == "sleep_warm")
             ),
         )
 

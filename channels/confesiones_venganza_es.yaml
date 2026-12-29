@@ -15,9 +15,10 @@ source:
   max_age_days: null
 
 script:
+  # Calibrado a WPM efectivo en español narrativo ágil (~143 WPM con es-CO-GonzaloNeural @ 1.02x y pausas cortas)
   target_duration_sec: 900
-  min_words: 2200
-  max_words: 2700
+  min_words: 1950
+  max_words: 2300
   min_scenes: 8
   max_scenes: 10
   banned_cliches:
@@ -56,6 +57,8 @@ llm:
 
 tts_provider: edge
 tts:
+  # Voz expresiva y narrativa en español latinoamericano (fallback offline Kokoro ONNX: em_alex @ 0.98x)
+  # Velocidad 1.02x + pausas ágiles 300-480ms (oración), 680-1000ms (párrafo) y 500-780ms (escena)
   provider: edge
   voice: es-CO-GonzaloNeural
   speed: 1.02
@@ -89,6 +92,7 @@ visual:
   mode: atmosphere
   resolution: 1920x1080
   fps: 30
+  subtitles_enabled: true
   enable_subtitles: true
   burn_subtitles: true
   subtitle_style: clean_bottom

@@ -56,11 +56,13 @@ from src.subtitles import (
     CAPTIONS_SRT_FILENAME,
     SUBTITLES_FILENAME,
     TIMESTAMPS_FILENAME,
+    SubtitleCoverageError,
     align_audio_with_whisper,
     align_timestamps_with_script,
     compile_ass_subtitles,
     compile_srt_captions,
     resolve_subtitle_style,
+    validate_subtitle_token_coverage,
 )
 from src.topic_guard import (
     TopicMismatchError,
@@ -182,7 +184,12 @@ def _enforce_topic_guard(
 
     narrations = [scene.narration_text for scene in script.scenes]
     zocalos = (
-        collect_zocalo_texts(narrations, historical_card=card, blueprint=blueprint)
+        collect_zocalo_texts(
+            narrations,
+            historical_card=card,
+            blueprint=blueprint,
+            language=channel.language,
+        )
         if channel.channel_mode == "archive_documentary" and channel.visual.enable_doc_overlays
         else None
     )
@@ -450,10 +457,16 @@ def run_audio_stage(
             logger=logger,
         )
 
-        logger.info("Job %s: alineando palabras con Whisper sobre %s...", job_id, voice_clean_path.name)
+        whisper_language = (resolved_channel.language or script.language or "en").strip()
+        logger.info(
+            "Job %s: alineando palabras con Whisper sobre %s (language=%s)...",
+            job_id,
+            voice_clean_path.name,
+            whisper_language,
+        )
         raw_timestamps = align_fn(
             voice_clean_path,
-            script.language,
+            whisper_language,
             test_mode=test_mode,
             output_json=timestamps_path,
         )
@@ -471,6 +484,23 @@ def run_audio_stage(
         )
         compile_ass_subtitles(timestamps, effective_style_cfg, subtitles_path)
         compile_srt_captions(timestamps, captions_srt_path)
+
+        ass_cov = validate_subtitle_token_coverage(script, subtitles_path, raise_on_error=True)
+        srt_cov = validate_subtitle_token_coverage(script, captions_srt_path, raise_on_error=True)
+        if ass_cov.overlong_cues:
+            logger.warning(
+                "Job %s: %d cue(s) ASS superan el máximo recomendado de duración (máx=%.2fs).",
+                job_id,
+                len(ass_cov.overlong_cues),
+                ass_cov.max_cue_duration_ms / 1000.0,
+            )
+        logger.info(
+            "Job %s: cobertura de subtítulos OK (ASS missing=%.2f%%, SRT missing=%.2f%%, max_cue=%.2fs).",
+            job_id,
+            ass_cov.missing_ratio * 100.0,
+            srt_cov.missing_ratio * 100.0,
+            ass_cov.max_cue_duration_ms / 1000.0,
+        )
 
         manifest = AudioManifest(
             voice_clean_path=str(voice_clean_path),

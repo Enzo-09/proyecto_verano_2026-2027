@@ -43,7 +43,6 @@ from src.providers.image import (
 )
 from src.providers.llm import unload_ollama_models_for_vram_hygiene
 from src.script_guards import (
-    check_historical_temporal_consistency,
     collect_verified_brief_corpus,
     collect_verified_brief_timeline_years,
     enforce_script_qa_gate,
@@ -62,6 +61,7 @@ from src.subtitles import (
     count_srt_cue_blocks,
     export_srt_from_ass,
     resolve_subtitle_style,
+    validate_subtitle_token_coverage,
 )
 from src.utils import get_logger, load_effective_channel_config, load_job_run_config, run_cmd
 from src.video_render import (
@@ -69,6 +69,7 @@ from src.video_render import (
     SUPPORTED_LOOP_IMAGE_EXTENSIONS,
     TMP_CLIPS_DIRNAME,
     _is_valid_video_file,
+    build_anti_banding_filter,
     detect_video_encoder,
     get_encoder_args,
     get_media_duration_sec,
@@ -76,10 +77,7 @@ from src.video_render import (
     render_scenes_video,
 )
 from src.visual_scenes import (
-    _extract_year_bounds,
-    is_broken_or_incomplete_bullet,
-    is_truncated_or_broken_title,
-    validate_map_route_node_specs,
+    validate_scenes_visual_payload,
 )
 
 SCRIPT_FILENAME = "02_script.json"
@@ -127,67 +125,11 @@ def escape_ffmpeg_filter_path(path: str | Path) -> str:
     return raw
 
 
-def validate_scenes_visual_payload(
-    script: ScriptDocument,
-    *,
-    channel_mode: str = "archive_documentary",
-    map_nodes: list[dict[str, Any]] | None = None,
-    brief_corpus: str = "",
-    timeline_years: list[int] | tuple[int, ...] = (),
-) -> list[str]:
-    """Validador determinístico pre-render de escenas/fichas: bloquea títulos truncados, nodos de mapa inválidos, anacronismos y discrepancias de año."""
-    errors: list[str] = []
-
-    if map_nodes is not None:
-        ok_map, _valid_nodes, map_reasons = validate_map_route_node_specs(map_nodes)
-        if not ok_map:
-            errors.extend(f"map_nodes: {r}" for r in map_reasons)
-
-    if channel_mode != "archive_documentary":
-        return errors
-
-    for scene in script.scenes:
-        if scene.chapter_title:
-            title_err = is_truncated_or_broken_title(scene.chapter_title, max_words=5)
-            if title_err is not None:
-                errors.append(f"scene {scene.scene_id} chapter_title: {title_err}")
-
-        ref_date = scene.date_label or scene.primary_year
-        ref_bounds = _extract_year_bounds(ref_date) if ref_date else None
-        ref_years = list(ref_bounds) if ref_bounds is not None else []
-
-        for b_idx, bullet in enumerate(scene.evidence_bullets, start=1):
-            b_err = is_broken_or_incomplete_bullet(bullet)
-            if b_err is not None:
-                errors.append(f"scene {scene.scene_id} evidence_bullets[{b_idx}]: {b_err}")
-            if ref_bounds is not None:
-                b_bounds = _extract_year_bounds(bullet)
-                if b_bounds is not None and not (
-                    ref_bounds[0] <= b_bounds[0] <= ref_bounds[1]
-                    and ref_bounds[0] <= b_bounds[1] <= ref_bounds[1]
-                ):
-                    errors.append(
-                        f"scene {scene.scene_id} year discrepancy: scene date {ref_date!r} "
-                        f"conflicts with evidence_bullets[{b_idx}] ({b_bounds[0]}–{b_bounds[1]})"
-                    )
-            for hc_issue in check_historical_temporal_consistency(
-                bullet,
-                scene_id=scene.scene_id,
-                source="evidence_bullet",
-                reference_years=ref_years,
-                brief_corpus=brief_corpus,
-                timeline_years=timeline_years,
-            ):
-                errors.append(
-                    f"scene {scene.scene_id} evidence_bullets[{b_idx}] ({hc_issue.kind}): {hc_issue.reason}"
-                )
-
-    return errors
-
-
 def validate_subtitles_for_burn_in(
     subtitles_path: str | Path | None,
     captions_srt_path: str | Path | None = None,
+    *,
+    script: ScriptDocument | None = None,
 ) -> tuple[Path, int]:
     """Valida antes del render final que `.ass` (y `.srt` si se indica) existan y tengan >= 1 diálogo.
 
@@ -230,6 +172,13 @@ def validate_subtitles_for_burn_in(
             raise RuntimeError(
                 f"MARKDOWN_SYNTAX_ERROR: `{srt_file}` contiene sintaxis Markdown prohibida ({', '.join(srt_md_hits[:6])})."
             )
+
+    if script is not None:
+        total_script_words = sum(len((sc.narration_text or "").split()) for sc in script.scenes)
+        if total_script_words >= 8:
+            validate_subtitle_token_coverage(script, ass_file, raise_on_error=True)
+            if captions_srt_path is not None:
+                validate_subtitle_token_coverage(script, Path(captions_srt_path), raise_on_error=True)
 
     return ass_file, dialogue_count
 
@@ -292,10 +241,16 @@ def assemble_final_video(
 
     if subs_file is not None:
         escaped_subs = escape_ffmpeg_filter_path(subs_file)
+        anti_band = build_anti_banding_filter(encoder)
+        vf_chain = (
+            f"{anti_band},ass=filename={escaped_subs},format=yuv420p"
+            if anti_band
+            else f"ass=filename={escaped_subs},format=yuv420p"
+        )
         cmd.extend(
             [
                 "-vf",
-                f"ass=filename={escaped_subs},format=yuv420p",
+                vf_chain,
                 "-r",
                 str(fps),
                 "-video_track_timescale",
@@ -584,6 +539,9 @@ def run_video_stage(
             channel_mode=resolved_channel.channel_mode,
             brief_corpus=brief_corpus,
             timeline_years=timeline_years,
+            story_bible=story_bible,
+            blueprint=blueprint,
+            requested_topic=requested_topic,
         )
         if visual_payload_errors:
             raise RuntimeError(
@@ -605,6 +563,7 @@ def run_video_stage(
             _, validated_dialogue_count = validate_subtitles_for_burn_in(
                 subtitles_path,
                 captions_srt_path,
+                script=script,
             )
             logger.info(
                 "Job %s: QA de subtítulos OK (%d líneas en %s, SRT presente en %s).",
@@ -685,6 +644,7 @@ def run_video_stage(
                 script=script,
                 audio_manifest=audio_manifest,
                 channel_mode=resolved_channel.channel_mode,
+                language=resolved_channel.language or script.language,
                 rotation_clip_count=visual.rotation_clip_count,
                 crossfade_sec=visual.crossfade_sec,
                 doc_segment_min_sec=visual.doc_segment_min_sec,

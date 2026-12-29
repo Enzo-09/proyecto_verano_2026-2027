@@ -78,6 +78,8 @@ AVAILABLE_TEMPLATES: tuple[str, ...] = (
     "sleep_history.html",
     "archive_documentary.html",
     "mystery_editorial.html",
+    "relatos_nocturnos.html",
+    "confesiones_venganza.html",
     "scifi_cinematic.html",
     "horror_high_contrast.html",
 )
@@ -109,6 +111,8 @@ TEMPLATE_DEFAULT_ACCENTS: dict[str, str] = {
     "scifi_cinematic.html": "#F59E0B",
     "horror_high_contrast.html": "#DC2626",
     "mystery_editorial.html": "#F59E0B",
+    "relatos_nocturnos.html": "#38BDF8",
+    "confesiones_venganza.html": "#DC2626",
 }
 
 MOOD_INTENSITY_SCORES: dict[str, int] = {

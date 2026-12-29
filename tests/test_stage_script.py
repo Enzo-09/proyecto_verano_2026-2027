@@ -388,7 +388,7 @@ def test_continuity_handoff_passes_rolling_state_and_exact_120_words_and_resumes
     run_dir = runs_dir / job_id
 
     blueprint = _sample_blueprint(num_blocks=2)
-    block1_words = ["Franklin", *(f"alpha{i}" for i in range(2, 141))]  # 140 words
+    block1_words = ["Franklin", *(f"alpha{i}" for i in range(2, 140)), "alpha140."]  # 140 words
     block1_text = " ".join(block1_words)
     expected_tail_120 = " ".join(block1_words[-120:])
 

@@ -1180,13 +1180,56 @@ def split_sentences_safe(text: str) -> list[str]:
     return parts
 
 
+_ES_ABBREVIATION_EXPANSIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bDra\.\s+", re.IGNORECASE), "Doctora "),
+    (re.compile(r"\bDr\.\s+", re.IGNORECASE), "Doctor "),
+    (re.compile(r"\bSra\.\s+", re.IGNORECASE), "Señora "),
+    (re.compile(r"\bSrta\.\s+", re.IGNORECASE), "Señorita "),
+    (re.compile(r"\bSr\.\s+", re.IGNORECASE), "Señor "),
+    (re.compile(r"\bProf\.\s+", re.IGNORECASE), "Profesor "),
+    (re.compile(r"\bAv\.\s+", re.IGNORECASE), "Avenida "),
+    (re.compile(r"\b(?:Nro\.|Núm\.|N°|N\.º)\s*", re.IGNORECASE), "número "),
+    (re.compile(r"\baprox\.", re.IGNORECASE), "aproximadamente"),
+    (re.compile(r"\betc\.", re.IGNORECASE), "etcétera"),
+    (re.compile(r"\b(\d+(?:[.,]\d+)?)\s*km/h\b", re.IGNORECASE), r"\1 kilómetros por hora"),
+    (re.compile(r"\b(\d+(?:[.,]\d+)?)\s*km\b", re.IGNORECASE), r"\1 kilómetros"),
+    (re.compile(r"\b(\d+(?:[.,]\d+)?)\s*(?:mts\.?|m)\b(?!\w)", re.IGNORECASE), r"\1 metros"),
+    (re.compile(r"\b(\d+(?:[.,]\d+)?)\s*cm\b", re.IGNORECASE), r"\1 centímetros"),
+    (re.compile(r"\b(\d+(?:[.,]\d+)?)\s*kg\b", re.IGNORECASE), r"\1 kilogramos"),
+)
+_ES_NESTED_PARENS_RE = re.compile(r"\(([^()]*)\(([^()]*)\)([^()]*)\)")
+_ES_EXCESS_EMDASH_RE = re.compile(r"\s*—\s*")
+
+
+def _is_spanish_language(language: str | None) -> bool:
+    if not language:
+        return False
+    norm = language.strip().lower().replace("_", "-")
+    return norm == "es" or norm.startswith("es-")
+
+
 def normalize_tts_abbreviations(text: str, *, language: str = "en") -> str:
-    """Expande abreviaturas comunes con punto (Dr., Mr., St., U.S.) a forma hablada natural."""
-    if not text or not _is_english_language(language):
+    """Expande abreviaturas comunes con punto (`Dr.`, `Mr.`, `km`, `nro.`, etc.) a forma hablada natural."""
+    if not text:
         return text
     result = text
-    for pattern, replacement in _EN_ABBREVIATION_EXPANSIONS:
-        result = pattern.sub(replacement, result)
+    if _is_english_language(language):
+        for pattern, replacement in _EN_ABBREVIATION_EXPANSIONS:
+            result = pattern.sub(replacement, result)
+        return result
+    if _is_spanish_language(language):
+        # Aplanar paréntesis anidados para lectura natural en TTS
+        for _ in range(3):
+            prev = result
+            result = _ES_NESTED_PARENS_RE.sub(r"(\1, \2\3)", result)
+            if result == prev:
+                break
+        for pattern, replacement in _ES_ABBREVIATION_EXPANSIONS:
+            result = pattern.sub(replacement, result)
+        # Suavizar exceso de rayas (—) dentro de una misma oración para evitar pausas robóticas
+        if result.count("—") >= 2:
+            result = _ES_EXCESS_EMDASH_RE.sub(", ", result)
+        return result
     return result
 
 
@@ -1456,6 +1499,8 @@ def normalize_text_for_tts(
     if _is_english_language(language):
         cleaned = normalize_english_roman_numerals(cleaned)
         cleaned = normalize_english_dates_and_years(cleaned)
+        cleaned = normalize_tts_abbreviations(cleaned, language=language)
+    elif _is_spanish_language(language):
         cleaned = normalize_tts_abbreviations(cleaned, language=language)
     cleaned = apply_tts_phonetic_lexicon(cleaned, language=language, custom_lexicon=phonetic_lexicon)
     for registered_hook in _TTS_PHONETIC_HOOKS:

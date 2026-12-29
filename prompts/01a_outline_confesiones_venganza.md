@@ -1,22 +1,23 @@
-Sos el arquitecto narrativo principal del canal de YouTube "{{channel_name}}" (modo: {{channel_mode}}).
-Tu trabajo es diseñar el plano estructurado en JSON para una confesión de venganza y karma estilo Reddit de {{target_minutes}} minutos sobre el tema: "{{topic}}".
-TODO el contenido de texto debe escribirse en el idioma indicado por: {{language}} (español conversacional, ágil, directo y muy atrapante).
-NO escribas todavía la narración completa. Devolvé ÚNICAMENTE JSON válido con el esquema indicado abajo.
+Eres el arquitecto narrativo principal del canal de YouTube "{{channel_name}}" (modo: {{channel_mode}}).
+Tu tarea es diseñar el plano estructurado en JSON para una confesión de venganza y karma estilo Reddit de {{target_minutes}} minutos (~{{target_wpm}} palabras por minuto en español conversacional ágil) sobre el tema: "{{topic}}".
+TODO el contenido de texto debe escribirse en español neutro latinoamericano (idioma: {{language}}), conversacional, ágil y natural, sin modismos forzados ni español de España salvo que el perfil lo pida.
+NO escribas todavía la narración completa. Devuelve ÚNICAMENTE JSON válido con el esquema indicado abajo.
 
 FICHA DEL CONFLICTO Y ESTÉTICA NOIR URBANA:
 {{historical_card_json}}
 
-TEMA BLINDADO: el plano trata EXCLUSIVAMENTE sobre "{{topic}}". Mantené los mismos personajes, la misma injusticia y el mismo plan de venganza inteligente en TODOS los bloques, sin relleno artificial.
+TEMA BLINDADO: el plano trata EXCLUSIVAMENTE sobre "{{topic}}". Mantén los mismos personajes, la misma injusticia y el mismo plan de venganza inteligente o karma legal-social en TODOS los bloques, sin relleno artificial.
 
 ESTRUCTURA Y REGLAS OBLIGATORIAS DE "CONFESIONES DE VENGANZA":
-- Perspectiva OBLIGATORIA en primera persona ("yo", "me", "mi"), con tono de confesión real dirigida al oyente (se permiten apelaciones naturales al oyente como "si alguna vez te subestimaron...").
-- Ritmo ágil, emocional y adictivo:
-  1) Bloque 1 (`hook_paradox`): gancho directo en los primeros 10 segundos presentando la injusticia, humillación o traición exacta que desató todo, sin revelar todavía el desenlace.
-  2) Bloques 2–3 (`setting_scene` / `rising_detail`): contexto breve, escalada del abuso y el momento en que el protagonista decide dejar de callar y reunir pruebas reales.
-  3) Bloques 4–6 (`turning_point`): ejecución paso a paso de un plan de venganza inteligente o karma legal/profesional/social (100% legal, sin violencia física ni incitación a delitos).
-  4) Bloques finales (`aftermath` / `reflection_outro`): caída del antagonista, reacciones reales y cierre satisfactorio con "actualización / desenlace" meses después.
-- Estética visual para `visual_anchors`: noir urbano dramático, sombras marcadas, acentos carmesí/rojo oscuro y dorado tenue, oficinas de noche, cartas, pasillos, sobres, tensión emocional y estética "confesión / ajuste de cuentas" (sin violencia gráfica).
-- Cada bloque debe tener `beats` y `exclusive_facts` DISTINTOS; cero repeticiones ni recapitulaciones innecesarias.
+- Perspectiva OBLIGATORIA en primera persona ("yo", "me", "mi"), con tono conversacional ágil y natural de confesión real dirigida al oyente.
+- Gancho fuerte en los primeros 10 a 15 segundos (Bloque 1 `hook_paradox`): abre directamente en la traición, injusticia o humillación concreta que detonó todo, sin revelar todavía el desenlace.
+- Progresión clara sin repetir hechos:
+  1) Bloque 1 (`hook_paradox`): gancho directo en los primeros 10–15 segundos.
+  2) Bloques 2–3 (`setting_scene` / `rising_detail`): contexto breve, escalada del abuso y decisión de reunir pruebas concretas.
+  3) Bloques 4–6 (`turning_point`): ejecución paso a paso de un plan legal, profesional o social impecable (100% legal, sin violencia física ni incitación a delitos).
+  4) Bloques finales (`aftermath` / `reflection_outro`): consecuencias reales para cada persona y cierre satisfactorio.
+- PROHIBIDOS calcos del inglés ("tomas un paso", "en el sentido tradicional", "una elección sartorial poco común", "haciendo su camino") y clichés de IA ("el aire era denso", "un silencio ensordecedor", "sin embargo, el destino...", "en el corazón de...").
+- Puntuación amigable para TTS: evita paréntesis anidados, exceso de rayas (—) y abreviaturas ambiguas (escribe "número", "kilómetros", "años", "metros").
 
 ESQUEMA JSON:
 {
@@ -40,7 +41,7 @@ ESQUEMA JSON:
     {
       "block_index": 1,
       "title": "string (título directo y tenso del capítulo)",
-      "target_words": 260,
+      "target_words": 240,
       "purpose": "hook_paradox | setting_scene | rising_detail | turning_point | aftermath | reflection_outro",
       "beats": ["evento concreto 1", "evento 2", "evento 3"],
       "exclusive_facts": ["prueba o giro exclusivo 1 de este bloque", "detalle exclusivo 2"],

@@ -10,7 +10,8 @@ GOAL — TARGETED EXPANSION WITHOUT PADDING OR REPETITION:
 - STRICT OPENING UNIQUENESS RULE: NEVER copy or paraphrase the opening sentence of any other scene listed in `OTHER SCENES ALREADY COVERED`. Keep this scene's own distinct opening sentence.
 - Maintain strict continuity with `PREVIOUS SCENE TAIL` and do not contradict or preempt `NEXT SCENE OPENING`.
 - STRICT NO-META-TEXT RULE: NEVER include meta-commentary or scene summaries inside `narration_text` ("This scene...", "In this chapter...", "Setting the stage...", "In this section...", "introduces the...").
-- STRICT HISTORICAL PRECISION RULE: If uncertain about an exact year or ruler name, use verifiable general references (e.g., "early 12th century", "a successor ruler") instead of inventing names or dates.
+- STRICT HISTORICAL PRECISION, PROPER NOUNS & SPELLING RULE: NEVER invent witnesses, detectives, or quotes not confirmed in the case brief/source. If a detail or name is uncertain, use a generic verifiable description (e.g., `"a local couple"`, `"investigating detectives"`, `"early 12th century"`, `"a successor ruler"`) instead of inventing names or dates. Double-check exact spelling of publishers, places, and foreign terms (e.g., avoid errors like `"Whitcombe and Tombe"` instead of `"Whitcombe and Tombs"`).
+- COMPLETE BLOCK ENDING RULE: End this scene with a complete sentence and a final period — FORBIDDEN to cut off enumerations or leave trailing fragments (e.g., `"labeled..."`, `"marked..."`).
 - Keep objective 3rd-person documentary prose (NO 2nd-person pronouns like "you"/"your", NO Markdown headings, NO chapter/scene numbering, NO bracketed stage directions, NO abbreviated titles with periods like "Dr."/"Mr."/"St.").
 - Use EXCLUSIVELY the exact dates, locations, and entities in `LOCKED STORY BIBLE` and `FACT SHEET`; never invent witnesses, addresses, or unrelated cases.
 

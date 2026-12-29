@@ -15,55 +15,67 @@ from typing import Any
 import httpx
 
 from src.models import FactPack, FactSheetDate
+from src.script_guards import extract_chronological_years
 from src.utils import get_logger
 
 FACT_PACK_FILENAME = "02a_fact_pack.json"
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
+WIKIPEDIA_API_URL_ES = "https://es.wikipedia.org/w/api.php"
 WIKIPEDIA_USER_AGENT = "yt-story-lab/1.0 (https://github.com/yt-story-lab; documentary-grounding)"
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _MONTH_NAME_TO_NUM: dict[str, int] = {
-    "january": 1,
-    "february": 2,
-    "march": 3,
-    "april": 4,
-    "may": 5,
-    "june": 6,
-    "july": 7,
-    "august": 8,
-    "september": 9,
-    "october": 10,
-    "november": 11,
-    "december": 12,
+    "january": 1, "enero": 1,
+    "february": 2, "febrero": 2,
+    "march": 3, "marzo": 3,
+    "april": 4, "abril": 4,
+    "may": 5, "mayo": 5,
+    "june": 6, "junio": 6,
+    "july": 7, "julio": 7,
+    "august": 8, "agosto": 8,
+    "september": 9, "septiembre": 9,
+    "october": 10, "octubre": 10,
+    "november": 11, "noviembre": 11,
+    "december": 12, "diciembre": 12,
 }
-_MONTH_PATTERN = "|".join(_MONTH_NAME_TO_NUM.keys())
+_EN_MONTH_PATTERN = "january|february|march|april|may|june|july|august|september|october|november|december"
+_ES_MONTH_PATTERN = "enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre"
 _ISO_FULL_DATE_RE = re.compile(r"\b(1[0-9]{3}|20[0-2][0-9])-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])\b")
 _DMY_FULL_DATE_RE = re.compile(
-    rf"\b([0-3]?[0-9])\s+({_MONTH_PATTERN}),?\s+(1[0-9]{{3}}|20[0-2][0-9])\b",
+    rf"\b([0-3]?[0-9])\s+({_EN_MONTH_PATTERN}),?\s+(1[0-9]{{3}}|20[0-2][0-9])\b",
+    re.IGNORECASE,
+)
+_ES_DMY_FULL_DATE_RE = re.compile(
+    rf"\b([0-3]?[0-9])(?:°|º)?\s+de\s+({_ES_MONTH_PATTERN})\s+de\s+(1[0-9]{{3}}|20[0-2][0-9])\b",
     re.IGNORECASE,
 )
 _MDY_FULL_DATE_RE = re.compile(
-    rf"\b({_MONTH_PATTERN})\s+([0-3]?[0-9]),?\s+(1[0-9]{{3}}|20[0-2][0-9])\b",
+    rf"\b({_EN_MONTH_PATTERN})\s+([0-3]?[0-9]),?\s+(1[0-9]{{3}}|20[0-2][0-9])\b",
     re.IGNORECASE,
 )
 _ERA_DATE_RE = re.compile(
     r"\b("
-    r"(?:c\.?\s*)?\d{1,4}\s*(?:–|-|to)\s*\d{1,4}\s*(?:BC|BCE|AD|CE)|"
-    r"(?:c\.?\s*)?\d{1,4}\s*(?:BC|BCE|AD|CE)"
+    r"(?:c\.?\s*)?\d{1,4}\s*(?:–|-|to|a|y)\s*\d{1,4}\s*(?:BC|BCE|AD|CE|a\.?\s*C\.?|d\.?\s*C\.?)|"
+    r"(?:c\.?\s*)?\d{1,4}\s*(?:BC|BCE|AD|CE|a\.?\s*C\.?|d\.?\s*C\.?)"
     r")\b",
     re.IGNORECASE,
 )
 _MONTH_YEAR_DATE_RE = re.compile(
-    rf"\b({_MONTH_PATTERN}),?\s+(1[0-9]{{3}}|20[0-2][0-9])\b",
+    rf"\b({_EN_MONTH_PATTERN}),?\s+(1[0-9]{{3}}|20[0-2][0-9])\b",
+    re.IGNORECASE,
+)
+_ES_MONTH_YEAR_DATE_RE = re.compile(
+    rf"\b({_ES_MONTH_PATTERN})\s+de\s+(1[0-9]{{3}}|20[0-2][0-9])\b",
     re.IGNORECASE,
 )
 _BARE_YEAR_RE = re.compile(r"\b(1[0-9]{3}|20[0-2][0-9])\b")
 _NUMERIC_OR_FINDING_RE = re.compile(
-    r"\b(?:\d+(?:[.,]\d+)?\s+(?:[a-z\-]+\s+){0,2}(?:%|percent|gears?|teeth|fragments?|pieces?|meters?|metres?|cm|mm|km|feet|ft|miles?|tons?|kg|years?|centuries|dials?|inscriptions?|pages?|men|people|crew|ships?|days?|hours?)|"
-    r"(?:first|earliest|oldest|largest|smallest|known|discovered|found|dated|examined|published|revealed|reconstructed|theorized|hypothesized|constructed|built|housed))\b",
+    r"\b(?:\d+(?:[.,]\d+)?\s+(?:[a-zà-ÿ\-]+\s+){0,2}(?:%|percent|por\s+ciento|gears?|engranajes?|teeth|fragments?|fragmentos?|pieces?|piezas?|meters?|metres?|metros?|cm|mm|km|kil[oó]metros?|feet|ft|miles?|millas?|tons?|toneladas?|kg|years?|a[ñn]os?|centuries|siglos?|dials?|inscriptions?|inscripciones?|pages?|p[aá]ginas?|men|hombres|people|personas|crew|tripulaci[oó]n|ships?|barcos?|days?|d[ií]as?|hours?|horas?)|"
+    r"(?:first|earliest|oldest|largest|smallest|known|discovered|found|dated|examined|published|revealed|reconstructed|theorized|hypothesized|constructed|built|housed|"
+    r"primer[oa]?|hallad[oa]|descubiert[oa]|encontrad[oa]|examinad[oa]|publicad[oa]|revelad[oa]|fechad[oa]|construid[oa]|investigad[oa]))\b",
     re.IGNORECASE,
 )
-_QUOTED_EXCERPT_RE = re.compile(r'["“]([^"”\n]{15,240})["”]')
+_QUOTED_EXCERPT_RE = re.compile(r'["“«]([^"”»\n]{15,240})["”»]')
 
 # Entidades multipalabra capitalizadas (soporta partículas como de/da/di/van/von/of/the y acentos)
 _MULTIWORD_ENTITY_RE = re.compile(
@@ -96,6 +108,17 @@ _NON_ENTITY_STOPWORDS = frozenset(
         "links", "further", "reading", "notes", "bibliography", "see", "also", "legacy",
         "research", "reconstruction", "investigation", "theories", "background", "overview",
         "gears", "dials", "inscriptions", "fragments", "wreck", "shipwreck",
+        # Español
+        "el", "la", "los", "las", "un", "una", "unos", "unas", "en", "de", "del", "al",
+        "por", "para", "con", "sin", "sobre", "entre", "desde", "hasta", "hacia", "durante",
+        "tras", "ante", "bajo", "según", "aunque", "porque", "mientras", "cuando", "donde",
+        "como", "pero", "sino", "además", "también", "tampoco", "sin", "embargo", "luego",
+        "después", "antes", "entonces", "así", "esto", "esta", "este", "esos", "esas", "aquel",
+        "aquella", "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+        "septiembre", "octubre", "noviembre", "diciembre", "lunes", "martes", "miércoles",
+        "jueves", "viernes", "sábado", "domingo", "primavera", "verano", "otoño", "invierno",
+        "siglo", "historia", "descubrimiento", "investigación", "teorías", "referencias",
+        "enlaces", "bibliografía", "notas", "legado", "origen", "orígenes", "contexto",
     }
 )
 
@@ -212,6 +235,14 @@ def _extract_date_from_sentence(sentence: str) -> str | None:
     if m_iso:
         return f"{int(m_iso.group(1)):04d}-{int(m_iso.group(2)):02d}-{int(m_iso.group(3)):02d}"
 
+    m_es_dmy = _ES_DMY_FULL_DATE_RE.search(sentence)
+    if m_es_dmy:
+        day = int(m_es_dmy.group(1))
+        month = _MONTH_NAME_TO_NUM.get(m_es_dmy.group(2).lower())
+        year = int(m_es_dmy.group(3))
+        if month and 1 <= day <= 31:
+            return f"{year:04d}-{month:02d}-{day:02d}"
+
     m_dmy = _DMY_FULL_DATE_RE.search(sentence)
     if m_dmy:
         day = int(m_dmy.group(1))
@@ -232,13 +263,20 @@ def _extract_date_from_sentence(sentence: str) -> str | None:
     if m_era:
         return re.sub(r"\s+", " ", m_era.group(1)).strip(" ,.")
 
+    m_es_my = _ES_MONTH_YEAR_DATE_RE.search(sentence)
+    if m_es_my:
+        month = _MONTH_NAME_TO_NUM.get(m_es_my.group(1).lower())
+        year = int(m_es_my.group(2))
+        if month:
+            return f"{year:04d}-{month:02d}"
+
     m_my = _MONTH_YEAR_DATE_RE.search(sentence)
     if m_my:
         return f"{m_my.group(1).capitalize()} {m_my.group(2)}"
 
-    m_y = _BARE_YEAR_RE.search(sentence)
-    if m_y:
-        return m_y.group(1)
+    chrono_years = extract_chronological_years(sentence, exclude_contextual_mentions=True)
+    if chrono_years:
+        return str(chrono_years[0])
 
     return None
 
@@ -359,10 +397,11 @@ def build_fact_pack_from_wikipedia_extract(
 def fetch_wikipedia_fact_pack(
     topic: str,
     *,
+    language: str = "en",
     timeout_sec: float = 12.0,
     http_client: httpx.Client | None = None,
 ) -> FactPack | None:
-    """Consulta Wikipedia MediaWiki API en inglés para el tema y devuelve un `FactPack` verificado.
+    """Consulta Wikipedia MediaWiki API (según `language`, con fallback a inglés) y devuelve un `FactPack` verificado.
 
     Ante errores de red, timeout o ausencia de resultados, registra un WARNING y devuelve `None`
     sin interrumpir el pipeline.
@@ -372,6 +411,12 @@ def fetch_wikipedia_fact_pack(
     if not queries:
         return None
 
+    api_urls = (
+        [WIKIPEDIA_API_URL_ES, WIKIPEDIA_API_URL]
+        if (language or "").strip().lower().startswith("es")
+        else [WIKIPEDIA_API_URL]
+    )
+
     owns_client = http_client is None
     client = http_client or httpx.Client(
         timeout=timeout_sec,
@@ -380,32 +425,37 @@ def fetch_wikipedia_fact_pack(
     )
     try:
         selected_title: str | None = None
-        for query in queries:
-            search_resp = client.get(
-                WIKIPEDIA_API_URL,
-                params={
-                    "action": "query",
-                    "list": "search",
-                    "srsearch": query,
-                    "srlimit": 3,
-                    "format": "json",
-                    "utf8": 1,
-                },
-            )
-            search_resp.raise_for_status()
-            payload: dict[str, Any] = search_resp.json()
-            hits = payload.get("query", {}).get("search", [])
-            if hits:
-                selected_title = str(hits[0].get("title", "")).strip() or None
-                if selected_title:
-                    break
+        selected_api_url = api_urls[0]
+        for api_url in api_urls:
+            for query in queries:
+                search_resp = client.get(
+                    api_url,
+                    params={
+                        "action": "query",
+                        "list": "search",
+                        "srsearch": query,
+                        "srlimit": 3,
+                        "format": "json",
+                        "utf8": 1,
+                    },
+                )
+                search_resp.raise_for_status()
+                payload: dict[str, Any] = search_resp.json()
+                hits = payload.get("query", {}).get("search", [])
+                if hits:
+                    selected_title = str(hits[0].get("title", "")).strip() or None
+                    if selected_title:
+                        selected_api_url = api_url
+                        break
+            if selected_title:
+                break
 
         if not selected_title:
             logger.warning("FactPack: Wikipedia no devolvió resultados para el tema %r.", topic)
             return None
 
         extract_resp = client.get(
-            WIKIPEDIA_API_URL,
+            selected_api_url,
             params={
                 "action": "query",
                 "prop": "extracts|info",
