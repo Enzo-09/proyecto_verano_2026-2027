@@ -495,13 +495,15 @@ Empaquetado final para publicación en YouTube.
 | Campo | Tipo | Requerido | Restricciones |
 | --- | --- | --- | --- |
 | `target_duration_sec` | `integer \| null` | No (`null`) | Si está presente, `> 0`. |
+| `target_words` | `integer \| null` | No (`null`) | Si está presente, `>= 1` y dentro de `[min_words, max_words]` cuando estén definidos. Objetivo explícito de palabras calibrado por idioma/canal. |
+| `wpm` | `float \| null` | No (`null`) | Si está presente, `0 < wpm <= 300.0`. Palabras por minuto efectivas calibradas por idioma y voz del canal (ej. ~119–144 WPM en español). |
 | `min_words` | `integer \| null` | No (`null`) | Si está presente, `>= 1`. |
 | `max_words` | `integer \| null` | No (`null`) | Si está presente, `>= 1` y `>= min_words` cuando ambos se definen. |
 | `min_scenes` | `integer \| null` | No (`null`) | Si está presente, `>= 1`. |
 | `max_scenes` | `integer \| null` | No (`null`) | Si está presente, `>= 1` y `>= min_scenes` cuando ambos se definen. |
 | `banned_cliches` | `list[string]` | No (`[]`) | Lista configurable por canal de frases cliché prohibidas (matching case-insensitive). |
 | `banned_names` | `list[string]` | No (`[]`) | Lista configurable por canal de nombres cliché/LLM prohibidos (ej. `"Elena Vasquez"`, `"Vance"`). |
-| `max_same_starter_ratio` | `float` | No (`0.4`) | `0.0 <= max_same_starter_ratio <= 1.0`. Proporción máxima permitida de oraciones en una escena que arrancan con el mismo artículo/estructura (`The ...`, `El ...`, `La ...`). |
+| `max_same_starter_ratio` | `float` | No (`0.4`) | `0.0 <= max_same_starter_ratio <= 1.0`. Proporción máxima permitida de oraciones en una escena que arrancan con el mismo patrón inicial (`en`: palabra/artículo inicial; `es`: bigrama/trigrama cuando abre con artículo/preposición). |
 
 ### `LLMConfig`
 
@@ -522,6 +524,7 @@ Empaquetado final para publicación en YouTube.
 | `provider` | `"edge" \| "kokoro" \| "elevenlabs" \| "openai"` | No (`"kokoro"`) | Literal exacto. `"kokoro"` por defecto (local ONNX); `"edge"` usa `edge-tts` con fallback automático al preset equivalente de Kokoro ante errores de red o rate-limit. |
 | `voice` | `string` | Sí | No vacía. |
 | `speed` | `float` | No (`1.0`) | `0.25 < speed <= 4.0`. |
+| `pitch` | `string \| null` | No (`null`) | Ajuste opcional de tono para Edge-TTS con patrón `^[+-]\d{1,3}(?:Hz\|st\|%)$` (ej. `"-4Hz"` para voz más grave y cálida en `Relatos Nocturnos`). |
 | `voice_pool` | `list[string]` | No (`[]`) | Lista opcional de hasta 3 voces no vacías y sin duplicados para rotación de narradores del canal. |
 | `voice_rotation` | `"fixed" \| "round_robin" \| "random"` | No (`"fixed"`) | Literal exacto. Si es `"fixed"` o `voice_pool` está vacío, siempre se usa `voice`. |
 | `pacing_profile` | `"auto" \| "sleep_history" \| "archive_documentary" \| "uniform"` | No (`"auto"`) | Perfil de pausas orgánicas entre oraciones, párrafos y escenas (`"auto"` deriva de `channel_mode`). |

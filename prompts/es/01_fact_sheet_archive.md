@@ -12,14 +12,14 @@ GROUNDING EXTERNO VERIFICADO (`FACT PACK` — FUENTE DE VERDAD CERRADA):
 REGLAS ESTRICTAS DE VERIFICACIÓN DOCUMENTAL EN ESPAÑOL:
 0. ANCLAJE AL FACT PACK: si `FACT PACK` contiene datos reales, TODA persona, cargo, lugar, institución, fecha y cifra debe provenir exclusivamente de esa fuente. PROHIBIDO inventar nombres de testigos, detectives, historiadores, curadores, empleadores o citas textuales que no figuren en el brief. Si un nombre es incierto, usa una descripción genérica verificable ("una pareja local", "los investigadores del caso").
 1. `canonical_subject`: nombre canónico del caso histórico en español (máximo 6 palabras; nunca el título clickbait ni etiquetas con comas).
-2. `real_year` y `exact_period`: año o fecha real del evento principal en formato natural en español (ej. `"1 de diciembre de 1948"`, `"diciembre de 1948"`, `"1948"` o `"48 a. C."`). PROHIBIDO usar fechas placeholder como `"YYYY-01-01"` o rangos amplios de siglos.
-3. `thumbnail_date_label`: etiqueta ultra corta de fecha/época para miniatura (1 a 3 palabras, ej. `"DICIEMBRE 1948"`, `"1948"`).
+2. `real_year` y `exact_period`: año o fecha real del evento principal en formato natural en español (ej. `"1 de diciembre de 1948"`, `"diciembre de 1948"`, `"1912"`, `"1250 a. C."`, `"siglo XIII a. C."`). NUNCA uses `BC`, `AD`, `BCE` ni `CE`, ni fechas placeholder como `"YYYY-01-01"` o rangos amplios de siglos.
+3. `thumbnail_date_label`: etiqueta ultra corta de fecha/época para miniatura (1 a 3 palabras, ej. `"DICIEMBRE 1948"`, `"1250 a. C."`, `"1912"`).
 4. `real_location` y `specific_location`: ubicación geográfica exacta y verificable (lugar concreto, ciudad, región y país).
 5. `setting_type`: clasifica el escenario físico real en UNA de estas etiquetas exactas: `coastal_hill | urban_archive | maritime | forest | mountain_snow | desert | interior_archive | aerial | volcanic_climate`.
-6. `verified_timeline` y `key_dates`: entre 5 y 8 hitos cronológicos reales en orden estrictamente ascendente, sin eventos duplicados ni años contradictorios, con fechas en formato `"1 de diciembre de 1948"` / `"YYYY-MM-DD"` (sin `YYYY-01-01`) y leyendas concisas de 4 a 12 palabras sin truncamiento.
+6. `verified_timeline` y `key_dates`: entre 5 y 8 hitos cronológicos reales en orden estrictamente ascendente, sin eventos duplicados ni años contradictorios, con fechas en español (`"1 de diciembre de 1948"`, `"1250 a. C."`, `"1912"`, sin `YYYY-01-01` ni `BC`/`AD`/`CE`) y leyendas concisas de 4 a 12 palabras sin truncamiento.
 7. `verified_quotes`: incluye únicamente citas textuales verificadas presentes en `FACT PACK`; si no hay citas confirmadas, devuelve `[]`.
 8. `legend_or_unconfirmed`: separa explícitamente las hipótesis disputadas o datos no confirmados de los hechos documentados.
-9. PROHIBIDO anticipar giros finales en etiquetas genéricas y prohibido usar traducciones literales del inglés ("en el sentido tradicional", "una elección sartorial poco común", "haciendo su camino").
+9. PROHIBIDO anticipar giros finales en etiquetas genéricas, prohibido filtrar palabras en inglés (`BC`, `AD`, `BCE`, `Evidence`, `Scene`) y prohibido usar calcos robóticos del inglés ("en lo que ahora llamamos", "evidencia convincente", "tejiendo un tapiz", "en última instancia", "en el sentido tradicional", "una elección sartorial poco común", "haciendo su camino").
 
 ESQUEMA JSON:
 {

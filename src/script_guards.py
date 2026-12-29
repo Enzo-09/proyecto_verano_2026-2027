@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Any, Literal
 
+from src.i18n import is_spanish_language, normalize_language_code
 from src.tts_text_normalizer import (
     detect_broken_possessives,
     detect_markdown_syntax,
@@ -590,7 +591,7 @@ _SCRIPT_META_COMMENTARY_PATTERNS: tuple[re.Pattern[str], ...] = (
 _SLEEP_CLICHE_AI_FULL_NAME_RE = re.compile(r"\b(?:Elena\s+Vasquez|Marcus\s+Vance)\b", re.IGNORECASE)
 _SLEEP_CLICHE_AI_SINGLE_NAME_RE = re.compile(r"\b(?:Aria|Kael|Elias|Vance)\b")
 
-DEFAULT_BANNED_CLICHES: tuple[str, ...] = (
+BANNED_CLICHES_EN: tuple[str, ...] = (
     "riddle wrapped in a mystery",
     "remains a riddle",
     "continues to intrigue",
@@ -606,8 +607,25 @@ DEFAULT_BANNED_CLICHES: tuple[str, ...] = (
     "haunting reminder",
     "fraught with danger",
     "lullaby for the mind",
-    # Clichés y calcos acartonados de IA en español
+    "weaving a tapestry",
+    "in what we now call",
+    "compelling evidence",
+)
+
+BANNED_CLICHES_ES: tuple[str, ...] = (
+    # Clichés y calcos robóticos del inglés en español
     "en el corazón de",
+    "en lo que ahora llamamos",
+    "en lo que hoy llamamos",
+    "evidencia convincente",
+    "pruebas convincentes",
+    "tejiendo un tapiz",
+    "teje un tapiz",
+    "en última instancia",
+    "en el sentido tradicional",
+    "una elección sartorial poco común",
+    "haciendo su camino",
+    "tomas un paso",
     "un escalofriante recordatorio",
     "un testimonio silencioso",
     "sumergirse en el tapiz de",
@@ -616,12 +634,48 @@ DEFAULT_BANNED_CLICHES: tuple[str, ...] = (
     "abrazo acogedor",
     "un enigma envuelto en un misterio",
     "el silencio era ensordecedor",
+    "un silencio ensordecedor",
     "escalofrío recorrió su espalda",
     "sigue siendo un misterio hasta hoy",
     "envuelto en misterio",
     "aquel fatídico día",
     "solo el tiempo lo dirá",
 )
+
+BANNED_CLICHES_BY_LANG: dict[str, tuple[str, ...]] = {
+    "en": BANNED_CLICHES_EN,
+    "es": BANNED_CLICHES_ES,
+}
+
+DEFAULT_BANNED_CLICHES: tuple[str, ...] = BANNED_CLICHES_EN + BANNED_CLICHES_ES
+
+BANNED_OPENINGS_EN: tuple[str, ...] = (
+    r"^\s*The\s+year\s+was\s+\d{3,4}\b",
+    r"^\s*It\s+was\s+(?:the\s+year\s+)?\d{3,4}\b",
+    r"^\s*Back\s+in\s+(?:the\s+year\s+)?\d{3,4}\b",
+    r"^\s*In\s+what\s+(?:we\s+now\s+call|is\s+now)\b",
+    r"^\s*Throughout\s+history\b",
+    r"^\s*Since\s+the\s+dawn\s+of\s+time\b",
+    r"^\s*Picture\s+this\b",
+    r"^\s*Imagine\s+if\s+you\s+will\b",
+)
+
+BANNED_OPENINGS_ES: tuple[str, ...] = (
+    r"^\s*El\s+a[ñn]o\s+era\s+\d{3,4}\b",
+    r"^\s*Corr[ií]a\s+el\s+a[ñn]o\s+\d{3,4}\b",
+    r"^\s*En\s+el\s+a[ñn]o\s+\d{3,4}\b",
+    r"^\s*En\s+lo\s+que\s+(?:ahora|hoy)\s+(?:llamamos|conocemos\s+como)\b",
+    r"^\s*A\s+lo\s+largo\s+de\s+la\s+historia\b",
+    r"^\s*Desde\s+el\s+(?:inicio|comienzo|alba)\s+de\s+los\s+tiempos\b",
+    r"^\s*Imagina\s+por\s+un\s+momento\b",
+    r"^\s*[EÉ]rase\s+una\s+vez\b",
+    r"^\s*Todo\s+comenz[oó]\s+en\s+\d{3,4}\b",
+)
+
+BANNED_OPENINGS_BY_LANG: dict[str, tuple[re.Pattern[str], ...]] = {
+    "en": tuple(re.compile(p, re.IGNORECASE) for p in BANNED_OPENINGS_EN),
+    "es": tuple(re.compile(p, re.IGNORECASE) for p in BANNED_OPENINGS_ES),
+}
 
 DEFAULT_BANNED_LLM_NAMES: tuple[str, ...] = (
     "Elena Vasquez",
@@ -639,11 +693,28 @@ DEFAULT_BANNED_LLM_NAMES: tuple[str, ...] = (
 
 _CASE_SENSITIVE_SINGLE_BANNED_NAMES: frozenset[str] = frozenset({"aria", "kael", "elias", "elías"})
 
-_SAME_STARTER_ARTICLE_OR_STRUCT_TOKENS: frozenset[str] = frozenset(
+STARTER_MONOTONY_STOPWORDS_EN: frozenset[str] = frozenset(
     {
         "the", "a", "an", "this", "that", "these", "those", "it", "he", "she", "they", "you", "there", "in", "on", "at",
-        "el", "la", "los", "las", "un", "una", "unos", "unas", "este", "esta", "estos", "estas", "ese", "esa", "en",
     }
+)
+
+STARTER_MONOTONY_STOPWORDS_ES: frozenset[str] = frozenset(
+    {
+        "el", "la", "los", "las", "en", "un", "una", "unos", "unas",
+        "de", "del", "al", "a", "con", "por", "para", "sobre", "tras",
+        "entre", "desde", "hasta", "sin", "bajo", "ante", "este", "esta",
+        "estos", "estas", "ese", "esa", "esos", "esas", "aquel", "aquella",
+    }
+)
+
+STARTER_MONOTONY_STOPWORDS_BY_LANG: dict[str, frozenset[str]] = {
+    "en": STARTER_MONOTONY_STOPWORDS_EN,
+    "es": STARTER_MONOTONY_STOPWORDS_ES,
+}
+
+_SAME_STARTER_ARTICLE_OR_STRUCT_TOKENS: frozenset[str] = (
+    STARTER_MONOTONY_STOPWORDS_EN | STARTER_MONOTONY_STOPWORDS_ES
 )
 _THE_NOUN_SENTENCE_START_RE = re.compile(r"^\s*(?:[\"“«'\(]\s*)?The\s+[A-Za-zÀ-ÿ]", re.IGNORECASE)
 _DOC_PROP_DUMP_IMPOSSIBLE_VERB_RE = re.compile(
@@ -918,14 +989,19 @@ def detect_configurable_banned_cliches(
     *,
     extra_cliches: Sequence[str] = (),
     include_defaults: bool = True,
+    language: str | None = None,
 ) -> list[str]:
-    """Detecta frases cliché prohibidas configurables por canal + lista base de clichés de prueba 10."""
+    """Detecta frases cliché prohibidas configurables por canal + lista base filtrada por idioma (`en` / `es`)."""
     if not text or not text.strip():
         return []
     normalized_text = normalize_typographic_quotes(text)
     candidates: list[str] = []
     if include_defaults:
-        candidates.extend(DEFAULT_BANNED_CLICHES)
+        if language is not None:
+            lang_key = normalize_language_code(language)
+            candidates.extend(BANNED_CLICHES_BY_LANG.get(lang_key, DEFAULT_BANNED_CLICHES))
+        else:
+            candidates.extend(DEFAULT_BANNED_CLICHES)
     candidates.extend(normalize_typographic_quotes(str(c).strip()) for c in extra_cliches if str(c).strip())
 
     hits: list[str] = []
@@ -940,6 +1016,40 @@ def detect_configurable_banned_cliches(
             if val and key not in seen:
                 seen.add(key)
                 hits.append(val)
+    return hits
+
+
+def detect_banned_openings(
+    text: str,
+    *,
+    language: str | None = None,
+) -> list[str]:
+    """Detecta aperturas prohibidas o enlatadas por idioma (`en` / `es`) al inicio de párrafos."""
+    if not text or not text.strip():
+        return []
+    if language is not None:
+        lang_key = normalize_language_code(language)
+        patterns = BANNED_OPENINGS_BY_LANG.get(lang_key, BANNED_OPENINGS_BY_LANG["en"] + BANNED_OPENINGS_BY_LANG["es"])
+    else:
+        patterns = BANNED_OPENINGS_BY_LANG["en"] + BANNED_OPENINGS_BY_LANG["es"]
+
+    hits: list[str] = []
+    seen: set[str] = set()
+    for para in _PARAGRAPH_SPLIT_RE.split(text.strip()):
+        cleaned = para.strip()
+        if not cleaned:
+            continue
+        first_sent = _first_sentence_text(cleaned)
+        if not first_sent:
+            continue
+        for pat in patterns:
+            if pat.match(first_sent):
+                snippet = first_sent[:100].strip()
+                key = snippet.casefold()
+                if snippet and key not in seen:
+                    seen.add(key)
+                    hits.append(snippet)
+                break
     return hits
 
 
@@ -976,8 +1086,16 @@ def detect_same_starter_monotony(
     min_sentences: int = 4,
     min_count: int = 4,
     inclusive: bool = False,
+    language: str | None = None,
 ) -> list[str]:
-    """Penaliza cuando la proporción de oraciones que arrancan con el mismo artículo/palabra supera `max_ratio` (y al menos `min_count` oraciones repetidas)."""
+    """Penaliza monotonía en el inicio de oraciones adaptado al idioma (`en` / `es`).
+
+    - En inglés (`en` o `None`): evalúa la palabra/artículo inicial (`The ...`, `In ...`).
+    - En español (`es`): excluye artículos/preposiciones sueltos (`El`, `La`, `En`, `Los`, `Un`, etc.)
+      como inicio repetitivo por sí solos y evalúa el **bigrama inicial** (o **trigrama inicial** si la
+      segunda palabra también es stopword, ej. `"En el año"`, `"En la noche"`) para evitar falsos
+      positivos en español natural.
+    """
     if not text or not text.strip():
         return []
     sentences: list[str] = []
@@ -988,6 +1106,10 @@ def detect_same_starter_monotony(
     if total < min_sentences:
         return []
 
+    use_spanish_ngram = language is not None and is_spanish_language(language)
+    es_stopwords = STARTER_MONOTONY_STOPWORDS_BY_LANG["es"]
+    en_stopwords = STARTER_MONOTONY_STOPWORDS_BY_LANG["en"]
+
     starter_counts: Counter[str] = Counter()
     starter_display: dict[str, str] = {}
     for sent in sentences:
@@ -997,8 +1119,25 @@ def detect_same_starter_monotony(
             continue
         first_raw = toks[0]
         first_key = first_raw.casefold()
-        starter_counts[first_key] += 1
-        starter_display.setdefault(first_key, first_raw)
+        if use_spanish_ngram:
+            if first_key in es_stopwords:
+                if len(toks) < 2:
+                    continue
+                second_key = toks[1].casefold()
+                if second_key in es_stopwords and len(toks) >= 3:
+                    key = f"{first_key} {second_key} {toks[2].casefold()}"
+                    display = f"{toks[0]} {toks[1]} {toks[2]}"
+                else:
+                    key = f"{first_key} {second_key}"
+                    display = f"{toks[0]} {toks[1]}"
+            else:
+                key = first_key
+                display = first_raw
+        else:
+            key = first_key
+            display = first_raw
+        starter_counts[key] += 1
+        starter_display.setdefault(key, display)
 
     violations: list[str] = []
     for key, count in starter_counts.most_common():
@@ -1008,7 +1147,12 @@ def detect_same_starter_monotony(
             pct = round(ratio * 100)
             limit_pct = round(max_ratio * 100)
             label = starter_display.get(key, key)
-            kind = "article/determiner" if key in _SAME_STARTER_ARTICLE_OR_STRUCT_TOKENS else "opening word"
+            if use_spanish_ngram and " " in key:
+                kind = "opening phrase"
+            elif key in (es_stopwords if use_spanish_ngram else en_stopwords):
+                kind = "article/determiner"
+            else:
+                kind = "opening word"
             violations.append(
                 f"{pct}% of sentences ({count}/{total}) start with the same {kind} '{label} ...' (max {limit_pct}%)"
             )
@@ -2514,6 +2658,110 @@ def detect_foreign_language_and_charset(
     return []
 
 
+_ES_ENGLISH_ERA_CI_RE = re.compile(r"(?<![A-Za-zÀ-ÿ])(?:BC|BCE)(?![A-Za-zÀ-ÿ])", re.IGNORECASE)
+_ES_ENGLISH_ERA_CS_RE = re.compile(r"(?<![A-Za-zÀ-ÿ])(?:AD|CE)(?![A-Za-zÀ-ÿ])")
+_ES_ENGLISH_ERA_DIGIT_RE = re.compile(r"\b\d{1,4}\s*(?:AD|CE)\b", re.IGNORECASE)
+_ES_ENGLISH_STRUCTURAL_TOKEN_RE = re.compile(
+    r"(?<![A-Za-zÀ-ÿ])(?:"
+    r"Archive\s+Log|Key\s+Evidence|Evidence\s+File|Aftermath\s*&\s*Legacy|"
+    r"Evidence|Scene|Chapter|Timeline|Location|Subject|Unknown|Unresolved|Unexplained|"
+    r"January|February|March|April|June|July|August|September|October|November|December"
+    r")(?![A-Za-zÀ-ÿ])",
+    re.IGNORECASE,
+)
+_ES_ENGLISH_ABBREV_MONTH_DATE_RE = re.compile(
+    r"\b(?:Jan|Feb|Apr|Aug|Sept|Oct|Nov|Dec)\.?\s+\d{1,4}\b",
+    re.IGNORECASE,
+)
+
+
+def detect_english_token_leakage_in_spanish(
+    text: str,
+    *,
+    allowed_proper_nouns: Sequence[str] = (),
+) -> list[str]:
+    """Detecta tokens filtrados en inglés (`BC`, `AD`, `BCE`, `CE`, `Evidence`, `Scene`, meses EN, etc.) en texto `es`."""
+    if not text or not text.strip():
+        return []
+    allowed_lower = {str(n).strip().casefold() for n in allowed_proper_nouns if str(n).strip()}
+    hits: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        cleaned = tok.strip()
+        key = cleaned.casefold()
+        if not cleaned or key in allowed_lower or key in seen:
+            return
+        seen.add(key)
+        hits.append(cleaned)
+
+    for rx in (_ES_ENGLISH_ERA_CI_RE, _ES_ENGLISH_ERA_CS_RE, _ES_ENGLISH_ERA_DIGIT_RE):
+        for m in rx.finditer(text):
+            _add(m.group(0))
+
+    for rx in (_ES_ENGLISH_STRUCTURAL_TOKEN_RE, _ES_ENGLISH_ABBREV_MONTH_DATE_RE):
+        for m in rx.finditer(text):
+            _add(m.group(0))
+
+    return hits
+
+
+def detect_story_bible_english_leakage(
+    story_bible: Any,
+    *,
+    language: str = "es",
+    allowed_proper_nouns: Sequence[str] = (),
+) -> list[str]:
+    """Audita un `StoryBible` buscando tokens filtrados en inglés cuando `language == 'es'`."""
+    if story_bible is None or not is_spanish_language(language):
+        return []
+
+    findings: list[str] = []
+    seen: set[str] = set()
+
+    def _scan(field_label: str, value: Any) -> None:
+        if not value:
+            return
+        raw = str(value).strip()
+        if not raw:
+            return
+        leaks = detect_english_token_leakage_in_spanish(raw, allowed_proper_nouns=allowed_proper_nouns)
+        for leak in leaks:
+            entry = f"{field_label}: {leak}"
+            key = entry.casefold()
+            if key not in seen:
+                seen.add(key)
+                findings.append(entry)
+
+    _scan("story_bible.canonical_subject", getattr(story_bible, "canonical_subject", None))
+    _scan("story_bible.canonical_location", getattr(story_bible, "canonical_location", None))
+    _scan("story_bible.canonical_timeframe", getattr(story_bible, "canonical_timeframe", None))
+
+    for idx, entry in enumerate(getattr(story_bible, "verified_timeline", ()) or (), start=1):
+        _scan(f"story_bible.verified_timeline[{idx}].date", getattr(entry, "date", None))
+        _scan(f"story_bible.verified_timeline[{idx}].event", getattr(entry, "event", None))
+
+    for idx, group in enumerate(getattr(story_bible, "verified_facts", ()) or (), start=1):
+        _scan(f"story_bible.verified_facts[{idx}].event_or_expedition", getattr(group, "event_or_expedition", None))
+        _scan(f"story_bible.verified_facts[{idx}].date_range", getattr(group, "date_range", None))
+        for f_idx, fact in enumerate(getattr(group, "confirmed_facts", ()) or (), start=1):
+            _scan(f"story_bible.verified_facts[{idx}].confirmed_facts[{f_idx}]", fact)
+
+    for item in getattr(story_bible, "scene_outline", ()) or ():
+        sid = getattr(item, "scene_index", "?")
+        _scan(f"story_bible.scene_outline[{sid}].scene_title", getattr(item, "scene_title", None))
+        _scan(f"story_bible.scene_outline[{sid}].narrative_focus", getattr(item, "narrative_focus", None))
+        _scan(f"story_bible.scene_outline[{sid}].time_window", getattr(item, "time_window", None))
+        _scan(f"story_bible.scene_outline[{sid}].primary_milestone_date", getattr(item, "primary_milestone_date", None))
+        _scan(f"story_bible.scene_outline[{sid}].primary_milestone", getattr(item, "primary_milestone", None))
+        for ev_idx, ev in enumerate(getattr(item, "events_covered", ()) or (), start=1):
+            _scan(f"story_bible.scene_outline[{sid}].events_covered[{ev_idx}]", ev)
+        for dnc_idx, dnc in enumerate(getattr(item, "do_not_cover_yet", ()) or (), start=1):
+            _scan(f"story_bible.scene_outline[{sid}].do_not_cover_yet[{dnc_idx}]", dnc)
+
+    return findings
+
+
 def detect_mixed_language(text: str, *, expected_language: str) -> list[str]:
     """Detecta mezcla de idioma (ej. palabras en español/portugués en guion EN o viceversa)."""
     return detect_foreign_language_and_charset(text, expected_language=expected_language)
@@ -2707,7 +2955,11 @@ def run_script_console_qa_gate(
                 )
             )
 
-        banned_cliche_hits = detect_configurable_banned_cliches(text, extra_cliches=extra_cliches)
+        banned_cliche_hits = detect_configurable_banned_cliches(
+            text,
+            extra_cliches=extra_cliches,
+            language=language,
+        )
         if banned_cliche_hits:
             report.findings.append(
                 ScriptQAFinding(
@@ -2722,10 +2974,37 @@ def run_script_console_qa_gate(
                 )
             )
 
+        if is_spanish_language(language):
+            en_leak_hits: list[str] = []
+            for field_text in (
+                text,
+                chapter_title,
+                str(getattr(scene, "date_label", "") or ""),
+                str(getattr(scene, "primary_year", "") or ""),
+                *(str(b or "") for b in evidence_bullets),
+            ):
+                for hit in detect_english_token_leakage_in_spanish(field_text):
+                    if hit not in en_leak_hits:
+                        en_leak_hits.append(hit)
+            if en_leak_hits:
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error",
+                        category="english_token_leakage",
+                        scene_id=scene_id,
+                        samples=tuple(en_leak_hits[:6]),
+                        message=(
+                            f"Escena {scene_id}: ENGLISH_TOKEN_LEAKAGE — token(s) en inglés prohibidos "
+                            f"en guion español ({', '.join(en_leak_hits[:6])}). Usá formato español (ej. '1250 a. C.')."
+                        ),
+                    )
+                )
+
         starter_monotony_err_hits = detect_same_starter_monotony(
             text,
             max_ratio=err_starter_ratio,
             min_count=min_starter_count,
+            language=language,
         )
         if starter_monotony_err_hits:
             report.findings.append(
@@ -2746,6 +3025,7 @@ def run_script_console_qa_gate(
                 max_ratio=warn_starter_ratio,
                 min_count=min_starter_count,
                 inclusive=True,
+                language=language,
             )
             if starter_monotony_warn_hits:
                 report.findings.append(
@@ -2938,11 +3218,45 @@ def run_script_console_qa_gate(
                         )
                     )
 
+    if is_spanish_language(language):
+        title_en_leaks = detect_english_token_leakage_in_spanish(title_text)
+        if title_en_leaks:
+            report.findings.append(
+                ScriptQAFinding(
+                    severity="error",
+                    category="english_token_leakage",
+                    scene_id=None,
+                    samples=tuple(title_en_leaks[:6]),
+                    message=(
+                        f"ENGLISH_TOKEN_LEAKAGE — título del guion contiene tokens en inglés "
+                        f"({', '.join(title_en_leaks[:6])})."
+                    ),
+                )
+            )
+        sb_for_leak = getattr(blueprint, "story_bible", None) if blueprint is not None else None
+        sb_en_leaks = detect_story_bible_english_leakage(sb_for_leak, language=language)
+        if sb_en_leaks:
+            report.findings.append(
+                ScriptQAFinding(
+                    severity="error",
+                    category="english_token_leakage",
+                    scene_id=None,
+                    samples=tuple(sb_en_leaks[:6]),
+                    message=(
+                        f"ENGLISH_TOKEN_LEAKAGE — Story Bible contiene tokens en inglés en canal español "
+                        f"({'; '.join(sb_en_leaks[:6])})."
+                    ),
+                )
+            )
+
     if len(scenes) >= 2:
         scene_texts = [str(getattr(sc, "narration_text", "") or "") for sc in scenes]
         scene_ids = [getattr(sc, "scene_id", idx + 1) for idx, sc in enumerate(scenes)]
         if effective_mode == "archive_documentary":
-            for restart_pos, restart_snippet in detect_canned_restart_openings(scene_texts):
+            for restart_pos, restart_snippet in detect_canned_restart_openings(
+                scene_texts,
+                language=language,
+            ):
                 curr_sid = scene_ids[restart_pos - 1] if 1 <= restart_pos <= len(scene_ids) else restart_pos
                 report.findings.append(
                     ScriptQAFinding(
@@ -3315,6 +3629,7 @@ _BLOCKING_QA_GATE_CATEGORIES: frozenset[str] = frozenset(
         "scene_continuity_or_restart",
         "banned_llm_name",
         "banned_cliche",
+        "english_token_leakage",
         "starter_monotony",
         "repeated_scene_opening",
         "duplicate_sentence",
@@ -4085,18 +4400,20 @@ _BC_SHORT_YEAR_CANDIDATE_RE = re.compile(
 )
 
 
-def format_signed_year(year: int) -> str:
-    """Formatea un año con signo para mensajes humanos (`-1200` -> `'1200 BC'`, `1817` -> `'1817'`)."""
+def format_signed_year(year: int, *, language: str = "en") -> str:
+    """Formatea un año con signo para mensajes humanos (`-1200` -> `'1200 BC'` en EN, `'1200 a. C.'` en ES)."""
     if year < 0:
+        if is_spanish_language(language):
+            return f"{abs(year)} a. C."
         return f"{abs(year)} BC"
     return str(year)
 
 
-def format_signed_year_range(lo: int, hi: int) -> str:
-    """Formatea un rango `(lo, hi)` de años con signo de forma legible."""
+def format_signed_year_range(lo: int, hi: int, *, language: str = "en") -> str:
+    """Formatea un rango `(lo, hi)` de años con signo de forma legible según idioma."""
     if lo == hi:
-        return format_signed_year(lo)
-    return f"{format_signed_year(lo)}–{format_signed_year(hi)}"
+        return format_signed_year(lo, language=language)
+    return f"{format_signed_year(lo, language=language)}–{format_signed_year(hi, language=language)}"
 
 
 def infer_default_era(*texts: str | None) -> str | None:
@@ -5428,6 +5745,7 @@ def normalize_story_bible_outline(
     story_bible: Any,
     *,
     blueprint: Any = None,
+    language: str = "en",
 ) -> tuple[Any, bool]:
     """Normaliza la escena final (epílogo/legado) del `StoryBible.scene_outline` antes de expandir escenas.
 
@@ -5533,9 +5851,12 @@ def normalize_story_bible_outline(
 
             if prev_end is not None:
                 if last_bounds is None or last_bounds[1] < prev_end:
-                    updates["time_window"] = f"{format_signed_year(prev_end)}+"
+                    updates["time_window"] = f"{format_signed_year(prev_end, language=language)}+"
                 elif last_bounds[0] < prev_end:
-                    updates["time_window"] = f"{format_signed_year(prev_end)}–{format_signed_year(last_bounds[1])}"
+                    updates["time_window"] = (
+                        f"{format_signed_year(prev_end, language=language)}–"
+                        f"{format_signed_year(last_bounds[1], language=language)}"
+                    )
 
             # Limpiar `primary_milestone_date` obsoleto del epílogo si apunta a una ventana anterior
             raw_last_pmd = str(getattr(last_item, "primary_milestone_date", None) or "").strip()
@@ -5708,6 +6029,7 @@ def validate_story_bible_outline(
     story_bible: Any,
     *,
     blueprint: Any = None,
+    language: str = "en",
 ) -> list[OutlineValidationIssue]:
     """Valida deterministamente el outline (`StoryBible.scene_outline`) ANTES de expandir escenas.
 
@@ -5770,6 +6092,22 @@ def validate_story_bible_outline(
     has_ancient_scenes = any(b[1] < 1500 for b in all_bounds) or default_era == "BC"
 
     issues: list[OutlineValidationIssue] = []
+
+    # 0) En español (`language == 'es'`), prohibir tokens filtrados en inglés en StoryBible (`BC`, `AD`, `BCE`, `Evidence`, `Scene`, etc.)
+    if is_spanish_language(language):
+        sb_leaks = detect_story_bible_english_leakage(story_bible, language=language)
+        if sb_leaks:
+            issues.append(
+                OutlineValidationIssue(
+                    scene_index=None,
+                    kind="english_token_leakage",
+                    reason=(
+                        "Story Bible contains forbidden English tokens in a Spanish channel "
+                        f"({'; '.join(sb_leaks[:6])}). Use Spanish dates (`1250 a. C.`, `siglo XIII a. C.`) "
+                        "and Spanish labels only."
+                    ),
+                )
+            )
 
     # c) Arqueología moderna / excavaciones / historiografía SIEMPRE al final del outline
     if has_ancient_scenes:
@@ -7905,10 +8243,17 @@ _CANNED_RESTART_OPENING_RE = re.compile(
 )
 
 
-def detect_canned_restart_opening(scene_text: str) -> str | None:
-    """Detecta aperturas enlatadas de reinicio como `'The year was 1948.'` al inicio de una escena o párrafo."""
+def detect_canned_restart_opening(
+    scene_text: str,
+    *,
+    language: str | None = None,
+) -> str | None:
+    """Detecta aperturas enlatadas o prohibidas por idioma (`en` / `es`) al inicio de una escena o párrafo."""
     if not scene_text or not scene_text.strip():
         return None
+    hits = detect_banned_openings(scene_text, language=language)
+    if hits:
+        return hits[0]
     for para in _PARAGRAPH_SPLIT_RE.split(scene_text.strip()):
         cleaned = para.strip()
         if not cleaned:
@@ -7923,13 +8268,14 @@ def detect_canned_restart_openings(
     scene_texts: Sequence[str],
     *,
     exclude_scene1: bool = True,
+    language: str | None = None,
 ) -> list[tuple[int, str]]:
-    """Detecta escenas (por defecto 2..N) que usan aperturas enlatadas de reinicio como `'The year was 1948.'`."""
+    """Detecta escenas (por defecto 2..N) que usan aperturas enlatadas de reinicio por idioma (`en` / `es`)."""
     hits: list[tuple[int, str]] = []
     for idx, text in enumerate(scene_texts, start=1):
         if exclude_scene1 and idx == 1:
             continue
-        snippet = detect_canned_restart_opening(text)
+        snippet = detect_canned_restart_opening(text, language=language)
         if snippet is not None:
             hits.append((idx, snippet))
     return hits

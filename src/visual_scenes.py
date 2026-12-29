@@ -7386,7 +7386,8 @@ def render_documentary_plate(
                 language=language,
             )[1]
         )
-        tag_text = f"NETWORK TOPOLOGY · {net_date}" if net_date else "NETWORK TOPOLOGY"
+        net_lbl = t("labels.network_topology", language)
+        tag_text = f"{net_lbl} · {net_date}" if net_date else net_lbl
         draw.text((int(width * 0.10), int(height * 0.80)), tag_text[:48], fill=(224, 174, 94, 195), font=mono_f)
         canvas.alpha_composite(overlay)
 
@@ -7464,7 +7465,7 @@ def render_documentary_plate(
         is_seismic = any(
             kw in (scene_text or "").lower() for kw in ("earthquake", "seismic", "tremor", "volcano", "terremoto", "sismo")
         )
-        trace_lbl = "SEISMIC TRACE" if is_seismic else "SIGNAL TRACE"
+        trace_lbl = t("labels.seismic_trace", language) if is_seismic else t("labels.signal_trace", language)
         footer_lbl = f"{trace_lbl} · {sig_date}" if sig_date else trace_lbl
         draw.text((gx0, gy1 + int(16 * scale)), footer_lbl[:48], fill=(232, 182, 98, 210), font=mono_f)
         canvas.alpha_composite(overlay)

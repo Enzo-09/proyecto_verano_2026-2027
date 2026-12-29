@@ -413,7 +413,62 @@ class PackageMetadataLLMOutput(StrictModel):
 
 _WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9À-ÿ]+(?:['’][A-Za-z0-9À-ÿ]+)?")
 _TYPOGRAPHIC_SEPARATOR_RE = re.compile(r"[·•|/\-–—]+")
-_EYEBROW_REDUNDANT_TEMPORAL_FILLERS = frozenset({"late", "early", "mid", "century", "the"})
+_EYEBROW_REDUNDANT_TEMPORAL_FILLERS = frozenset(
+    {
+        "late", "early", "mid", "century", "the",
+        "tardía", "tardia", "tardío", "tardio", "temprana", "temprano",
+        "media", "medio", "siglo", "finales", "principios", "mediados",
+    }
+)
+
+_ES_METADATA_RESIDUAL_ENGLISH_WORDS = frozenset(
+    {
+        "the", "and", "of", "with", "from", "into", "about", "what", "why", "how",
+        "who", "where", "when", "they", "their", "this", "that", "never", "nobody",
+        "nothing", "everything", "collapsed", "vanished", "disappeared", "lost",
+        "mystery", "mysteries", "secret", "secrets", "history", "story", "stories",
+        "sleep", "bedtime", "bronze", "age", "ancient", "empire", "island", "greece",
+        "cyprus", "egypt", "aftermath", "legacy", "unsolved", "unexplained",
+        "evidence", "scene", "chapter", "timeline", "dossier", "archive", "record",
+        "report", "files", "truth", "behind", "really", "happened", "without", "trace",
+    }
+)
+
+
+def detect_residual_english_in_spanish_metadata(
+    text: str,
+    *,
+    allowed_proper_nouns: list[str] | tuple[str, ...] = (),
+) -> list[str]:
+    """Detecta palabras o marcadores residuales en inglés dentro de títulos, eyebrow o hook cuando `language == 'es'`."""
+    from src.script_guards import detect_english_token_leakage_in_spanish
+
+    if not text or not text.strip():
+        return []
+    allowed_tokens: set[str] = set()
+    for noun in allowed_proper_nouns:
+        if noun and noun.strip():
+            for part in _WORD_TOKEN_RE.findall(noun.casefold()):
+                allowed_tokens.add(part)
+
+    hits: list[str] = []
+    seen: set[str] = set()
+
+    def _push(tok: str) -> None:
+        key = tok.casefold()
+        if not tok or key in allowed_tokens or key in seen:
+            return
+        seen.add(key)
+        hits.append(tok)
+
+    for leak in detect_english_token_leakage_in_spanish(text, allowed_proper_nouns=allowed_proper_nouns):
+        _push(leak)
+
+    for tok in _WORD_TOKEN_RE.findall(text):
+        if tok.casefold() in _ES_METADATA_RESIDUAL_ENGLISH_WORDS:
+            _push(tok)
+
+    return hits
 _EYEBROW_SEGMENT_SPLIT_RE = re.compile(r"\s*(?:[·•|/]|\s[-–—]\s)\s*")
 _BARE_NUMBER_SEGMENT_RE = re.compile(r"^#?\s*(\d+(?:[.,]\d+)?)\s*$")
 _BC_TO_AD_RANGE_RE = re.compile(
@@ -576,28 +631,55 @@ def _eyebrow_segment_specificity_score(segment: str) -> tuple[int, int, int]:
     """Puntúa la especificidad de una mitad de eyebrow (prioriza año/era + ubicación concreta)."""
     tokens = _extract_word_tokens(segment)
     has_year_or_ordinal = int(any(any(ch.isdigit() for ch in tok) for tok in tokens))
-    has_era_marker = int(any(tok.casefold() in {"bc", "bce", "ad", "ce"} for tok in tokens))
+    has_era_marker = int(
+        any(tok.casefold() in {"bc", "bce", "ad", "ce"} for tok in tokens)
+        or bool(re.search(r"\b[ad]\.\s*c\.?", segment, re.IGNORECASE))
+    )
     ideal_len_bonus = int(MIN_EYEBROW_WORDS <= len(tokens) <= IDEAL_MAX_EYEBROW_WORDS)
     return (has_year_or_ordinal, has_era_marker, ideal_len_bonus)
 
 
-def _extract_short_period_from_timeframe(timeframe: str) -> str:
-    """Extrae un año o período ultracorto (1–2 palabras) desde `StoryBible.canonical_timeframe`."""
+def _extract_short_period_from_timeframe(timeframe: str, *, language: str = "en") -> str:
+    """Extrae un año o período ultracorto (1–3 palabras) desde `StoryBible.canonical_timeframe`."""
     cleaned = " ".join(timeframe.strip().split())
     if not cleaned:
         return ""
-    # Ej.: "1250-1150 BC" / "1250–1150 BC" -> "1250 BC"
+    is_es = is_spanish_language(language)
+
+    # Español: "1250–1150 a. C." / "1250 a. C." / "79 d. C."
+    m_es_range = re.search(
+        r"\b(\d{1,4})\s*[-–—]\s*\d{1,4}\s*([ad]\.\s*c\.)",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if m_es_range:
+        era = "A. C." if m_es_range.group(2).lower().startswith("a") else "D. C."
+        return f"{m_es_range.group(1)} {era}" if is_es else f"{m_es_range.group(1)} {'BC' if era == 'A. C.' else 'AD'}"
+    m_es_single = re.search(r"\b(\d{1,4})\s*([ad]\.\s*c\.)", cleaned, re.IGNORECASE)
+    if m_es_single:
+        era = "A. C." if m_es_single.group(2).lower().startswith("a") else "D. C."
+        return f"{m_es_single.group(1)} {era}" if is_es else f"{m_es_single.group(1)} {'BC' if era == 'A. C.' else 'AD'}"
+
+    # Ej.: "1250-1150 BC" / "1250–1150 BC" -> "1250 BC" (o "1250 A. C." en español)
     m_bc_range = re.search(
         r"\b(\d{1,4})\s*[-–—]\s*\d{1,4}\s*(BC|BCE|AD|CE)\b",
         cleaned,
         re.IGNORECASE,
     )
     if m_bc_range:
-        return f"{m_bc_range.group(1)} {m_bc_range.group(2).upper()}"
+        era_raw = m_bc_range.group(2).upper()
+        if is_es:
+            era_es = "A. C." if era_raw in {"BC", "BCE"} else "D. C."
+            return f"{m_bc_range.group(1)} {era_es}"
+        return f"{m_bc_range.group(1)} {era_raw}"
     # Ej.: "1250 BC" / "48 BCE"
     m_single_era = re.search(r"\b(\d{1,4})\s*(BC|BCE|AD|CE)\b", cleaned, re.IGNORECASE)
     if m_single_era:
-        return f"{m_single_era.group(1)} {m_single_era.group(2).upper()}"
+        era_raw = m_single_era.group(2).upper()
+        if is_es:
+            era_es = "A. C." if era_raw in {"BC", "BCE"} else "D. C."
+            return f"{m_single_era.group(1)} {era_es}"
+        return f"{m_single_era.group(1)} {era_raw}"
     # Ej.: "13th Century BC" -> "13TH BC"
     m_century = re.search(
         r"\b(\d{1,2}(?:st|nd|rd|th)?)\s*(?:century\s*)?(BC|BCE|AD|CE)\b",
@@ -605,7 +687,11 @@ def _extract_short_period_from_timeframe(timeframe: str) -> str:
         re.IGNORECASE,
     )
     if m_century:
-        return f"{m_century.group(1).upper()} {m_century.group(2).upper()}"
+        era_raw = m_century.group(2).upper()
+        if is_es:
+            era_es = "A. C." if era_raw in {"BC", "BCE"} else "D. C."
+            return f"SIGLO {re.sub(r'[A-Za-z]+$', '', m_century.group(1))} {era_es}"
+        return f"{m_century.group(1).upper()} {era_raw}"
     # Ej.: "1828-1833" -> "1828"
     m_year = _FOUR_DIGIT_YEAR_RE.search(cleaned)
     if m_year:
@@ -634,37 +720,38 @@ def _extract_short_location_from_story_bible(location: str) -> str:
     return " ".join(kept).upper()
 
 
-def build_story_bible_eyebrow(story_bible: StoryBible) -> str:
-    """Construye un eyebrow ultracorto (2–4 palabras) `<año_o_periodo_corto> · <lugar_principal_corto>` desde `StoryBible`."""
-    period = _extract_short_period_from_timeframe(story_bible.canonical_timeframe)
+def build_story_bible_eyebrow(story_bible: StoryBible, *, language: str = "en") -> str:
+    """Construye un eyebrow ultracorto (2–5 palabras, ideal 2–4) `<año_o_periodo_corto> · <lugar_principal_corto>` desde `StoryBible`."""
+    period = _extract_short_period_from_timeframe(story_bible.canonical_timeframe, language=language)
     location = _extract_short_location_from_story_bible(story_bible.canonical_location)
+    max_budget = MAX_EYEBROW_WORDS if is_spanish_language(language) else IDEAL_MAX_EYEBROW_WORDS
 
     if period and location:
         period_words = _extract_word_tokens(period)
         loc_words = _extract_word_tokens(location)
-        if len(period_words) + len(loc_words) > IDEAL_MAX_EYEBROW_WORDS:
-            budget_loc = max(1, IDEAL_MAX_EYEBROW_WORDS - len(period_words))
+        if len(period_words) + len(loc_words) > max_budget:
+            budget_loc = max(1, max_budget - len(period_words))
             loc_words = loc_words[:budget_loc]
             while len(loc_words) > 1 and loc_words[-1].casefold() in _EYEBROW_DANGLING_TOKENS:
                 loc_words.pop()
             location = " ".join(loc_words).upper()
         if location and location.casefold() != period.casefold():
             combined = f"{period} · {location}"
-            if MIN_EYEBROW_WORDS <= count_eyebrow_words(combined) <= IDEAL_MAX_EYEBROW_WORDS:
+            if MIN_EYEBROW_WORDS <= count_eyebrow_words(combined) <= max_budget:
                 return combined
 
     for single in (period, location):
-        if single and MIN_EYEBROW_WORDS <= count_eyebrow_words(single) <= IDEAL_MAX_EYEBROW_WORDS:
+        if single and MIN_EYEBROW_WORDS <= count_eyebrow_words(single) <= max_budget:
             return single
 
     subj_words = _extract_word_tokens(
         _strip_eyebrow_redundant_fillers(story_bible.canonical_subject) or story_bible.canonical_subject
     )
     if period and subj_words:
-        budget = max(1, IDEAL_MAX_EYEBROW_WORDS - count_eyebrow_words(period))
+        budget = max(1, max_budget - count_eyebrow_words(period))
         short_subj = " ".join(subj_words[:budget]).upper()
         candidate = f"{period} · {short_subj}"
-        if MIN_EYEBROW_WORDS <= count_eyebrow_words(candidate) <= IDEAL_MAX_EYEBROW_WORDS:
+        if MIN_EYEBROW_WORDS <= count_eyebrow_words(candidate) <= max_budget:
             return candidate
     if len(subj_words) >= MIN_EYEBROW_WORDS:
         return " ".join(subj_words[:IDEAL_MAX_EYEBROW_WORDS]).upper()
@@ -678,6 +765,7 @@ def compact_thumbnail_eyebrow(
     historical_card: HistoricalCard | None = None,
     blueprint: ScriptBlueprint | None = None,
     script_title: str = "",
+    language: str = "en",
 ) -> str:
     """Compacta determinísticamente `thumbnail_eyebrow` a 2–5 palabras (ideal 2–4) antes de fallar el job.
 
@@ -779,7 +867,7 @@ def compact_thumbnail_eyebrow(
 
     # Último recurso: construir desde StoryBible -> HistoricalCard -> ScriptBlueprint -> script_title
     if effective_story_bible is not None:
-        sb_eyebrow = build_story_bible_eyebrow(effective_story_bible)
+        sb_eyebrow = build_story_bible_eyebrow(effective_story_bible, language=language)
         if MIN_EYEBROW_WORDS <= count_eyebrow_words(sb_eyebrow) <= MAX_EYEBROW_WORDS:
             return sb_eyebrow
 
@@ -1200,6 +1288,17 @@ def validate_titles_individually(
                 "para el canal `sleep_history`."
             )
 
+        if is_spanish_language(channel_cfg.language):
+            en_title_leaks = detect_residual_english_in_spanish_metadata(
+                title,
+                allowed_proper_nouns=anchor_entities or (),
+            )
+            if en_title_leaks:
+                item_errors.append(
+                    f"El título #{idx + 1} ({title!r}) contiene palabras residuales en inglés "
+                    f"({', '.join(en_title_leaks[:5])}); reescribilo 100% en español natural."
+                )
+
         if item_errors:
             errors_by_idx[idx] = item_errors
 
@@ -1290,6 +1389,14 @@ def validate_thumbnail_eyebrow(
             f"`thumbnail_eyebrow` ({eyebrow!r}) parece truncado a mitad de una ciudad o frase; "
             "escribí el nombre completo del lugar sin cortarlo."
         )
+
+    if is_spanish_language(channel_cfg.language):
+        en_eyebrow_leaks = detect_residual_english_in_spanish_metadata(eyebrow)
+        if en_eyebrow_leaks:
+            errors.append(
+                f"`thumbnail_eyebrow` ({eyebrow!r}) contiene palabras o marcadores en inglés "
+                f"({', '.join(en_eyebrow_leaks[:5])}); usá español (ej. '1250 A. C. · GRECIA', 'EDAD DE BRONCE · CHIPRE')."
+            )
 
     if historical_card is not None:
         card_tokens = _historical_date_tokens(historical_card)
@@ -1423,6 +1530,7 @@ def validate_thumbnail_hook(
     historical_card: HistoricalCard | None = None,
     title: str = "",
     script_title: str = "",
+    language: str | None = None,
 ) -> list[str]:
     """Valida determinísticamente `thumbnail_hook` (largo, lista negra, contradicciones y entidades ancla)."""
     errors: list[str] = []
@@ -1439,6 +1547,17 @@ def validate_thumbnail_hook(
             f"`thumbnail_hook` debe tener entre {MIN_HOOK_WORDS} y {MAX_HOOK_WORDS} palabras "
             f"(recibido: {len(words)} en {hook!r}; sobran {excess} palabra(s))."
         )
+
+    if language and is_spanish_language(language):
+        en_hook_leaks = detect_residual_english_in_spanish_metadata(
+            hook,
+            allowed_proper_nouns=anchor_entities or (),
+        )
+        if en_hook_leaks:
+            errors.append(
+                f"`thumbnail_hook` ({hook!r}) contiene palabras residuales en inglés "
+                f"({', '.join(en_hook_leaks[:5])}); escribí 2 a 4 palabras en español (ej. 'TODO COLAPSÓ', 'SIN EXPLICACIÓN')."
+            )
 
     norm_hook = _normalize_match_text(hook)
     norm_hook_no_apos = norm_hook.replace("'", "")
@@ -1583,6 +1702,7 @@ def _sanitize_package_output_after_retry(
             historical_card=historical_card,
             blueprint=blueprint,
             script_title=script_title or candidate.title,
+            language=channel_cfg.language,
         )
         if compacted:
             eyebrow_candidates.append(compacted)
@@ -1591,7 +1711,7 @@ def _sanitize_package_output_after_retry(
             if hc_eyebrow:
                 eyebrow_candidates.append(hc_eyebrow)
         if effective_story_bible is not None:
-            sb_eyebrow = build_story_bible_eyebrow(effective_story_bible)
+            sb_eyebrow = build_story_bible_eyebrow(effective_story_bible, language=channel_cfg.language)
             if sb_eyebrow:
                 eyebrow_candidates.append(sb_eyebrow)
         if blueprint is not None and blueprint.era_and_setting.strip():
@@ -2138,6 +2258,7 @@ def validate_package_metadata(
             historical_card=historical_card,
             title=output.title,
             script_title=script_title,
+            language=channel_cfg.language,
         )
     )
     return errors

@@ -37,7 +37,8 @@ def test_spanish_narrative_channels_validate_against_channel_config_and_preserve
     assert relatos.llm.max_tokens == 4800
     assert relatos.tts.provider == "edge"
     assert relatos.tts.voice == "es-MX-JorgeNeural"
-    assert relatos.tts.speed == pytest.approx(0.95)
+    assert relatos.tts.speed == pytest.approx(0.88)
+    assert relatos.tts.pitch == "-4Hz"
     assert relatos.tts.voice_rotation == "fixed"
     assert relatos.visual.mode == "atmosphere"
     assert relatos.visual.resolution == "1920x1080"
@@ -288,8 +289,9 @@ def test_spanish_qa_gates_detect_cliches_names_meta_leaks_and_starter_monotony()
     assert any("la cámara" in h for h in meta_hits)
     assert any("acotación" in h for h in meta_hits)
 
-    # 3) starter_monotony en español (`Los ...`, `Un ...`, `En ...`) y calibración documental vs nocturno
-    es_50_pct = (
+    # 3) starter_monotony en español: artículos sueltos (`Los`, `El`, `La`, `En`) con sustantivos distintos
+    #    NO deben disparar falsos positivos cuando `language="es"`; sí disparan bigramas/trigramas repetidos.
+    es_natural_articles = (
         "Los vecinos escucharon un golpe seco en el portón. "
         "Los relojes del pueblo marcaron las dos en punto. "
         "Los perros dejaron de ladrar frente a la plaza. "
@@ -301,16 +303,26 @@ def test_spanish_qa_gates_detect_cliches_names_meta_leaks_and_starter_monotony()
         "Dentro de la comisaría, el teléfono sonó sin respuesta. "
         "Aquella madrugada cambió para siempre la rutina del valle."
     )
-    assert detect_same_starter_monotony(es_50_pct, max_ratio=0.45, min_count=4)
-    assert detect_same_starter_monotony(
-        "En 1947 llegó el telegrama. En 1948 salió la nota. En 1950 cerraron el expediente. En 1952 publicaron el informe. Nadie respondió.",
-        max_ratio=0.45,
-        min_count=4,
+    assert detect_same_starter_monotony(es_natural_articles, max_ratio=0.45, min_count=4, language="es") == []
+
+    es_repetitive_bigram_50_pct = (
+        "El investigador revisó las puertas del depósito principal. "
+        "El investigador anotó la hora exacta en su libreta. "
+        "El investigador comparó las huellas junto al muro norte. "
+        "El investigador fotografió los sellos rotos de la caja. "
+        "El investigador cerró el informe antes del amanecer. "
+        "Nadie encontró huellas frescas junto al muro de piedra. "
+        "Horas después, un guardia revisó las llaves del depósito. "
+        "Afuera, la neblina cubría el camino hacia el puente. "
+        "Dentro de la comisaría, el teléfono sonó sin respuesta. "
+        "Aquella madrugada cambió para siempre la rutina del valle."
     )
+    assert detect_same_starter_monotony(es_repetitive_bigram_50_pct, max_ratio=0.45, min_count=4, language="es")
     assert detect_same_starter_monotony(
-        "Un ruido despertó a la casa. Un reflejo cruzó el vidrio. Un paso crujió en el pasillo. Un golpe cerró la puerta. Nadie habló.",
+        "En el año 1947 llegó el telegrama. En el año 1948 salió la nota. En el año 1950 cerraron el expediente. En el año 1952 publicaron el informe. Nadie respondió.",
         max_ratio=0.45,
         min_count=4,
+        language="es",
     )
 
     doc_report = run_script_console_qa_gate(
@@ -320,7 +332,7 @@ def test_spanish_qa_gates_detect_cliches_names_meta_leaks_and_starter_monotony()
             title="El expediente del valle",
             language="es",
             target_duration_sec=120,
-            scenes=[Scene(scene_id=1, narration_text=es_50_pct, visual_prompt="Valle", mood="mysterious")],
+            scenes=[Scene(scene_id=1, narration_text=es_repetitive_bigram_50_pct, visual_prompt="Valle", mood="mysterious")],
         ),
         channel_cfg=misterio_cfg,
     )
@@ -335,7 +347,7 @@ def test_spanish_qa_gates_detect_cliches_names_meta_leaks_and_starter_monotony()
             title="La madrugada del valle",
             language="es",
             target_duration_sec=120,
-            scenes=[Scene(scene_id=1, narration_text=es_50_pct, visual_prompt="Valle", mood="calm")],
+            scenes=[Scene(scene_id=1, narration_text=es_repetitive_bigram_50_pct, visual_prompt="Valle", mood="calm")],
         ),
         channel_cfg=relatos_cfg,
     )

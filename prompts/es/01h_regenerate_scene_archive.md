@@ -41,8 +41,8 @@ REGLAS OBLIGATORIAS EN ESPAÑOL:
 - Regla dura de `verified_facts`: solo cita nombres propios de personas, barcos, bahías y recuentos exactos presentes en `verified_facts` / `assigned_entities` (nunca mezcles tripulaciones entre expediciones). Ante un dato no confirmado, usa formulación general verificable en lugar de inventar nombres o geografías.
 - Sanidad aritmética y causal: nunca uses "al año siguiente" / "el año siguiente" salvo que `año_nuevo == año_anterior + 1`, y verifica siempre la dirección causal de los hechos.
 - Metadatos visuales sincronizados: si devuelves `chapter_title` (título concreto del beat de 3 a 6 palabras, <= 45 caracteres; prohibido `"Eventos de YYYY"` o vocabulario policial/de desaparición fuera de tema), `primary_year`, `date_label`, `visual_prompt` o `evidence_bullets`, deben corresponder EXCLUSIVAMENTE al evento y fecha/rango de ESTA escena sin spoilers futuros.
-- Español neutro latinoamericano natural; prohibidos calcos del inglés y clichés de IA.
-- Tercera persona objetiva, fechas en formato "1 de diciembre de 1948", puntuación amigable para TTS (sin paréntesis anidados, sin exceso de rayas —, sin abreviaturas ambiguas).
+- Español neutro latinoamericano natural, sin modismos regionales marcados; prohibidos calcos robóticos del inglés ("en lo que ahora llamamos", "evidencia convincente", "tejiendo un tapiz", "en última instancia") y clichés de IA.
+- Tercera persona objetiva, fechas siempre en español (`1250 a. C.`, `siglo XIII a. C.`, `1912`, `1 de diciembre de 1948`; NUNCA `BC`/`AD`/`BCE`/`CE` ni palabras en inglés como `Evidence` o `Scene`), puntuación amigable para TTS (sin paréntesis anidados, sin exceso de rayas —, sin abreviaturas ambiguas).
 - Cierra en oración completa con punto (.), ? o ! (con ¿/¡ balanceados). Extensión aproximada: {{target_words}} palabras.
 
 Devuelve ÚNICAMENTE JSON válido:

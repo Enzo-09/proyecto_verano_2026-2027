@@ -15,14 +15,20 @@ source:
   max_age_days: null
 
 script:
-  # Calibrado a WPM efectivo en español narrativo ágil (~143 WPM con es-CO-GonzaloNeural @ 1.02x y pausas cortas)
+  # Calibrado a WPM efectivo en español narrativo ágil (~144 WPM con es-CO-GonzaloNeural @ 1.02x y pausas cortas)
   target_duration_sec: 900
+  target_words: 2150
+  wpm: 144.0
   min_words: 1950
   max_words: 2300
   min_scenes: 8
   max_scenes: 10
   banned_cliches:
     - en el corazón de
+    - en lo que ahora llamamos
+    - evidencia convincente
+    - tejiendo un tapiz
+    - en última instancia
     - un escalofriante recordatorio
     - un testimonio silencioso
     - sumergirse en el tapiz de

@@ -562,6 +562,7 @@ class EdgeTTSProvider(TTSProvider):
         kokoro_fallback: KokoroTTSProvider | None = None,
         pronunciation_overrides: dict[str, str] | None = None,
         job_dir: str | Path | None = None,
+        pitch: str | None = None,
     ) -> None:
         self.language = language
         self.max_chars = max_chars
@@ -572,6 +573,7 @@ class EdgeTTSProvider(TTSProvider):
         self._kokoro_fallback = kokoro_fallback
         self.pronunciation_overrides = dict(pronunciation_overrides or {})
         self.job_dir = Path(job_dir) if job_dir is not None else None
+        self.pitch = pitch.strip() if isinstance(pitch, str) and pitch.strip() else None
         self._logger = get_logger(__name__)
 
     def _resolve_pronunciation_overrides(self) -> dict[str, str]:
@@ -611,23 +613,38 @@ class EdgeTTSProvider(TTSProvider):
                 "Falta la dependencia `edge-tts`. Instalala con `uv add edge-tts`."
             ) from exc
 
-        sanitized_text = normalize_tts_punctuation(clean_single_newlines(sanitize_text_for_tts(cleaned_text))) or cleaned_text
-        if self.language.strip().lower().startswith("en"):
-            sanitized_text = normalize_english_roman_numerals(sanitized_text)
         overrides = self._resolve_pronunciation_overrides()
-        if overrides:
-            sanitized_text = apply_tts_phonetic_lexicon(
-                sanitized_text,
+        lang_norm = self.language.strip().lower()
+        if lang_norm.startswith("es"):
+            sanitized_text = normalize_text_for_tts(
+                cleaned_text,
                 language=self.language,
-                custom_lexicon=overrides,
-            )
+                phonetic_lexicon=overrides or None,
+            ) or cleaned_text
+        else:
+            sanitized_text = normalize_tts_punctuation(clean_single_newlines(sanitize_text_for_tts(cleaned_text))) or cleaned_text
+            if lang_norm.startswith("en"):
+                sanitized_text = normalize_english_roman_numerals(sanitized_text)
+            if overrides:
+                sanitized_text = apply_tts_phonetic_lexicon(
+                    sanitized_text,
+                    language=self.language,
+                    custom_lexicon=overrides,
+                )
         chunks = split_text_for_tts(sanitized_text, max_chars=self.max_chars)
         rate = self._format_rate(speed)
         target_wav = Path(output_wav)
         max_attempts = self.max_retries + 1
 
         async def _save_chunk(chunk_text: str, dest_mp3: Path) -> None:
-            communicate = edge_tts.Communicate(text=chunk_text, voice=cleaned_voice, rate=rate)
+            comm_kwargs: dict[str, Any] = {
+                "text": chunk_text,
+                "voice": cleaned_voice,
+                "rate": rate,
+            }
+            if self.pitch:
+                comm_kwargs["pitch"] = self.pitch
+            communicate = edge_tts.Communicate(**comm_kwargs)
             await communicate.save(str(dest_mp3))
 
         def _save_chunk_with_retry(chunk_text: str, dest_mp3: Path) -> None:
@@ -1093,6 +1110,7 @@ def build_tts_provider(
     language: str = "en",
     pronunciation_overrides: dict[str, str] | None = None,
     job_dir: str | Path | None = None,
+    pitch: str | None = None,
 ) -> TTSProvider:
     """Factory centralizada para instanciar el proveedor TTS configurado en un canal."""
     normalized = provider_name.strip().lower()
@@ -1102,6 +1120,7 @@ def build_tts_provider(
             fallback_to_kokoro=True,
             pronunciation_overrides=pronunciation_overrides,
             job_dir=job_dir,
+            pitch=pitch,
         )
     if normalized == "kokoro":
         return KokoroTTSProvider(

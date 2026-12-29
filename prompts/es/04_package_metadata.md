@@ -12,7 +12,7 @@ ENTRADA VERIFICADA (usa SOLO esto; prohibido inventar personas, lugares, casos o
 
 REGLAS CRÍTICAS EN ESPAÑOL:
 1. LAS 5 OPCIONES DE TÍTULO (`title` + exactamente 4 elementos en `title_variants`):
-   - 5 títulos REALES de YouTube en español natural orientados a CTR y búsqueda orgánica (NUNCA metadata concatenada).
+   - 5 títulos REALES de YouTube en español natural orientados a CTR y búsqueda orgánica (NUNCA metadata concatenada ni traducciones literales acartonadas del inglés como "en lo que ahora llamamos", "evidencia convincente", "tejiendo un tapiz", "en última instancia").
    - Estructura obligatoria:
      * Opción 1 (`title`): Gancho de curiosidad + sujeto claro (MÁXIMO 60 caracteres).
      * Opción 2 (`title_variants[0]`): Enfoque directo con palabra clave principal de búsqueda.
@@ -23,11 +23,11 @@ REGLAS CRÍTICAS EN ESPAÑOL:
    - PROHIBIDO subtítulos académicos tipo ensayo (": Teorías y Evidencias", ": Misterio Explicado", ": Análisis") en `archive_documentary`, y prohibido anticipar el desenlace o giro final.
    - En `sleep_history`, incluye `| Historia para Dormir` al final de las 5 opciones.
 2. EYEBROW (`thumbnail_eyebrow`):
-   - Entre 2 y 4 palabras (MÁXIMO absoluto 5 palabras) en español, en formato ultracorto `AÑO/ERA · LUGAR` (ej.: `1250 a. C. · EGEO`, `EDAD DE BRONCE · CHIPRE`, `DICIEMBRE 1948 · ADELAIDA`), usando `{{historical_card_date_label}}`.
+   - Entre 2 y 5 palabras (ideal 2 a 4 palabras) en español, en formato ultracorto `AÑO/ERA · LUGAR` (ej.: `1250 A. C. · GRECIA`, `EDAD DE BRONCE · CHIPRE`, `DICIEMBRE 1948 · ADELAIDA`), usando `{{historical_card_date_label}}`.
    - PROHIBIDO combinar nombre de era + siglo + a. C./d. C. (o BC/AD) en el mismo campo (ej. PROHIBIDO `'Edad de Bronce Tardía · Siglo XIII a. C.'`). Elige SOLO año/siglo o SOLO nombre corto de era junto al lugar.
-   - Prohibido usar meses o palabras en inglés, números sueltos sin unidad, rangos de siglos o eslogan del canal.
+   - Prohibido usar `BC`, `AD`, `BCE`, `CE`, meses o palabras en inglés, números sueltos sin unidad, rangos de siglos o eslogan del canal.
 3. HOOK DE MINIATURA (`thumbnail_hook`):
-   - ESTRICTAMENTE entre 2 y 4 palabras en MAYÚSCULAS en español (con tildes correctas si corresponden, ej. `SIN EXPLICACIÓN`, `EL CÓDIGO SECRETO`, `NADIE LO RECONOCIÓ`). Nunca 1 palabra ni 5+.
+   - ESTRICTAMENTE entre 2 y 4 palabras de alto impacto en MAYÚSCULAS en español, respetando tildes y `Ñ` en mayúsculas (ej.: `TODO COLAPSÓ`, `SIN EXPLICACIÓN`, `EL ÚLTIMO REGISTRO`, `NADIE LO RECONOCIÓ`). Nunca 1 palabra ni 5+, y cero palabras en inglés.
 4. PROMPT DE FONDO (`thumbnail_bg_prompt`):
    - Escena 16:9 fiel a la época y entorno real, con el sujeto iluminado en el 60% derecho y sombra atmosférica en el 40% izquierdo, sin texto ni marcas de agua.
 5. DESCRIPCIÓN Y TAGS EN ESPAÑOL:

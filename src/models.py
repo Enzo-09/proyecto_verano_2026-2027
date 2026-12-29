@@ -652,6 +652,8 @@ class ScriptConfig(StrictModel):
     """Configuración opcional de duración, extensión, segmentación y filtros QA del guion."""
 
     target_duration_sec: int | None = Field(default=None, gt=0)
+    target_words: int | None = Field(default=None, ge=1)
+    wpm: float | None = Field(default=None, gt=0.0, le=300.0)
     min_words: int | None = Field(default=None, ge=1)
     max_words: int | None = Field(default=None, ge=1)
     min_scenes: int | None = Field(default=None, ge=1)
@@ -664,6 +666,11 @@ class ScriptConfig(StrictModel):
     def _validate_ranges(self) -> ScriptConfig:
         if self.min_words is not None and self.max_words is not None and self.max_words < self.min_words:
             raise ValueError("`max_words` debe ser mayor o igual que `min_words`.")
+        if self.target_words is not None:
+            if self.min_words is not None and self.target_words < self.min_words:
+                raise ValueError("`target_words` debe ser mayor o igual que `min_words`.")
+            if self.max_words is not None and self.target_words > self.max_words:
+                raise ValueError("`target_words` debe ser menor o igual que `max_words`.")
         if self.min_scenes is not None and self.max_scenes is not None and self.max_scenes < self.min_scenes:
             raise ValueError("`max_scenes` debe ser mayor o igual que `min_scenes`.")
         return self
@@ -675,6 +682,7 @@ class TTSConfig(StrictModel):
     provider: TTSProviderType = "kokoro"
     voice: NonBlankStr
     speed: float = Field(default=1.0, gt=0.25, le=4.0)
+    pitch: str | None = Field(default=None, pattern=r"^[+-]\d{1,3}(?:Hz|st|%)$")
     voice_pool: list[NonBlankStr] = Field(default_factory=list, max_length=3)
     voice_rotation: VoiceRotationMode = "fixed"
     pacing_profile: TTSPacingProfile = "auto"

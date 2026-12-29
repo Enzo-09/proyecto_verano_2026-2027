@@ -81,7 +81,8 @@ def test_i18n_locale_dictionaries_and_language_variants() -> None:
         assert t("labels.date", variant) == "FECHA"
         assert t("labels.location", variant) == "UBICACIÓN"
         assert t("labels.period", variant) == "PERÍODO"
-        assert t("labels.subject", variant) == "ASUNTO"
+        assert t("labels.subject", variant) == "SUJETO"
+        assert t("labels.subjects", variant) == "SUJETOS"
         assert t("labels.status", variant) == "ESTADO"
         assert t("labels.record", variant) == "REGISTRO"
         assert t("labels.unresolved", variant) == "SIN RESOLVER"
@@ -134,7 +135,7 @@ def test_evidence_card_and_hud_localize_completely_to_spanish() -> None:
     assert "EVIDENCIA CLAVE" in html_out
     assert "FECHA" in html_out
     assert "UBICACIÓN" in html_out
-    assert "ASUNTO" in html_out
+    assert "SUJETOS" in html_out
     assert "ESTADO" in html_out
     assert "1 DE DICIEMBRE DE 1948" in html_out
     for forbidden in ("EVIDENCE FILE", "KEY EVIDENCE", "ARCHIVE LOG", "OPEN DOSSIER", "UNRESOLVED", "DECEMBER"):

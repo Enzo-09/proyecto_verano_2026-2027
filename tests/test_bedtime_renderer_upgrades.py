@@ -444,5 +444,5 @@ def test_sleep_writer_prompts_enforce_locomotion_consistency_and_lexical_variati
     ):
         text = Path(rel_path).read_text(encoding="utf-8")
         assert "ruedas de carruaje" in text
-        assert "thick undergrowth" in text
+        assert ("thick undergrowth" in text or "maleza espesa" in text)
         assert "150 palabras" in text

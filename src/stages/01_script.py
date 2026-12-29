@@ -96,6 +96,7 @@ from src.script_guards import (
     detect_duplicate_sentences_in_scene,
     detect_early_resolution_spoiler,
     detect_encyclopedic_filler,
+    detect_english_token_leakage_in_spanish,
     detect_excessive_in_period_scene_openings,
     detect_fact_pack_contradictions,
     detect_foreign_language_and_charset,
@@ -696,14 +697,19 @@ def _build_spanish_oral_style_directive(
 
 
 def _render_prompt(prompts_dir: Path, filename: str, **variables: object) -> str:
-    path = prompts_dir / filename
+    lang_val = variables.get("language")
+    resolved_filename = filename
+    if isinstance(lang_val, str) and "/" not in filename and is_spanish_language(lang_val):
+        es_candidate = f"es/{filename}"
+        if (prompts_dir / es_candidate).is_file():
+            resolved_filename = es_candidate
+    path = prompts_dir / resolved_filename
     if not path.is_file():
         raise FileNotFoundError(f"Prompt no encontrado: {path}")
     text = path.read_text(encoding="utf-8")
     for key, value in variables.items():
         text = text.replace(f"{{{{{key}}}}}", str(value))
-    lang_val = variables.get("language")
-    base_name = Path(filename).name
+    base_name = Path(resolved_filename).name
     if isinstance(lang_val, str) and base_name in {
         PROMPT_BLOCK_WRITER,
         PROMPT_BLOCK_WRITER_ARCHIVE,
@@ -792,7 +798,9 @@ def _resolve_script_num_ctx(channel_cfg: ChannelConfig) -> int:
 
 
 def _resolve_channel_words_per_second(channel_cfg: ChannelConfig) -> float:
-    """Devuelve palabras/segundo efectivas según idioma, voz TTS, velocidad y modo editorial."""
+    """Devuelve palabras/segundo efectivas según `script.wpm` del canal o heurística de idioma/voz/modo."""
+    if channel_cfg.script.wpm is not None:
+        return float(channel_cfg.script.wpm) / 60.0
     return estimate_words_per_second(
         channel_cfg.language,
         tts_speed=channel_cfg.tts.speed,
@@ -822,6 +830,8 @@ def _compute_original_targets(
         target_words = job_run_cfg.target_words
     elif job_run_cfg is not None and job_run_cfg.target_duration_minutes is not None:
         target_words = max(1, round(job_run_cfg.target_duration_minutes * 60.0 * wps))
+    elif script_cfg.target_words is not None:
+        target_words = script_cfg.target_words
     elif script_cfg.min_words is not None and script_cfg.max_words is not None:
         target_words = round((script_cfg.min_words + script_cfg.max_words) / 2)
     elif script_cfg.min_words is not None:
@@ -4216,6 +4226,7 @@ def run_deterministic_qa(
         for cfg_cliche in detect_configurable_banned_cliches(
             block.narration_text,
             extra_cliches=banned_cliches,
+            language=expected_language,
         ):
             if cfg_cliche.casefold() in seen_cliches_in_block:
                 continue
@@ -4230,6 +4241,19 @@ def run_deterministic_qa(
                     ),
                 )
             )
+        if expected_language and is_spanish_language(expected_language):
+            for en_tok in detect_english_token_leakage_in_spanish(block.narration_text):
+                issues.append(
+                    ScriptQAIssue(
+                        block_index=block.block_index,
+                        type="tone_mismatch",
+                        quote=en_tok,
+                        fix_instruction=(
+                            f"Remove leaked English token '{en_tok}' from Spanish narration "
+                            "(use Spanish dates like '1250 a. C.' / 'siglo XIII a. C.' and Spanish labels)."
+                        ),
+                    )
+                )
         for banned_name in detect_configurable_banned_names(
             block.narration_text,
             extra_names=banned_names,
@@ -4250,6 +4274,7 @@ def run_deterministic_qa(
             block.narration_text,
             max_ratio=err_starter_ratio,
             min_count=min_starter_count,
+            language=expected_language,
         ):
             issues.append(
                 ScriptQAIssue(
@@ -5169,6 +5194,7 @@ def derive_scene_date_from_own_context(
     outline_item: Any | None = None,
     default_era: str | None = None,
     is_epilogue: bool = False,
+    language: str = "en",
 ) -> tuple[str | None, str | None]:
     """Deriva `(primary_year, date_label)` EXCLUSIVAMENTE desde el `time_window` propio de la escena
     y el consenso de años reales en su `narration_text` (ignorando códigos con `/` y outliers de otra era).
@@ -5192,15 +5218,16 @@ def derive_scene_date_from_own_context(
 
     if item_is_epilogue:
         # En epílogos: preferir el rango predominante de la narración (sin mezclar BC–AD),
-        # o el `time_window` limpio del epílogo (ej. `1180 BC+`), o `"Aftermath & Legacy"`.
+        # o el `time_window` limpio del epílogo (ej. `1180 BC+` / `1180 a. C.+`), o etiqueta de legado.
         if narr_bounds is not None:
-            label = format_signed_year_range(narr_bounds[0], narr_bounds[1])
+            label = format_signed_year_range(narr_bounds[0], narr_bounds[1], language=language)
             return label, label
         if raw_tw and not _has_fake_code_year_in_date_field(raw_tw, narration_text):
             tw_b = parse_time_window(raw_tw, default_era=eff_era)
             if tw_b is None or not (tw_b[0] < 0 < tw_b[1]):
                 return raw_tw, raw_tw
-        return "Aftermath & Legacy", "Aftermath & Legacy"
+        epilogue_label = "Secuelas y legado" if is_spanish_language(language) else "Aftermath & Legacy"
+        return epilogue_label, epilogue_label
 
     # Escena no-epílogo: priorizar `time_window` propio sobre `primary_milestone_date`,
     # y si la narración tiene un consenso de años claro en la misma era que contradice una fecha vieja,
@@ -5214,19 +5241,19 @@ def derive_scene_date_from_own_context(
         # Si la narración cae dentro de la ventana (o coincide con ella), mantener el formato limpio de la ventana
         same_era = (cand_bounds[0] < 0 and narr_bounds[0] < 0) or (cand_bounds[0] > 0 and narr_bounds[0] > 0)
         if same_era and cand_bounds[0] <= narr_bounds[0] and narr_bounds[1] <= cand_bounds[1]:
-            label = format_signed_year_range(cand_bounds[0], cand_bounds[1])
+            label = format_signed_year_range(cand_bounds[0], cand_bounds[1], language=language)
             return label, label
         # Si la narración contradice completamente la fecha del outline (desfase de índice o reparación),
         # derivar desde el consenso real de `narration_text`
-        label = format_signed_year_range(narr_bounds[0], narr_bounds[1])
+        label = format_signed_year_range(narr_bounds[0], narr_bounds[1], language=language)
         return label, label
 
     if narr_bounds is not None:
-        label = format_signed_year_range(narr_bounds[0], narr_bounds[1])
+        label = format_signed_year_range(narr_bounds[0], narr_bounds[1], language=language)
         return label, label
 
     if cand_bounds is not None:
-        label = format_signed_year_range(cand_bounds[0], cand_bounds[1])
+        label = format_signed_year_range(cand_bounds[0], cand_bounds[1], language=language)
         return label, label
 
     if candidate_raw and not _has_fake_code_year_in_date_field(candidate_raw, narration_text):
@@ -5329,6 +5356,7 @@ def _assemble_script_document(
                         outline_item=outline_item,
                         default_era=sb_default_era,
                         is_epilogue=blk_is_epilogue,
+                        language=channel_cfg.language,
                     )
 
             base_anchor = anchors[anchor_idx % len(anchors)]
@@ -5758,6 +5786,7 @@ def _enforce_per_scene_story_bible_qa(
         channel_banned_cliches = detect_configurable_banned_cliches(
             candidate_scene.narration_text,
             extra_cliches=channel_cfg.script.banned_cliches,
+            language=channel_cfg.language,
         )
         if channel_banned_cliches:
             hard_reasons.append(
@@ -5768,6 +5797,18 @@ def _enforce_per_scene_story_bible_qa(
                 f"- FORBIDDEN CLICHE PHRASES — REMOVE COMPLETELY: {', '.join(repr(c) for c in channel_banned_cliches[:6])}."
             )
 
+        if is_spanish_language(channel_cfg.language):
+            en_leaks_scene = detect_english_token_leakage_in_spanish(candidate_scene.narration_text)
+            if en_leaks_scene:
+                hard_reasons.append(
+                    f"- [english_token_leakage] Scene {candidate_scene.scene_id} contains leaked English token(s) "
+                    f"in Spanish narration: {', '.join(en_leaks_scene[:6])}."
+                )
+                hard_corrections.append(
+                    f"- FORBIDDEN ENGLISH TOKENS IN SPANISH — REPLACE WITH SPANISH ('1250 a. C.', etc.): "
+                    f"{', '.join(repr(tok) for tok in en_leaks_scene[:6])}."
+                )
+
         _, err_starter_ratio, min_starter_count = resolve_starter_monotony_thresholds(
             channel_cfg.channel_mode
         )
@@ -5775,6 +5816,7 @@ def _enforce_per_scene_story_bible_qa(
             candidate_scene.narration_text,
             max_ratio=err_starter_ratio,
             min_count=min_starter_count,
+            language=channel_cfg.language,
         )
         if starter_monotony:
             hard_reasons.append(
@@ -6790,6 +6832,7 @@ def _enforce_per_scene_story_bible_qa(
             outline_item=ol_sync,
             default_era=sb_era_sync,
             is_epilogue=is_ep_sync,
+            language=channel_cfg.language,
         )
         if synced_py is not None and synced_dl is not None:
             scenes[pos_sync] = sc_sync.model_copy(
@@ -8286,6 +8329,7 @@ def _run_preflight_script_qa(
             prompts_root,
             PROMPT_SCRIPT_PREFLIGHT_QA,
             script_json=raw_script_json,
+            language=script.language,
         )
         resp = track(
             provider.generate(
@@ -9195,6 +9239,7 @@ def run_script_stage(
                     b_cliches = detect_configurable_banned_cliches(
                         sc.narration_text,
                         extra_cliches=channel_cfg.script.banned_cliches,
+                        language=channel_cfg.language,
                     )
                     if b_cliches:
                         res.problems.append(
@@ -9207,6 +9252,7 @@ def run_script_stage(
                         sc.narration_text,
                         max_ratio=pf_err_starter_ratio,
                         min_count=pf_min_starter_count,
+                        language=channel_cfg.language,
                     )
                     if s_mono:
                         res.problems.append(
@@ -9693,7 +9739,11 @@ def _run_original_three_step_pipeline(
             or blueprint.story_bible
             or build_story_bible_from_blueprint(blueprint, historical_card, fact_pack=fact_pack)
         )
-        cached_outline_issues = validate_story_bible_outline(cached_sb_probe, blueprint=blueprint)
+        cached_outline_issues = validate_story_bible_outline(
+            cached_sb_probe,
+            blueprint=blueprint,
+            language=channel_cfg.language,
+        )
         if cached_outline_issues:
             logger.warning(
                 "Job %s: outline/Story Bible cacheado falló el gate cronológico pre-expansión (%d issue(s): %s); "
@@ -9745,11 +9795,15 @@ def _run_original_three_step_pipeline(
             channel_cfg.channel_mode,
             language=channel_cfg.language,
         )
-        effective_wpm = estimate_effective_wpm(
-            channel_cfg.language,
-            tts_speed=channel_cfg.tts.speed,
-            channel_mode=channel_cfg.channel_mode,
-            voice=channel_cfg.tts.voice,
+        effective_wpm = (
+            float(channel_cfg.script.wpm)
+            if channel_cfg.script.wpm is not None
+            else estimate_effective_wpm(
+                channel_cfg.language,
+                tts_speed=channel_cfg.tts.speed,
+                channel_mode=channel_cfg.channel_mode,
+                voice=channel_cfg.tts.voice,
+            )
         )
         pre_partitioned_blocks = (
             partition_fact_pack_into_chronological_blocks(
@@ -9889,7 +9943,11 @@ def _run_original_three_step_pipeline(
                     historical_card,
                     fact_pack=fact_pack,
                 )
-                prelim_sb, epilogue_norm_changed = normalize_story_bible_outline(prelim_sb, blueprint=blueprint)
+                prelim_sb, epilogue_norm_changed = normalize_story_bible_outline(
+                    prelim_sb,
+                    blueprint=blueprint,
+                    language=channel_cfg.language,
+                )
                 if epilogue_norm_changed:
                     logger.info(
                         "Job %s: escena final del outline normalizada automáticamente como epílogo abierto (`is_epilogue=True`, `open_end=True`, `time_window=%s`).",
@@ -9898,7 +9956,11 @@ def _run_original_three_step_pipeline(
                     )
                     if blueprint.story_bible is not None:
                         blueprint = blueprint.model_copy(update={"story_bible": prelim_sb})
-                outline_issues = validate_story_bible_outline(prelim_sb, blueprint=blueprint)
+                outline_issues = validate_story_bible_outline(
+                    prelim_sb,
+                    blueprint=blueprint,
+                    language=channel_cfg.language,
+                )
                 if not outline_issues:
                     break
                 issues_summary = "\n".join(f"- [{iss.kind}] {iss.reason}" for iss in outline_issues[:8])

@@ -1208,6 +1208,91 @@ def _is_spanish_language(language: str | None) -> bool:
     return norm == "es" or norm.startswith("es-")
 
 
+_SPANISH_CENTURY_ROMAN_SPOKEN: dict[str, str] = {
+    "I": "primero",
+    "II": "segundo",
+    "III": "tercero",
+    "IV": "cuarto",
+    "V": "quinto",
+    "VI": "sexto",
+    "VII": "séptimo",
+    "VIII": "octavo",
+    "IX": "noveno",
+    "X": "décimo",
+    "XI": "once",
+    "XII": "doce",
+    "XIII": "trece",
+    "XIV": "catorce",
+    "XV": "quince",
+    "XVI": "dieciséis",
+    "XVII": "diecisiete",
+    "XVIII": "dieciocho",
+    "XIX": "diecinueve",
+    "XX": "veinte",
+    "XXI": "veintiuno",
+    "XXII": "veintidós",
+    "XXIII": "veintitrés",
+    "XXIV": "veinticuatro",
+    "XXV": "veinticinco",
+}
+_ES_CENTURY_ROMAN_PAT = "|".join(sorted(_SPANISH_CENTURY_ROMAN_SPOKEN.keys(), key=len, reverse=True))
+_ES_SIGLOS_RANGE_RE = re.compile(
+    rf"\b(siglos)\s+({_ES_CENTURY_ROMAN_PAT})\s*(y|e|a|al|[-–—])\s*({_ES_CENTURY_ROMAN_PAT})\b",
+    re.IGNORECASE,
+)
+_ES_SIGLO_SINGLE_RE = re.compile(
+    rf"\b(siglo)\s+({_ES_CENTURY_ROMAN_PAT})\b",
+    re.IGNORECASE,
+)
+_ES_ERA_AC_RE = re.compile(r"\ba\.\s*(?:de\s+)?C\.(?=$|\s|[,;:?!\)\"”»—–-])", re.IGNORECASE)
+_ES_ERA_DC_RE = re.compile(r"\bd\.\s*(?:de\s+)?C\.(?=$|\s|[,;:?!\)\"”»—–-])", re.IGNORECASE)
+_ES_ERA_AEC_RE = re.compile(r"\ba\.\s*(?:e|n)\.\s*c\.(?=$|\s|[,;:?!\)\"”»—–-])", re.IGNORECASE)
+_ES_ERA_DEC_RE = re.compile(r"\bd\.\s*(?:e|n)\.\s*c\.(?=$|\s|[,;:?!\)\"”»—–-])", re.IGNORECASE)
+
+
+def normalize_spanish_historical_for_tts(text: str) -> str:
+    """Normaliza abreviaturas históricas y siglos romanos en español solo para lectura hablada TTS.
+
+    Ejemplos:
+    - `"1250 a. C."` -> `"1250 antes de Cristo"` (preservando punto final si cierra oración)
+    - `"79 d. C."` -> `"79 después de Cristo"`
+    - `"siglo XIII a. C."` -> `"siglo trece antes de Cristo"`
+    - `"siglos XII y XIII"` -> `"siglos doce y trece"`
+    """
+    if not text:
+        return ""
+
+    def _spoken_roman(raw: str) -> str:
+        return _SPANISH_CENTURY_ROMAN_SPOKEN.get(raw.upper(), raw)
+
+    def _replace_siglos(m: re.Match[str]) -> str:
+        word = m.group(1)
+        r1 = _spoken_roman(m.group(2))
+        sep = m.group(3)
+        r2 = _spoken_roman(m.group(4))
+        spoken_sep = " al " if sep in {"-", "–", "—"} else f" {sep} "
+        return f"{word} {r1}{spoken_sep}{r2}"
+
+    result = _ES_SIGLOS_RANGE_RE.sub(_replace_siglos, text)
+    result = _ES_SIGLO_SINGLE_RE.sub(lambda m: f"{m.group(1)} {_spoken_roman(m.group(2))}", result)
+
+    def _replace_era(pattern: re.Pattern[str], spoken: str, src: str) -> str:
+        def _sub(match: re.Match[str]) -> str:
+            tail = src[match.end() :]
+            # Si cierra el texto/párrafo (sin otra puntuación inmediata), conservar punto final
+            if not tail or tail.startswith("\n"):
+                return f"{spoken}."
+            return spoken
+
+        return pattern.sub(_sub, src)
+
+    result = _replace_era(_ES_ERA_AC_RE, "antes de Cristo", result)
+    result = _replace_era(_ES_ERA_DC_RE, "después de Cristo", result)
+    result = _replace_era(_ES_ERA_AEC_RE, "antes de nuestra era", result)
+    result = _replace_era(_ES_ERA_DEC_RE, "de nuestra era", result)
+    return result
+
+
 def normalize_tts_abbreviations(text: str, *, language: str = "en") -> str:
     """Expande abreviaturas comunes con punto (`Dr.`, `Mr.`, `km`, `nro.`, etc.) a forma hablada natural."""
     if not text:
@@ -1501,6 +1586,7 @@ def normalize_text_for_tts(
         cleaned = normalize_english_dates_and_years(cleaned)
         cleaned = normalize_tts_abbreviations(cleaned, language=language)
     elif _is_spanish_language(language):
+        cleaned = normalize_spanish_historical_for_tts(cleaned)
         cleaned = normalize_tts_abbreviations(cleaned, language=language)
     cleaned = apply_tts_phonetic_lexicon(cleaned, language=language, custom_lexicon=phonetic_lexicon)
     for registered_hook in _TTS_PHONETIC_HOOKS:

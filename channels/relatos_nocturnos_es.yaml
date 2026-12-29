@@ -15,14 +15,20 @@ source:
   max_age_days: null
 
 script:
-  # Calibrado a WPM efectivo en español pausado (~118 WPM con es-MX-JorgeNeural @ 0.95x y pausas nocturnas)
+  # Calibrado a WPM efectivo en español pausado (~112 WPM con es-MX-JorgeNeural @ 0.88x / rate -12%, pitch -4Hz y pausas nocturnas)
   target_duration_sec: 1200
-  min_words: 2300
-  max_words: 2700
+  target_words: 2250
+  wpm: 112.0
+  min_words: 2100
+  max_words: 2450
   min_scenes: 8
   max_scenes: 12
   banned_cliches:
     - en el corazón de
+    - en lo que ahora llamamos
+    - evidencia convincente
+    - tejiendo un tapiz
+    - en última instancia
     - un escalofriante recordatorio
     - un testimonio silencioso
     - sumergirse en el tapiz de
@@ -57,11 +63,12 @@ llm:
 
 tts_provider: edge
 tts:
-  # Voz grave y pausada para relatos nocturnos (fallback offline Kokoro ONNX: es_nocturno_grave = 0.70*em_santa + 0.30*em_alex @ 0.90x)
-  # Velocidad 0.95x + pausas naturales 520-820ms (oración), 1100-1600ms (párrafo) y 850-1250ms (escena) sin arrastre robótico
+  # Voz grave, cálida y pausada para relatos nocturnos (rate -12%, pitch -4Hz; fallback offline Kokoro ONNX: es_nocturno_grave @ 0.88x)
+  # Velocidad 0.88x (-12%) + pitch -4Hz + pausas naturales 520-820ms (oración), 1100-1600ms (párrafo) y 850-1250ms (escena)
   provider: edge
   voice: es-MX-JorgeNeural
-  speed: 0.95
+  speed: 0.88
+  pitch: "-4Hz"
   voice_pool: []
   voice_rotation: fixed
   pacing_profile: archive_documentary

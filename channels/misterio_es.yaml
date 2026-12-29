@@ -1,5 +1,7 @@
 channel_id: misterio_es
 name: Archivos del Umbral
+tagline: "Misterios históricos reales, expediciones perdidas y archivos documentados"
+description: "Documentales sobrios de investigación histórica en español neutro latinoamericano sobre casos reales y expediciones perdidas."
 channel_mode: archive_documentary
 language: es
 niche: misterio_documental
@@ -12,14 +14,20 @@ source:
   max_age_days: null
 
 script:
-  # Calibrado a WPM efectivo en español documental (~131 WPM con es-AR-TomasNeural @ 0.98x y pausas sobrias)
+  # Calibrado a WPM efectivo en español documental (~131 WPM con es-AR-TomasNeural @ 0.98x; ~13% menos WPM que inglés por mayor longitud silábica)
   target_duration_sec: 810
+  target_words: 1780
+  wpm: 131.0
   min_words: 1650
-  max_words: 2050
+  max_words: 1950
   min_scenes: 8
   max_scenes: 10
   banned_cliches:
     - en el corazón de
+    - en lo que ahora llamamos
+    - evidencia convincente
+    - tejiendo un tapiz
+    - en última instancia
     - un escalofriante recordatorio
     - un testimonio silencioso
     - sumergirse en el tapiz de

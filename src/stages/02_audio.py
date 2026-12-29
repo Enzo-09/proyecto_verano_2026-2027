@@ -100,12 +100,14 @@ def _build_tts_provider(
     language: str = "en",
     pronunciation_overrides: dict[str, str] | None = None,
     job_dir: str | Path | None = None,
+    pitch: str | None = None,
 ) -> TTSProvider:
     return build_tts_provider(
         provider_name,
         language=language,
         pronunciation_overrides=pronunciation_overrides,
         job_dir=job_dir,
+        pitch=pitch,
     )
 
 
@@ -306,6 +308,7 @@ def run_audio_stage(
         language=resolved_channel.language,
         pronunciation_overrides=resolved_channel.tts.pronunciation_overrides or None,
         job_dir=run_dir,
+        pitch=resolved_channel.tts.pitch,
     )
     align_fn = aligner or align_audio_with_whisper
 
