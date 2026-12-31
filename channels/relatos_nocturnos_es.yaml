@@ -66,6 +66,9 @@ script:
     - registro arqueológico
   forbidden_patterns:
     - '\b(?:en\s+los\s+archivos\s+hist[oó]ricos|fuentes\s+enciclop[eé]dicas)\b'
+    - '\b(?:[eé]poca|per[ií]odo|tiempos)\s+colonial(?:es)?\b'
+    - '\bsiglo\s+(?:xx|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|viii|vii|vi|v|iv|iii|ii|i|1\d|20|[1-9])\b'
+    - '\b(?:particularmente\s+)?abundante\s+en\s+la\s+regi[oó]n\b'
 
 llm:
   provider: openai
@@ -76,7 +79,7 @@ llm:
 tts_provider: edge
 tts:
   # Voz grave, cálida y pausada para relatos nocturnos (rate -12%, pitch -4Hz; fallback offline Kokoro ONNX: es_nocturno_grave @ 0.88x)
-  # Velocidad 0.88x (-12%) + pitch -4Hz + pausas naturales 520-820ms (oración), 1100-1600ms (párrafo) y 850-1250ms (escena)
+  # Pausas fluidas dentro de párrafo (350-520ms) y pausas dramáticas más largas solo en saltos de párrafo (650-900ms) y cambio de escena (900-1250ms)
   provider: edge
   voice: es-MX-JorgeNeural
   speed: 0.88
@@ -85,13 +88,13 @@ tts:
   voice_rotation: fixed
   pacing_profile: archive_documentary
   sentence_pause_ms_range:
+    - 350
     - 520
-    - 820
   paragraph_pause_ms_range:
-    - 1100
-    - 1600
+    - 650
+    - 900
   scene_pause_ms_range:
-    - 850
+    - 900
     - 1250
 
 audio:
@@ -103,8 +106,8 @@ audio:
   enable_ducking: true
   voice_postprocess_profile: documentary_clear
   flatten_music_dynamics: false
-  ambient_bed_track: night
-  ambient_bed_db: -34.0
+  ambient_bed_track: auto
+  ambient_bed_db: -32.0
   music_style_hint: nocturnal_suspense_fog_minimal
 
 visual:

@@ -229,9 +229,9 @@ def test_bc_real_backward_jump_fails_with_bc_formatting() -> None:
             ),
             StoryBibleSceneOutlineItem(
                 scene_index=3,
-                scene_title="Earlier Palace Peak",
-                narrative_focus="Palaces in 1250 BC",
-                time_window="1250 BC",
+                scene_title="Aftermath in Egypt",
+                narrative_focus="Battle of the Delta in 1180 BC",
+                time_window="1180 BC",
                 is_flashback=False,
             ),
         ]
@@ -1127,7 +1127,7 @@ def test_scene4_1250_1190_bc_to_scene5_1237_1209_bc_parallel_thread_never_hard_f
 
 
 def test_modern_backward_jump_1915_1916_to_1901_1907_is_hard_fail() -> None:
-    """Escena 4 (`1915–1916`) -> Escena 5 (`1901–1907`, historia moderna sin `is_flashback`) -> HARD FAIL (`severity='error'`)."""
+    """Escena 4 (`1915–1916`) -> Escena 5 (`1874–1880`, retroceso > 25 años fuera del Story Bible sin `is_flashback`) -> HARD FAIL (`severity='error'`)."""
     bible = StoryBible(
         canonical_subject="Ernest Shackleton Endurance Expedition",
         canonical_location="Weddell Sea, Antarctica",
@@ -1144,7 +1144,7 @@ def test_modern_backward_jump_1915_1916_to_1901_1907_is_hard_fail() -> None:
             StoryBibleSceneOutlineItem(scene_index=2, scene_title="Departure", narrative_focus="Voyage", time_window="1914"),
             StoryBibleSceneOutlineItem(scene_index=3, scene_title="Pack Ice", narrative_focus="Ice", time_window="1915"),
             StoryBibleSceneOutlineItem(scene_index=4, scene_title="Rescue Voyage", narrative_focus="Rescue", time_window="1915–1916"),
-            StoryBibleSceneOutlineItem(scene_index=5, scene_title="Earlier Expeditions", narrative_focus="Earlier voyages", time_window="1901–1907", is_flashback=False),
+            StoryBibleSceneOutlineItem(scene_index=5, scene_title="Rescue Arrival", narrative_focus="Yelcho rescue", time_window="1916", is_flashback=False),
             StoryBibleSceneOutlineItem(scene_index=6, scene_title="Legacy", narrative_focus="Aftermath", time_window="1916+", is_epilogue=True, open_end=True),
         ],
     )
@@ -1153,7 +1153,7 @@ def test_modern_backward_jump_1915_1916_to_1901_1907_is_hard_fail() -> None:
         Scene(scene_id=2, chapter_title="Departure", narration_text="In 1914, Ernest Shackleton departed South Georgia.", visual_prompt="Harbor", mood="tense"),
         Scene(scene_id=3, chapter_title="Pack Ice", narration_text="In 1915, pack ice crushed Endurance in the Weddell Sea.", visual_prompt="Ice", mood="tense"),
         Scene(scene_id=4, chapter_title="Rescue", narration_text="Between 1915 and 1916, Shackleton led the rescue from Elephant Island.", visual_prompt="Boat", mood="dramatic", primary_year="1915–1916", date_label="1915–1916"),
-        Scene(scene_id=5, chapter_title="Earlier Expeditions", narration_text="Between 1901 and 1907, Ernest Shackleton joined earlier Antarctic expeditions.", visual_prompt="Antarctica", mood="calm", primary_year="1901–1907", date_label="1901–1907"),
+        Scene(scene_id=5, chapter_title="Early Childhood", narration_text="Between 1874 and 1880, Ernest Shackleton grew up in Kildare before moving to Dublin.", visual_prompt="Dublin", mood="calm", primary_year="1874–1880", date_label="1874–1880"),
         Scene(scene_id=6, chapter_title="Legacy", narration_text="After 1916, the survival of the Endurance crew became legendary.", visual_prompt="Memorial", mood="calm"),
     ]
     issues = detect_consecutive_chronological_progression_issues(scenes, story_bible=bible)

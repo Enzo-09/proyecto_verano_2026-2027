@@ -19,7 +19,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Coroutine
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, NoReturn, TypeVar
 
 import httpx
 from dotenv import load_dotenv
@@ -27,11 +27,13 @@ from dotenv import load_dotenv
 from src.tts_text_normalizer import (
     apply_tts_phonetic_lexicon,
     clean_single_newlines,
+    count_alnum_chars,
     load_global_pronunciation_overrides,
     load_pronunciation_lexicon,
     normalize_english_roman_numerals,
     normalize_text_for_tts,
     normalize_tts_punctuation,
+    sanitize_ssml_unsafe_chars,
     sanitize_text_for_tts,
     split_sentences_safe,
 )
@@ -42,7 +44,11 @@ T = TypeVar("T")
 TTS_SAMPLE_RATE = 24000
 TTS_CHANNELS = 1
 TTS_CODEC = "pcm_s16le"
+TTS_FLOAT32_MAX_PEAK = 0.84  # ~ -1.51 dBFS de headroom antes de cuantizar a int16
+TTS_DECODE_HEADROOM_FILTER = "volume=-1.5dB,alimiter=limit=0.841:level=disabled"
 DEFAULT_MAX_CHARS = 350
+DEFAULT_EDGE_MAX_CHARS = 800
+DEFAULT_KOKORO_MAX_CHARS = 450
 DEFAULT_CHUNK_FADE_MS = 20
 DEFAULT_EDGE_MAX_RETRIES = 3
 DEFAULT_EDGE_RETRY_BASE_DELAY_SEC = 2.0
@@ -76,14 +82,59 @@ _KOKORO_LANG_MAP: dict[str, str] = {
 
 _SENTENCE_SPLIT_RE = re.compile(r'(?:(?<=[.!?]["”’\'\)\]])|(?<=[.!?]))\s+')
 _PARAGRAPH_SPLIT_RE = re.compile(r"\n\n+")
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=[,;:])\s+")
 
 
-def split_text_for_tts(text: str, max_chars: int = DEFAULT_MAX_CHARS) -> list[str]:
+def _split_oversized_sentence(sentence: str, max_chars: int) -> list[str]:
+    """Divide una oración individual que excede `max_chars` en límites de cláusula o espacio sin perder texto."""
+    if len(sentence) <= max_chars:
+        return [sentence]
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(sentence) if c.strip()]
+    parts: list[str] = []
+    current = ""
+    for clause in clauses:
+        if len(clause) > max_chars:
+            if current:
+                parts.append(current)
+                current = ""
+            words = clause.split()
+            word_buf = ""
+            for word in words:
+                if not word_buf:
+                    word_buf = word
+                elif len(word_buf) + 1 + len(word) <= max_chars:
+                    word_buf = f"{word_buf} {word}"
+                else:
+                    parts.append(word_buf)
+                    word_buf = word
+            if word_buf:
+                parts.append(word_buf)
+            continue
+        if not current:
+            current = clause
+        elif len(current) + 1 + len(clause) <= max_chars:
+            current = f"{current} {clause}"
+        else:
+            parts.append(current)
+            current = clause
+    if current:
+        parts.append(current)
+    return [p for p in parts if count_alnum_chars(p) > 0]
+
+
+def split_text_for_tts(
+    text: str,
+    max_chars: int = DEFAULT_MAX_CHARS,
+    *,
+    split_long_sentences: bool = False,
+) -> list[str]:
     """Divide texto en fragmentos para TTS cortando únicamente en límites de oración completa.
 
     Primero une saltos de línea simples dentro de un mismo párrafo (preservando párrafos
     separados por líneas en blanco) para evitar cortes en medio de una frase. Luego divide
     únicamente en finales de oración completa (`.`, `?`, `!`), nunca en medio de una cláusula.
+    Si `split_long_sentences=True`, las oraciones individuales que excedan `max_chars` se
+    subdividen en cláusulas (`,`, `;`, `:`) o espacios para respetar límites de fonemas/API.
     """
     if max_chars <= 0:
         raise ValueError("`max_chars` debe ser mayor a 0.")
@@ -97,7 +148,11 @@ def split_text_for_tts(text: str, max_chars: int = DEFAULT_MAX_CHARS) -> list[st
         if not paragraph:
             continue
         for sentence in split_sentences_safe(paragraph):
-            if sentence:
+            if not sentence or count_alnum_chars(sentence) == 0:
+                continue
+            if split_long_sentences and len(sentence) > max_chars:
+                units.extend(_split_oversized_sentence(sentence, max_chars))
+            else:
                 units.append(sentence)
 
     chunks: list[str] = []
@@ -128,6 +183,44 @@ def _validate_synthesis_args(text: str, voice: str, speed: float) -> tuple[str, 
     return cleaned_text, cleaned_voice
 
 
+def _raise_empty_tts_chunks_error(
+    *,
+    logger: Any,
+    provider: str,
+    voice: str,
+    lang: str,
+    raw_text: str,
+    processed_text: str,
+    scene_id: int | None = None,
+) -> NoReturn:
+    """Loguea diagnóstico completo antes de lanzar ValueError por fragmentos vacíos."""
+    if not processed_text.strip():
+        reason = (
+            "el texto quedó vacío tras la sanitización/normalización pre-TTS "
+            "(solo símbolos, acotaciones o caracteres invisibles Unicode)"
+        )
+    elif count_alnum_chars(processed_text) == 0:
+        reason = (
+            "el texto sanitizado/normalizado no contiene caracteres alfanuméricos "
+            "pronunciables"
+        )
+    else:
+        reason = "split_text_for_tts devolvió una lista vacía pese a texto normalizado no vacío"
+
+    logger.error(
+        "TTS sin fragmentos válidos | provider=%s voice=%s lang=%s scene_id=%s "
+        "len(raw_text)=%d raw_text[:120]=%r reason=%s",
+        provider,
+        voice,
+        lang,
+        scene_id,
+        len(raw_text),
+        raw_text[:120],
+        reason,
+    )
+    raise ValueError("El texto a sintetizar no produjo fragmentos válidos.")
+
+
 def get_audio_duration_sec(audio_path: str | Path, *, logger: Any = None) -> float:
     """Devuelve la duración en segundos de un archivo de audio usando `ffprobe`."""
     path = Path(audio_path)
@@ -155,22 +248,60 @@ def get_audio_duration_sec(audio_path: str | Path, *, logger: Any = None) -> flo
     return duration
 
 
-def _convert_to_standard_wav(input_path: Path, output_wav: Path, *, logger: Any = None) -> float:
-    """Convierte cualquier audio soportado por FFmpeg a WAV PCM 16-bit, 24000 Hz, mono."""
+def normalize_float32_audio_headroom(
+    samples: Any,
+    *,
+    max_peak: float = TTS_FLOAT32_MAX_PEAK,
+) -> Any:
+    """Escala linealmente muestras `float32` si `max_abs > max_peak` (~-1.5 dBFS) antes de pasar a `int16`.
+
+    Evita cualquier recorte digital al cuantizar salidas de TTS (`kokoro-onnx` / `kokoro`) a PCM 16-bit.
+    """
+    np = importlib.import_module("numpy")
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size == 0:
+        return arr
+    if not np.all(np.isfinite(arr)):
+        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+    max_abs = float(np.max(np.abs(arr)))
+    if max_abs > max_peak:
+        arr = (arr * np.float32(max_peak / max_abs)).astype(np.float32)
+    return arr
+
+
+def _convert_to_standard_wav(
+    input_path: Path,
+    output_wav: Path,
+    *,
+    apply_headroom: bool = False,
+    logger: Any = None,
+) -> float:
+    """Convierte cualquier audio soportado por FFmpeg a WAV PCM 16-bit, 24000 Hz, mono.
+
+    Cuando `apply_headroom=True` (por ejemplo al decodificar MP3 de EdgeTTS), aplica
+    headroom y limitación real en punto flotante (`volume=-1.5dB,alimiter=limit=0.841:level=disabled`)
+    para impedir picos en `0.00 dBFS` al cuantizar a `pcm_s16le`.
+    """
     output_wav.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         "ffmpeg",
         "-y",
         "-i",
         str(input_path),
-        "-ar",
-        str(TTS_SAMPLE_RATE),
-        "-ac",
-        str(TTS_CHANNELS),
-        "-c:a",
-        TTS_CODEC,
-        str(output_wav),
     ]
+    if apply_headroom:
+        cmd.extend(["-af", TTS_DECODE_HEADROOM_FILTER])
+    cmd.extend(
+        [
+            "-ar",
+            str(TTS_SAMPLE_RATE),
+            "-ac",
+            str(TTS_CHANNELS),
+            "-c:a",
+            TTS_CODEC,
+            str(output_wav),
+        ]
+    )
     run_cmd(cmd, logger=logger)
     return get_audio_duration_sec(output_wav, logger=logger)
 
@@ -473,6 +604,61 @@ def parse_kokoro_voice_blend(voice: str) -> tuple[tuple[str, float], ...] | None
     return tuple(components)
 
 
+EDGE_ALTERNATE_VOICE_MAP: dict[str, str] = {
+    # Español (masculinas)
+    "es-co-gonzaloneural": "es-MX-JorgeNeural",
+    "es-mx-jorgeneural": "es-ES-AlvaroNeural",
+    "es-es-alvaroneural": "es-MX-JorgeNeural",
+    "es-ar-tomasneural": "es-MX-JorgeNeural",
+    # Español (femeninas)
+    "es-mx-dalianeural": "es-ES-ElviraNeural",
+    "es-es-elviraneural": "es-MX-DaliaNeural",
+    "es-ar-elenaneural": "es-MX-DaliaNeural",
+    # Inglés (masculinas)
+    "en-us-christopherneural": "en-US-AndrewMultilingualNeural",
+    "en-us-guyneural": "en-US-ChristopherNeural",
+    "en-us-brianneural": "en-US-ChristopherNeural",
+    "en-us-andrewneural": "en-US-ChristopherNeural",
+    "en-us-andrewmultilingualneural": "en-US-ChristopherNeural",
+    "en-us-steffanneural": "en-US-ChristopherNeural",
+    "en-gb-ryanneural": "en-GB-ThomasNeural",
+    "en-gb-thomasneural": "en-GB-RyanNeural",
+    "en-au-williamneural": "en-GB-RyanNeural",
+    # Inglés (femeninas)
+    "en-us-avamultilingualneural": "en-GB-SoniaNeural",
+    "en-gb-sonianeural": "en-US-AvaMultilingualNeural",
+}
+
+
+def resolve_edge_alternate_voice(
+    edge_voice: str,
+    *,
+    language: str = "en",
+) -> str | None:
+    """Devuelve 1 voz alternativa de EdgeTTS del mismo idioma para reintentar antes del fallback local."""
+    norm = edge_voice.strip().lower()
+    if norm in EDGE_ALTERNATE_VOICE_MAP:
+        candidate = EDGE_ALTERNATE_VOICE_MAP[norm]
+        return candidate if candidate.lower() != norm else None
+
+    lang_base = (language or "en").strip().lower().replace("_", "-").split("-", 1)[0]
+    if norm.startswith("es-") or lang_base == "es":
+        if any(token in norm for token in ("elvira", "elena", "dalia", "paloma", "salome")):
+            candidate = "es-ES-ElviraNeural" if "elvira" not in norm else "es-MX-DaliaNeural"
+        else:
+            candidate = "es-MX-JorgeNeural" if "jorge" not in norm else "es-ES-AlvaroNeural"
+        return candidate if candidate.lower() != norm else None
+
+    if norm.startswith("en-") or lang_base == "en":
+        if any(token in norm for token in ("ava", "sonia", "jenny", "aria")):
+            candidate = "en-GB-SoniaNeural" if "sonia" not in norm else "en-US-AvaMultilingualNeural"
+        else:
+            candidate = "en-US-AndrewMultilingualNeural" if "andrew" not in norm else "en-US-ChristopherNeural"
+        return candidate if candidate.lower() != norm else None
+
+    return None
+
+
 def resolve_kokoro_fallback_for_edge_voice(
     edge_voice: str,
     *,
@@ -554,7 +740,7 @@ class EdgeTTSProvider(TTSProvider):
         self,
         *,
         language: str = "en",
-        max_chars: int = DEFAULT_MAX_CHARS,
+        max_chars: int = DEFAULT_EDGE_MAX_CHARS,
         max_retries: int = DEFAULT_EDGE_MAX_RETRIES,
         retry_base_delay_sec: float = DEFAULT_EDGE_RETRY_BASE_DELAY_SEC,
         chunk_delay_sec: float = DEFAULT_EDGE_CHUNK_DELAY_SEC,
@@ -574,6 +760,7 @@ class EdgeTTSProvider(TTSProvider):
         self.pronunciation_overrides = dict(pronunciation_overrides or {})
         self.job_dir = Path(job_dir) if job_dir is not None else None
         self.pitch = pitch.strip() if isinstance(pitch, str) and pitch.strip() else None
+        self._current_scene_id: int | None = None
         self._logger = get_logger(__name__)
 
     def _resolve_pronunciation_overrides(self) -> dict[str, str]:
@@ -588,14 +775,19 @@ class EdgeTTSProvider(TTSProvider):
         pct = round((speed - 1.0) * 100)
         return f"{pct:+d}%"
 
-    def _get_kokoro_fallback(self) -> KokoroTTSProvider:
+    def _get_kokoro_fallback(self, *, voice_hint: str | None = None) -> KokoroTTSProvider:
+        effective_lang = self.language
+        if voice_hint and voice_hint.strip().lower().startswith("es-"):
+            effective_lang = "es"
         if self._kokoro_fallback is None:
+            kokoro_max_chars = min(self.max_chars, DEFAULT_KOKORO_MAX_CHARS)
             self._kokoro_fallback = KokoroTTSProvider(
-                language=self.language,
-                max_chars=self.max_chars,
+                language=effective_lang,
+                max_chars=kokoro_max_chars,
                 pronunciation_overrides=self.pronunciation_overrides,
                 job_dir=self.job_dir,
             )
+        self._kokoro_fallback._current_scene_id = self._current_scene_id
         return self._kokoro_fallback
 
     def synthesize(
@@ -615,31 +807,51 @@ class EdgeTTSProvider(TTSProvider):
 
         overrides = self._resolve_pronunciation_overrides()
         lang_norm = self.language.strip().lower()
-        if lang_norm.startswith("es"):
+        effective_lang = "es" if cleaned_voice.lower().startswith("es-") else self.language
+        if lang_norm.startswith("es") or effective_lang.startswith("es"):
             sanitized_text = normalize_text_for_tts(
                 cleaned_text,
-                language=self.language,
+                language=effective_lang,
                 phonetic_lexicon=overrides or None,
-            ) or cleaned_text
+            )
         else:
-            sanitized_text = normalize_tts_punctuation(clean_single_newlines(sanitize_text_for_tts(cleaned_text))) or cleaned_text
+            sanitized_text = sanitize_ssml_unsafe_chars(
+                normalize_tts_punctuation(clean_single_newlines(sanitize_text_for_tts(cleaned_text))),
+                language=effective_lang,
+            )
             if lang_norm.startswith("en"):
                 sanitized_text = normalize_english_roman_numerals(sanitized_text)
             if overrides:
                 sanitized_text = apply_tts_phonetic_lexicon(
                     sanitized_text,
-                    language=self.language,
+                    language=effective_lang,
                     custom_lexicon=overrides,
                 )
-        chunks = split_text_for_tts(sanitized_text, max_chars=self.max_chars)
+        sanitized_text = sanitize_ssml_unsafe_chars(sanitized_text, language=effective_lang).strip()
+        chunks = split_text_for_tts(
+            sanitized_text,
+            max_chars=self.max_chars,
+            split_long_sentences=True,
+        )
+        if not chunks:
+            _raise_empty_tts_chunks_error(
+                logger=self._logger,
+                provider="edge",
+                voice=cleaned_voice,
+                lang=effective_lang,
+                raw_text=text,
+                processed_text=sanitized_text,
+                scene_id=self._current_scene_id,
+            )
+
         rate = self._format_rate(speed)
         target_wav = Path(output_wav)
         max_attempts = self.max_retries + 1
 
-        async def _save_chunk(chunk_text: str, dest_mp3: Path) -> None:
+        async def _save_chunk(chunk_text: str, active_voice: str, dest_mp3: Path) -> None:
             comm_kwargs: dict[str, Any] = {
                 "text": chunk_text,
-                "voice": cleaned_voice,
+                "voice": active_voice,
                 "rate": rate,
             }
             if self.pitch:
@@ -647,61 +859,139 @@ class EdgeTTSProvider(TTSProvider):
             communicate = edge_tts.Communicate(**comm_kwargs)
             await communicate.save(str(dest_mp3))
 
-        def _save_chunk_with_retry(chunk_text: str, dest_mp3: Path) -> None:
-            for attempt in range(1, max_attempts + 1):
+        def _save_chunk_with_retry(
+            chunk_text: str,
+            active_voice: str,
+            dest_mp3: Path,
+            *,
+            chunk_idx: int,
+            total_chunks: int,
+            attempts_limit: int,
+        ) -> None:
+            preview = chunk_text[:80]
+            for attempt in range(1, attempts_limit + 1):
                 try:
-                    _run_async(_save_chunk(chunk_text, dest_mp3))
+                    _run_async(_save_chunk(chunk_text, active_voice, dest_mp3))
                     return
                 except Exception as exc:
-                    if attempt >= max_attempts or not _is_transient_edge_error(exc, edge_tts):
+                    is_transient = _is_transient_edge_error(exc, edge_tts)
+                    if attempt >= attempts_limit or not is_transient:
+                        self._logger.warning(
+                            "EdgeTTS falló definitivamente (scene_id=%s, chunk_idx=%d/%d, len=%d, "
+                            "voice=%s, preview=%r): %s",
+                            self._current_scene_id,
+                            chunk_idx,
+                            total_chunks,
+                            len(chunk_text),
+                            active_voice,
+                            preview,
+                            exc,
+                        )
                         raise
                     delay = self.retry_base_delay_sec * (2 ** (attempt - 1))
                     self._logger.warning(
-                        "EdgeTTS falló (intento %d/%d): %s; reintentando en %.1fs...",
+                        "EdgeTTS falló (intento %d/%d, scene_id=%s, chunk_idx=%d/%d, len=%d, "
+                        "voice=%s, preview=%r): %s; reintentando en %.1fs...",
                         attempt,
-                        max_attempts,
+                        attempts_limit,
+                        self._current_scene_id,
+                        chunk_idx,
+                        total_chunks,
+                        len(chunk_text),
+                        active_voice,
+                        preview,
                         exc,
                         delay,
                     )
                     if delay > 0:
                         time.sleep(delay)
 
-        try:
+        def _synthesize_all_chunks(active_voice: str, *, attempts_limit: int) -> float:
             with tempfile.TemporaryDirectory(prefix="edge_tts_") as tmp_dir_str:
                 tmp_dir = Path(tmp_dir_str)
                 if len(chunks) == 1:
                     raw_mp3 = tmp_dir / "chunk_000.mp3"
-                    _save_chunk_with_retry(chunks[0], raw_mp3)
-                    return _convert_to_standard_wav(raw_mp3, target_wav, logger=self._logger)
+                    _save_chunk_with_retry(
+                        chunks[0],
+                        active_voice,
+                        raw_mp3,
+                        chunk_idx=0,
+                        total_chunks=1,
+                        attempts_limit=attempts_limit,
+                    )
+                    return _convert_to_standard_wav(
+                        raw_mp3,
+                        target_wav,
+                        apply_headroom=True,
+                        logger=self._logger,
+                    )
 
                 wav_parts: list[Path] = []
                 for idx, chunk in enumerate(chunks):
                     raw_mp3 = tmp_dir / f"chunk_{idx:03d}.mp3"
                     part_wav = tmp_dir / f"chunk_{idx:03d}.wav"
-                    _save_chunk_with_retry(chunk, raw_mp3)
-                    _convert_to_standard_wav(raw_mp3, part_wav, logger=self._logger)
+                    _save_chunk_with_retry(
+                        chunk,
+                        active_voice,
+                        raw_mp3,
+                        chunk_idx=idx,
+                        total_chunks=len(chunks),
+                        attempts_limit=attempts_limit,
+                    )
+                    _convert_to_standard_wav(
+                        raw_mp3,
+                        part_wav,
+                        apply_headroom=True,
+                        logger=self._logger,
+                    )
                     wav_parts.append(part_wav)
                     if idx < len(chunks) - 1 and self.chunk_delay_sec > 0:
                         time.sleep(self.chunk_delay_sec)
 
                 return _concat_wavs(wav_parts, target_wav, logger=self._logger)
-        except Exception as exc:
-            if not self.fallback_to_kokoro or not _is_transient_edge_error(exc, edge_tts):
+
+        try:
+            return _synthesize_all_chunks(cleaned_voice, attempts_limit=max_attempts)
+        except Exception as primary_exc:
+            if not _is_transient_edge_error(primary_exc, edge_tts):
                 raise
+
+            alt_voice = resolve_edge_alternate_voice(cleaned_voice, language=effective_lang)
+            final_exc: Exception = primary_exc
+            if alt_voice is not None:
+                self._logger.warning(
+                    "EdgeTTS falló con voz primaria `%s` (scene_id=%s): %s; "
+                    "probando voz alternativa EdgeTTS `%s` antes del fallback local...",
+                    cleaned_voice,
+                    self._current_scene_id,
+                    primary_exc,
+                    alt_voice,
+                )
+                try:
+                    return _synthesize_all_chunks(alt_voice, attempts_limit=min(2, max_attempts))
+                except Exception as alt_exc:
+                    if not _is_transient_edge_error(alt_exc, edge_tts):
+                        raise
+                    final_exc = alt_exc
+
+            if not self.fallback_to_kokoro:
+                raise final_exc
+
             fallback_voice, fallback_default_speed = resolve_kokoro_fallback_for_edge_voice(
                 cleaned_voice,
-                language=self.language,
+                language=effective_lang,
             )
             fallback_speed = fallback_default_speed if speed == 1.0 else speed
             self._logger.warning(
-                "EdgeTTS falló por red/rate-limit (%s) usando voz `%s`; "
+                "EdgeTTS falló por red/rate-limit (%s) usando voz `%s` (scene_id=%s); "
                 "haciendo fallback automático a Kokoro ONNX preset `%s` (speed=%.2f).",
-                exc,
+                final_exc,
                 cleaned_voice,
+                self._current_scene_id,
                 fallback_voice,
                 fallback_speed,
             )
-            return self._get_kokoro_fallback().synthesize(
+            return self._get_kokoro_fallback(voice_hint=cleaned_voice).synthesize(
                 cleaned_text,
                 fallback_voice,
                 target_wav,
@@ -780,9 +1070,19 @@ class KokoroLocalProvider(TTSProvider):
                 raw_path = tmp_dir / f"raw_{idx:03d}.wav"
                 raw_path.write_bytes(response.content)
                 if len(chunks) == 1:
-                    return _convert_to_standard_wav(raw_path, target_wav, logger=self._logger)
+                    return _convert_to_standard_wav(
+                        raw_path,
+                        target_wav,
+                        apply_headroom=True,
+                        logger=self._logger,
+                    )
                 part_wav = tmp_dir / f"part_{idx:03d}.wav"
-                _convert_to_standard_wav(raw_path, part_wav, logger=self._logger)
+                _convert_to_standard_wav(
+                    raw_path,
+                    part_wav,
+                    apply_headroom=True,
+                    logger=self._logger,
+                )
                 wav_parts.append(part_wav)
 
             return _concat_wavs(wav_parts, target_wav, logger=self._logger)
@@ -810,6 +1110,7 @@ class KokoroLocalProvider(TTSProvider):
             raise RuntimeError("Kokoro no devolvió muestras de audio para el texto provisto.")
 
         merged = np.concatenate(samples_list)
+        merged = normalize_float32_audio_headroom(merged)
         pcm16 = (np.clip(merged, -1.0, 1.0) * 32767.0).astype("<i2")
 
         with tempfile.TemporaryDirectory(prefix="kokoro_lib_") as tmp_dir_str:
@@ -835,7 +1136,20 @@ class KokoroLocalProvider(TTSProvider):
             language=lang_hint,
             phonetic_lexicon=self._resolve_pronunciation_overrides(),
         )
-        chunks = split_text_for_tts(normalized_text, max_chars=self.max_chars)
+        chunks = split_text_for_tts(
+            normalized_text,
+            max_chars=self.max_chars,
+            split_long_sentences=True,
+        )
+        if not chunks:
+            _raise_empty_tts_chunks_error(
+                logger=self._logger,
+                provider="kokoro_local",
+                voice=cleaned_voice,
+                lang=lang_hint,
+                raw_text=text,
+                processed_text=normalized_text,
+            )
         target_wav = Path(output_wav)
         if self.base_url:
             return self._synthesize_via_http(chunks, cleaned_voice, speed, target_wav)
@@ -885,7 +1199,7 @@ class KokoroTTSProvider(TTSProvider):
         *,
         language: str = "en",
         cache_dir: str | Path = DEFAULT_KOKORO_CACHE_DIR,
-        max_chars: int = DEFAULT_MAX_CHARS,
+        max_chars: int = DEFAULT_KOKORO_MAX_CHARS,
         download_timeout: float = 300.0,
         model_url: str = KOKORO_MODEL_URL,
         voices_url: str = KOKORO_VOICES_URL,
@@ -903,6 +1217,7 @@ class KokoroTTSProvider(TTSProvider):
         self.job_dir = Path(job_dir) if job_dir is not None else None
         self._kokoro: Any = None
         self._blended_style_cache: dict[str, Any] = {}
+        self._current_scene_id: int | None = None
         self._logger = get_logger(__name__)
         self.last_duration_ms: int = 0
         self.last_cost_usd: float = 0.0
@@ -1004,10 +1319,19 @@ class KokoroTTSProvider(TTSProvider):
     ) -> tuple[str | Any, str]:
         """Resuelve un ID de voz simple, preset o blend a `(voice_arg_para_create, lang)`."""
         cleaned = voice.strip()
-        preset = KOKORO_VOICE_PRESETS.get(cleaned)
-        effective_lang = preset.lang if preset is not None else self.lang
-
         blend_components = parse_kokoro_voice_blend(cleaned)
+        preset = KOKORO_VOICE_PRESETS.get(cleaned)
+        if preset is not None:
+            effective_lang = preset.lang
+        elif cleaned.lower().startswith(("em_", "ef_")):
+            effective_lang = "es"
+        elif blend_components is not None and all(
+            comp_name.lower().startswith(("em_", "ef_")) for comp_name, _ in blend_components
+        ):
+            effective_lang = "es"
+        else:
+            effective_lang = self.lang
+
         if blend_components is None:
             return cleaned, effective_lang
 
@@ -1039,24 +1363,62 @@ class KokoroTTSProvider(TTSProvider):
 
         engine = self._get_engine()
         resolved_voice, effective_lang = self.resolve_voice_and_lang(cleaned_voice, engine=engine)
+        norm_lang = "es" if effective_lang == "es" else self.language
         normalized_text = normalize_text_for_tts(
             cleaned_text,
-            language=self.language,
+            language=norm_lang,
             phonetic_lexicon=self._resolve_pronunciation_overrides(),
         )
-        chunks = split_text_for_tts(normalized_text, max_chars=self.max_chars)
+        chunks = split_text_for_tts(
+            normalized_text,
+            max_chars=self.max_chars,
+            split_long_sentences=True,
+        )
         if not chunks:
-            raise ValueError("El texto a sintetizar no produjo fragmentos válidos.")
+            _raise_empty_tts_chunks_error(
+                logger=self._logger,
+                provider="kokoro",
+                voice=cleaned_voice,
+                lang=effective_lang,
+                raw_text=text,
+                processed_text=normalized_text,
+                scene_id=self._current_scene_id,
+            )
 
         audio_parts: list[Any] = []
         sample_rate: int | None = None
 
-        for chunk in chunks:
-            samples, sr = engine.create(chunk, voice=resolved_voice, speed=speed, lang=effective_lang)
+        for chunk_idx, chunk in enumerate(chunks):
+            try:
+                samples, sr = engine.create(chunk, voice=resolved_voice, speed=speed, lang=effective_lang)
+            except Exception as exc:
+                self._logger.error(
+                    "Kokoro ONNX falló en scene_id=%s chunk_idx=%d/%d (voice=%s, lang=%s, len=%d): %s | texto=%r",
+                    self._current_scene_id,
+                    chunk_idx,
+                    len(chunks),
+                    cleaned_voice,
+                    effective_lang,
+                    len(chunk),
+                    exc,
+                    chunk,
+                )
+                raise RuntimeError(
+                    f"Kokoro ONNX falló en fragmento {chunk_idx + 1}/{len(chunks)} "
+                    f"(scene_id={self._current_scene_id}, lang={effective_lang}): {exc}"
+                ) from exc
             arr = np.asarray(samples, dtype=np.float32)
             if arr.ndim > 1:
                 arr = arr.mean(axis=1).astype(np.float32)
             if arr.size == 0:
+                self._logger.warning(
+                    "Kokoro ONNX devolvió 0 muestras en scene_id=%s chunk_idx=%d/%d (lang=%s): texto=%r",
+                    self._current_scene_id,
+                    chunk_idx,
+                    len(chunks),
+                    effective_lang,
+                    chunk,
+                )
                 continue
             if sample_rate is None:
                 sample_rate = int(sr)
@@ -1067,6 +1429,14 @@ class KokoroTTSProvider(TTSProvider):
             audio_parts.append(arr)
 
         if not audio_parts or sample_rate is None or sample_rate <= 0:
+            self._logger.error(
+                "Kokoro ONNX no devolvió muestras de audio (scene_id=%s, voice=%s, lang=%s, chunks=%d): textos=%r",
+                self._current_scene_id,
+                cleaned_voice,
+                effective_lang,
+                len(chunks),
+                chunks,
+            )
             raise RuntimeError("Kokoro ONNX no devolvió muestras de audio para el texto provisto.")
 
         if len(audio_parts) > 1:
@@ -1075,6 +1445,7 @@ class KokoroTTSProvider(TTSProvider):
                 for part in audio_parts
             ]
         merged = np.concatenate(audio_parts)
+        merged = normalize_float32_audio_headroom(merged)
         merged = np.clip(merged, -1.0, 1.0)
         target_wav = Path(output_wav)
         target_wav.parent.mkdir(parents=True, exist_ok=True)

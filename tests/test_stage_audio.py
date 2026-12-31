@@ -274,3 +274,151 @@ def test_run_audio_stage_sleep_auto_ambient_bed_resolution(tmp_path: Path) -> No
     assert captured["ambient_bed_track"] == "fireplace"
     assert captured["ambient_bed_db"] == -28.0
     assert captured["voice_postprocess_profile"] == "sleep_warm"
+
+
+def test_run_audio_stage_sleep_history_normalizes_minus_0_88_dbfs_and_142_wpm_without_error(tmp_path: Path) -> None:
+    from src.media_qa_gate import measure_wav_stats
+
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test_sleep_qa.db"
+    job_id = "20261230_sleep_142wpm"
+
+    # 24 palabras en ~10.14s -> ~142 WPM; una sola oración para evitar múltiples segmentos TTS
+    narration = " ".join(["soft"] * 24) + "."
+    script = ScriptDocument(
+        job_id=job_id,
+        channel_id="scifi_hfy_en",
+        title="Quiet Lantern Over the Harbor",
+        language="en",
+        target_duration_sec=35,
+        scenes=[
+            Scene(
+                scene_id=1,
+                narration_text=narration,
+                visual_prompt="Lantern glow over calm dark harbor water at night",
+                mood="calm",
+                environment="ocean_night",
+                pause_after_ms=600,
+            ),
+        ],
+    )
+    save_json_model(script, runs_dir / job_id / "02_script.json")
+
+    sleep_cfg = ChannelConfig(
+        channel_id="scifi_hfy_en",
+        name="Bedtime History",
+        channel_mode="sleep_history",
+        language="en",
+        niche="sleep",
+        source=SourceConfig(type="original"),
+        llm=LLMConfig(provider="openai"),
+        tts=TTSConfig(
+            provider="kokoro",
+            voice="edge_like_calm",
+            speed=0.90,
+            pacing_profile="sleep_history",
+        ),
+        audio=AudioConfig(
+            ambient_track=None,
+            target_lufs=-16.0,
+            target_voice_lufs=-16.0,
+            enable_ducking=False,
+            voice_postprocess_profile="sleep_warm",
+            ambient_bed_track="ocean",
+            ambient_bed_db=-26.0,
+        ),
+        visual=VisualConfig(mode="atmosphere", resolution="1280x720", burn_subtitles=False),
+        packaging=PackagingConfig(thumbnail_template="tpl.png", brand_colors=["#111111"]),
+    )
+
+    class HotPeak142WPMTTS(TTSProvider):
+        def synthesize(self, text: str, voice: str, output_wav: Path, speed: float = 1.0) -> float:
+            out = Path(output_wav)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            dur_sec = 10.14  # 24 palabras / (10.14 / 60) ~= 142.0 WPM
+            amp = 10.0 ** (-0.88 / 20.0)  # pico -0.88 dBFS
+            n = int(TTS_SAMPLE_RATE * dur_sec)
+            frames = bytearray()
+            for i in range(n):
+                val = int(round(amp * 32767.0 * math.sin(2.0 * math.pi * 220.0 * i / TTS_SAMPLE_RATE)))
+                frames.extend(struct.pack("<h", max(-32768, min(32767, val))))
+            with wave.open(str(out), "wb") as wf:
+                wf.setnchannels(TTS_CHANNELS)
+                wf.setsampwidth(2)
+                wf.setframerate(TTS_SAMPLE_RATE)
+                wf.writeframes(bytes(frames))
+            return dur_sec
+
+    def _align_24_words(voice_clean_path: Path, language: str, *, test_mode: bool = False, output_json: Path | None = None):
+        words = [
+            WordTimestamp(word="soft", start_ms=i * 400, end_ms=i * 400 + 350, probability=0.98)
+            for i in range(24)
+        ]
+        doc = TimestampsDocument(language=language, words=words)
+        if output_json is not None:
+            save_json_model(doc, output_json)
+        return doc
+
+    res = stage_audio.run_audio_stage(
+        job_id,
+        channel_cfg=sleep_cfg,
+        test_mode=False,
+        runs_dir=runs_dir,
+        db_path=db_path,
+        tts=HotPeak142WPMTTS(),
+        aligner=_align_24_words,
+    )
+    assert res.skipped is False
+    clip_wav = runs_dir / job_id / "clips" / "scene_001.wav"
+    assert clip_wav.is_file()
+    _, peak_after, _ = measure_wav_stats(clip_wav)
+    assert peak_after <= -1.45
+
+    job = get_job(job_id, db_path=db_path)
+    assert job is not None
+    assert job["status"] == "completed"
+
+
+def test_run_audio_stage_normalizes_cached_clip_with_4_samples_at_0_dbfs_before_qa(tmp_path: Path) -> None:
+    import numpy as np
+
+    from src.media_qa_gate import measure_wav_clipping_details
+
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "test_cached_microclip.db"
+    job_id = "20261230_cached_microclip"
+    run_dir = runs_dir / job_id
+    save_json_model(_sample_script(job_id), run_dir / "02_script.json")
+
+    # Simular un clip cacheado en disco con 4 muestras consecutivas en 0.00 dBFS
+    clips_dir = run_dir / "clips"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    for sc_id in (1, 2):
+        n = int(TTS_SAMPLE_RATE * 1.0)
+        t = np.arange(n, dtype=np.float32) / float(TTS_SAMPLE_RATE)
+        samples = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+        if sc_id == 1:
+            samples[500:504] = 1.0  # 4 muestras seguidas en 0.00 dBFS
+        pcm16 = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
+        with wave.open(str(clips_dir / f"scene_{sc_id:03d}.wav"), "wb") as wf:
+            wf.setnchannels(TTS_CHANNELS)
+            wf.setsampwidth(2)
+            wf.setframerate(TTS_SAMPLE_RATE)
+            wf.writeframes(pcm16.tobytes())
+
+    idle_tts = FakeTTS()
+    res = stage_audio.run_audio_stage(
+        job_id,
+        channel_cfg=_channel_cfg(),
+        test_mode=True,
+        runs_dir=runs_dir,
+        db_path=db_path,
+        tts=idle_tts,
+        aligner=_fake_aligner,
+    )
+    assert res.skipped is False
+    # Los clips cacheados se reutilizaron sin volver a llamar TTS, pero se normalizaron antes del QA Gate
+    assert len(idle_tts.calls) == 0
+    _, peak_after, _, consec_after, _ = measure_wav_clipping_details(clips_dir / "scene_001.wav")
+    assert peak_after <= -1.4
+    assert consec_after == 0

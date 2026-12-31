@@ -15,17 +15,27 @@ import numpy as np
 
 from src.models import AudioManifest, ChannelConfig, Scene, ScriptDocument
 from src.providers.tts import TTS_CODEC, TTS_SAMPLE_RATE
+from src.subtitles import normalize_subtitle_file
 from src.tts_text_normalizer import detect_markdown_syntax
 from src.utils import get_logger, run_cmd
 
-# Rangos sanos de velocidad de habla (WPM) por perfil de canal
+# Rangos ideales de velocidad de habla (WPM) por perfil de canal (fuera de rango -> WARNING)
 CHANNEL_WPM_BOUNDS: dict[str, tuple[float, float]] = {
-    "sleep_history": (105.0, 135.0),
-    "relatos_nocturnos": (95.0, 145.0),
+    "sleep_history": (100.0, 155.0),
+    "relatos_nocturnos": (95.0, 150.0),
     "archive_documentary": (135.0, 175.0),
     "confesiones_venganza": (135.0, 175.0),
 }
-DEFAULT_WPM_BOUNDS: tuple[float, float] = (105.0, 175.0)
+DEFAULT_WPM_BOUNDS: tuple[float, float] = (100.0, 175.0)
+
+# Rangos críticos de WPM por perfil de canal (solo HARD_FAIL ante audio corrupto, mudo o acelerado)
+DEFAULT_CRITICAL_WPM_BOUNDS: tuple[float, float] = (65.0, 225.0)
+CHANNEL_CRITICAL_WPM_BOUNDS: dict[str, tuple[float, float]] = {
+    "sleep_history": DEFAULT_CRITICAL_WPM_BOUNDS,
+    "relatos_nocturnos": DEFAULT_CRITICAL_WPM_BOUNDS,
+    "archive_documentary": DEFAULT_CRITICAL_WPM_BOUNDS,
+    "confesiones_venganza": DEFAULT_CRITICAL_WPM_BOUNDS,
+}
 
 # Pausas controladas dejadas al recortar silencios muertos por perfil de canal (segundos)
 CHANNEL_CONTROLLED_SILENCE_SEC: dict[str, float] = {
@@ -36,10 +46,17 @@ CHANNEL_CONTROLLED_SILENCE_SEC: dict[str, float] = {
 }
 
 DEFAULT_MAX_PEAK_DBFS = -1.0
+DEFAULT_HARD_CLIP_PEAK_DBFS = -0.1
+DEFAULT_SAFE_PEAK_CEILING_DBFS = -1.5
+DEFAULT_CLIPPED_SAMPLE_THRESHOLD = 0.999
+DEFAULT_MIN_CONSECUTIVE_CLIPPED_SAMPLES = 25
+DEFAULT_MAX_CLIPPED_SAMPLE_RATIO = 0.005  # 0.5% del total de muestras del clip
 DEFAULT_MAX_INTERNAL_SILENCE_SEC = 1.8
 DEFAULT_SILENCE_THRESHOLD_DB = -45.0
 DEFAULT_SUBTITLE_MAX_LINES = 2
 DEFAULT_SUBTITLE_MAX_CHARS_PER_LINE = 42
+DEFAULT_SUBTITLE_WARN_MAX_CHARS_PER_LINE = 54
+DEFAULT_SUBTITLE_HARD_MAX_CHARS_PER_LINE = 65
 DEFAULT_SUBTITLE_MAX_SPEECH_GAP_SEC = 2.5
 DEFAULT_ACTIVE_AUDIO_THRESHOLD_DBFS = -35.0
 
@@ -50,6 +67,10 @@ _SUB_NOISE_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 _SUB_FORBIDDEN_PUNCT_RE = re.compile(r"[;—]")
+_SUB_BROKEN_MARKUP_RE = re.compile(
+    r"(?:(?<!\\)[{}])|(?:</?[a-zA-Z][^>]*$)|(?:^[^<]*</[a-zA-Z]+>)"
+)
+_SRT_RAW_ASS_TAG_RE = re.compile(r"\{\\[a-zA-Z]+[^}]*\}")
 _ASS_OVERRIDE_TAG_RE = re.compile(r"\{[^}]*\}")
 _ASS_TIME_RE = re.compile(r"^(\d+):(\d{2}):(\d{2})\.(\d{2})$")
 _SRT_TIME_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2}),(\d{3})$")
@@ -74,6 +95,7 @@ class SceneAudioQAResult:
     wpm: float
     peak_dbfs: float
     trimmed_silence: bool = False
+    peak_normalized: bool = False
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -325,9 +347,174 @@ def trim_scene_clip_silences(
             tmp_out.unlink(missing_ok=True)
 
 
+def count_max_consecutive_clipped_samples(
+    samples: np.ndarray,
+    *,
+    threshold: float = DEFAULT_CLIPPED_SAMPLE_THRESHOLD,
+) -> int:
+    """Cuenta la racha máxima de muestras consecutivas en saturación digital (`|x| >= threshold`)."""
+    if samples.size == 0:
+        return 0
+    clipped = np.abs(samples) >= threshold
+    if not np.any(clipped):
+        return 0
+    padded = np.concatenate(([False], clipped, [False]))
+    diffs = np.diff(padded.astype(np.int8))
+    starts = np.flatnonzero(diffs == 1)
+    ends = np.flatnonzero(diffs == -1)
+    if starts.size == 0 or ends.size == 0:
+        return 0
+    return int(np.max(ends - starts))
+
+
+def compute_clipped_sample_ratio(
+    samples: np.ndarray,
+    *,
+    threshold: float = DEFAULT_CLIPPED_SAMPLE_THRESHOLD,
+) -> float:
+    """Devuelve la proporción [0.0, 1.0] de muestras saturadas (`|x| >= threshold`)."""
+    if samples.size == 0:
+        return 0.0
+    clipped_count = int(np.count_nonzero(np.abs(samples) >= threshold))
+    return float(clipped_count) / float(samples.size)
+
+
+def measure_wav_clipping_details(
+    wav_path: str | Path,
+    *,
+    clipped_sample_threshold: float = DEFAULT_CLIPPED_SAMPLE_THRESHOLD,
+) -> tuple[float, float, float, int, float]:
+    """Devuelve `(duration_sec, peak_dbfs, rms_dbfs, max_consecutive_clipped_samples, clipped_ratio)`."""
+    path = Path(wav_path)
+    if not path.is_file() or path.stat().st_size <= 44:
+        raise ValueError(f"WAV inexistente o vacío: {path}")
+    samples, sr = _read_wav_pcm_normalized(path)
+    if samples.size == 0:
+        raise ValueError(f"WAV sin frames de audio: {path}")
+    duration_sec = float(samples.size) / float(sr)
+    peak = float(np.max(np.abs(samples)))
+    rms = float(np.sqrt(np.mean(samples * samples)))
+    peak_dbfs = 20.0 * math.log10(peak) if peak > 1e-12 else -120.0
+    rms_dbfs = 20.0 * math.log10(rms) if rms > 1e-12 else -120.0
+    max_consec_clipped = count_max_consecutive_clipped_samples(
+        samples,
+        threshold=clipped_sample_threshold,
+    )
+    clipped_ratio = compute_clipped_sample_ratio(
+        samples,
+        threshold=clipped_sample_threshold,
+    )
+    return duration_sec, peak_dbfs, rms_dbfs, max_consec_clipped, clipped_ratio
+
+
+def measure_wav_clipping_stats(
+    wav_path: str | Path,
+    *,
+    clipped_sample_threshold: float = DEFAULT_CLIPPED_SAMPLE_THRESHOLD,
+) -> tuple[float, float, float, int]:
+    """Devuelve `(duration_sec, peak_dbfs, rms_dbfs, max_consecutive_clipped_samples)` de un WAV PCM."""
+    dur, peak_dbfs, rms_dbfs, max_consec_clipped, _ = measure_wav_clipping_details(
+        wav_path,
+        clipped_sample_threshold=clipped_sample_threshold,
+    )
+    return dur, peak_dbfs, rms_dbfs, max_consec_clipped
+
+
+def normalize_wav_peak_ceiling(
+    wav_path: str | Path,
+    *,
+    target_ceiling_dbfs: float = DEFAULT_SAFE_PEAK_CEILING_DBFS,
+    skip_if_consecutive_clipped: bool = False,
+    min_consecutive_clipped_samples: int = DEFAULT_MIN_CONSECUTIVE_CLIPPED_SAMPLES,
+    max_clipped_sample_ratio: float = DEFAULT_MAX_CLIPPED_SAMPLE_RATIO,
+    logger: Any = None,
+) -> tuple[bool, float, float]:
+    """Aplica normalización de ganancia + `alimiter` seguro (`level=disabled`, techo `-1.5 dBFS`) si el pico supera el techo.
+
+    Devuelve `(was_normalized, peak_before_dbfs, peak_after_dbfs)`.
+    Si el archivo no existe, está corrupto o ya cumple `peak <= target_ceiling_dbfs`, no lo modifica.
+    Cuando `skip_if_consecutive_clipped=True`, solo omite la normalización ante distorsión severa
+    (`>= min_consecutive_clipped_samples` o `> max_clipped_sample_ratio`) para que el Audio QA Gate la reporte.
+    """
+    log = logger or get_logger(__name__)
+    src = Path(wav_path)
+    if not src.is_file() or src.stat().st_size <= 44:
+        return False, -120.0, -120.0
+
+    try:
+        _, peak_before, _, max_consec_clipped, clipped_ratio = measure_wav_clipping_details(src)
+    except Exception:
+        return False, -120.0, -120.0
+
+    if skip_if_consecutive_clipped and (
+        max_consec_clipped >= min_consecutive_clipped_samples
+        or clipped_ratio > max_clipped_sample_ratio
+    ):
+        return False, peak_before, peak_before
+
+    if peak_before <= target_ceiling_dbfs + 0.05:
+        return False, peak_before, peak_before
+
+    gain_db = target_ceiling_dbfs - peak_before
+    ceiling_lin = 10.0 ** (target_ceiling_dbfs / 20.0)
+    af = f"volume={gain_db:.3f}dB,alimiter=limit={ceiling_lin:.3f}:attack=5:release=50:level=disabled"
+    tmp_out = src.with_name(f".{src.stem}.{uuid.uuid4().hex}.qapeak.wav")
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src),
+        "-af",
+        af,
+        "-ar",
+        str(TTS_SAMPLE_RATE),
+        "-ac",
+        "1",
+        "-c:a",
+        TTS_CODEC,
+        str(tmp_out),
+    ]
+    if peak_before >= DEFAULT_HARD_CLIP_PEAK_DBFS:
+        log.warning(
+            "Audio peak-limit: micro-picos detectados en `%s` (pico=%.2f dBFS, consec=%d); "
+            "re-normalizando automáticamente a techo=%.1f dBFS (gain=%.2f dB).",
+            src.name,
+            peak_before,
+            max_consec_clipped,
+            target_ceiling_dbfs,
+            gain_db,
+        )
+    else:
+        log.info(
+            "Audio peak-limit: normalizando `%s` (pico=%.2f dBFS -> techo=%.1f dBFS, gain=%.2f dB).",
+            src.name,
+            peak_before,
+            target_ceiling_dbfs,
+            gain_db,
+        )
+    try:
+        run_cmd(cmd, logger=log)
+        if tmp_out.is_file() and tmp_out.stat().st_size > 44:
+            tmp_out.replace(src)
+            _, peak_after, _ = measure_wav_stats(src)
+            return True, peak_before, peak_after
+        return False, peak_before, peak_before
+    finally:
+        if tmp_out.exists():
+            tmp_out.unlink(missing_ok=True)
+
+
 def resolve_wpm_bounds(channel_mode: str) -> tuple[float, float]:
-    """Devuelve el rango `(min_wpm, max_wpm)` saludable para el perfil del canal."""
+    """Devuelve el rango ideal `(min_wpm, max_wpm)` para el perfil del canal (fuera -> WARNING)."""
     return CHANNEL_WPM_BOUNDS.get((channel_mode or "").strip().lower(), DEFAULT_WPM_BOUNDS)
+
+
+def resolve_critical_wpm_bounds(channel_mode: str) -> tuple[float, float]:
+    """Devuelve el rango crítico `(crit_min_wpm, crit_max_wpm)` para el perfil del canal (fuera -> HARD_FAIL)."""
+    return CHANNEL_CRITICAL_WPM_BOUNDS.get((channel_mode or "").strip().lower(), DEFAULT_CRITICAL_WPM_BOUNDS)
 
 
 def run_audio_clips_qa_gate(
@@ -337,6 +524,10 @@ def run_audio_clips_qa_gate(
     channel_cfg: ChannelConfig,
     auto_trim_silences: bool = True,
     max_peak_dbfs: float = DEFAULT_MAX_PEAK_DBFS,
+    hard_clip_peak_dbfs: float = DEFAULT_HARD_CLIP_PEAK_DBFS,
+    safe_peak_ceiling_dbfs: float = DEFAULT_SAFE_PEAK_CEILING_DBFS,
+    min_consecutive_clipped_samples: int = DEFAULT_MIN_CONSECUTIVE_CLIPPED_SAMPLES,
+    max_clipped_sample_ratio: float = DEFAULT_MAX_CLIPPED_SAMPLE_RATIO,
     max_internal_silence_sec: float = DEFAULT_MAX_INTERNAL_SILENCE_SEC,
     enforce_wpm: bool = True,
     test_mode: bool = False,
@@ -344,12 +535,15 @@ def run_audio_clips_qa_gate(
 ) -> AudioQAReport:
     """Audio QA Gate post-TTS sobre los clips individuales de escena (`scene_XXX.wav`).
 
-    Verifica existencia, tamaño > 44B, duración válida, pico <= -1 dBFS (sin clipping),
-    recorta silencios internos > 1.8s / bordes mudos y valida WPM según el perfil del canal.
+    Verifica existencia, tamaño > 44B, duración válida, saturación digital real (`pico >= -0.1 dBFS`
+    o muestras clipeadas consecutivas), auto-normaliza picos intermedios (`-1.0 < pico < -0.1 dBFS`)
+    logueando solo `WARNING`, recorta silencios internos > 1.8s / bordes mudos y separa `WARNING`
+    (rango ideal WPM) vs `HARD_FAIL` (rango crítico `< 65` o `> 225` WPM).
     Lanza `AudioQAGateError` si falla algún check crítico indicando la escena culpable.
     """
     log = logger or get_logger(__name__)
     min_wpm, max_wpm = resolve_wpm_bounds(channel_cfg.channel_mode)
+    crit_min_wpm, crit_max_wpm = resolve_critical_wpm_bounds(channel_cfg.channel_mode)
     report = AudioQAReport()
 
     for scene in scenes:
@@ -380,7 +574,7 @@ def run_audio_clips_qa_gate(
             )
 
         try:
-            dur_sec, peak_dbfs, rms_dbfs = measure_wav_stats(wav_path)
+            dur_sec, peak_dbfs, rms_dbfs, max_consec_clipped, clipped_ratio = measure_wav_clipping_details(wav_path)
         except Exception as exc:
             err = f"Escena {scene.scene_id}: clip TTS corrupto `{wav_path.name}` ({exc})."
             report.errors.append(err)
@@ -402,6 +596,7 @@ def run_audio_clips_qa_gate(
         wpm = (words / (dur_sec / 60.0)) if dur_sec > 0.0 else 0.0
         sc_errors: list[str] = []
         sc_warnings: list[str] = []
+        peak_normalized = False
 
         if dur_sec <= 0.15:
             sc_errors.append(
@@ -411,17 +606,54 @@ def run_audio_clips_qa_gate(
             sc_errors.append(
                 f"Escena {scene.scene_id}: audio completamente mudo (RMS={rms_dbfs:.1f} dBFS) en `{wav_path.name}`."
             )
-        if peak_dbfs > max_peak_dbfs:
+        is_severe_clipping = (
+            max_consec_clipped >= min_consecutive_clipped_samples
+            or clipped_ratio > max_clipped_sample_ratio
+        )
+        if is_severe_clipping:
             sc_errors.append(
-                f"Escena {scene.scene_id}: clipping detectado (pico={peak_dbfs:.2f} dBFS > {max_peak_dbfs:.1f} dBFS) en `{wav_path.name}`."
+                f"Escena {scene.scene_id}: clipping digital real detectado "
+                f"(pico={peak_dbfs:.2f} dBFS, "
+                f"muestras_clipeadas_consecutivas={max_consec_clipped}, "
+                f"saturadas={clipped_ratio * 100.0:.2f}%) en `{wav_path.name}`."
             )
+        elif peak_dbfs > max_peak_dbfs:
+            peak_before = peak_dbfs
+            consec_before = max_consec_clipped
+            normalized, _, _ = normalize_wav_peak_ceiling(
+                wav_path,
+                target_ceiling_dbfs=safe_peak_ceiling_dbfs,
+                skip_if_consecutive_clipped=False,
+                logger=log,
+            )
+            peak_normalized = normalized
+            _, peak_dbfs, _, post_consec_clipped, post_clipped_ratio = measure_wav_clipping_details(wav_path)
+            if (
+                post_consec_clipped >= min_consecutive_clipped_samples
+                or post_clipped_ratio > max_clipped_sample_ratio
+            ):
+                sc_errors.append(
+                    f"Escena {scene.scene_id}: clipping digital real persistente tras normalización "
+                    f"(pico={peak_dbfs:.2f} dBFS, "
+                    f"muestras_clipeadas_consecutivas={post_consec_clipped}, "
+                    f"saturadas={post_clipped_ratio * 100.0:.2f}%) en `{wav_path.name}`."
+                )
+            else:
+                warn_msg = (
+                    f"Escena {scene.scene_id}: pico elevado ({peak_before:.2f} dBFS, "
+                    f"muestras_clipeadas_consecutivas={consec_before}) en `{wav_path.name}`; "
+                    f"normalizado automáticamente a {peak_dbfs:.2f} dBFS."
+                )
+                sc_warnings.append(warn_msg)
+                log.warning("Audio QA WARN: %s", warn_msg)
 
-        # Chequeo WPM: estricto en escenas reales (>= 20 palabras) fuera de test_mode; warning en escenas muy cortas o test_mode
+        # Chequeo WPM: HARD_FAIL solo en rango crítico (<65 o >225 WPM); desviación del rango ideal -> solo WARNING
         if words > 0 and dur_sec > 0.15:
-            if wpm < min_wpm or wpm > max_wpm:
+            if wpm < crit_min_wpm or wpm > crit_max_wpm:
                 msg = (
-                    f"Escena {scene.scene_id}: velocidad WPM fuera de rango "
-                    f"({wpm:.1f} WPM; esperado {min_wpm:.0f}–{max_wpm:.0f} WPM para `{channel_cfg.channel_mode}`, "
+                    f"Escena {scene.scene_id}: velocidad WPM fuera de rango crítico "
+                    f"({wpm:.1f} WPM; crítico {crit_min_wpm:.0f}–{crit_max_wpm:.0f} WPM, "
+                    f"ideal {min_wpm:.0f}–{max_wpm:.0f} WPM para `{channel_cfg.channel_mode}`, "
                     f"{words} palabras en {dur_sec:.2f}s)."
                 )
                 if enforce_wpm and not test_mode and words >= 20:
@@ -429,6 +661,15 @@ def run_audio_clips_qa_gate(
                 else:
                     sc_warnings.append(msg)
                     log.warning("Audio QA WARN: %s", msg)
+            elif wpm < min_wpm or wpm > max_wpm:
+                msg = (
+                    f"Escena {scene.scene_id}: velocidad WPM fuera del rango ideal "
+                    f"({wpm:.1f} WPM; ideal {min_wpm:.0f}–{max_wpm:.0f} WPM, "
+                    f"crítico {crit_min_wpm:.0f}–{crit_max_wpm:.0f} WPM para `{channel_cfg.channel_mode}`, "
+                    f"{words} palabras en {dur_sec:.2f}s)."
+                )
+                sc_warnings.append(msg)
+                log.warning("Audio QA WARN: %s", msg)
 
         report.errors.extend(sc_errors)
         report.warnings.extend(sc_warnings)
@@ -441,6 +682,7 @@ def run_audio_clips_qa_gate(
                 wpm=wpm,
                 peak_dbfs=peak_dbfs,
                 trimmed_silence=trimmed,
+                peak_normalized=peak_normalized,
                 errors=sc_errors,
                 warnings=sc_warnings,
             )
@@ -452,9 +694,10 @@ def run_audio_clips_qa_gate(
         raise AudioQAGateError(f"AUDIO_QA_GATE_FAILED: {detail}")
 
     log.info(
-        "Audio QA Gate OK (%d escena(s), pico máx=%.2f dBFS).",
+        "Audio QA Gate OK (%d escena(s), pico máx=%.2f dBFS, warnings=%d).",
         len(report.scenes),
         max((s.peak_dbfs for s in report.scenes), default=-120.0),
+        len(report.warnings),
     )
     return report
 
@@ -466,6 +709,10 @@ def run_pre_render_audio_qa_gate(
     *,
     channel_cfg: ChannelConfig,
     max_peak_dbfs: float = DEFAULT_MAX_PEAK_DBFS,
+    hard_clip_peak_dbfs: float = DEFAULT_HARD_CLIP_PEAK_DBFS,
+    safe_peak_ceiling_dbfs: float = DEFAULT_SAFE_PEAK_CEILING_DBFS,
+    min_consecutive_clipped_samples: int = DEFAULT_MIN_CONSECUTIVE_CLIPPED_SAMPLES,
+    max_clipped_sample_ratio: float = DEFAULT_MAX_CLIPPED_SAMPLE_RATIO,
     test_mode: bool = False,
     logger: Any = None,
 ) -> AudioQAReport:
@@ -478,7 +725,7 @@ def run_pre_render_audio_qa_gate(
         raise AudioQAGateError(f"AUDIO_QA_GATE_FAILED: {err}")
 
     try:
-        dur_sec, peak_dbfs, rms_dbfs = measure_wav_stats(master_audio_path)
+        dur_sec, peak_dbfs, rms_dbfs, max_consec_clipped, clipped_ratio = measure_wav_clipping_details(master_audio_path)
     except Exception as exc:
         err = f"Audio master corrupto `{master_audio_path.name}`: {exc}"
         report.errors.append(err)
@@ -492,10 +739,41 @@ def run_pre_render_audio_qa_gate(
             log.warning("Audio QA WARN (pre-render test_mode): Audio master mudo (RMS=%.1f dBFS).", rms_dbfs)
         else:
             report.errors.append(f"Audio master mudo (RMS={rms_dbfs:.1f} dBFS).")
-    if peak_dbfs > max_peak_dbfs:
+    is_severe_master_clipping = (
+        max_consec_clipped >= min_consecutive_clipped_samples
+        or clipped_ratio > max_clipped_sample_ratio
+    )
+    if is_severe_master_clipping:
         report.errors.append(
-            f"Clipping en `{master_audio_path.name}` (pico={peak_dbfs:.2f} dBFS > {max_peak_dbfs:.1f} dBFS)."
+            f"Clipping digital real en `{master_audio_path.name}` "
+            f"(pico={peak_dbfs:.2f} dBFS, "
+            f"muestras_clipeadas_consecutivas={max_consec_clipped}, "
+            f"saturadas={clipped_ratio * 100.0:.2f}%)."
         )
+    elif peak_dbfs > max_peak_dbfs:
+        peak_before = peak_dbfs
+        consec_before = max_consec_clipped
+        normalize_wav_peak_ceiling(
+            master_audio_path,
+            target_ceiling_dbfs=safe_peak_ceiling_dbfs,
+            skip_if_consecutive_clipped=False,
+            logger=log,
+        )
+        _, peak_dbfs, _, post_consec, post_ratio = measure_wav_clipping_details(master_audio_path)
+        if post_consec >= min_consecutive_clipped_samples or post_ratio > max_clipped_sample_ratio:
+            report.errors.append(
+                f"Clipping digital real persistente en `{master_audio_path.name}` "
+                f"(pico={peak_dbfs:.2f} dBFS, muestras_clipeadas_consecutivas={post_consec}, "
+                f"saturadas={post_ratio * 100.0:.2f}%)."
+            )
+        else:
+            warn_msg = (
+                f"Audio master `{master_audio_path.name}` con pico elevado ({peak_before:.2f} dBFS, "
+                f"muestras_clipeadas_consecutivas={consec_before}); "
+                f"normalizado automáticamente a {peak_dbfs:.2f} dBFS."
+            )
+            report.warnings.append(warn_msg)
+            log.warning("Audio QA WARN (pre-render): %s", warn_msg)
 
     # Validar tiempos por escena vs palabras del guion
     min_wpm, max_wpm = resolve_wpm_bounds(channel_cfg.channel_mode)
@@ -596,23 +874,47 @@ def _validate_single_subtitle_file(
     audio_path: Path | None = None,
     max_lines: int = DEFAULT_SUBTITLE_MAX_LINES,
     max_chars_per_line: int = DEFAULT_SUBTITLE_MAX_CHARS_PER_LINE,
+    hard_max_chars_per_line: int = DEFAULT_SUBTITLE_HARD_MAX_CHARS_PER_LINE,
     max_speech_gap_sec: float = DEFAULT_SUBTITLE_MAX_SPEECH_GAP_SEC,
     active_audio_threshold_db: float = DEFAULT_ACTIVE_AUDIO_THRESHOLD_DBFS,
     check_audio_gaps: bool = True,
+    auto_repair: bool = True,
+    logger: Any = None,
 ) -> tuple[int, list[str], list[str]]:
+    log = logger or get_logger(__name__)
     errors: list[str] = []
     warnings: list[str] = []
     if not path.is_file() or path.stat().st_size == 0:
         return 0, [f"`{path.name}` no existe o está vacío."], []
 
+    if auto_repair:
+        try:
+            repaired, repaired_count = normalize_subtitle_file(
+                path,
+                max_chars_per_line=max_chars_per_line,
+                max_lines=max_lines,
+                max_repairable_line_chars=hard_max_chars_per_line,
+                skip_over_max_lines=True,
+            )
+            if repaired and repaired_count > 0:
+                warn_msg = (
+                    f"`{path.name}`: auto-reparados {repaired_count} cue(s) con línea > {max_chars_per_line} caracteres "
+                    f"(re-wrap/split balanceado previo al QA Gate)."
+                )
+                warnings.append(warn_msg)
+                log.warning("Subtitles QA WARN: %s", warn_msg)
+        except Exception as exc:
+            log.warning("Subtitles QA: no se pudo auto-reparar `%s` (%s).", path.name, exc)
+
     try:
         cues = parse_subtitle_cues(path)
     except Exception as exc:
-        return 0, [f"`{path.name}` corrupto o malformado: {exc}"], []
+        return 0, [f"`{path.name}` corrupto o malformado: {exc}"], warnings
 
     if not cues:
-        return 0, [f"`{path.name}` no contiene ningún bloque de diálogo."], []
+        return 0, [f"`{path.name}` no contiene ningún bloque de diálogo."], warnings
 
+    is_srt = path.suffix.lower() == ".srt"
     prev_end_ms = -1
     for cue in cues:
         if cue.end_ms <= cue.start_ms:
@@ -632,12 +934,19 @@ def _validate_single_subtitle_file(
             )
 
         for ln_idx, ln in enumerate(non_empty_lines, start=1):
-            # Permitir únicamente si es una sola palabra indivisible más larga que max_chars_per_line
-            if len(ln) > max_chars_per_line and " " in ln:
+            if len(ln) > hard_max_chars_per_line and " " in ln:
                 errors.append(
-                    f"`{path.name}` cue #{cue.index} línea {ln_idx}: excede {max_chars_per_line} caracteres "
-                    f"({len(ln)} chars: {ln[:48]!r})."
+                    f"`{path.name}` cue #{cue.index} línea {ln_idx}: línea sin envolver excede "
+                    f"{hard_max_chars_per_line} caracteres (límite {max_chars_per_line} caracteres, "
+                    f"actual {len(ln)} chars: {ln[:48]!r})."
                 )
+            elif len(ln) > max_chars_per_line:
+                warn_msg = (
+                    f"`{path.name}` cue #{cue.index} línea {ln_idx}: desborde leve de longitud "
+                    f"({len(ln)} chars > {max_chars_per_line}: {ln[:48]!r})."
+                )
+                warnings.append(warn_msg)
+                log.warning("Subtitles QA WARN: %s", warn_msg)
 
         joined = " ".join(non_empty_lines)
         noise_hit = _SUB_NOISE_TAG_RE.search(joined)
@@ -649,6 +958,14 @@ def _validate_single_subtitle_file(
         if punct_hit:
             errors.append(
                 f"`{path.name}` cue #{cue.index}: contiene signo prohibido ({punct_hit.group(0)!r}) en {joined[:48]!r}."
+            )
+        if is_srt and _SRT_RAW_ASS_TAG_RE.search(joined):
+            errors.append(
+                f"`{path.name}` cue #{cue.index}: contiene markup ASS crudo/roto en {joined[:48]!r}."
+            )
+        elif _SUB_BROKEN_MARKUP_RE.search(joined):
+            errors.append(
+                f"`{path.name}` cue #{cue.index}: contiene markup roto en {joined[:48]!r}."
             )
         md_hits = detect_markdown_syntax(joined)
         if md_hits:
@@ -695,16 +1012,20 @@ def run_subtitles_qa_gate(
     audio_path: str | Path | None = None,
     max_lines: int = DEFAULT_SUBTITLE_MAX_LINES,
     max_chars_per_line: int = DEFAULT_SUBTITLE_MAX_CHARS_PER_LINE,
+    hard_max_chars_per_line: int = DEFAULT_SUBTITLE_HARD_MAX_CHARS_PER_LINE,
     max_speech_gap_sec: float = DEFAULT_SUBTITLE_MAX_SPEECH_GAP_SEC,
     active_audio_threshold_db: float = DEFAULT_ACTIVE_AUDIO_THRESHOLD_DBFS,
     check_audio_gaps: bool = True,
+    auto_repair: bool = True,
     logger: Any = None,
 ) -> SubtitleQAReport:
     """Subtitles QA Gate post-Whisper / pre-render para canales con subtítulos activos.
 
-    Valida timestamps no invertidos/solapados, <= 2 líneas, <= 42 caracteres/línea,
-    cobertura contra señal activa (> -35 dBFS en huecos > 2.5s) y ausencia de tokens
-    rotos, `[Music]`, Markdown, `;` o `—`. Lanza `SubtitlesQAGateError` ante fallo.
+    Auto-repara primero cualquier cue de 1-2 líneas que exceda `max_chars_per_line` (42),
+    emite `WARNING` ante desbordes leves residuales (43–65 chars o palabra suelta larga)
+    y reserva `HARD_FAIL` únicamente para errores estructurales graves: archivo vacío,
+    timestamps invertidos/solapados, cues con >= 3 líneas, líneas sin envolver > 65 chars,
+    huecos activos sin subtítulos o basura cruda (`[Music]`, Markdown, `;`, `—`, markup roto).
     """
     log = logger or get_logger(__name__)
     report = SubtitleQAReport()
@@ -728,10 +1049,13 @@ def run_subtitles_qa_gate(
             audio_path=wav_path,
             max_lines=max_lines,
             max_chars_per_line=max_chars_per_line,
+            hard_max_chars_per_line=hard_max_chars_per_line,
             max_speech_gap_sec=max_speech_gap_sec,
             active_audio_threshold_db=active_audio_threshold_db,
             # Verificar cobertura contra audio una sola vez (en el primer archivo) para evitar duplicar alertas
             check_audio_gaps=check_audio_gaps and (idx == 0),
+            auto_repair=auto_repair,
+            logger=log,
         )
         total_cues = max(total_cues, cues_n)
         report.errors.extend(errs)
@@ -744,8 +1068,9 @@ def run_subtitles_qa_gate(
         raise SubtitlesQAGateError(f"SUBTITLES_QA_GATE_FAILED: {detail}")
 
     log.info(
-        "Subtitles QA Gate OK (%d cue(s) validados en %s).",
+        "Subtitles QA Gate OK (%d cue(s) validados en %s, warnings=%d).",
         report.cue_count,
         ", ".join(Path(f).name for f in report.subtitle_files),
+        len(report.warnings),
     )
     return report

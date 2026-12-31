@@ -37,7 +37,9 @@ DEFAULT_OLLAMA_MAX_CTX = 16384
 DEFAULT_OLLAMA_CTX_TIERS: tuple[int, ...] = (8192, 12288, 16384)
 DEFAULT_OLLAMA_SAFETY_MARGIN = 512
 DEFAULT_OLLAMA_PRESSURE_WARN_RATIO = 0.70
-DEFAULT_OLLAMA_REQUEST_TIMEOUT_SEC = 180.0
+DEFAULT_OLLAMA_CHUNK_TIMEOUT_SEC = 90.0
+DEFAULT_OLLAMA_TOTAL_TIMEOUT_SEC = 480.0
+DEFAULT_OLLAMA_REQUEST_TIMEOUT_SEC = DEFAULT_OLLAMA_TOTAL_TIMEOUT_SEC
 DEFAULT_REMOTE_REQUEST_TIMEOUT_SEC = 120.0
 DEFAULT_OLLAMA_VRAM_RELEASE_TIMEOUT_SEC = 10.0
 DEFAULT_LOCAL_NUM_CTX_STEP = 4096
@@ -364,6 +366,11 @@ def unload_ollama_models_for_vram_hygiene(
 class LLMTimeoutError(TimeoutError):
     """Error lanzado cuando una llamada al proveedor LLM excede el timeout configurado."""
 
+    def __init__(self, message: str, *, partial_chars: int = 0, partial_text: str = "") -> None:
+        super().__init__(message)
+        self.partial_chars = int(partial_chars)
+        self.partial_text = str(partial_text or "")
+
 
 class LLMJSONError(ValueError):
     """Error lanzado cuando el LLM no devuelve JSON válido tras los reintentos."""
@@ -605,10 +612,25 @@ def extract_json_payload(raw_text: str) -> Any:
             return parsed
 
     # 4. Escaneo incremental con JSONDecoder.raw_decode
+    # IMPORTANTE: si el payload ya arranca con `{` o `[` (JSON de nivel raíz) y falló
+    # en los pasos 1-3 (típico ante truncamiento `finish_reason=length`), NO descender
+    # a sub-objetos internos como `"fact_sheet": {...}` porque devolvería un hijo
+    # parcial como si fuera la raíz y provocaría falsos `extra_forbidden`.
     decoder = json.JSONDecoder()
     for variant in (unwrapped, _strip_trailing_commas(unwrapped)):
+        stripped_leading = variant.lstrip()
+        if stripped_leading.startswith(("{", "[")):
+            first_idx = len(variant) - len(stripped_leading)
+            try:
+                parsed, _ = decoder.raw_decode(variant, first_idx)
+                return parsed
+            except json.JSONDecodeError:
+                continue
         for idx, ch in enumerate(variant):
             if ch not in "{[":
+                continue
+            prefix = variant[:idx].rstrip()
+            if prefix.endswith((",", '":')):
                 continue
             try:
                 parsed, _ = decoder.raw_decode(variant, idx)
@@ -745,6 +767,7 @@ class OpenAICompatibleLLM(LLMProvider):
         max_json_retries: int = DEFAULT_MAX_JSON_RETRIES,
         max_empty_retries: int = DEFAULT_MAX_EMPTY_RETRIES,
         timeout: float | None = None,
+        chunk_timeout: float | None = None,
         keep_alive: str | int | None = None,
         input_cost_per_1m: float | None = None,
         output_cost_per_1m: float | None = None,
@@ -758,16 +781,32 @@ class OpenAICompatibleLLM(LLMProvider):
         if timeout is not None:
             resolved_timeout = float(timeout)
         else:
-            ollama_env_to = _env_float("OLLAMA_REQUEST_TIMEOUT_SEC") if is_local_host else None
+            ollama_total_env = (
+                (_env_float("OLLAMA_TIMEOUT_SECONDS") or _env_float("OLLAMA_REQUEST_TIMEOUT_SEC"))
+                if is_local_host
+                else None
+            )
             generic_env_to = _env_float("LLM_REQUEST_TIMEOUT_SEC")
-            if ollama_env_to is not None and ollama_env_to > 0:
-                resolved_timeout = ollama_env_to
+            if ollama_total_env is not None and ollama_total_env > 0:
+                resolved_timeout = ollama_total_env
             elif generic_env_to is not None and generic_env_to > 0:
                 resolved_timeout = generic_env_to
             else:
                 resolved_timeout = (
-                    DEFAULT_OLLAMA_REQUEST_TIMEOUT_SEC if is_local_host else DEFAULT_REMOTE_REQUEST_TIMEOUT_SEC
+                    DEFAULT_OLLAMA_TOTAL_TIMEOUT_SEC if is_local_host else DEFAULT_REMOTE_REQUEST_TIMEOUT_SEC
                 )
+        if chunk_timeout is not None:
+            resolved_chunk_timeout = float(chunk_timeout)
+        else:
+            chunk_env_to = _env_float("OLLAMA_CHUNK_TIMEOUT_SECONDS") if is_local_host else None
+            resolved_chunk_timeout = (
+                chunk_env_to
+                if (chunk_env_to is not None and chunk_env_to > 0)
+                else DEFAULT_OLLAMA_CHUNK_TIMEOUT_SEC
+            )
+        self.ollama_chunk_timeout = (
+            min(resolved_chunk_timeout, resolved_timeout) if resolved_timeout > 0 else resolved_chunk_timeout
+        )
         self.model = resolve_model_for_task(None, explicit_model=model)
         self.structured_model = resolve_model_for_task(
             "structured",
@@ -897,10 +936,12 @@ class OpenAICompatibleLLM(LLMProvider):
         payload: dict[str, Any] = {
             "model": model_name,
             "messages": messages,
-            "stream": False,
+            "stream": True,
             "options": options,
         }
-        if self.keep_alive is not None:
+        # Nunca enviar `keep_alive: 0` dentro de una llamada sucesiva de `/api/chat`:
+        # la descarga de VRAM se hace explícitamente al final de toda la etapa (`unload_active_models`).
+        if self.keep_alive is not None and str(self.keep_alive).strip() != "0":
             payload["keep_alive"] = self.keep_alive
         if include_think_false:
             payload["think"] = False
@@ -911,63 +952,130 @@ class OpenAICompatibleLLM(LLMProvider):
             elif fmt_type == "json_object":
                 payload["format"] = "json"
 
+        chunk_timeout_s = max(0.05, float(self.ollama_chunk_timeout))
+        total_timeout_s = max(chunk_timeout_s, float(self.timeout))
         http_timeout = httpx.Timeout(
-            connect=min(10.0, self.timeout),
-            read=self.timeout,
-            write=min(30.0, self.timeout),
-            pool=min(10.0, self.timeout),
+            connect=min(10.0, chunk_timeout_s),
+            read=chunk_timeout_s,
+            write=min(30.0, chunk_timeout_s),
+            pool=min(10.0, chunk_timeout_s),
         )
+        content_parts: list[str] = []
+        final_chunk: dict[str, Any] = {}
+        req_started_at = time.monotonic()
+
         try:
-            resp = httpx.post(endpoint, json=payload, timeout=http_timeout)
+            with httpx.stream("POST", endpoint, json=payload, timeout=http_timeout) as resp:
+                if resp.status_code == 400:
+                    raw_err_bytes = resp.read()
+                    err_text = raw_err_bytes.decode("utf-8", errors="replace") if raw_err_bytes else ""
+                    err_body: Any = None
+                    try:
+                        err_body = json.loads(err_text)
+                        err_msg = err_body.get("error") if isinstance(err_body, dict) else err_text
+                    except Exception:
+                        err_msg = err_text
+                    self._logger.error(
+                        "Ollama /api/chat HTTP 400: model=%s prompt_chars=%d est_tokens=%d num_ctx=%s max_tokens=%s error=%s",
+                        model_name,
+                        prompt_chars,
+                        est_tokens,
+                        local_num_ctx,
+                        max_tokens,
+                        err_msg,
+                    )
+                    fake_resp = SimpleNamespace(
+                        status_code=400,
+                        headers=getattr(resp, "headers", {}),
+                        history=[],
+                        next_request=None,
+                        request=SimpleNamespace(headers={}),
+                    )
+                    raise BadRequestError(
+                        f"Error code: 400 - {err_msg} (prompt_chars={prompt_chars}, est_tokens={est_tokens}, num_ctx={local_num_ctx})",
+                        response=fake_resp,
+                        body=err_body,
+                    )
+                resp.raise_for_status()
+
+                for raw_line in resp.iter_lines():
+                    elapsed_total = time.monotonic() - req_started_at
+                    if elapsed_total > total_timeout_s:
+                        partial_text = "".join(content_parts)
+                        self._logger.error(
+                            "Ollama /api/chat TOTAL TIMEOUT (%.1fs > %.1fs): model=%s partial_chars=%d "
+                            "prompt_chars=%d est_tokens=%d num_ctx=%s max_tokens=%s",
+                            elapsed_total,
+                            total_timeout_s,
+                            model_name,
+                            len(partial_text),
+                            prompt_chars,
+                            est_tokens,
+                            local_num_ctx,
+                            max_tokens,
+                        )
+                        raise LLMTimeoutError(
+                            f"Ollama /api/chat excedió el timeout total de {total_timeout_s:.1f}s para `{model_name}` "
+                            f"(partial_chars={len(partial_text)}, prompt_chars={prompt_chars}, est_tokens={est_tokens}, num_ctx={local_num_ctx}).",
+                            partial_chars=len(partial_text),
+                            partial_text=partial_text,
+                        )
+                    line = (raw_line or "").strip()
+                    if not line:
+                        continue
+                    chunk = json.loads(line)
+                    if isinstance(chunk, dict):
+                        msg_chunk = chunk.get("message") or {}
+                        piece = msg_chunk.get("content") or ""
+                        if piece:
+                            content_parts.append(str(piece))
+                        if chunk.get("done") is True:
+                            final_chunk = chunk
+                            break
+        except LLMTimeoutError:
+            raise
         except httpx.TimeoutException as exc:
+            partial_text = "".join(content_parts)
+            elapsed_total = time.monotonic() - req_started_at
             self._logger.error(
-                "Ollama /api/chat TIMEOUT (%.1fs): model=%s prompt_chars=%d est_tokens=%d num_ctx=%s max_tokens=%s",
-                self.timeout,
+                "Ollama /api/chat CHUNK TIMEOUT (chunk=%.1fs, total=%.1fs, elapsed=%.1fs): "
+                "model=%s partial_chars=%d prompt_chars=%d est_tokens=%d num_ctx=%s max_tokens=%s",
+                chunk_timeout_s,
+                total_timeout_s,
+                elapsed_total,
                 model_name,
+                len(partial_text),
                 prompt_chars,
                 est_tokens,
                 local_num_ctx,
                 max_tokens,
             )
             raise LLMTimeoutError(
-                f"Ollama /api/chat excedió el timeout de {self.timeout:.1f}s para `{model_name}` "
-                f"(prompt_chars={prompt_chars}, est_tokens={est_tokens}, num_ctx={local_num_ctx})."
+                f"Ollama /api/chat excedió el timeout de chunk ({chunk_timeout_s:.1f}s; total={total_timeout_s:.1f}s) "
+                f"para `{model_name}` (partial_chars={len(partial_text)}, prompt_chars={prompt_chars}, "
+                f"est_tokens={est_tokens}, num_ctx={local_num_ctx}).",
+                partial_chars=len(partial_text),
+                partial_text=partial_text,
             ) from exc
-        if resp.status_code == 400:
-            err_body: Any = None
-            try:
-                err_body = resp.json()
-                err_msg = err_body.get("error") if isinstance(err_body, dict) else resp.text
-            except Exception:
-                err_msg = resp.text
-            self._logger.error(
-                "Ollama /api/chat HTTP 400: model=%s prompt_chars=%d est_tokens=%d num_ctx=%s max_tokens=%s error=%s",
-                model_name,
-                prompt_chars,
-                est_tokens,
-                local_num_ctx,
-                max_tokens,
-                err_msg,
-            )
-            fake_resp = SimpleNamespace(
-                status_code=400,
-                headers=getattr(resp, "headers", {}),
-                history=[],
-                next_request=None,
-                request=SimpleNamespace(headers={}),
-            )
-            raise BadRequestError(
-                f"Error code: 400 - {err_msg} (prompt_chars={prompt_chars}, est_tokens={est_tokens}, num_ctx={local_num_ctx})",
-                response=fake_resp,
-                body=err_body,
-            )
-        resp.raise_for_status()
-        data = resp.json()
-        msg = data.get("message") or {}
-        content = msg.get("content") or ""
-        done_reason = data.get("done_reason") or ("stop" if data.get("done") else None)
+
+        content = "".join(content_parts)
+        done_reason = final_chunk.get("done_reason") or ("stop" if final_chunk.get("done") else None)
+        load_s = float(final_chunk.get("load_duration") or 0) / 1e9
+        prompt_eval_s = float(final_chunk.get("prompt_eval_duration") or 0) / 1e9
+        eval_s = float(final_chunk.get("eval_duration") or 0) / 1e9
+        eval_tokens = int(final_chunk.get("eval_count") or 0)
+        tok_per_s = (eval_tokens / eval_s) if eval_s > 0 else 0.0
+        self._logger.info(
+            "Ollama /api/chat OK: model=%s load_s=%.2f prompt_eval_s=%.2f eval_tokens=%d tok_per_s=%.1f done_reason=%s",
+            final_chunk.get("model") or model_name,
+            load_s,
+            prompt_eval_s,
+            eval_tokens,
+            tok_per_s,
+            done_reason or "unknown",
+        )
         return SimpleNamespace(
-            model=data.get("model") or model_name,
+            model=final_chunk.get("model") or model_name,
             choices=[
                 SimpleNamespace(
                     message=SimpleNamespace(content=content),
@@ -975,8 +1083,8 @@ class OpenAICompatibleLLM(LLMProvider):
                 )
             ],
             usage=SimpleNamespace(
-                prompt_tokens=int(data.get("prompt_eval_count") or 0),
-                completion_tokens=int(data.get("eval_count") or 0),
+                prompt_tokens=int(final_chunk.get("prompt_eval_count") or 0),
+                completion_tokens=eval_tokens,
             ),
         )
 
@@ -1290,10 +1398,11 @@ class OpenAICompatibleLLM(LLMProvider):
             )
             system_content = f"{system}\n\nJSON_SCHEMA:\n{schema_json}"
 
-        messages: list[dict[str, str]] = [
+        base_messages: list[dict[str, str]] = [
             {"role": "system", "content": system_content},
             {"role": "user", "content": prompt},
         ]
+        messages: list[dict[str, str]] = list(base_messages)
 
         total_input_tokens = 0
         total_output_tokens = 0
@@ -1341,44 +1450,63 @@ class OpenAICompatibleLLM(LLMProvider):
                 f"[{m.get('role', 'msg').upper()}]\n{m.get('content', '')}" for m in messages
             )
 
-            try:
-                completion = self._call_with_format_fallback(
-                    messages,
-                    model_name=target_model,
-                    temperature=attempt_temperature,
-                    max_tokens=effective_max_tokens,
-                    json_schema=json_schema,
-                    top_p=eff_top_p,
-                    min_p=eff_min_p,
-                    frequency_penalty=eff_frequency_penalty,
-                    presence_penalty=eff_presence_penalty,
-                    repeat_penalty=eff_repeat_penalty,
-                    num_ctx_override=eff_num_ctx_override,
-                    seed=seed,
-                )
-            except Exception as call_exc:
-                if self.debug_dir is not None:
-                    stage_tag = (
-                        f"{self.debug_stage}_{json_schema.__name__}"
-                        if json_schema is not None
-                        else self.debug_stage
-                    )
-                    save_llm_debug_dump(
-                        self.debug_dir,
-                        stage=stage_tag,
-                        attempt=attempt,
-                        model=target_model,
-                        prompt_text=combined_prompt_for_debug,
-                        raw_response="",
-                        error=f"{type(call_exc).__name__}: {call_exc}",
-                        prompt_chars=cur_prompt_chars,
-                        est_tokens=cur_est_tokens,
-                        num_ctx=eff_num_ctx_override,
-                        max_tokens=effective_max_tokens,
+            timeout_retries_used = 0
+            while True:
+                try:
+                    completion = self._call_with_format_fallback(
+                        messages,
+                        model_name=target_model,
                         temperature=attempt_temperature,
-                        schema_name=json_schema.__name__ if json_schema is not None else None,
+                        max_tokens=effective_max_tokens,
+                        json_schema=json_schema,
+                        top_p=eff_top_p,
+                        min_p=eff_min_p,
+                        frequency_penalty=eff_frequency_penalty,
+                        presence_penalty=eff_presence_penalty,
+                        repeat_penalty=eff_repeat_penalty,
+                        num_ctx_override=eff_num_ctx_override,
+                        seed=seed,
                     )
-                raise
+                    break
+                except Exception as call_exc:
+                    partial_chars_emitted = int(getattr(call_exc, "partial_chars", 0) or 0)
+                    partial_text_emitted = str(getattr(call_exc, "partial_text", "") or "")
+                    if self.debug_dir is not None:
+                        stage_tag = (
+                            f"{self.debug_stage}_{json_schema.__name__}"
+                            if json_schema is not None
+                            else self.debug_stage
+                        )
+                        save_llm_debug_dump(
+                            self.debug_dir,
+                            stage=stage_tag,
+                            attempt=attempt + timeout_retries_used,
+                            model=target_model,
+                            prompt_text=combined_prompt_for_debug,
+                            raw_response=partial_text_emitted,
+                            error=f"{type(call_exc).__name__}: {call_exc}",
+                            prompt_chars=cur_prompt_chars,
+                            est_tokens=cur_est_tokens,
+                            num_ctx=eff_num_ctx_override,
+                            max_tokens=effective_max_tokens,
+                            temperature=attempt_temperature,
+                            schema_name=json_schema.__name__ if json_schema is not None else None,
+                        )
+                    if (
+                        isinstance(call_exc, (LLMTimeoutError, TimeoutError))
+                        and json_schema is not None
+                        and timeout_retries_used < 1
+                    ):
+                        timeout_retries_used += 1
+                        self._logger.warning(
+                            "Timeout en llamada estructurada (%s, model=%s, partial_chars=%d antes de cortarse); "
+                            "ejecutando 1 reintento automático...",
+                            json_schema.__name__,
+                            target_model,
+                            partial_chars_emitted,
+                        )
+                        continue
+                    raise
 
             first_choice = completion.choices[0] if completion.choices else None
             raw_content = (first_choice.message.content or "") if first_choice is not None else ""
@@ -1520,7 +1648,11 @@ class OpenAICompatibleLLM(LLMProvider):
                     max_attempts,
                     json_schema.__name__,
                 )
-                messages.append({"role": "assistant", "content": raw_text})
+                # Reemplazar historial de reintentos previos para no apilar respuestas JSON
+                # grandes y agotar `num_ctx` (dejando sin presupuesto de salida al modelo local).
+                messages = list(base_messages)
+                if not is_local or len(raw_text) <= 1800:
+                    messages.append({"role": "assistant", "content": raw_text})
                 messages.append(
                     {
                         "role": "user",
@@ -1530,6 +1662,13 @@ class OpenAICompatibleLLM(LLMProvider):
                         ),
                     }
                 )
+                if is_local:
+                    _, retry_est_tokens = _estimate_prompt_tokens(messages)
+                    eff_num_ctx_override, effective_max_tokens = resolve_ollama_num_ctx_and_max_tokens(
+                        retry_est_tokens,
+                        effective_max_tokens,
+                        configured_num_ctx=self.num_ctx,
+                    )
 
         if json_schema is None:
             reason_info = f" (finish_reason={last_finish_reason})" if last_finish_reason is not None else ""

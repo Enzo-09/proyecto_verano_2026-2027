@@ -27,7 +27,7 @@ REGLAS ESTRICTAS DE DOCUMENTAL EN ESPAÑOL:
    - Sanidad aritmética y causal: prohibido usar `"al año siguiente"` / `"el año siguiente"` salvo que `año_nuevo == año_anterior + 1`, y verificar siempre dirección causal (quién parte a buscar ayuda vs. quién regresa a rescatar).
 5. PUNTUACIÓN AMIGABLE PARA TTS: evita paréntesis anidados, exceso de rayas (—) y abreviaturas ambiguas (usa "número", "kilómetros", "años", "metros").
 
-ESQUEMA JSON:
+ESQUEMA JSON (respeta EXACTAMENTE la jerarquía de claves: `exact_location`, `key_people`, `entities`, `key_dates`, `confirmed_facts`, `core_mysteries` y `forbidden_tangents` van ÚNICAMENTE dentro de `fact_sheet`, NUNCA en la raíz ni dentro de `story_bible`; si una lista opcional como `do_not_reveal_yet`, `do_not_cover_yet`, `exclusive_facts`, `key_dates` o `verified_quotes` no tiene elementos, usa `[]` y NUNCA `[""]`):
 {
   "working_topic": "string",
   "era_and_setting": "string",

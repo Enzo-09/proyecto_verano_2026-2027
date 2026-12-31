@@ -67,19 +67,19 @@ script:
   forbidden_patterns:
     - '\b(?:en|hacia|durante|desde)\s+(?:el\s+a[ñn]o\s+)?1[0-8]\d{2}\b'
     - '\b(?:en|hacia|durante)\s+19[0-8]\d\b'
-    - '\bsiglo\s+(?:[ivxlcdm]+|\d+)\b'
+    - '\bsiglo\s+(?:xx|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|viii|vii|vi|v|iv|iii|ii|i|1\d|20|[1-9])\b'
     - '\b(?:seg[uú]n\s+los\s+historiadores|fuentes\s+enciclop[eé]dicas|registro\s+arqueol[oó]gico)\b'
 
 llm:
   provider: openai
   model: null
-  temperature: 0.78
-  max_tokens: 4200
+  temperature: 0.70
+  max_tokens: 4800
 
 tts_provider: edge
 tts:
   # Voz expresiva y narrativa en español latinoamericano (fallback offline Kokoro ONNX: em_alex @ 0.98x)
-  # Velocidad 1.02x + pausas ágiles 300-480ms (oración), 680-1000ms (párrafo) y 500-780ms (escena)
+  # Velocidad 1.02x + pausas ágiles estilo Reddit story: 250-400ms (oración), 350-500ms (párrafo) y 700-900ms (cambio de escena/giro)
   provider: edge
   voice: es-CO-GonzaloNeural
   speed: 1.02
@@ -87,14 +87,14 @@ tts:
   voice_rotation: fixed
   pacing_profile: archive_documentary
   sentence_pause_ms_range:
-    - 300
-    - 480
+    - 250
+    - 400
   paragraph_pause_ms_range:
-    - 420
-    - 620
+    - 350
+    - 500
   scene_pause_ms_range:
-    - 450
-    - 650
+    - 700
+    - 900
 
 audio:
   ambient_track: assets/music/demo_ambient.wav

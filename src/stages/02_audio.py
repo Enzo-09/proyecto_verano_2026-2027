@@ -21,6 +21,7 @@ from src.audio_master import (
     CONFESIONES_MAX_SILENCE_SEC,
     DEFAULT_AMBIENT_DIR,
     MASTER_AUDIO_FILENAME,
+    RELATOS_MAX_INTRA_SCENE_SILENCE_SEC,
     SLEEP_CONTINUOUS_BED_TARGET_LUFS,
     VOICE_CLEAN_FILENAME,
     concat_scene_clips,
@@ -32,9 +33,22 @@ from src.audio_master import (
     synthesize_script_scenes,
     trim_dead_silences_wav,
 )
-from src.checkpoints import compute_stage_input_hash, record_stage_status
+from src.checkpoints import (
+    compute_stage_input_components,
+    diff_stage_input_components,
+    format_stale_checkpoint_message,
+    hash_input_components,
+    is_stage_checkpoint_valid,
+    load_stage_status,
+    record_stage_status,
+)
 from src.db import create_job, get_job, init_db, update_job_stage
-from src.media_qa_gate import run_audio_clips_qa_gate, run_subtitles_qa_gate
+from src.media_qa_gate import (
+    DEFAULT_SAFE_PEAK_CEILING_DBFS,
+    normalize_wav_peak_ceiling,
+    run_audio_clips_qa_gate,
+    run_subtitles_qa_gate,
+)
 from src.models import (
     AudioManifest,
     ChannelConfig,
@@ -241,8 +255,10 @@ def run_audio_stage(
     smoke: bool = False,
     force: bool = False,
     subtitles_only: bool = False,
+    ignore_stale_checkpoint: bool = False,
     runs_dir: str | Path = "runs",
     channels_dir: str | Path = "channels",
+    prompts_dir: str | Path = "prompts",
     ambient_dir: str | Path = DEFAULT_AMBIENT_DIR,
     db_path: str | Path | None = None,
     tts: TTSProvider | None = None,
@@ -258,22 +274,67 @@ def run_audio_stage(
     logger = get_logger(__name__)
     init_db(db_path)
 
-    effective_test_mode = bool(test_mode or smoke)
-    test_mode = effective_test_mode
-
     run_dir = Path(runs_dir) / job_id
+    prior_status = load_stage_status(run_dir)
+    if prior_status is not None:
+        script_entry = prior_status.stages.get("script")
+        if script_entry is not None and (script_entry.status != "completed" or script_entry.error):
+            raise RuntimeError(
+                f"La etapa `script` no está completada en `stage_status.json` "
+                f"(status={script_entry.status}, error={script_entry.error!r}). "
+                "Re-ejecutá la etapa `script` antes de pasar a `audio`."
+            )
     script_path = run_dir / SCRIPT_FILENAME
     if not script_path.is_file():
         raise FileNotFoundError(f"Guion no encontrado: {script_path}. Ejecutá primero la etapa `script`.")
 
     script = load_json_model(ScriptDocument, script_path)
     resolved_channel = channel_cfg
+    job_run_cfg = None
     if resolved_channel is None:
-        resolved_channel, _ = load_effective_channel_config(
+        resolved_channel, job_run_cfg = load_effective_channel_config(
             run_dir,
             script.channel_id,
             channels_dir=channels_dir,
         )
+    else:
+        job_run_cfg = load_job_run_config(run_dir)
+
+    effective_test_mode = bool(
+        smoke or test_mode or (job_run_cfg.test_mode if job_run_cfg is not None else False)
+    )
+    test_mode = effective_test_mode
+
+    if prior_status is not None:
+        script_entry_hash = prior_status.stages.get("script")
+        if script_entry_hash is not None:
+            expected_script_components = compute_stage_input_components(
+                "script",
+                run_dir,
+                resolved_channel,
+                test_mode=test_mode,
+                smoke=smoke,
+                prompts_dir=prompts_dir,
+                channels_dir=channels_dir,
+            )
+            expected_script_hash = hash_input_components(expected_script_components)
+            if script_entry_hash.input_hash != expected_script_hash:
+                diff = diff_stage_input_components(
+                    "script",
+                    stored_hash=script_entry_hash.input_hash,
+                    stored_components=script_entry_hash.input_components,
+                    current_hash=expected_script_hash,
+                    current_components=expected_script_components,
+                )
+                stale_msg = format_stale_checkpoint_message(diff, next_stage="audio")
+                if ignore_stale_checkpoint:
+                    logger.warning(
+                        "Job %s: continuando con `--ignore-stale-checkpoint`.\n%s",
+                        job_id,
+                        stale_msg,
+                    )
+                else:
+                    raise RuntimeError(stale_msg)
 
     voice_clean_path = run_dir / VOICE_CLEAN_FILENAME
     master_path = run_dir / MASTER_AUDIO_FILENAME
@@ -282,13 +343,14 @@ def run_audio_stage(
     subtitles_path = run_dir / SUBTITLES_FILENAME
     captions_srt_path = run_dir / CAPTIONS_SRT_FILENAME
 
-    tts_input_hash = compute_stage_input_hash(
+    tts_input_components = compute_stage_input_components(
         "tts",
         run_dir,
         resolved_channel,
         test_mode=test_mode,
         smoke=smoke,
     )
+    tts_input_hash = hash_input_components(tts_input_components)
 
     if subtitles_only:
         if not (voice_clean_path.is_file() and master_path.is_file() and manifest_path.is_file()):
@@ -297,13 +359,14 @@ def run_audio_stage(
                 f"`{master_path.name}` y `{manifest_path.name}` en `{run_dir}`."
             )
         existing_manifest = load_json_model(AudioManifest, manifest_path)
-        subs_input_hash = compute_stage_input_hash(
+        subs_input_components = compute_stage_input_components(
             "subtitles",
             run_dir,
             resolved_channel,
             test_mode=test_mode,
             smoke=smoke,
         )
+        subs_input_hash = hash_input_components(subs_input_components)
         align_fn = aligner or align_audio_with_whisper
         try:
             whisper_language = (resolved_channel.language or script.language or "en").strip()
@@ -359,6 +422,7 @@ def run_audio_stage(
                 stage="subtitles",
                 status="completed",
                 input_hash=subs_input_hash,
+                input_components=subs_input_components,
                 output_files=[TIMESTAMPS_FILENAME, SUBTITLES_FILENAME, CAPTIONS_SRT_FILENAME],
             )
             return AudioStageResult(
@@ -380,27 +444,39 @@ def run_audio_stage(
                 stage="subtitles",
                 status="failed",
                 input_hash=subs_input_hash,
+                input_components=subs_input_components,
                 output_files=[],
                 error=str(exc)[:1000],
             )
             raise
 
-    if not force:
-        existing = _try_load_existing_outputs(
-            job_id=job_id,
-            voice_clean_path=voice_clean_path,
-            master_path=master_path,
-            manifest_path=manifest_path,
-            timestamps_path=timestamps_path,
-            subtitles_path=subtitles_path,
-            captions_srt_path=captions_srt_path,
-        )
-        if existing is not None:
-            logger.info(
-                "Etapa 02 omitida (idempotencia): artefactos de audio y subtítulos ya existen y son válidos (%s).",
+    if not force and is_stage_checkpoint_valid(run_dir, "tts", tts_input_hash):
+        subs_input_hash_check = hash_input_components(
+            compute_stage_input_components(
+                "subtitles",
                 run_dir,
+                resolved_channel,
+                test_mode=test_mode,
+                smoke=smoke,
             )
-            return existing
+        )
+        if is_stage_checkpoint_valid(run_dir, "subtitles", subs_input_hash_check):
+            existing = _try_load_existing_outputs(
+                job_id=job_id,
+                voice_clean_path=voice_clean_path,
+                master_path=master_path,
+                manifest_path=manifest_path,
+                timestamps_path=timestamps_path,
+                subtitles_path=subtitles_path,
+                captions_srt_path=captions_srt_path,
+            )
+            if existing is not None:
+                logger.info(
+                    "Etapa 02 omitida (idempotencia verificada vía stage_status.json): "
+                    "artefactos de audio y subtítulos ya existen y son válidos (%s).",
+                    run_dir,
+                )
+                return existing
 
     existing_job = get_job(job_id, db_path=db_path)
     if existing_job is None:
@@ -545,7 +621,19 @@ def run_audio_stage(
             logger=logger,
         )
 
-        # Audio QA Gate post-TTS: verifica integridad, pico <= -1 dBFS, recorta silencios > 1.8s y valida WPM
+        # Auto-limitación / normalización segura (-1.5 dBFS, limit=0.841:level=disabled) de TODOS los
+        # `scene_XXX.wav` (EdgeTTS, Kokoro o caché previa en disco) ANTES del Audio QA Gate.
+        # Solo omite clips con distorsión severa (>= 25 muestras consecutivas o > 0.5% saturadas)
+        # para que el Audio QA Gate los reporte como HARD_FAIL.
+        for clip in clips:
+            normalize_wav_peak_ceiling(
+                clip.wav_path,
+                target_ceiling_dbfs=DEFAULT_SAFE_PEAK_CEILING_DBFS,
+                skip_if_consecutive_clipped=True,
+                logger=logger,
+            )
+
+        # Audio QA Gate post-TTS: verifica integridad, clipping real, recorta silencios > 1.8s y valida WPM
         run_audio_clips_qa_gate(
             script.scenes,
             {clip.scene_id: clip.wav_path for clip in clips},
@@ -554,6 +642,18 @@ def run_audio_stage(
             test_mode=test_mode,
             logger=logger,
         )
+
+        # En `relatos_nocturnos`, acotar silencios muertos intra-escena (> 0.85s) antes de
+        # concatenar escenas para evitar pausas robóticas de 1.5–2.0s tras cada oración
+        # (conservando íntegras las pausas largas de 0.9–1.25s entre escenas).
+        if resolved_channel.channel_mode == "relatos_nocturnos":
+            for clip in clips:
+                trim_dead_silences_wav(
+                    clip.wav_path,
+                    clip.wav_path,
+                    max_silence_sec=RELATOS_MAX_INTRA_SCENE_SILENCE_SEC,
+                    logger=logger,
+                )
 
         logger.info("Job %s: concatenando voz limpia en %s...", job_id, voice_clean_path.name)
         scene_timings, _voice_dur = concat_scene_clips(clips, voice_clean_path, logger=logger)
@@ -623,17 +723,19 @@ def run_audio_stage(
             stage="tts",
             status="completed",
             input_hash=tts_input_hash,
+            input_components=tts_input_components,
             output_files=[VOICE_CLEAN_FILENAME, MASTER_AUDIO_FILENAME, AUDIO_MANIFEST_FILENAME],
         )
 
         active_substage = "subtitles"
-        subs_input_hash = compute_stage_input_hash(
+        subs_input_components = compute_stage_input_components(
             "subtitles",
             run_dir,
             resolved_channel,
             test_mode=test_mode,
             smoke=smoke,
         )
+        subs_input_hash = hash_input_components(subs_input_components)
         whisper_language = (resolved_channel.language or script.language or "en").strip()
         logger.info(
             "Job %s: alineando palabras con Whisper sobre %s (language=%s)...",
@@ -703,6 +805,7 @@ def run_audio_stage(
             stage="subtitles",
             status="completed",
             input_hash=subs_input_hash,
+            input_components=subs_input_components,
             output_files=[TIMESTAMPS_FILENAME, SUBTITLES_FILENAME, CAPTIONS_SRT_FILENAME],
         )
 
@@ -733,11 +836,12 @@ def run_audio_stage(
             skipped=False,
         )
     except Exception as exc:
-        fail_hash = (
-            compute_stage_input_hash("subtitles", run_dir, resolved_channel, test_mode=test_mode, smoke=smoke)
+        fail_components = (
+            compute_stage_input_components("subtitles", run_dir, resolved_channel, test_mode=test_mode, smoke=smoke)
             if active_substage == "subtitles"
-            else tts_input_hash
+            else tts_input_components
         )
+        fail_hash = hash_input_components(fail_components)
         record_stage_status(
             run_dir,
             job_id=job_id,
@@ -745,6 +849,7 @@ def run_audio_stage(
             stage="subtitles" if active_substage == "subtitles" else "tts",
             status="failed",
             input_hash=fail_hash,
+            input_components=fail_components,
             output_files=[],
             error=str(exc)[:1000],
         )

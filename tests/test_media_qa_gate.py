@@ -14,6 +14,9 @@ from src.media_qa_gate import (
     AudioQAGateError,
     SubtitlesQAGateError,
     measure_wav_stats,
+    normalize_wav_peak_ceiling,
+    resolve_critical_wpm_bounds,
+    resolve_wpm_bounds,
     run_audio_clips_qa_gate,
     run_pre_render_audio_qa_gate,
     run_subtitles_qa_gate,
@@ -123,10 +126,10 @@ def test_pre_tts_sanitizer_detects_duplicates_and_rejects_empty_phrases() -> Non
 # ---------------------------------------------------------------------------
 
 
-def test_audio_qa_gate_rejects_clipping_above_minus_1_dbfs(tmp_path: Path) -> None:
+def test_audio_qa_gate_rejects_real_digital_clipping(tmp_path: Path) -> None:
     cfg, _ = load_channel_config("horror_nosleep_en")
-    # Amplitud 0.98 -> pico ~ -0.17 dBFS (> -1.0 dBFS)
-    clip = _write_pcm_wav(tmp_path / "scene_001.wav", _sine_wave(3.0, amplitude=0.98))
+    # Amplitud 1.0 -> pico ~ 0.0 dBFS (>= -0.1 dBFS, saturación digital real)
+    clip = _write_pcm_wav(tmp_path / "scene_001.wav", _sine_wave(3.0, amplitude=1.0))
     scene = Scene(
         scene_id=1,
         narration_text="One two three four five six seven eight.",
@@ -142,6 +145,176 @@ def test_audio_qa_gate_rejects_clipping_above_minus_1_dbfs(tmp_path: Path) -> No
             auto_trim_silences=False,
             test_mode=True,
         )
+
+
+def test_audio_qa_gate_rejects_consecutive_clipped_samples(tmp_path: Path) -> None:
+    cfg, _ = load_channel_config("scifi_hfy_en")
+    samples = _sine_wave(3.0, amplitude=0.25)
+    # Inyectar racha severa de 30 muestras consecutivas en saturación digital real (1.0) (>= 25)
+    samples[1000:1030] = 1.0
+    clip = _write_pcm_wav(tmp_path / "scene_001.wav", samples)
+    scene = Scene(
+        scene_id=1,
+        narration_text="One two three four five six seven eight.",
+        visual_prompt="Night",
+        mood="calm",
+    )
+
+    with pytest.raises(AudioQAGateError, match="Escena 1.*clipping digital real"):
+        run_audio_clips_qa_gate(
+            [scene],
+            {1: clip},
+            channel_cfg=cfg,
+            auto_trim_silences=False,
+            test_mode=True,
+        )
+
+
+def test_audio_qa_gate_auto_normalizes_4_micro_clipped_samples_with_level_disabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.media_qa_gate import measure_wav_clipping_details
+    from src.utils import run_cmd as real_run_cmd
+
+    cfg, _ = load_channel_config("horror_nosleep_en")
+    samples = _sine_wave(3.0, amplitude=0.35)
+    # Micro-pico típico de TTS: 4 muestras consecutivas en 0.00 dBFS (1.0)
+    samples[1200:1204] = 1.0
+    clip = _write_pcm_wav(tmp_path / "scene_005.wav", samples)
+    scene = Scene(
+        scene_id=5,
+        narration_text="One two three four five six seven eight.",
+        visual_prompt="Archive",
+        mood="calm",
+    )
+
+    ffmpeg_af_filters: list[str] = []
+
+    def _spy_run_cmd(cmd: list[str], **kwargs):
+        if cmd and cmd[0] == "ffmpeg" and "-af" in cmd:
+            ffmpeg_af_filters.append(cmd[cmd.index("-af") + 1])
+        return real_run_cmd(cmd, **kwargs)
+
+    monkeypatch.setattr("src.media_qa_gate.run_cmd", _spy_run_cmd)
+
+    report = run_audio_clips_qa_gate(
+        [scene],
+        {5: clip},
+        channel_cfg=cfg,
+        auto_trim_silences=False,
+        test_mode=True,
+    )
+    assert report.ok is True
+    assert report.errors == []
+    assert report.scenes[0].peak_normalized is True
+    assert any("normalizado automáticamente" in w for w in report.warnings)
+    assert any("level=disabled" in af and "alimiter=limit=0.841" in af for af in ffmpeg_af_filters)
+
+    _, peak_after, _, max_consec_after, ratio_after = measure_wav_clipping_details(clip)
+    assert peak_after <= -1.4
+    assert max_consec_after == 0
+    assert ratio_after == 0.0
+
+
+def test_sleep_history_142_wpm_and_minus_0_88_dbfs_normalizes_and_passes(tmp_path: Path) -> None:
+    cfg, _ = load_channel_config("scifi_hfy_en")  # sleep_history: ideal 100-155 WPM, crítico 65-225 WPM
+    assert resolve_wpm_bounds(cfg.channel_mode) == (100.0, 155.0)
+    assert resolve_critical_wpm_bounds(cfg.channel_mode) == (65.0, 225.0)
+    assert 0.88 <= cfg.tts.speed <= 0.92
+
+    # 71 palabras en 30.0s = 142.0 WPM; amplitud 10^(-0.88/20) ~= 0.90365 -> pico -0.88 dBFS
+    amp_minus_0_88 = 10.0 ** (-0.88 / 20.0)
+    clip = _write_pcm_wav(tmp_path / "scene_010.wav", _sine_wave(30.0, amplitude=amp_minus_0_88))
+    _, peak_before, _ = measure_wav_stats(clip)
+    assert -0.92 <= peak_before <= -0.84
+
+    scene = Scene(
+        scene_id=10,
+        narration_text=" ".join(["gentle"] * 71) + ".",
+        visual_prompt="Quiet room at night",
+        mood="calm",
+    )
+
+    report = run_audio_clips_qa_gate(
+        [scene],
+        {10: clip},
+        channel_cfg=cfg,
+        auto_trim_silences=False,
+        enforce_wpm=True,
+        test_mode=False,
+    )
+    assert report.ok is True
+    assert report.errors == []
+    assert len(report.scenes) == 1
+    sc_res = report.scenes[0]
+    assert 141.0 <= sc_res.wpm <= 143.0
+    assert sc_res.peak_normalized is True
+    assert sc_res.peak_dbfs <= -1.45
+    # Solo warning por pico moderado, nunca warning de WPM (142 está dentro de 100-155)
+    assert len(report.warnings) == 1
+    assert "normalizado automáticamente" in report.warnings[0]
+
+    _, peak_after, _ = measure_wav_stats(clip)
+    assert peak_after <= -1.45
+
+
+def test_audio_qa_gate_wpm_separates_ideal_warning_from_critical_hard_fail(tmp_path: Path) -> None:
+    cfg, _ = load_channel_config("scifi_hfy_en")  # sleep_history: ideal 100-155, crítico 65-225
+
+    # 170 WPM (85 palabras en 30s): fuera de ideal (100-155) pero dentro de crítico (65-225) -> WARNING, pasa
+    clip_170 = _write_pcm_wav(tmp_path / "scene_170.wav", _sine_wave(30.0, amplitude=0.25))
+    scene_170 = Scene(scene_id=1, narration_text=" ".join(["word"] * 85) + ".", visual_prompt="Night", mood="calm")
+    rep_170 = run_audio_clips_qa_gate(
+        [scene_170],
+        {1: clip_170},
+        channel_cfg=cfg,
+        auto_trim_silences=False,
+        enforce_wpm=True,
+        test_mode=False,
+    )
+    assert rep_170.ok is True
+    assert any("rango ideal" in w for w in rep_170.warnings)
+
+    # 80 WPM (40 palabras en 30s): fuera de ideal (100-155) pero dentro de crítico (65-225) -> WARNING, pasa
+    clip_80 = _write_pcm_wav(tmp_path / "scene_080.wav", _sine_wave(30.0, amplitude=0.25))
+    scene_80 = Scene(scene_id=2, narration_text=" ".join(["word"] * 40) + ".", visual_prompt="Night", mood="calm")
+    rep_80 = run_audio_clips_qa_gate(
+        [scene_80],
+        {2: clip_80},
+        channel_cfg=cfg,
+        auto_trim_silences=False,
+        enforce_wpm=True,
+        test_mode=False,
+    )
+    assert rep_80.ok is True
+    assert any("rango ideal" in w for w in rep_80.warnings)
+
+    # 55 WPM (27 palabras en 29.45s): < 65 WPM -> HARD_FAIL
+    clip_55 = _write_pcm_wav(tmp_path / "scene_055.wav", _sine_wave(29.45, amplitude=0.25))
+    scene_55 = Scene(scene_id=3, narration_text=" ".join(["word"] * 27) + ".", visual_prompt="Night", mood="calm")
+    with pytest.raises(AudioQAGateError, match="Escena 3.*WPM fuera de rango crítico"):
+        run_audio_clips_qa_gate(
+            [scene_55],
+            {3: clip_55},
+            channel_cfg=cfg,
+            auto_trim_silences=False,
+            enforce_wpm=True,
+            test_mode=False,
+        )
+
+
+def test_normalize_wav_peak_ceiling_caps_minus_0_88_dbfs_to_minus_1_5_dbfs(tmp_path: Path) -> None:
+    amp_minus_0_88 = 10.0 ** (-0.88 / 20.0)
+    clip = _write_pcm_wav(tmp_path / "hot.wav", _sine_wave(2.0, amplitude=amp_minus_0_88))
+    changed, peak_before, peak_after = normalize_wav_peak_ceiling(clip, target_ceiling_dbfs=-1.5)
+    assert changed is True
+    assert -0.92 <= peak_before <= -0.84
+    assert peak_after <= -1.45
+
+    # Idempotencia: segunda llamada no necesita modificar el WAV
+    changed2, _, _ = normalize_wav_peak_ceiling(clip, target_ceiling_dbfs=-1.5)
+    assert changed2 is False
 
 
 def test_audio_qa_gate_rejects_out_of_range_wpm_for_channel_profile(tmp_path: Path) -> None:
@@ -341,3 +514,77 @@ def test_video_stage_blocks_before_render_when_subtitles_qa_fails(tmp_path: Path
             db_path=tmp_path / "test.db",
         )
     assert not (run_dir / "05_final.mp4").exists()
+
+
+def test_subtitles_qa_gate_auto_repairs_43_to_47_char_cues_and_passes_with_warning(tmp_path: Path) -> None:
+    ass_path = tmp_path / "04_subtitles.ass"
+    ass_path.write_text(
+        "[Script Info]\nScriptType: v4.00+\n\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:06:30.96,0:06:34.48,Default,,0,0,0,,According to the Dei\\NGratia's helmsman, James Winchester Morehouse's\n"
+        "Dialogue: 0,0:06:42.58,0:06:46.16,Default,,0,0,0,,distant, this ship was\\Nobserved heading unsteadily before disappearing\n"
+        "Dialogue: 0,0:06:47.26,0:06:50.72,Default,,0,0,0,,adding a layer of intrigue\\Nand prompting speculation regarding potential\n"
+        "Dialogue: 0,0:07:32.60,0:07:36.42,Default,,0,0,0,,his tenure passed without\\Nsignificant incident beyond routine voyages.\n",
+        encoding="utf-8",
+    )
+
+    report = run_subtitles_qa_gate(ass_path, check_audio_gaps=False)
+    assert report.ok is True
+    assert report.errors == []
+    assert any("auto-reparados 4 cue(s)" in w for w in report.warnings)
+
+
+def test_subtitles_qa_gate_warns_on_mild_overflow_and_long_single_word_without_aborting(tmp_path: Path) -> None:
+    srt_path = tmp_path / "mild.srt"
+    srt_path.write_text(
+        "1\n"
+        "00:00:00,500 --> 00:00:03,000\n"
+        "Gratia's helmsman, James Winchester Morehouse's\n\n"
+        "2\n"
+        "00:00:03,200 --> 00:00:05,500\n"
+        "SupercalifragilisticexpialidociousExtraordinarily\n",
+        encoding="utf-8",
+    )
+
+    # Incluso con auto_repair=False, 47 chars (43-54) y palabra suelta larga emiten solo WARNING, nunca HARD_FAIL
+    report = run_subtitles_qa_gate(None, srt_path, check_audio_gaps=False, auto_repair=False)
+    assert report.ok is True
+    assert report.errors == []
+    assert len(report.warnings) == 2
+    assert all("desborde leve" in w for w in report.warnings)
+
+
+def test_subtitles_qa_gate_hard_fails_on_structural_errors_and_broken_markup(tmp_path: Path) -> None:
+    # 1. Línea sin envolver > 65 chars -> HARD_FAIL
+    long_srt = tmp_path / "unwrapped.srt"
+    long_srt.write_text(
+        "1\n"
+        "00:00:00,500 --> 00:00:04,000\n"
+        "This single unwrapped line is definitely way longer than sixty-five characters in total\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SubtitlesQAGateError, match="excede 65 caracteres"):
+        run_subtitles_qa_gate(None, long_srt, check_audio_gaps=False)
+
+    # 2. Markup roto (tag ASS crudo en SRT / llave sin cerrar en ASS) -> HARD_FAIL
+    broken_srt = tmp_path / "broken_markup.srt"
+    broken_srt.write_text(
+        "1\n"
+        "00:00:00,500 --> 00:00:02,000\n"
+        "{\\kf25}Broken karaoke tag in srt\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SubtitlesQAGateError, match="markup"):
+        run_subtitles_qa_gate(None, broken_srt, check_audio_gaps=False)
+
+    # 3. Timestamp invertido -> HARD_FAIL
+    inv_srt = tmp_path / "inverted.srt"
+    inv_srt.write_text(
+        "1\n"
+        "00:00:04,000 --> 00:00:02,000\n"
+        "Inverted cue.\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SubtitlesQAGateError, match="timestamp invertido"):
+        run_subtitles_qa_gate(None, inv_srt, check_audio_gaps=False)
+

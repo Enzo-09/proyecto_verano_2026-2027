@@ -273,11 +273,16 @@ def test_real_case_20261228_002_scenes_1_4_5_caught_by_visual_payload_validator(
     assert any("scene 4 temporal span discrepancy" in e and "1898–1915" in e for e in errors), joined
     assert any("scene 4 year discrepancy" in e and "evidence_bullets[2]" in e for e in errors), joined
 
-    # Escena 5: título contaminado + visual_prompt 1915 vs 1907 + span > 5 años + progresión cronológica hacia atrás y rebobinado
+    # Escena 5: título contaminado + visual_prompt 1915 vs 1907 + span > 5 años + rebobinado de evento ya resuelto
+    # (el retroceso 1916 -> 1901-1909 es <= 25 años dentro del mismo período histórico central -> WARNING, no ERROR)
     assert any("scene 5 chapter_title" in e and "subgenre contamination" in e for e in errors), joined
     assert any("scene 5 year discrepancy" in e and "visual_prompt" in e and "1915" in e for e in errors), joined
-    assert any("scene 5 chronological_progression (backward_year_jump)" in e for e in errors), joined
     assert any("scene 5 chronological_progression (resolved_event_rewind)" in e for e in errors), joined
+    prog_all = detect_consecutive_chronological_progression_issues(script.scenes)
+    assert any(
+        iss.scene_index == 5 and iss.kind == "backward_year_jump" and iss.severity == "warning"
+        for iss in prog_all
+    )
 
 
 def test_chronological_progression_respects_is_flashback_true_in_outline() -> None:
@@ -835,3 +840,301 @@ def test_fake_code_1171_7_in_date_label_stays_hard_fail_while_narration_code_is_
             configured_max_tokens=1024,
             requested_topic=bad_code_script.title,
         )
+
+
+def test_mary_celeste_scene4_1872_to_scene5_1863_1867_in_story_bible_passes_qa_gate_without_error() -> None:
+    """Caso exacto `job 20261230_002`: Scene 4 (1872) -> Scene 5 (1863–1867 antecedentes en Story Bible)
+    debe pasar `QA GATE SCRIPT-FINAL` (`run_script_console_qa_gate`) sin ningún `ERROR` de
+    `chronological_discipline` ni warning truncado de `'Arthur Conan'`.
+    """
+    from src.models import BlueprintBlock, FactSheet, ScriptBlueprint
+    from src.script_guards import (
+        detect_internal_fact_consistency_issues,
+        normalize_story_bible_outline,
+        run_script_console_qa_gate,
+    )
+    from src.utils import load_channel_config
+
+    story_bible = StoryBible(
+        canonical_subject="Mary Celeste",
+        canonical_location="Atlantic Ocean, off the Azores",
+        canonical_timeframe="1860-1885",
+        verified_timeline=[
+            StoryBibleTimelineEntry(date="1861", event="Launched as Amazon in Parrsboro, Nova Scotia."),
+            StoryBibleTimelineEntry(date="1863", event="Parker succeeded by William Thompson as captain until 1867."),
+            StoryBibleTimelineEntry(date="1872", event="Dei Gratia finds Mary Celeste adrift off the Azores."),
+        ],
+        canonical_entities=[
+            "Mary Celeste",
+            "Benjamin Spooner Briggs",
+            "Oliver Deveau",
+            "Dei Gratia",
+            "William Thompson",
+            "Arthur Conan Doyle",
+            "New York City",
+        ],
+        scene_outline=[
+            StoryBibleSceneOutlineItem(
+                scene_index=1,
+                scene_title="Mysterious Departure",
+                narrative_focus="Mary Celeste departs New York City in November 1872.",
+                time_window="1872",
+                events_covered=["Mary Celeste left New York City for Genoa on November 7, 1872."],
+                is_flashback=False,
+            ),
+            StoryBibleSceneOutlineItem(
+                scene_index=2,
+                scene_title="Constructed in Nova Scotia",
+                narrative_focus="Built as Amazon in Nova Scotia in 1860-1861.",
+                time_window="1860–1861",
+                events_covered=["Launched as Amazon in Parrsboro, Nova Scotia, on May 18, 1861."],
+                is_flashback=False,
+            ),
+            StoryBibleSceneOutlineItem(
+                scene_index=3,
+                scene_title="Discovered by Dei Gratia",
+                narrative_focus="Dei Gratia discovers Mary Celeste adrift in December 1872.",
+                time_window="1872",
+                events_covered=["On December 4, 1872, Dei Gratia found Mary Celeste adrift."],
+                is_flashback=False,
+            ),
+            StoryBibleSceneOutlineItem(
+                scene_index=4,
+                scene_title="Last Log Entry",
+                narrative_focus="Final logbook entry dated November 25, 1872.",
+                time_window="1872",
+                events_covered=["The last entry in the log was dated November 25, 1872."],
+                is_flashback=False,
+            ),
+            StoryBibleSceneOutlineItem(
+                scene_index=5,
+                scene_title="Chronicle (1863–1867)",
+                narrative_focus="Captain Parker succeeded by William Thompson, who remained in command until 1867.",
+                time_window="1861–1867",
+                events_covered=["In 1863, Parker was succeeded by William Thompson, who remained in command until 1867."],
+                is_flashback=False,
+            ),
+            StoryBibleSceneOutlineItem(
+                scene_index=6,
+                scene_title="Enduring Legacy",
+                narrative_focus="Later accounts including Arthur Conan Doyle.",
+                time_window="1872+",
+                is_epilogue=True,
+                open_end=True,
+            ),
+        ],
+    )
+
+    blueprint = ScriptBlueprint(
+        working_topic="The Mary Celeste Mystery",
+        era_and_setting="Atlantic Ocean, 1860–1885",
+        core_angle="Maritime archive investigation of the Mary Celeste.",
+        tone_profile="investigative_documentary",
+        fact_sheet=FactSheet(confirmed_facts=["Mary Celeste was found adrift in December 1872."]),
+        visual_anchors=["brigantine under partial sail"],
+        blocks=[
+            BlueprintBlock(block_index=i, title=f"Block {i}", target_words=80, purpose="rising_detail", beats=[f"Beat {i}"])
+            for i in range(1, 7)
+        ],
+        story_bible=story_bible,
+    )
+
+    script = ScriptDocument(
+        job_id="20261230_002_test",
+        channel_id="horror_nosleep_en",
+        title="The Mary Celeste: Adrift and Abandoned in the Atlantic (1872)",
+        language="en",
+        target_duration_sec=300,
+        scenes=[
+            Scene(
+                scene_id=1,
+                chapter_title="Departure from New York",
+                narration_text=(
+                    "On November 7, 1872, Captain Benjamin Spooner Briggs sailed the brigantine Mary Celeste "
+                    "out of New York City bound for Genoa with a cargo of industrial alcohol. "
+                    "First mate Oliver Deveau and seven seasoned sailors manned the decks."
+                ),
+                visual_prompt="Brigantine leaving New York harbor, 1872",
+                mood="mysterious",
+                primary_year="1872",
+                date_label="1872",
+            ),
+            Scene(
+                scene_id=2,
+                chapter_title="Origins in Nova Scotia",
+                narration_text=(
+                    "Shipwrights laid the vessel's keel in late 1860 at Spencers Island in Nova Scotia. "
+                    "Launched on May 18, 1861 under the name Amazon, she entered transatlantic commerce."
+                ),
+                visual_prompt="Shipyard on Spencers Island, 1861",
+                mood="atmospheric",
+                primary_year="1860–1861",
+                date_label="1860–1861",
+            ),
+            Scene(
+                scene_id=3,
+                chapter_title="Sighting by Dei Gratia",
+                narration_text=(
+                    "On December 4, 1872, the Canadian brigantine Dei Gratia spotted Mary Celeste drifting "
+                    "four hundred nautical miles west of the Azores. Her sails stood partially set and the lifeboat was gone."
+                ),
+                visual_prompt="Two brigantines meeting in the Atlantic, 1872",
+                mood="intriguing",
+                primary_year="1872",
+                date_label="1872",
+            ),
+            Scene(
+                scene_id=4,
+                chapter_title="Final Logbook Entry",
+                narration_text=(
+                    "Inside the mate's cabin, boarders inspected the daily logbook whose final entry read "
+                    "November 25, 1872 at eight in the morning. Supplies remained intact while the crew had vanished."
+                ),
+                visual_prompt="Open maritime logbook on wooden desk, 1872",
+                mood="tense",
+                primary_year="1872",
+                date_label="1872",
+            ),
+            Scene(
+                scene_id=5,
+                chapter_title="Earlier Voyages of Amazon",
+                narration_text=(
+                    "Following Captain Parker's departure in 1863, William Thompson assumed command of the vessel "
+                    "and sailed transatlantic timber routes until 1867. In October 1867 a storm drove Amazon ashore "
+                    "near Cape Breton Island before salvors later refitted her."
+                ),
+                visual_prompt="Wooden brigantine navigating Atlantic swells, 1863-1867",
+                mood="tense",
+                primary_year="1863–1867",
+                date_label="1863–1867",
+            ),
+            Scene(
+                scene_id=6,
+                chapter_title="Enduring Maritime Legacy",
+                narration_text=(
+                    "Years after 1872, writers including Arthur Conan Doyle popularized dramatic theories "
+                    "around the abandoned brigantine, yet admiralty archives still record no definitive answer."
+                ),
+                visual_prompt="Archival maritime court ledger in dim light, 1884",
+                mood="reflective",
+                primary_year="1872+",
+                date_label="1872+",
+            ),
+        ],
+    )
+
+    channel_cfg, _ = load_channel_config(Path("channels/horror_nosleep_en.yaml"))
+
+    # 1) QA GATE SCRIPT-FINAL debe pasar SIN ERROR de `chronological_discipline`
+    report = run_script_console_qa_gate(
+        script,
+        channel_cfg=channel_cfg,
+        blueprint=blueprint,
+    )
+    chrono_errors = [f for f in report.errors if f.category == "chronological_discipline"]
+    assert chrono_errors == [], [f.message for f in chrono_errors]
+    assert report.errors == [], [f.message for f in report.errors]
+
+    # 2) Ningún warning truncado por `'Arthur Conan'` cuando `Arthur Conan Doyle` está en Story Bible
+    consistency_findings = detect_internal_fact_consistency_issues(
+        script.scenes,
+        story_bible=story_bible,
+        channel_mode="archive_documentary",
+    )
+    assert not any("Arthur Conan" in msg for _, _, msg in consistency_findings), consistency_findings
+
+    # 3) Normalización automática del outline marca `is_flashback=True` si el año inicial de Escena i
+    #    es menor al año máximo alcanzado en CUALQUIER escena previa 1..i-1 (no solo i-1)
+    norm_sb, changed = normalize_story_bible_outline(story_bible, blueprint=blueprint)
+    assert changed is True
+    assert norm_sb.scene_outline[1].is_flashback is True  # Scene 2 (1860-1861) < Scene 1 (1872)
+    assert norm_sb.scene_outline[4].is_flashback is True  # Scene 5 (1861-1867) < Scene 4 (1872)
+
+
+def test_modern_backward_jump_severity_and_qa_gate_autorepair() -> None:
+    """Sin justificación en Story Bible:
+    - Retroceso moderno <= 25 años -> `warning` (no `error`).
+    - Retroceso moderno > 25 años -> `error` y entra al loop de auto-reparación dirigida de `QA GATE SCRIPT-FINAL`.
+    """
+    from src.script_guards import detect_internal_fact_consistency_issues
+    from src.utils import load_channel_config
+
+    # Caso A: retroceso de 9 años (1872 -> 1863) sin Story Bible -> WARNING
+    scenes_warn = [
+        Scene(scene_id=1, chapter_title="Departure", narration_text="In 1872, Mary Celeste left New York harbor.", visual_prompt="Harbor", mood="mysterious"),
+        Scene(scene_id=2, chapter_title="Discovery", narration_text="In December 1872, Dei Gratia sighted the derelict vessel.", visual_prompt="Sea", mood="tense"),
+        Scene(scene_id=3, chapter_title="Logbook", narration_text="The final log entry was written on November 25, 1872.", visual_prompt="Log", mood="tense"),
+        Scene(scene_id=4, chapter_title="Background", narration_text="Between 1863 and 1867, William Thompson commanded the vessel across the Atlantic.", visual_prompt="Ship", mood="calm"),
+    ]
+    warn_issues = detect_consecutive_chronological_progression_issues(scenes_warn)
+    assert any(iss.scene_index == 4 and iss.kind == "backward_year_jump" and iss.severity == "warning" for iss in warn_issues)
+    assert not any(iss.scene_index == 4 and iss.severity == "error" for iss in warn_issues)
+
+    # Caso B: retroceso de 42 años (1872 -> 1830) sin Story Bible -> ERROR y auto-reparado por `enforce_script_deterministic_qa_gate`
+    scenes_err = [
+        Scene(scene_id=1, chapter_title="Departure", narration_text="In 1872, Mary Celeste left New York harbor for Genoa with industrial alcohol aboard.", visual_prompt="Harbor", mood="mysterious"),
+        Scene(scene_id=2, chapter_title="Discovery", narration_text="In December 1872, Dei Gratia sighted the derelict brigantine drifting off the Azores.", visual_prompt="Sea", mood="tense"),
+        Scene(scene_id=3, chapter_title="Logbook", narration_text="On November 25, 1872, the mate recorded the ship's final coordinates near Santa Maria.", visual_prompt="Log", mood="tense"),
+        Scene(scene_id=4, chapter_title="Hearing", narration_text="Back in 1830, coastal shipyards along the Atlantic drafted early maritime statutes for cargo ships.", visual_prompt="Court", mood="calm"),
+    ]
+    err_issues = detect_consecutive_chronological_progression_issues(scenes_err)
+    assert any(iss.scene_index == 4 and iss.kind == "backward_year_jump" and iss.severity == "error" for iss in err_issues)
+
+    channel_cfg, _ = load_channel_config(Path("channels/horror_nosleep_en.yaml"))
+    script_err = ScriptDocument(
+        job_id="20261230_chrono_repair",
+        channel_id=channel_cfg.channel_id,
+        title="The Mary Celeste Mystery",
+        language="en",
+        target_duration_sec=120,
+        scenes=scenes_err,
+    )
+    repair_llm = _RecordingRepairLLM(
+        [
+            SceneRegenerationOutput(
+                narration_text=(
+                    "In early 1873, the Vice Admiralty Court in Gibraltar opened salvage hearings "
+                    "to examine the vessel's hull, cargo manifests, and boarding testimony."
+                )
+            )
+        ]
+    )
+    repaired = stage_script.enforce_script_deterministic_qa_gate(
+        resolved_job_id="20261230_chrono_repair",
+        script=script_err,
+        channel_cfg=channel_cfg,
+        prompts_root=Path("prompts"),
+        provider=repair_llm,
+        track=lambda r: r,
+        temperature=0.5,
+        configured_max_tokens=1024,
+    )
+    assert len(repair_llm.calls) == 1
+    assert "1830" in repair_llm.calls[0]["system"]
+    assert "1873" in repaired.scenes[3].narration_text
+
+    # Caso C: extractor greedy de 2-4 palabras captura `Arthur Conan Doyle` completo (no `Arthur Conan`)
+    empty_sb = StoryBible(
+        canonical_subject="Mary Celeste",
+        canonical_location="Atlantic Ocean",
+        canonical_timeframe="1872",
+        verified_timeline=[StoryBibleTimelineEntry(date="1872", event="Found adrift.")],
+        canonical_entities=["Mary Celeste", "Dei Gratia"],
+        scene_outline=[
+            StoryBibleSceneOutlineItem(scene_index=1, scene_title="S1", narrative_focus="F1"),
+            StoryBibleSceneOutlineItem(scene_index=2, scene_title="S2", narrative_focus="F2"),
+            StoryBibleSceneOutlineItem(scene_index=3, scene_title="S3", narrative_focus="F3"),
+        ],
+    )
+    unlisted_scenes = [
+        Scene(scene_id=1, chapter_title="S1", narration_text="Mary Celeste sailed in 1872.", visual_prompt="Ship", mood="calm"),
+        Scene(scene_id=2, chapter_title="S2", narration_text="Dei Gratia found her adrift.", visual_prompt="Sea", mood="tense"),
+        Scene(scene_id=3, chapter_title="S3", narration_text="Later, Arthur Conan Doyle published a fictionalized story.", visual_prompt="Book", mood="reflective"),
+    ]
+    unlisted_findings = detect_internal_fact_consistency_issues(
+        unlisted_scenes,
+        story_bible=empty_sb,
+        channel_mode="archive_documentary",
+    )
+    assert any("'Arthur Conan Doyle'" in msg for _, _, msg in unlisted_findings), unlisted_findings
+    assert not any("'Arthur Conan'" in msg for _, _, msg in unlisted_findings), unlisted_findings

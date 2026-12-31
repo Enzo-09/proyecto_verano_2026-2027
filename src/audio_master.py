@@ -26,8 +26,11 @@ from src.providers.tts import (
     get_audio_duration_sec,
 )
 from src.tts_text_normalizer import (
+    PreTTSSanitizationError,
     clean_single_newlines,
+    count_alnum_chars,
     normalize_tts_punctuation,
+    sanitize_pre_tts_text,
     sanitize_text_for_tts,
     split_sentences_safe,
 )
@@ -70,19 +73,20 @@ DOC_SCENE_PAUSE_MS = (600, 900)
 DOC_CHAPTER_SCENE_PAUSE_MS = (750, 900)
 
 AMBIENT_BED_PRESETS: dict[str, str] = {
-    # Calibrados alrededor de -12 a -13 LUFS previos a `volume={ambient_bed_db}dB` para que
-    # con -26 dB y ducking suave queden audibles y cálidos (-24 a -28 LUFS respecto a la voz).
-    "wind": "anoisesrc=c=brown:r={sample_rate}:a=0.45,bandpass=f=220:width_type=q:w=0.6,lowpass=f=600:p=1,volume=+15dB",
+    # Calibrados alrededor de -12 a -13 LUFS previos a `volume={ambient_bed_db}dB` con recorte
+    # de subgraves (`highpass`) para que suenen cálidos y suaves (brisa/oleaje) y nunca como drone oscuro.
+    "wind": "anoisesrc=c=brown:r={sample_rate}:a=0.45,highpass=f=120:p=1,bandpass=f=240:width_type=q:w=0.65,lowpass=f=650:p=1,volume=+15dB",
     "rain": "anoisesrc=c=pink:r={sample_rate}:a=0.45,highpass=f=220:p=1,lowpass=f=1800:p=1,highshelf=f=1400:t=q:w=0.7:g=-3.0,volume=+16dB",
-    "night": "anoisesrc=c=brown:r={sample_rate}:a=0.45,lowpass=f=450:p=1,volume=+13dB",
-    "fireplace": "anoisesrc=c=brown:r={sample_rate}:a=0.45,lowpass=f=350:p=1,tremolo=f=0.35:d=0.3,volume=+14dB",
-    "hum": "anoisesrc=c=brown:r={sample_rate}:a=0.50,highpass=f=45:p=1,lowpass=f=280:p=1,equalizer=f=110:t=q:w=1.8:g=3.5,volume=+12dB",
-    "white_noise": "anoisesrc=c=pink:r={sample_rate}:a=0.40,highpass=f=120:p=1,lowpass=f=2200:p=1,highshelf=f=1500:t=q:w=0.7:g=-3.5,volume=+16dB",
-    "ocean": "anoisesrc=c=brown:r={sample_rate}:a=0.48,highpass=f=60:p=1,lowpass=f=900:p=1,tremolo=f=0.12:d=0.45,volume=+15dB",
-    "room_tone": "anoisesrc=c=brown:r={sample_rate}:a=0.35,highpass=f=45:p=1,lowpass=f=380:p=1,volume=+12dB",
+    "night": "anoisesrc=c=brown:r={sample_rate}:a=0.45,highpass=f=130:p=1,lowpass=f=520:p=1,equalizer=f=90:t=q:w=1.2:g=-5.0,volume=+14dB",
+    "fireplace": "anoisesrc=c=brown:r={sample_rate}:a=0.45,highpass=f=110:p=1,lowpass=f=380:p=1,tremolo=f=0.35:d=0.3,volume=+14dB",
+    "hum": "anoisesrc=c=brown:r={sample_rate}:a=0.50,highpass=f=90:p=1,lowpass=f=320:p=1,equalizer=f=120:t=q:w=1.8:g=2.5,volume=+12dB",
+    "white_noise": "anoisesrc=c=pink:r={sample_rate}:a=0.40,highpass=f=140:p=1,lowpass=f=2200:p=1,highshelf=f=1500:t=q:w=0.7:g=-3.5,volume=+16dB",
+    "ocean": "anoisesrc=c=brown:r={sample_rate}:a=0.48,highpass=f=120:p=1,lowpass=f=920:p=1,tremolo=f=0.12:d=0.45,volume=+15dB",
+    "room_tone": "anoisesrc=c=brown:r={sample_rate}:a=0.35,highpass=f=130:p=1,lowpass=f=420:p=1,volume=+13dB",
 }
 
 CONFESIONES_MAX_SILENCE_SEC = 0.7
+RELATOS_MAX_INTRA_SCENE_SILENCE_SEC = 0.85
 SLEEP_CONTINUOUS_BED_TARGET_LUFS = -32.0
 
 _ENVIRONMENT_TO_AMBIENT_BED: dict[str, str] = {
@@ -125,6 +129,11 @@ _AMBIENT_BED_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "hum",
             "submarine",
             "reactor",
+            "estación",
+            "tren",
+            "andén",
+            "zumbido",
+            "estática",
         ),
     ),
     (
@@ -151,6 +160,11 @@ _AMBIENT_BED_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "cobblestone",
             "wet street",
             "umbrella",
+            "lluvia",
+            "llovizna",
+            "tormenta",
+            "trueno",
+            "aguacero",
         ),
     ),
     (
@@ -170,6 +184,10 @@ _AMBIENT_BED_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "study",
             "monastery",
             "apothecary",
+            "chimenea",
+            "cabaña",
+            "fogón",
+            "brasas",
         ),
     ),
     (
@@ -186,6 +204,11 @@ _AMBIENT_BED_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "coastline",
             "harbor",
             "harbour",
+            "océano",
+            "olas",
+            "faro",
+            "costa",
+            "acantilado",
         ),
     ),
     (
@@ -203,6 +226,14 @@ _AMBIENT_BED_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "desert",
             "ridge",
             "breeze",
+            "viento",
+            "monte",
+            "bosque",
+            "niebla",
+            "ruta",
+            "carretera",
+            "otoño",
+            "pampa",
         ),
     ),
 )
@@ -430,7 +461,7 @@ def segment_narration_for_pauses(
     """
     sanitized = sanitize_text_for_tts(text)
     cleaned = normalize_tts_punctuation(clean_single_newlines(sanitized))
-    if not cleaned:
+    if not cleaned or count_alnum_chars(cleaned) == 0:
         return []
     if pacing_profile == "uniform":
         return [(cleaned, 0)]
@@ -481,14 +512,24 @@ def segment_narration_for_pauses(
             else:
                 stripped = seg_text.rstrip()
                 word_count = len(stripped.split())
-                if stripped.endswith(_QUOTE_ENDINGS):
+                if sentence_pause_ms_range is not None:
+                    s_low, s_high = sentence_pause_ms_range
+                    if stripped.endswith(_QUOTE_ENDINGS):
+                        low, high = s_low, min(DOC_QUOTE_PAUSE_MS[1], s_high + 180)
+                    elif stripped.endswith(("?", "…", "...", "—")):
+                        low, high = s_low, min(DOC_QUESTION_PAUSE_MS[1], s_high + 120)
+                    elif word_count <= 6:
+                        low, high = max(200, s_low - 60), s_high
+                    else:
+                        low, high = s_low, s_high
+                elif stripped.endswith(_QUOTE_ENDINGS):
                     low, high = DOC_QUOTE_PAUSE_MS
                 elif stripped.endswith(("?", "…", "...", "—")):
                     low, high = DOC_QUESTION_PAUSE_MS
                 elif word_count <= 6:
                     low, high = DOC_SHORT_SENTENCE_PAUSE_MS
                 else:
-                    low, high = sentence_pause_ms_range or DOC_SENTENCE_PAUSE_MS
+                    low, high = DOC_SENTENCE_PAUSE_MS
             pause_ms = _deterministic_pause_in_range(low, high, seed)
 
         result.append((seg_text, pause_ms))
@@ -531,54 +572,76 @@ def _synthesize_segmented_scene(
     *,
     speed: float,
     fade_ms: int = DEFAULT_FADE_MS,
+    scene_id: int | None = None,
     logger: Any = None,
 ) -> None:
     """Sintetiza múltiples segmentos con pausas orgánicas intercaladas y concatena en `clip_path`."""
     log = logger or get_logger(__name__)
     clip_path.parent.mkdir(parents=True, exist_ok=True)
-    if len(segments) == 1:
-        tts.synthesize(segments[0][0], voice, clip_path, speed=speed)
-        return
+    had_scene_attr = hasattr(tts, "_current_scene_id")
+    prev_scene_id = getattr(tts, "_current_scene_id", None) if had_scene_attr else None
+    if had_scene_attr:
+        setattr(tts, "_current_scene_id", scene_id)
+    try:
+        if len(segments) == 1:
+            tts.synthesize(segments[0][0], voice, clip_path, speed=speed)
+            return
 
-    with tempfile.TemporaryDirectory(prefix="scene_seg_") as tmp_dir_str:
-        tmp_dir = Path(tmp_dir_str)
-        ordered_parts: list[Path] = []
-        for idx, (seg_text, pause_ms) in enumerate(segments):
-            raw_part = tmp_dir / f"seg_{idx:03d}_raw.wav"
-            faded_part = tmp_dir / f"seg_{idx:03d}.wav"
-            tts.synthesize(seg_text, voice, raw_part, speed=speed)
-            apply_edge_fades(raw_part, faded_part, fade_ms=fade_ms, logger=log)
-            ordered_parts.append(faded_part)
-            if pause_ms > 0:
-                sil_part = tmp_dir / f"sil_{idx:03d}.wav"
-                generate_silence_wav(pause_ms, sil_part, logger=log)
-                ordered_parts.append(sil_part)
+        with tempfile.TemporaryDirectory(prefix="scene_seg_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            ordered_parts: list[Path] = []
+            for idx, (seg_text, pause_ms) in enumerate(segments):
+                if count_alnum_chars(seg_text) == 0:
+                    log.warning(
+                        "Escena %s: omitiendo segmento vacío/no pronunciable idx=%d (%r).",
+                        scene_id,
+                        idx,
+                        seg_text,
+                    )
+                    continue
+                raw_part = tmp_dir / f"seg_{idx:03d}_raw.wav"
+                faded_part = tmp_dir / f"seg_{idx:03d}.wav"
+                tts.synthesize(seg_text, voice, raw_part, speed=speed)
+                apply_edge_fades(raw_part, faded_part, fade_ms=fade_ms, logger=log)
+                ordered_parts.append(faded_part)
+                if pause_ms > 0:
+                    sil_part = tmp_dir / f"sil_{idx:03d}.wav"
+                    generate_silence_wav(pause_ms, sil_part, logger=log)
+                    ordered_parts.append(sil_part)
 
-        list_file = tmp_dir / "concat_list.txt"
-        lines = [
-            f"file '{str(part.resolve()).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
-            for part in ordered_parts
-        ]
-        list_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            if not ordered_parts:
+                raise PreTTSSanitizationError(
+                    f"Escena {scene_id}: ningún segmento produjo texto pronunciable para TTS."
+                )
 
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            str(list_file),
-            "-ar",
-            str(TTS_SAMPLE_RATE),
-            "-ac",
-            str(TTS_CHANNELS),
-            "-c:a",
-            TTS_CODEC,
-            str(clip_path),
-        ]
-        run_cmd(cmd, logger=log)
+            list_file = tmp_dir / "concat_list.txt"
+            lines = [
+                f"file '{str(part.resolve()).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
+                for part in ordered_parts
+            ]
+            list_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(list_file),
+                "-ar",
+                str(TTS_SAMPLE_RATE),
+                "-ac",
+                str(TTS_CHANNELS),
+                "-c:a",
+                TTS_CODEC,
+                str(clip_path),
+            ]
+            run_cmd(cmd, logger=log)
+    finally:
+        if had_scene_attr:
+            setattr(tts, "_current_scene_id", prev_scene_id)
 
 
 def synthesize_script_scenes(
@@ -621,6 +684,26 @@ def synthesize_script_scenes(
         if reuse:
             log.info("Escena %d: reutilizando clip existente `%s`.", scene.scene_id, clip_path.name)
         else:
+            tts_lang = str(getattr(tts, "language", "en") or "en")
+            sanitized_scene_text = sanitize_pre_tts_text(
+                scene.narration_text,
+                language=tts_lang,
+                strict=False,
+            )
+            alnum_count = count_alnum_chars(sanitized_scene_text)
+            if not sanitized_scene_text or alnum_count < 3:
+                log.error(
+                    "Escena %d: texto vacío o insuficiente tras sanitización pre-TTS "
+                    "(alnum=%d < 3). original=%r | sanitizado=%r",
+                    scene.scene_id,
+                    alnum_count,
+                    scene.narration_text,
+                    sanitized_scene_text,
+                )
+                raise PreTTSSanitizationError(
+                    f"Escena {scene.scene_id}: el texto tras sanitizar quedó vacío o con < 3 "
+                    f"caracteres alfanuméricos (alnum={alnum_count})."
+                )
             segments = segment_narration_for_pauses(
                 scene.narration_text,
                 pacing_profile=pacing_profile,
@@ -628,12 +711,24 @@ def synthesize_script_scenes(
                 paragraph_pause_ms_range=paragraph_pause_ms_range,
                 seed_key=f"scene_{scene.scene_id}",
             )
+            if not segments:
+                log.error(
+                    "Escena %d: segmentación pre-TTS no produjo fragmentos válidos. "
+                    "original=%r | sanitizado=%r",
+                    scene.scene_id,
+                    scene.narration_text,
+                    sanitized_scene_text,
+                )
+                raise PreTTSSanitizationError(
+                    f"Escena {scene.scene_id}: la segmentación pre-TTS no produjo fragmentos válidos."
+                )
             _synthesize_segmented_scene(
                 segments,
                 tts,
                 voice,
                 clip_path,
                 speed=speed,
+                scene_id=scene.scene_id,
                 logger=log,
             )
 
@@ -969,16 +1064,19 @@ def _matches_ambient_keywords(text: str, keywords: tuple[str, ...]) -> bool:
 
 def trim_dead_silences_wav(
     input_wav: str | Path,
-    output_wav: str | Path,
+    output_wav: str | Path | None = None,
     *,
     max_silence_sec: float = CONFESIONES_MAX_SILENCE_SEC,
     threshold_db: float = -45.0,
     logger: Any = None,
 ) -> Path:
-    """Recorta silencios muertos > `max_silence_sec` entre segmentos TTS usando FFmpeg `silenceremove`."""
+    """Recorta silencios muertos > `max_silence_sec` entre segmentos TTS usando FFmpeg `silenceremove`.
+
+    Si `output_wav` es `None`, opera in-place de forma atómica usando un archivo temporal.
+    """
     log = logger or get_logger(__name__)
     src = Path(input_wav)
-    dst = Path(output_wav)
+    dst = Path(output_wav) if output_wav is not None else src
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = dst.with_name(f".{dst.stem}.{uuid.uuid4().hex}.trim.wav")
     af = (
@@ -1218,7 +1316,7 @@ def build_master_mix_filter(
     channel_layout = "mono" if channels == 1 else "stereo"
     clamped_fade = min(max(0.0, fade_sec), voice_duration / 2.0)
     fade_out_start = max(0.0, voice_duration - clamped_fade)
-    limiter = f"alimiter=limit={limiter_ceiling}:attack=5:release=50:level=false"
+    limiter = f"alimiter=limit={limiter_ceiling}:attack=5:release=50:level=disabled"
 
     parts: list[str] = []
     mix_inputs: list[str] = ["[voice_mix]"]
@@ -1245,10 +1343,11 @@ def build_master_mix_filter(
     if has_music:
         dynamics_prefix = ""
         if flatten_music_dynamics:
-            # Aplana crescendos y subidas bruscas antes de atenuar al nivel discreto de sueño
+            # Aplana crescendos y filtra subgraves oscuros para que la cama suene cálida y suave
             dynamics_prefix = (
+                "highpass=f=110:p=1,equalizer=f=85:t=q:w=1.2:g=-4.5,"
                 "acompressor=threshold=-22dB:ratio=6:attack=15:release=300:knee=6:makeup=1,"
-                "alimiter=limit=0.35:attack=5:release=120:level=false,"
+                "alimiter=limit=0.35:attack=5:release=120:level=disabled,"
             )
         parts.append(
             f"[1:a]aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
@@ -1276,7 +1375,7 @@ def build_master_mix_filter(
     if has_ambient_bed_file:
         bed_input_idx = 2 if has_music else 1
         bed_soften_prefix = (
-            "lowpass=f=1800:p=1,highshelf=f=1400:t=q:w=0.7:g=-3.0,"
+            "highpass=f=130:p=1,lowpass=f=1800:p=1,highshelf=f=1400:t=q:w=0.7:g=-3.0,"
             if soften_ambient_bed
             else ""
         )
@@ -1320,8 +1419,14 @@ def build_master_mix_filter(
             )
         else:
             preset_chain = AMBIENT_BED_PRESETS[ambient_bed_preset].format(sample_rate=sample_rate)
+            preset_soften_prefix = (
+                "highpass=f=130:p=1,lowpass=f=1800:p=1,"
+                if soften_ambient_bed
+                else ""
+            )
             parts.append(
                 f"{preset_chain},"
+                f"{preset_soften_prefix}"
                 f"aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
                 f"atrim=0:{voice_duration:.6f},asetpts=PTS-STARTPTS,"
                 f"{bed_level_filter},"

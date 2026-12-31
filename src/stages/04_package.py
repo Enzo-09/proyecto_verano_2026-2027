@@ -49,6 +49,7 @@ def run_package_stage(
     channel_cfg: ChannelConfig | None = None,
     test_mode: bool = False,
     force: bool = False,
+    ignore_stale_checkpoint: bool = False,
     only_metadata: bool = False,
     only_thumbnails: bool = False,
     runs_dir: str | Path = "runs",
@@ -70,6 +71,7 @@ def run_package_stage(
     if only_metadata and only_thumbnails:
         raise ValueError("No podés combinar `only_metadata=True` y `only_thumbnails=True` simultáneamente.")
 
+    _ = ignore_stale_checkpoint
     logger = get_logger(__name__)
     init_db(db_path)
 

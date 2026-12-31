@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import re
 from typing import Callable
+import unicodedata
 
 import yaml
 
@@ -114,7 +115,7 @@ _SENTENCE_END_PUNCT_RE = re.compile(r"[.!?…]")
 _SENTENCE_SPLIT_RAW_RE = re.compile(
     r'(?:(?<=[!?]["”’\'\)\]])|(?<=[!?])|(?<=(?<!\.)\.["”’\'\)\]])|(?<=(?<!\.)\.))\s+'
 )
-_ELLIPSIS_SENTENCE_BREAK_RE = re.compile(r'(?:(?<=…)|(?<=\.\.\.))\s+(?=[A-ZÁÉÍÓÚÑ¡¿"“])')
+_ELLIPSIS_SENTENCE_BREAK_RE = re.compile(r'(?:(?<=…)|(?<=\.\.\.))\s+(?=[A-ZÁÉÍÓÚÜÑ¡¿"“])')
 
 # Normalización de comillas tipográficas y apóstrofes antes de sanitizar/sintetizar.
 _TYPOGRAPHIC_APOSTROPHE_TABLE = str.maketrans(
@@ -342,6 +343,16 @@ _EN_ABBREVIATION_EXPANSIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bRev\.(?=\s)", re.IGNORECASE), "Reverend"),
     (re.compile(r"\bCapt\.(?=\s)", re.IGNORECASE), "Captain"),
     (re.compile(r"\bSgt\.(?=\s)", re.IGNORECASE), "Sergeant"),
+    (re.compile(r"\bSt\.(?=\s+[A-Z])"), "Saint"),
+    (re.compile(r"\bU\.S\.(?=\s|$|[,;:])"), "U S"),
+    (re.compile(r"\bU\.K\.(?=\s|$|[,;:])"), "U K"),
+    (re.compile(r"\bCmdr\.(?=\s)", re.IGNORECASE), "Commander"),
+    (re.compile(r"\bAdm\.(?=\s)", re.IGNORECASE), "Admiral"),
+    (re.compile(r"\bLt\.(?=\s)", re.IGNORECASE), "Lieutenant"),
+    (re.compile(r"\bCol\.(?=\s)", re.IGNORECASE), "Colonel"),
+    (re.compile(r"\bGen\.(?=\s)", re.IGNORECASE), "General"),
+    (re.compile(r"\bJr\.(?=\s|$|[,;:])"), "Junior"),
+    (re.compile(r"\bSr\.(?=\s|$|[,;:])"), "Senior"),
     (re.compile(r"\bLt\.(?=\s)", re.IGNORECASE), "Lieutenant"),
     (re.compile(r"\bCol\.(?=\s)", re.IGNORECASE), "Colonel"),
     (re.compile(r"\bGen\.(?=\s)", re.IGNORECASE), "General"),
@@ -1036,9 +1047,12 @@ _SPEAKER_LABEL_PREFIX_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _RARE_TTS_CHARS_RE = re.compile(
-    r"[\u200b-\u200f\ufeff\u2028\u2029•▪▫◆◇■□●○★☆►▸▶◄◂◀→←↑↓⇒⇐⇔|~^`\\#]|"
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u2028\u2029•▪▫◆◇■□●○★☆►▸▶◄◂◀→←↑↓⇒⇐⇔|~^`\\#]|"
     r"[\U0001F300-\U0001FAFF\u2600-\u27BF]"
 )
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_STRAY_SSML_ANGLE_RE = re.compile(r"[<>]+")
+_STRAY_AMPERSAND_RE = re.compile(r"\s*&\s*")
 _DUP_CONSECUTIVE_WORD_UNICODE_RE = re.compile(
     r"\b([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,})\s+\1\b",
     re.IGNORECASE,
@@ -1075,11 +1089,84 @@ def strip_stage_directions_and_speaker_labels(text: str) -> str:
     return cleaned
 
 
-def strip_rare_tts_characters(text: str) -> str:
-    """Elimina caracteres decorativos, emojis, invisibles y símbolos raros que confunden al TTS."""
+def count_alnum_chars(text: str) -> int:
+    """Cuenta caracteres alfanuméricos Unicode (incluyendo tildes y `ñ`)."""
+    if not text:
+        return 0
+    return sum(1 for ch in text if ch.isalnum())
+
+
+def strip_invisible_and_control_chars(text: str) -> str:
+    """Elimina caracteres de control (`\\x00-\\x1f` salvo `\\n`, `\\r`, `\\t`) e invisibles Unicode (`Cf`/`Cc`, ej. `\\u2060`)."""
     if not text:
         return ""
-    return _RARE_TTS_CHARS_RE.sub(" ", text)
+    cleaned = _CONTROL_CHARS_RE.sub("", text)
+    out: list[str] = []
+    for ch in cleaned:
+        if ch in ("\n", "\r", "\t"):
+            out.append(ch)
+            continue
+        if ch in ("\u2028", "\u2029"):
+            out.append("\n")
+            continue
+        if unicodedata.category(ch) in {"Cf", "Cc"}:
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def sanitize_ssml_unsafe_chars(text: str, *, language: str = "en") -> str:
+    """Limpia caracteres que rompen el SSML de EdgeTTS (`&`, `<`, `>`, `\\x00-\\x1f`, invisibles Unicode) sin borrar texto real."""
+    if not text:
+        return ""
+    cleaned = strip_invisible_and_control_chars(text)
+    if "&" in cleaned:
+        conj = " y " if _is_spanish_language(language) else " and "
+        cleaned = _STRAY_AMPERSAND_RE.sub(conj, cleaned)
+    if "<" in cleaned or ">" in cleaned:
+        cleaned = _STRAY_SSML_ANGLE_RE.sub(" ", cleaned)
+    return cleaned
+
+
+_UNSUPPORTED_SUBTITLE_AND_TTS_CHAR_RE = re.compile(
+    r"[^\x09\x0a\x0d\x20-\x29\x2b-\x3b\x3d\x3f-\x5a\x61-\x7a"
+    r"\u00a1\u00a3\u00aa\u00ab\u00b0\u00b7\u00ba\u00bb\u00bf"
+    r"\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u017f"
+    r"\u2013\u2014\u2018\u2019\u201c\u201d\u2026\u20ac]"
+)
+_STRAY_PROBLEM_SYMBOLS_RE = re.compile(r"[*_~`^|\\\[\]]+")
+_STRAY_HASH_NON_NUMERIC_RE = re.compile(r"#(?!\d)")
+_ANY_HASH_RE = re.compile(r"#")
+_QUEST_EXCL_DOT_RE = re.compile(r"([?!])\s*\.+")
+
+
+def sanitize_unicode_and_symbols_common(text: str, *, strip_all_hashes: bool = True) -> str:
+    """Sanitizador común pre-TTS y pre-subtítulos:
+    - Elimina emojis, viñetas Unicode (`☐`, `•`, etc.) y caracteres fuera del rango soportado
+      por las fuentes de subtítulos (Latin-1/español estándar + puntuación básica).
+    - Elimina/normaliza símbolos problemáticos para TTS (`#` aislado o hashtag que el TTS lee
+      como 'Número.', `*`, `_`, `~`, corchetes `[`/`]`, y colisiones `?.` -> `?`, `!.` -> `!`).
+    """
+    if not text:
+        return ""
+    cleaned = strip_invisible_and_control_chars(text)
+    cleaned = _RARE_TTS_CHARS_RE.sub(" ", cleaned) if strip_all_hashes else _RARE_TTS_CHARS_RE.sub(
+        lambda m: "#" if m.group(0) == "#" else " ", cleaned
+    )
+    cleaned = _ANY_HASH_RE.sub(" ", cleaned) if strip_all_hashes else _STRAY_HASH_NON_NUMERIC_RE.sub(" ", cleaned)
+    cleaned = _STRAY_PROBLEM_SYMBOLS_RE.sub(" ", cleaned)
+    cleaned = _UNSUPPORTED_SUBTITLE_AND_TTS_CHAR_RE.sub(" ", cleaned)
+    cleaned = _QUEST_EXCL_DOT_RE.sub(r"\1", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
+    return cleaned.strip()
+
+
+def strip_rare_tts_characters(text: str) -> str:
+    """Elimina caracteres decorativos, emojis, invisibles, control y símbolos raros que confunden al TTS."""
+    if not text:
+        return ""
+    return sanitize_unicode_and_symbols_common(text)
 
 
 def normalize_symbols_and_currencies_for_tts(text: str, *, language: str = "en") -> str:
@@ -1177,6 +1264,7 @@ def sanitize_text_for_tts(text: str) -> str:
     stripped = _TTS_THINK_CLOSED_RE.sub("", text)
     stripped = _TTS_THINK_UNCLOSED_RE.sub("", stripped)
     stripped = _TTS_THINK_STRAY_CLOSE_RE.sub("", stripped)
+    stripped = strip_invisible_and_control_chars(stripped)
     normalized = stripped.replace("\r\n", "\n").replace("\r", "\n")
     raw_paragraphs = [p for p in _PARAGRAPH_BREAK_RE.split(normalized) if p.strip()]
     has_other = len(raw_paragraphs) > 1
@@ -1228,6 +1316,7 @@ def normalize_tts_punctuation(text: str) -> str:
         para = _SEMICOLON_UPPER_RE.sub(". ", para)
         para = _SEMICOLON_LOWER_RE.sub(", ", para)
         para = _DUPLICATE_COMMA_RE.sub(",", para)
+        para = _QUEST_EXCL_DOT_RE.sub(r"\1", para)
         para = _COMMA_PUNCT_COLLISION_RE.sub(lambda m: m.group(1) or m.group(2) or "", para)
         para = re.sub(r"^\s*[,;:.]+\s*", "", para)
         para = _TIGHT_MID_PUNCT_RE.sub(r"\1 \2", para)
@@ -1300,7 +1389,7 @@ def split_sentences_safe(text: str) -> list[str]:
     for part in primary_parts:
         for sub in _ELLIPSIS_SENTENCE_BREAK_RE.split(part):
             cleaned = sub.replace(_DOT_SENTINEL, ".").strip()
-            if cleaned:
+            if cleaned and any(ch.isalnum() for ch in cleaned):
                 parts.append(cleaned)
     return parts
 
@@ -1426,6 +1515,9 @@ def normalize_tts_abbreviations(text: str, *, language: str = "en") -> str:
     if _is_english_language(language):
         for pattern, replacement in _EN_ABBREVIATION_EXPANSIONS:
             result = pattern.sub(replacement, result)
+        # Quitar el punto de iniciales de nombre (`Richard W. Wright` -> `Richard W Wright`,
+        # `J. R. R. Tolkien` -> `J R R Tolkien`) para que el motor TTS nunca lo trate como fin de oración.
+        result = _SINGLE_INITIAL_RE.sub(r"\1", result)
         return result
     if _is_spanish_language(language):
         # Aplanar paréntesis anidados para lectura natural en TTS
@@ -1656,6 +1748,7 @@ def sanitize_display_text(
     stripped = _TTS_THINK_CLOSED_RE.sub("", text)
     stripped = _TTS_THINK_UNCLOSED_RE.sub("", stripped)
     stripped = _TTS_THINK_STRAY_CLOSE_RE.sub("", stripped)
+    stripped = strip_invisible_and_control_chars(stripped)
     if drop_heading_lines:
         cleaned = sanitize_text_for_tts(stripped)
     else:
@@ -1681,6 +1774,11 @@ def sanitize_display_text(
 
     if _is_english_language(language):
         cleaned = normalize_spelled_english_dates_to_digits(cleaned)
+    cleaned = "\n\n".join(
+        line
+        for p in _PARAGRAPH_BREAK_RE.split(cleaned)
+        if (line := sanitize_unicode_and_symbols_common(p, strip_all_hashes=False))
+    )
     return cleaned
 
 
@@ -1706,11 +1804,12 @@ def sanitize_pre_tts_text(
     cleaned = sanitize_text_for_tts(cleaned)
     cleaned = clean_single_newlines(cleaned)
     cleaned = normalize_symbols_and_currencies_for_tts(cleaned, language=language)
+    cleaned = sanitize_ssml_unsafe_chars(cleaned, language=language)
     cleaned = normalize_tts_punctuation(cleaned)
     cleaned = clean_stuttered_word_repetitions(cleaned)
     cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned).strip()
 
-    has_words = bool(re.search(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9]", cleaned))
+    has_words = count_alnum_chars(cleaned) > 0
     if not has_words:
         if strict:
             raise PreTTSSanitizationError("El texto quedó sin palabras legibles tras la sanitización pre-TTS.")

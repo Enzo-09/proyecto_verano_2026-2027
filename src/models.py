@@ -312,10 +312,29 @@ class StoryBibleSceneOutlineItem(StrictModel):
     is_epilogue: bool = False
     open_end: bool = False
 
+    @field_validator("events_covered", "do_not_cover_yet", mode="before")
+    @classmethod
+    def _drop_blank_optional_list_items(cls, value: Any) -> Any:
+        if isinstance(value, list):
+            return [item for item in value if not (isinstance(item, str) and not item.strip())]
+        return value
+
     @field_validator("primary_milestone_date")
     @classmethod
     def _normalize_milestone_date(cls, value: str | None) -> str | None:
         return sanitize_placeholder_date(value) if value is not None else None
+
+
+class CastBible(StrictModel):
+    """Ficha compacta de continuidad de elenco y roles para `confesiones_venganza` (`runs/{job_id}/02a_cast_bible.json`)."""
+
+    narrator_gender: Literal["male", "female"]
+    narrator_role: NonBlankStr
+    antagonist_name: NonBlankStr
+    antagonist_relation: NonBlankStr
+    supporting_characters: list[NonBlankStr] = Field(default_factory=list, max_length=4)
+    core_asset_or_conflict: NonBlankStr
+    scene_beats: list[NonBlankStr] = Field(default_factory=list)
 
 
 class StoryBible(StrictModel):
@@ -341,6 +360,41 @@ class SceneRegenerationOutput(StrictModel):
     date_label: NonBlankStr | None = None
 
 
+class ContemporarySceneRegenerationOutput(StrictModel):
+    """Salida JSON contemporánea minimalista para regenerar una escena en `confesiones_venganza` (sin campos de fechas/años)."""
+
+    narration_text: NonBlankStr
+    chapter_title: NonBlankStr | None = None
+    visual_prompt: NonBlankStr | None = None
+
+
+class ContemporaryOutlineBlock(StrictModel):
+    """Plan de bloque contemporáneo sin campos históricos para `confesiones_venganza`."""
+
+    block_index: int = Field(ge=1)
+    title: NonBlankStr
+    target_words: int = Field(ge=50)
+    purpose: BlockPurpose
+    beats: list[NonBlankStr] = Field(min_length=1)
+    exclusive_facts: list[NonBlankStr] = Field(default_factory=list)
+    do_not_reveal_yet: list[NonBlankStr] = Field(default_factory=list)
+
+
+class ContemporaryConfessionOutline(StrictModel):
+    """Outline JSON contemporáneo minimalista para `confesiones_venganza` (sin Story Bible histórica ni campos de años/época)."""
+
+    working_topic: NonBlankStr
+    setting: NonBlankStr
+    core_angle: NonBlankStr
+    characters: list[NonBlankStr] = Field(min_length=1)
+    relationship: NonBlankStr
+    conflict: NonBlankStr
+    relative_timeline: list[NonBlankStr] = Field(default_factory=list)
+    modern_props: list[NonBlankStr] = Field(default_factory=list)
+    visual_anchors: list[NonBlankStr] = Field(min_length=1)
+    blocks: list[ContemporaryOutlineBlock] = Field(min_length=1)
+
+
 class BlueprintBlock(StrictModel):
     """Plan de un bloque narrativo dentro de `ScriptBlueprint`."""
 
@@ -354,6 +408,13 @@ class BlueprintBlock(StrictModel):
     visual_mood: NonBlankStr | None = None
     is_flashback: bool = False
 
+    @field_validator("exclusive_facts", "do_not_reveal_yet", mode="before")
+    @classmethod
+    def _drop_blank_block_list_items(cls, value: Any) -> Any:
+        if isinstance(value, list):
+            return [item for item in value if not (isinstance(item, str) and not item.strip())]
+        return value
+
 
 class ScriptBlueprint(StrictModel):
     """Contrato de `runs/{job_id}/02a_blueprint.json`."""
@@ -364,6 +425,7 @@ class ScriptBlueprint(StrictModel):
     environment_lock: EnvironmentLock | None = None
     sleep_scene_bible: SleepSceneBible | None = None
     story_bible: StoryBible | None = None
+    cast_bible: CastBible | None = None
     core_angle: NonBlankStr
     tone_profile: ToneProfile
     fact_sheet: FactSheet
@@ -945,6 +1007,7 @@ class StageCheckpointEntry(StrictModel):
     stage: StageName
     status: StageCheckpointStatus
     input_hash: NonBlankStr
+    input_components: dict[NonBlankStr, NonBlankStr] = Field(default_factory=dict)
     output_files: list[NonBlankStr] = Field(default_factory=list)
     updated_at: NonBlankStr = Field(default_factory=_utc_now_iso_str)
     error: str | None = None

@@ -270,11 +270,178 @@ def test_ollama_request_timeout_env_and_exception(monkeypatch: pytest.MonkeyPatc
     )
     assert llm.timeout == 45.0
 
-    with patch("src.providers.llm.httpx.post", side_effect=httpx.ReadTimeout("read timed out")):
+    with patch("src.providers.llm.httpx.stream", side_effect=httpx.ReadTimeout("read timed out")):
         with pytest.raises(LLMTimeoutError, match="45.0s"):
             llm.generate("sys", "prompt largo", temperature=0.5)
 
     assert (debug_dir / "script_attempt_1.txt").is_file()
+
+
+def test_ollama_streaming_accumulator_and_metrics_log(caplog: pytest.LogCaptureFixture) -> None:
+    """`/api/chat` usa `stream: True`, acumula chunks de `message.content` hasta `done: True` y loguea métricas."""
+    import contextlib
+    import json
+    import logging
+
+    captured_payloads: list[dict[str, object]] = []
+    stream_lines = [
+        json.dumps({"model": "gemma3:12b", "message": {"role": "assistant", "content": "Hola "}, "done": False}),
+        json.dumps({"model": "gemma3:12b", "message": {"role": "assistant", "content": "mundo"}, "done": False}),
+        json.dumps(
+            {
+                "model": "gemma3:12b",
+                "message": {"role": "assistant", "content": "!"},
+                "done": True,
+                "done_reason": "stop",
+                "load_duration": 1_500_000_000,
+                "prompt_eval_duration": 2_000_000_000,
+                "prompt_eval_count": 120,
+                "eval_duration": 4_000_000_000,
+                "eval_count": 80,
+            }
+        ),
+    ]
+
+    class _FakeStreamResp:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_lines(self):
+            for ln in stream_lines:
+                yield ln
+
+    @contextlib.contextmanager
+    def _fake_stream(method: str, url: str, *, json: dict, timeout: object):
+        captured_payloads.append(json)
+        yield _FakeStreamResp()
+
+    llm = OpenAICompatibleLLM(
+        base_url="http://localhost:11434/v1",
+        model="gemma3:12b",
+        keep_alive=0,  # Nunca debe enviarse keep_alive=0 dentro de /api/chat
+    )
+    with caplog.at_level(logging.INFO, logger="src.providers.llm"):
+        with patch("src.providers.llm.httpx.stream", side_effect=_fake_stream):
+            resp = llm.generate("sys", "di hola", temperature=0.3)
+
+    assert resp.content == "Hola mundo!"
+    assert resp.input_tokens == 120
+    assert resp.output_tokens == 80
+    assert captured_payloads[0]["stream"] is True
+    assert "keep_alive" not in captured_payloads[0]
+    joined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "load_s=1.50" in joined_logs
+    assert "prompt_eval_s=2.00" in joined_logs
+    assert "eval_tokens=80" in joined_logs
+    assert "tok_per_s=20.0" in joined_logs
+    assert "done_reason=stop" in joined_logs
+
+
+def test_ollama_chunk_timeout_retries_structured_once_and_updates_stage_status(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """`OLLAMA_CHUNK_TIMEOUT_SECONDS` corta ante hang de chunk, reintenta 1 vez en llamadas estructuradas
+    logueando `partial_chars`, y si falla en `01_script.py` sobrescribe `stage_status.json` con el error de timeout.
+    """
+    import contextlib
+    import importlib
+    import json
+    import logging
+    from pydantic import BaseModel
+    from src.checkpoints import load_stage_status, record_stage_status
+    from src.utils import load_channel_config
+
+    monkeypatch.setenv("OLLAMA_CHUNK_TIMEOUT_SECONDS", "12")
+    monkeypatch.setenv("OLLAMA_TIMEOUT_SECONDS", "480")
+
+    class _MiniSchema(BaseModel):
+        title: str
+
+    llm = OpenAICompatibleLLM(
+        base_url="http://localhost:11434/v1",
+        model="gemma3:12b",
+    )
+    assert llm.ollama_chunk_timeout == 12.0
+    assert llm.timeout == 480.0
+
+    call_count = 0
+
+    class _HangingMidStreamResp:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_lines(self):
+            yield json.dumps({"model": "gemma3:12b", "message": {"role": "assistant", "content": '{"title": "par'}, "done": False})
+            raise httpx.ReadTimeout("chunk read timed out")
+
+    @contextlib.contextmanager
+    def _fake_hanging_stream(method: str, url: str, *, json: dict, timeout: object):
+        nonlocal call_count
+        call_count += 1
+        assert getattr(timeout, "read", None) == 12.0
+        yield _HangingMidStreamResp()
+
+    with caplog.at_level(logging.WARNING, logger="src.providers.llm"):
+        with patch("src.providers.llm.httpx.stream", side_effect=_fake_hanging_stream):
+            with pytest.raises(LLMTimeoutError) as exc_info:
+                llm.generate("sys", "genera json", json_schema=_MiniSchema, temperature=0.3)
+
+    # 1 intento inicial + 1 reintento automático = 2 llamadas
+    assert call_count == 2
+    assert exc_info.value.partial_chars == len('{"title": "par')
+    warn_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "partial_chars=14" in warn_logs
+
+    # Verificar que en `01_script.py`, un `LLMTimeoutError` sobrescribe el error previo en `stage_status.json`
+    stage_script = importlib.import_module("src.stages.01_script")
+    cfg, _ = load_channel_config(Path("channels/horror_nosleep_en.yaml"))
+    runs_dir = tmp_path / "runs"
+    db_path = tmp_path / "timeout_status.db"
+    job_id = "20261230_timeout_status"
+    run_dir = runs_dir / job_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    record_stage_status(
+        run_dir,
+        job_id=job_id,
+        channel_id=cfg.channel_id,
+        stage="script",
+        status="failed",
+        input_hash="old_hash_from_previous_run",
+        output_files=[],
+        error="OLD_ERROR_FROM_PREVIOUS_RUN",
+    )
+
+    class _AlwaysTimeoutProvider:
+        def generate(self, **kwargs):
+            raise LLMTimeoutError("Ollama /api/chat CHUNK TIMEOUT (12.0s) para gemma3:12b", partial_chars=14)
+
+    with pytest.raises(LLMTimeoutError):
+        stage_script.run_script_stage(
+            cfg,
+            job_id=job_id,
+            test_mode=True,
+            runs_dir=runs_dir,
+            prompts_dir=Path("prompts"),
+            db_path=db_path,
+            llm=_AlwaysTimeoutProvider(),
+        )
+
+    st = load_stage_status(run_dir)
+    assert st is not None
+    assert st.stages["script"].status == "failed"
+    assert st.stages["script"].error is not None
+    assert "OLD_ERROR_FROM_PREVIOUS_RUN" not in st.stages["script"].error
+    assert "LLMTimeoutError" in st.stages["script"].error
+    assert "CHUNK TIMEOUT" in st.stages["script"].error
 
 
 def test_run_cmd_applies_ffmpeg_ffprobe_timeouts_and_aborts_hung_process(

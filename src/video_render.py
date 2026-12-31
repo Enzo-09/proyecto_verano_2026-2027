@@ -2605,7 +2605,7 @@ def render_atmosphere_video(
 
         seg_target = max(10.0, min(18.0, (doc_segment_min_sec + doc_segment_max_sec) * 0.5))
         body_fade = max(0.6, min(2.0, crossfade_sec if crossfade_sec > 0 else 1.5))
-        segment_count = max(1, min(24, math.ceil(body_target_duration / max(6.0, seg_target - body_fade))))
+        segment_count = max(1, min(60, math.ceil(body_target_duration / max(6.0, seg_target - body_fade))))
         body_seg_dur = (
             body_target_duration
             if segment_count == 1
@@ -2781,6 +2781,7 @@ def render_atmosphere_video(
             segment_durations_list.append(intro_dur)
 
             step_sec = max(1.0, body_seg_dur - body_fade)
+            shown_chat_scene_ids: set[int] = set()
             for idx in range(segment_count):
                 mid_sec = (intro_dur - intro_fade) + idx * step_sec + body_seg_dur * 0.5
                 active_scene = _scene_for_time_window(
@@ -2790,11 +2791,16 @@ def render_atmosphere_video(
                     segment_index=idx,
                     total_segments=segment_count,
                 )
+                active_sid = int(active_scene.scene_id) if active_scene is not None else -1
+                suppress_chat = active_sid in shown_chat_scene_ids
+                if active_sid >= 0:
+                    shown_chat_scene_ids.add(active_sid)
                 plate_path = render_confesiones_scene_plate(
                     tmp_dir / f"confesiones_plate_{idx:03d}.png",
                     scene_index=idx,
                     scene_text=active_scene.narration_text if active_scene is not None else "",
                     chapter_title=active_scene.chapter_title if active_scene is not None else None,
+                    suppress_chat_card=suppress_chat,
                     width=width,
                     height=height,
                 )
@@ -2816,6 +2822,7 @@ def render_atmosphere_video(
                 )
                 segment_durations_list.append(body_seg_dur)
 
+            # Usar `fadeblack` para garantizar fade-out completo del texto anterior antes del fade-in del nuevo (cero solapamiento)
             _compose_crossfaded_segments(
                 segment_paths,
                 audio,
@@ -2825,6 +2832,7 @@ def render_atmosphere_video(
                 segment_durations=segment_durations_list,
                 crossfade_sec=body_fade,
                 first_crossfade_sec=intro_fade,
+                xfade_transition="fadeblack",
                 width=width,
                 height=height,
                 fps=fps,

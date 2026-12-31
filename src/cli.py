@@ -37,6 +37,13 @@ ForceOption = Annotated[
     bool,
     typer.Option("--force", help="Regenera artefactos aunque ya existan y pasen validación Pydantic."),
 ]
+IgnoreStaleCheckpointOption = Annotated[
+    bool,
+    typer.Option(
+        "--ignore-stale-checkpoint",
+        help="Permite continuar aunque el checkpoint de `script` en `stage_status.json` esté desactualizado (emite WARNING con diff).",
+    ),
+]
 ChannelOption = Annotated[
     str,
     typer.Option("--channel", "-c", help="ID del canal en `channels/` o ruta a un archivo YAML."),
@@ -253,6 +260,7 @@ def audio(
     test_mode: TestModeOption = False,
     smoke: SmokeOption = False,
     force: ForceOption = False,
+    ignore_stale_checkpoint: IgnoreStaleCheckpointOption = False,
     subtitles_only: Annotated[
         bool,
         typer.Option("--subtitles-only", help="Regenera únicamente timestamps y subtítulos ASS/SRT sin repetir TTS."),
@@ -277,6 +285,7 @@ def audio(
             smoke=eff_smoke,
             force=eff_force,
             subtitles_only=subtitles_only,
+            ignore_stale_checkpoint=ignore_stale_checkpoint,
         )
     except Exception as exc:
         console.print(f"[bold red]Error en etapa `audio`:[/bold red] {escape(str(exc))}")
@@ -306,6 +315,7 @@ def video(
     test_mode: TestModeOption = False,
     smoke: SmokeOption = False,
     force: ForceOption = False,
+    ignore_stale_checkpoint: IgnoreStaleCheckpointOption = False,
     clean_tmp: Annotated[
         bool,
         typer.Option("--clean-tmp", help="Elimina `tmp_clips/` al finalizar correctamente."),
@@ -329,6 +339,7 @@ def video(
             test_mode=eff_test,
             smoke=eff_smoke,
             force=eff_force,
+            ignore_stale_checkpoint=ignore_stale_checkpoint,
             clean_tmp=clean_tmp,
         )
     except Exception as exc:
@@ -361,6 +372,7 @@ def package(
     ] = None,
     test_mode: TestModeOption = False,
     force: ForceOption = False,
+    ignore_stale_checkpoint: IgnoreStaleCheckpointOption = False,
     only_metadata: Annotated[
         bool,
         typer.Option(
@@ -398,6 +410,7 @@ def package(
             channel_cfg=channel_cfg,
             test_mode=eff_test,
             force=eff_force,
+            ignore_stale_checkpoint=ignore_stale_checkpoint,
             only_metadata=only_metadata,
             only_thumbnails=only_thumbnails,
         )
@@ -530,6 +543,7 @@ def run(
     test_mode: TestModeOption = False,
     smoke: SmokeOption = False,
     force: ForceOption = False,
+    ignore_stale_checkpoint: IgnoreStaleCheckpointOption = False,
     scripts_only: Annotated[
         bool,
         typer.Option("--scripts-only", help="Ejecuta únicamente la etapa `script` y se detiene."),
@@ -666,6 +680,7 @@ def run(
                 smoke=eff_smoke,
                 force=resumed_force,
                 subtitles_only=resume_subtitles_only,
+                ignore_stale_checkpoint=ignore_stale_checkpoint,
             )
             if effective_stop_after == "audio":
                 console.print(f"[bold yellow]Pipeline detenido tras etapa audio:[/bold yellow] job={active_job_id}")
@@ -679,6 +694,7 @@ def run(
                 test_mode=eff_test,
                 smoke=eff_smoke,
                 force=resumed_force,
+                ignore_stale_checkpoint=ignore_stale_checkpoint,
             )
             if effective_stop_after == "video":
                 console.print(f"[bold yellow]Pipeline detenido tras etapa video:[/bold yellow] job={active_job_id}")
@@ -690,6 +706,7 @@ def run(
             channel_cfg=channel_cfg,
             test_mode=eff_test,
             force=resumed_force,
+            ignore_stale_checkpoint=ignore_stale_checkpoint,
         )
 
         if do_upload:

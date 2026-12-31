@@ -24,11 +24,13 @@ REGLAS COMPACTAS (`sleep_history`):
    - `second_person_pure`: SEGUNDA PERSONA PRESENTE pura (`"You step..."`) de principio a fin; PROHIBIDO nombrar un protagonista paralelo en 3.ª persona (nunca mezcles `"you"` con `"Abraham Brooks"`).
    - `third_person_intimate`: PROHIBIDO `you`/`your`/`yourself`, y el nombre completo del protagonista máx. 1 vez cada 3 escenas (usá nombre de pila o pronombres).
    - Cero tono académico o meta-texto (`"The narrator is seated..."`).
-3. **Ledger físico, vocabulario de época y cero anacronismos:**
+3. **Ledger físico, textura histórica sutil y cero anacronismos:**
    - Respetá `world_state` (gravedad/atmósfera, indumentaria/traje/casco, locomoción coherente — si camina a pie no pasar a ruedas de carruaje sin transición — y clima nocturno sin amanecer, pájaros diurnos ni estrellas si `sky_visible=false`).
-   - Vocabulario fiel al período: PROHIBIDOS anacronismos modernos (`"paperbacks"` en 1850, `"plastic"`, `"fluorescent"`, `"zipper"`, `"flashlight"`, `"neon"`).
-4. **Anti-repetición de motivos sensoriales entre escenas consecutivas:**
-   - Registrá en `world_state.used_sensory_motifs` las últimas 3 imágenes/metáforas/verbos usados y PROHIBIDO repetir motivos sensoriales idénticos (`"scent of leather"`, `"dance of candlelight"`, etc.) en escenas consecutivas ni frases descriptivas (`"thick undergrowth"`) en 150 palabras.
+   - **Progresión espacial explícita sin re-descubrimientos:** si un objeto, cabaña, muelle o estructura ya fue visto o introducido en la escena N, en N+1 el oyente se acerca, cruza el umbral o interactúa con él — NUNCA lo "descubras de nuevo" como si apareciera por primera vez.
+   - **Textura histórica sutil fiel al período:** si el título/escenario fija época y lugar (ej. *Mid-19th Century: Port Royal, Nova Scotia*), entretejé 2–3 detalles táctiles y materiales propios de esa época sin tono documental (ej. abrigo pesado de lana/gabán en lugar de un `"cloak"` medieval genérico, faroles de aceite, cascos de madera de goletas, olor a brea de pino y abeto). PROHIBIDOS anacronismos modernos (`"paperbacks"` en 1850, `"plastic"`, `"fluorescent"`, `"zipper"`, `"flashlight"`, `"neon"`).
+4. **Anti-repetición de motivos sensoriales y conectores de 2.ª persona:**
+   - Registrá en `world_state.used_sensory_motifs` las últimas 3 imágenes/metáforas/verbos usados y PROHIBIDO repetir motivos sensoriales, sustantivos focales (`cloak`, `shack`, `lantern`) o frases similares (`"clinging to your cloak"` / `"clings to your cloak"`, `"thick undergrowth"`) en una ventana de **2 escenas adyacentes** ni en 150 palabras.
+   - **Límite estricto de conectores de 2.ª persona:** usá `"You notice"`, `"You pause"`, `"You see"` **como máximo 1 vez cada 3–4 escenas** (variá con sujetos sensoriales directos: `"Warm air drifts..."`, `"A wooden plank creaks..."`, `"Beside the doorway..."`).
    - Máx. 35% oraciones con `"You..."`, máx. 2 con `"The [sustantivo]..."` por párrafo; sin `"Next,"`/`"Then,"`; evitá encadenar gerundios.
 5. **Cadencia para sueño:**
    - Evitá frases cortas con tono técnico o de folleto (`"They are not glass in the traditional sense. Complex layers..."`). Priorizá oraciones fluidas, pausas suaves y transiciones orgánicas con prosa simple, concreta, táctil y variada.

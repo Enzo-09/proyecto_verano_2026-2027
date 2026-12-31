@@ -19,6 +19,7 @@ from src.models import ScriptDocument, TimestampsDocument, WordTimestamp, save_j
 from src.tts_text_normalizer import (
     detect_markdown_syntax,
     sanitize_display_text,
+    sanitize_unicode_and_symbols_common,
     strip_markdown_formatting,
 )
 from src.utils import get_logger, run_cmd
@@ -42,6 +43,7 @@ DEFAULT_DOC_MAX_LINES = 2
 DEFAULT_PAUSE_BREAK_MS = 400
 DEFAULT_SRT_MAX_WORDS = 10
 DEFAULT_SRT_MAX_CHARS = 42
+DEFAULT_SUBTITLE_HARD_MAX_CHARS = 65
 DEFAULT_SRT_PAUSE_BREAK_MS = 500
 DEFAULT_MAX_CUE_DURATION_MS = 4500
 DEFAULT_LEXICAL_MIN_SIMILARITY = 0.72
@@ -496,7 +498,17 @@ def group_words_for_subtitles(
 
     if current:
         groups.append(current)
-    return _rebalance_orphan_cue_endings(groups)
+    rebalanced = _rebalance_orphan_cue_endings(groups)
+    final_groups: list[list[WordTimestamp]] = []
+    for grp in rebalanced:
+        final_groups.extend(
+            split_words_into_balanced_cue_chunks(
+                grp,
+                max_chars_per_line=max_chars,
+                max_lines=1,
+            )
+        )
+    return final_groups
 
 
 def _build_karaoke_line(group: list[WordTimestamp]) -> tuple[str, str, str]:
@@ -530,30 +542,270 @@ def _build_karaoke_line(group: list[WordTimestamp]) -> tuple[str, str, str]:
     return start_ts, end_ts, "".join(parts)
 
 
-def _wrap_two_balanced_lines(text: str, max_chars_per_line: int = DEFAULT_DOC_MAX_CHARS_PER_LINE) -> str:
-    """Divide `text` en 1 o 2 líneas equilibradas (<= max_chars_per_line por línea) usando `\\N`."""
+def _can_fit_words_in_lines(
+    word_strs: list[str],
+    max_chars_per_line: int,
+    max_lines: int = 2,
+) -> bool:
+    """Devuelve True si `word_strs` puede envolverse en `<= max_lines` líneas de `<= max_chars_per_line`.
+
+    Una palabra individual indivisible más larga que `max_chars_per_line` se tolera sola en su línea.
+    """
+    tokens = [w.strip() for w in word_strs if w and w.strip()]
+    if len(tokens) <= 1:
+        return True
+    if max_lines <= 1:
+        return len(" ".join(tokens)) <= max_chars_per_line
+    if len(" ".join(tokens)) <= max_chars_per_line:
+        return True
+
+    if max_lines == 2:
+        for idx in range(1, len(tokens)):
+            left_tokens = tokens[:idx]
+            right_tokens = tokens[idx:]
+            left_ok = len(left_tokens) == 1 or len(" ".join(left_tokens)) <= max_chars_per_line
+            right_ok = len(right_tokens) == 1 or len(" ".join(right_tokens)) <= max_chars_per_line
+            if left_ok and right_ok:
+                return True
+        return False
+
+    # Caso general (>2 líneas): empaquetado greedy
+    lines_used = 1
+    current_len = len(tokens[0])
+    for tok in tokens[1:]:
+        if current_len + 1 + len(tok) <= max_chars_per_line:
+            current_len += 1 + len(tok)
+        else:
+            lines_used += 1
+            current_len = len(tok)
+            if lines_used > max_lines:
+                return False
+    return True
+
+
+def _choose_balanced_word_split_index(word_strs: list[str]) -> int:
+    """Elige el índice `k` en `1..len-1` que mejor balancea las mitades en caracteres."""
+    best_idx = max(1, len(word_strs) // 2)
+    best_score: float | None = None
+    for idx in range(1, len(word_strs)):
+        left_len = len(" ".join(word_strs[:idx]))
+        right_len = len(" ".join(word_strs[idx:]))
+        score = float(abs(left_len - right_len))
+        prev_tok = word_strs[idx - 1].rstrip()
+        if prev_tok.endswith((".", "?", "!", ",", ":")):
+            score -= 6.0
+        elif _is_orphan_cue_word(prev_tok):
+            score += 4.0
+        if best_score is None or score < best_score:
+            best_score = score
+            best_idx = idx
+    return best_idx
+
+
+def split_words_into_balanced_cue_chunks(
+    group: list[WordTimestamp],
+    *,
+    max_chars_per_line: int = DEFAULT_SRT_MAX_CHARS,
+    max_lines: int = 2,
+) -> list[list[WordTimestamp]]:
+    """Divide recursivamente un grupo de palabras en 1 o más cues secuenciales que quepan en `max_lines x max_chars_per_line`.
+
+    Preserva los timestamps reales de palabra (word-level alignment de Whisper) en cada sub-cue.
+    """
+    if len(group) <= 1:
+        return [group] if group else []
+    word_strs = [w.word.strip() for w in group if w.word.strip()]
+    if _can_fit_words_in_lines(word_strs, max_chars_per_line=max_chars_per_line, max_lines=max_lines):
+        return [group]
+
+    split_idx = _choose_balanced_word_split_index([w.word for w in group])
+    left = group[:split_idx]
+    right = group[split_idx:]
+    return (
+        split_words_into_balanced_cue_chunks(
+            left,
+            max_chars_per_line=max_chars_per_line,
+            max_lines=max_lines,
+        )
+        + split_words_into_balanced_cue_chunks(
+            right,
+            max_chars_per_line=max_chars_per_line,
+            max_lines=max_lines,
+        )
+    )
+
+
+def wrap_text_balanced_lines(
+    text: str,
+    max_chars_per_line: int = DEFAULT_DOC_MAX_CHARS_PER_LINE,
+) -> list[str]:
+    """Envuelve `text` en 1 o 2 líneas lo más parejas posible sin superar `max_chars_per_line`."""
     cleaned = " ".join(text.strip().split())
+    if not cleaned:
+        return []
     if len(cleaned) <= max_chars_per_line or " " not in cleaned:
-        return cleaned
+        return [cleaned]
 
     words = cleaned.split(" ")
-    best_split: tuple[tuple[int, int], str, str] | None = None
+    best_valid: tuple[int, str, str] | None = None
+    best_fallback: tuple[int, int, str, str] | None = None
     for idx in range(1, len(words)):
-        left = " ".join(words[:idx])
-        right = " ".join(words[idx:])
-        if len(left) <= max_chars_per_line and len(right) <= max_chars_per_line:
-            diff = abs(len(left) - len(right))
-            orphan_penalty = 1 if _is_orphan_cue_word(words[idx - 1]) else 0
-            score = (orphan_penalty, diff)
-            if best_split is None or score < best_split[0]:
-                best_split = (score, left, right)
+        left_words = words[:idx]
+        right_words = words[idx:]
+        left = " ".join(left_words)
+        right = " ".join(right_words)
+        diff = abs(len(left) - len(right))
+        orphan_penalty = 4 if _is_orphan_cue_word(words[idx - 1]) else 0
+        left_ok = len(left_words) == 1 or len(left) <= max_chars_per_line
+        right_ok = len(right_words) == 1 or len(right) <= max_chars_per_line
+        if left_ok and right_ok:
+            score = diff + orphan_penalty
+            if best_valid is None or score < best_valid[0]:
+                best_valid = (score, left, right)
+        else:
+            # Fallback balanceado por longitud máxima de línea (nunca volcar palabras sobrantes en línea 2)
+            fb_score = (max(len(left), len(right)), diff + orphan_penalty)
+            if best_fallback is None or fb_score < (best_fallback[0], best_fallback[1]):
+                best_fallback = (fb_score[0], fb_score[1], left, right)
 
-    if best_split is not None:
-        return f"{best_split[1]}\\N{best_split[2]}"
+    if best_valid is not None:
+        return [best_valid[1], best_valid[2]]
+    assert best_fallback is not None
+    return [best_fallback[2], best_fallback[3]]
 
-    # Fallback: corte lo más balanceado posible aunque una palabra larga exceda ligeramente
-    mid = max(1, len(words) // 2)
-    return f"{' '.join(words[:mid])}\\N{' '.join(words[mid:])}"
+
+def _wrap_two_balanced_lines(text: str, max_chars_per_line: int = DEFAULT_DOC_MAX_CHARS_PER_LINE) -> str:
+    """Divide `text` en 1 o 2 líneas equilibradas (<= max_chars_per_line por línea) usando `\\N`."""
+    return "\\N".join(wrap_text_balanced_lines(text, max_chars_per_line=max_chars_per_line))
+
+
+def split_text_into_balanced_cues(
+    text: str,
+    *,
+    max_chars_per_line: int = DEFAULT_SRT_MAX_CHARS,
+    max_lines: int = 2,
+) -> list[list[str]]:
+    """Divide `text` en 1 o más cues secuenciales, cada uno envuelto en `<= max_lines` líneas parejas `<= max_chars_per_line`."""
+    cleaned = " ".join(text.strip().split())
+    if not cleaned:
+        return []
+    words = cleaned.split(" ")
+    if _can_fit_words_in_lines(words, max_chars_per_line=max_chars_per_line, max_lines=max_lines):
+        if max_lines <= 1:
+            return [[cleaned]]
+        return [wrap_text_balanced_lines(cleaned, max_chars_per_line=max_chars_per_line)]
+
+    split_idx = _choose_balanced_word_split_index(words)
+    left_text = " ".join(words[:split_idx])
+    right_text = " ".join(words[split_idx:])
+    return (
+        split_text_into_balanced_cues(
+            left_text,
+            max_chars_per_line=max_chars_per_line,
+            max_lines=max_lines,
+        )
+        + split_text_into_balanced_cues(
+            right_text,
+            max_chars_per_line=max_chars_per_line,
+            max_lines=max_lines,
+        )
+    )
+
+
+def _interpolate_cue_time_spans(
+    start_ms: int,
+    end_ms: int,
+    cue_lines_list: list[list[str]],
+    *,
+    min_step_ms: int = 10,
+) -> list[tuple[int, int]]:
+    """Interpola `[start_ms, end_ms]` proporcionalmente al número de caracteres de cada sub-cue."""
+    n = len(cue_lines_list)
+    if n <= 1 or end_ms <= start_ms:
+        return [(start_ms, end_ms)] * max(1, n)
+
+    total_ms = end_ms - start_ms
+    weights = [max(1, len(" ".join(lines))) for lines in cue_lines_list]
+    total_weight = sum(weights)
+
+    spans: list[tuple[int, int]] = []
+    cursor = start_ms
+    acc_weight = 0
+    for idx, weight in enumerate(weights):
+        acc_weight += weight
+        if idx == n - 1:
+            sub_end = end_ms
+        else:
+            remaining = n - 1 - idx
+            raw_end = start_ms + round(total_ms * (acc_weight / total_weight))
+            min_allowed = cursor + min_step_ms
+            max_allowed = end_ms - (remaining * min_step_ms)
+            if max_allowed >= min_allowed:
+                sub_end = max(min_allowed, min(max_allowed, raw_end))
+            else:
+                sub_end = max(cursor, min(end_ms, raw_end))
+        spans.append((cursor, sub_end))
+        cursor = sub_end
+    return spans
+
+
+def _rebalance_short_orphan_cues(
+    groups: list[list[WordTimestamp]],
+    *,
+    max_chars_per_line: int,
+    max_lines: int,
+    max_pause_gap_ms: int = 450,
+    max_duration_ms: int = DEFAULT_MAX_CUE_DURATION_MS,
+) -> list[list[WordTimestamp]]:
+    """Evita cues huérfanos de 1–2 palabras (ej. `"of Fundy."`) redistribuyendo con el cue anterior."""
+    if len(groups) < 2:
+        return groups
+    result: list[list[WordTimestamp]] = [list(groups[0])]
+    for raw_cur in groups[1:]:
+        cur = list(raw_cur)
+        prev = result[-1]
+        if 1 <= len(cur) <= 2 and len(prev) >= 3:
+            gap_ms = cur[0].start_ms - prev[-1].end_ms
+            prev_ends_sentence = prev[-1].word.rstrip().endswith((".", "?", "!"))
+            if gap_ms <= max_pause_gap_ms and not prev_ends_sentence:
+                combined = prev + cur
+                combined_words = [w.word.strip() for w in combined if w.word.strip()]
+                combined_dur = combined[-1].end_ms - combined[0].start_ms
+                # Opción A: fusionar si cabe completo en `max_lines x max_chars_per_line` y dentro de `max_duration_ms`
+                if (
+                    (max_duration_ms <= 0 or combined_dur <= max_duration_ms)
+                    and _can_fit_words_in_lines(
+                        combined_words,
+                        max_chars_per_line=max_chars_per_line,
+                        max_lines=max(1, max_lines),
+                    )
+                ):
+                    result[-1] = combined
+                    continue
+                # Opción B: redistribuir tomando palabras del final de `prev` para que ambos cues tengan >= 3 palabras
+                if len(combined) >= 6:
+                    split_idx = _choose_balanced_word_split_index([w.word for w in combined])
+                    left = combined[:split_idx]
+                    right = combined[split_idx:]
+                    if (
+                        len(left) >= 3
+                        and len(right) >= 3
+                        and _can_fit_words_in_lines(
+                            [w.word.strip() for w in left if w.word.strip()],
+                            max_chars_per_line=max_chars_per_line,
+                            max_lines=max(1, max_lines),
+                        )
+                        and _can_fit_words_in_lines(
+                            [w.word.strip() for w in right if w.word.strip()],
+                            max_chars_per_line=max_chars_per_line,
+                            max_lines=max(1, max_lines),
+                        )
+                    ):
+                        result[-1] = left
+                        result.append(right)
+                        continue
+        result.append(cur)
+    return result
 
 
 def group_words_for_documentary_ass(
@@ -583,7 +835,11 @@ def group_words_for_documentary_ass(
         gap_ms = word.start_ms - current[-1].end_ms
         prev_ended_sentence = current[-1].word.rstrip().endswith((".", "?", "!")) and len(current) >= 3
         too_many_words = len(current) >= max_words
-        too_long = (current_len + 1 + token_len) > max_total_chars
+        too_long = (current_len + 1 + token_len) > max_total_chars or not _can_fit_words_in_lines(
+            [w.word for w in current] + [word.word],
+            max_chars_per_line=max_chars_per_line,
+            max_lines=max(1, max_lines),
+        )
         long_pause = gap_ms > pause_break_ms
         too_slow = max_duration_ms > 0 and (word.end_ms - current[0].start_ms) > max_duration_ms
 
@@ -597,7 +853,23 @@ def group_words_for_documentary_ass(
 
     if current:
         groups.append(current)
-    return _rebalance_orphan_cue_endings(groups)
+    rebalanced = _rebalance_orphan_cue_endings(groups)
+    final_groups: list[list[WordTimestamp]] = []
+    for grp in rebalanced:
+        final_groups.extend(
+            split_words_into_balanced_cue_chunks(
+                grp,
+                max_chars_per_line=max_chars_per_line,
+                max_lines=max(1, max_lines),
+            )
+        )
+    return _rebalance_short_orphan_cues(
+        final_groups,
+        max_chars_per_line=max_chars_per_line,
+        max_lines=max(1, max_lines),
+        max_pause_gap_ms=pause_break_ms,
+        max_duration_ms=max_duration_ms,
+    )
 
 
 CONFESIONES_SUBTITLE_END_PADDING_MS = 150
@@ -613,7 +885,7 @@ def _build_clean_dialogue_line(
     """Construye `(start_ts, end_ts, clean_text)` en 1-2 líneas cortas sin flash karaoke."""
     start_ms = max(0, group[0].start_ms)
     end_ms = max(start_ms + 100, group[-1].end_ms + max(0, end_padding_ms))
-    if next_start_ms is not None and next_start_ms > start_ms + 100:
+    if next_start_ms is not None and next_start_ms > start_ms:
         end_ms = min(end_ms, next_start_ms)
     raw_text = " ".join(w.word.strip() for w in group if w.word.strip())
     raw_text = strip_markdown_formatting(raw_text, drop_heading_lines=False)
@@ -679,6 +951,7 @@ def sanitize_subtitle_timestamps(timestamps: TimestampsDocument) -> TimestampsDo
     for wt in cleaned.words:
         txt = _SUBTITLE_NOISE_TOKEN_RE.sub("", wt.word).strip()
         txt = strip_markdown_formatting(txt, drop_heading_lines=False).strip()
+        txt = sanitize_unicode_and_symbols_common(txt).strip()
         if not txt:
             continue
         kept.append(wt.model_copy(update={"word": txt}))
@@ -1252,7 +1525,23 @@ def group_words_for_srt(
 
     if current:
         groups.append(current)
-    return _rebalance_orphan_cue_endings(groups)
+    rebalanced = _rebalance_orphan_cue_endings(groups)
+    final_groups: list[list[WordTimestamp]] = []
+    for grp in rebalanced:
+        final_groups.extend(
+            split_words_into_balanced_cue_chunks(
+                grp,
+                max_chars_per_line=max_chars,
+                max_lines=2,
+            )
+        )
+    return _rebalance_short_orphan_cues(
+        final_groups,
+        max_chars_per_line=max_chars,
+        max_lines=2,
+        max_pause_gap_ms=pause_break_ms,
+        max_duration_ms=max_duration_ms,
+    )
 
 
 def compile_srt_captions(
@@ -1279,9 +1568,9 @@ def compile_srt_captions(
     for idx, group in enumerate(groups, start=1):
         start_ms = group[0].start_ms
         end_ms = max(start_ms + 100, group[-1].end_ms + srt_pad_ms)
-        if srt_pad_ms > 0 and idx < len(groups):
+        if idx < len(groups):
             next_start = groups[idx][0].start_ms
-            if next_start > start_ms + 100:
+            if next_start > start_ms:
                 end_ms = min(end_ms, next_start)
         text = " ".join(w.word.strip() for w in group if w.word.strip())
         text = strip_markdown_formatting(text, drop_heading_lines=False).strip()
@@ -1299,6 +1588,235 @@ def compile_srt_captions(
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("\n\n".join(blocks) + ("\n" if blocks else ""), encoding="utf-8")
     return target
+
+
+def _write_text_atomic(path: Path, content: str) -> None:
+    """Escribe texto UTF-8 de forma atómica en `path`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=str(path.parent),
+        prefix=f".{path.stem}.",
+        suffix=".tmp",
+        delete=False,
+    ) as tmp:
+        tmp.write(content)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        tmp_path = Path(tmp.name)
+    os.replace(tmp_path, path)
+
+
+def _cue_lines_need_rewrap(
+    visual_lines: list[str],
+    *,
+    max_chars_per_line: int,
+    max_lines: int,
+    max_repairable_line_chars: int | None = None,
+    skip_over_max_lines: bool = False,
+) -> bool:
+    """Determina si un cue existente necesita re-wrap / split automático."""
+    non_empty = [ln.strip() for ln in visual_lines if ln.strip()]
+    if not non_empty:
+        return False
+    if len(non_empty) > max_lines:
+        if skip_over_max_lines:
+            return False
+        return True
+    has_overflow = False
+    for ln in non_empty:
+        if len(ln) > max_chars_per_line and " " in ln:
+            if max_repairable_line_chars is not None and len(ln) > max_repairable_line_chars:
+                return False
+            has_overflow = True
+    return has_overflow
+
+
+def subtitle_file_needs_rewrap(
+    path: str | Path,
+    *,
+    max_chars_per_line: int = DEFAULT_SRT_MAX_CHARS,
+    max_lines: int = 2,
+    max_repairable_line_chars: int | None = None,
+    skip_over_max_lines: bool = False,
+) -> bool:
+    """Devuelve True si algún cue de un `.ass` o `.srt` existente excede `max_chars_per_line` o `max_lines`."""
+    file_path = Path(path)
+    if not file_path.is_file() or file_path.stat().st_size == 0:
+        return False
+    raw = file_path.read_text(encoding="utf-8", errors="replace")
+    suffix = file_path.suffix.lower()
+
+    if suffix == ".ass":
+        for line in raw.splitlines():
+            if not line.startswith("Dialogue:"):
+                continue
+            parts = line.split(",", 9)
+            if len(parts) < 10:
+                continue
+            body = _ASS_TAG_RE.sub("", parts[9])
+            visual_lines = [ln.strip() for ln in re.split(r"\\[Nn]", body)]
+            if _cue_lines_need_rewrap(
+                visual_lines,
+                max_chars_per_line=max_chars_per_line,
+                max_lines=max_lines,
+                max_repairable_line_chars=max_repairable_line_chars,
+                skip_over_max_lines=skip_over_max_lines,
+            ):
+                return True
+        return False
+
+    if suffix == ".srt":
+        for blk in re.split(r"\r?\n\r?\n+", raw.strip()):
+            blk_lines = [ln.rstrip("\r") for ln in blk.splitlines() if ln.strip() != ""]
+            if len(blk_lines) < 3 or "-->" not in blk_lines[1]:
+                continue
+            if _cue_lines_need_rewrap(
+                blk_lines[2:],
+                max_chars_per_line=max_chars_per_line,
+                max_lines=max_lines,
+                max_repairable_line_chars=max_repairable_line_chars,
+                skip_over_max_lines=skip_over_max_lines,
+            ):
+                return True
+        return False
+
+    return False
+
+
+def normalize_subtitle_file(
+    path: str | Path,
+    *,
+    max_chars_per_line: int = DEFAULT_SRT_MAX_CHARS,
+    max_lines: int = 2,
+    max_repairable_line_chars: int | None = None,
+    skip_over_max_lines: bool = False,
+) -> tuple[bool, int]:
+    """Normaliza/re-envuelve cues que excedan `max_chars_per_line` en un `.ass` o `.srt` existente.
+
+    Si un cue requiere > `max_lines` líneas, lo divide en 2 (o más) cues secuenciales
+    interpolando el tiempo proporcionalmente al número de caracteres.
+    Devuelve `(was_modified, repaired_cues_count)`.
+    """
+    file_path = Path(path)
+    if not file_path.is_file() or file_path.stat().st_size == 0:
+        return False, 0
+
+    raw = file_path.read_text(encoding="utf-8", errors="replace")
+    suffix = file_path.suffix.lower()
+    repaired_cues = 0
+
+    if suffix == ".ass":
+        out_lines: list[str] = []
+        for line in raw.splitlines():
+            if not line.startswith("Dialogue:"):
+                out_lines.append(line)
+                continue
+            parts = line.split(",", 9)
+            if len(parts) < 10:
+                out_lines.append(line)
+                continue
+            raw_body = parts[9]
+            plain_body = _ASS_TAG_RE.sub("", raw_body)
+            visual_lines = [ln.strip() for ln in re.split(r"\\[Nn]", plain_body)]
+            if not _cue_lines_need_rewrap(
+                visual_lines,
+                max_chars_per_line=max_chars_per_line,
+                max_lines=max_lines,
+                max_repairable_line_chars=max_repairable_line_chars,
+                skip_over_max_lines=skip_over_max_lines,
+            ):
+                out_lines.append(line)
+                continue
+
+            joined_plain = " ".join(ln for ln in visual_lines if ln)
+            split_cues = split_text_into_balanced_cues(
+                joined_plain,
+                max_chars_per_line=max_chars_per_line,
+                max_lines=max_lines,
+            )
+            if not split_cues:
+                out_lines.append(line)
+                continue
+
+            start_ms = _parse_ass_ts_to_ms(parts[1])
+            end_ms = _parse_ass_ts_to_ms(parts[2])
+            if len(split_cues) == 1 or end_ms <= start_ms:
+                new_body = "\\N".join(split_cues[0])
+                parts[9] = new_body
+                out_lines.append(",".join(parts))
+            else:
+                spans = _interpolate_cue_time_spans(start_ms, end_ms, split_cues, min_step_ms=10)
+                for (sub_s, sub_e), cue_lines in zip(spans, split_cues):
+                    sub_parts = list(parts)
+                    sub_parts[1] = format_ass_timestamp(sub_s)
+                    sub_parts[2] = format_ass_timestamp(sub_e)
+                    sub_parts[9] = "\\N".join(cue_lines)
+                    out_lines.append(",".join(sub_parts))
+            repaired_cues += 1
+
+        if repaired_cues > 0:
+            _write_text_atomic(file_path, "\n".join(out_lines) + "\n")
+            return True, repaired_cues
+        return False, 0
+
+    if suffix == ".srt":
+        blocks = re.split(r"\r?\n\r?\n+", raw.strip())
+        rebuilt_blocks: list[tuple[str, str, list[str]]] = []
+        for blk in blocks:
+            blk_lines = [ln.rstrip("\r") for ln in blk.splitlines() if ln.strip() != ""]
+            if len(blk_lines) < 3 or "-->" not in blk_lines[1]:
+                continue
+            timing_line = blk_lines[1].strip()
+            tm = _SRT_TIMING_LINE_RE.match(timing_line)
+            if not tm:
+                rebuilt_blocks.append((timing_line, "", blk_lines[2:]))
+                continue
+            start_str, end_str = tm.group(1), tm.group(2)
+            visual_lines = [ln.strip() for ln in blk_lines[2:]]
+            if not _cue_lines_need_rewrap(
+                visual_lines,
+                max_chars_per_line=max_chars_per_line,
+                max_lines=max_lines,
+                max_repairable_line_chars=max_repairable_line_chars,
+                skip_over_max_lines=skip_over_max_lines,
+            ):
+                rebuilt_blocks.append((start_str, end_str, visual_lines))
+                continue
+
+            joined_plain = " ".join(ln for ln in visual_lines if ln)
+            split_cues = split_text_into_balanced_cues(
+                joined_plain,
+                max_chars_per_line=max_chars_per_line,
+                max_lines=max_lines,
+            )
+            if not split_cues:
+                rebuilt_blocks.append((start_str, end_str, visual_lines))
+                continue
+
+            start_ms = _parse_srt_ts_to_ms(start_str)
+            end_ms = _parse_srt_ts_to_ms(end_str)
+            if len(split_cues) == 1 or end_ms <= start_ms:
+                rebuilt_blocks.append((start_str, end_str, split_cues[0]))
+            else:
+                spans = _interpolate_cue_time_spans(start_ms, end_ms, split_cues, min_step_ms=1)
+                for (sub_s, sub_e), cue_lines in zip(spans, split_cues):
+                    rebuilt_blocks.append(
+                        (format_srt_timestamp(sub_s), format_srt_timestamp(sub_e), cue_lines)
+                    )
+            repaired_cues += 1
+
+        if repaired_cues > 0:
+            formatted: list[str] = []
+            for idx, (s_str, e_str, lines_list) in enumerate(rebuilt_blocks, start=1):
+                timing = f"{s_str} --> {e_str}" if e_str else s_str
+                formatted.append(f"{idx}\n{timing}\n" + "\n".join(lines_list))
+            _write_text_atomic(file_path, "\n\n".join(formatted) + "\n")
+            return True, repaired_cues
+        return False, 0
+
+    return False, 0
 
 
 class SubtitleCoverageError(RuntimeError):

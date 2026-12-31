@@ -471,25 +471,32 @@ def test_local_ollama_uses_native_api_chat_with_dynamic_num_ctx_and_sampling_opt
     monkeypatch.delenv("LLM_PROSE_MODEL", raising=False)
     monkeypatch.delenv("LLM_STRUCTURED_MODEL", raising=False)
 
+    import contextlib
+    import json as _json
+
     captured: list[tuple[str, dict]] = []
 
-    def _fake_post(url: str, *, json: dict, timeout: float):
+    @contextlib.contextmanager
+    def _fake_stream(method: str, url: str, *, json: dict, timeout: object):
         captured.append((url, json))
-        return SimpleNamespace(
-            status_code=200,
-            headers={},
-            json=lambda: {
+        chunk = _json.dumps(
+            {
                 "model": "gemma3:12b",
                 "message": {"role": "assistant", "content": '{"title": "Scene 1", "count": 1}'},
                 "done": True,
                 "done_reason": "stop",
                 "prompt_eval_count": 2650,
                 "eval_count": 180,
-            },
+            }
+        )
+        yield SimpleNamespace(
+            status_code=200,
+            headers={},
+            iter_lines=lambda: iter([chunk]),
             raise_for_status=lambda: None,
         )
 
-    monkeypatch.setattr(llm_mod.httpx, "post", _fake_post)
+    monkeypatch.setattr(llm_mod.httpx, "stream", _fake_stream)
 
     llm = OpenAICompatibleLLM(
         base_url="http://localhost:11434/v1",
@@ -514,7 +521,7 @@ def test_local_ollama_uses_native_api_chat_with_dynamic_num_ctx_and_sampling_opt
     url, payload = captured[0]
     assert url == "http://localhost:11434/api/chat"
     assert payload["model"] == "gemma3:12b"
-    assert payload["stream"] is False
+    assert payload["stream"] is True
     assert payload["keep_alive"] == "5m"
     assert payload["format"] == SampleOutput.model_json_schema()
     assert "think" not in payload  # gemma3 no es razonador
@@ -536,25 +543,32 @@ def test_local_ollama_native_api_chat_sends_think_false_for_reasoning_model(
     monkeypatch.setattr(llm_mod, "load_dotenv", lambda *a, **kw: False)
     monkeypatch.delenv("LLM_PROSE_MODEL", raising=False)
 
+    import contextlib
+    import json as _json
+
     captured: list[dict] = []
 
-    def _fake_post(url: str, *, json: dict, timeout: float):
+    @contextlib.contextmanager
+    def _fake_stream(method: str, url: str, *, json: dict, timeout: object):
         captured.append(json)
-        return SimpleNamespace(
-            status_code=200,
-            headers={},
-            json=lambda: {
+        chunk = _json.dumps(
+            {
                 "model": "qwen3.5:9b",
                 "message": {"role": "assistant", "content": "Calm narration."},
                 "done": True,
                 "done_reason": "stop",
                 "prompt_eval_count": 300,
                 "eval_count": 40,
-            },
+            }
+        )
+        yield SimpleNamespace(
+            status_code=200,
+            headers={},
+            iter_lines=lambda: iter([chunk]),
             raise_for_status=lambda: None,
         )
 
-    monkeypatch.setattr(llm_mod.httpx, "post", _fake_post)
+    monkeypatch.setattr(llm_mod.httpx, "stream", _fake_stream)
 
     llm = OpenAICompatibleLLM(base_url="http://localhost:11434/v1", model="qwen3.5:9b")
     resp = llm.generate(system="Narrate.", prompt="Block 1", task_type="prose")
@@ -574,19 +588,22 @@ def test_local_ollama_logs_prompt_diagnostics_and_fails_fast_on_400_context_leng
     monkeypatch.setattr(llm_mod, "load_dotenv", lambda *a, **kw: False)
     monkeypatch.delenv("LLM_PROSE_MODEL", raising=False)
 
+    import contextlib
+
     call_count = 0
 
-    def _fake_post(url: str, *, json: dict, timeout: float):
+    @contextlib.contextmanager
+    def _fake_stream(method: str, url: str, *, json: dict, timeout: object):
         nonlocal call_count
         call_count += 1
-        return SimpleNamespace(
+        err_bytes = b'{"error":"the prompt is longer than the context length currently available to the model"}'
+        yield SimpleNamespace(
             status_code=400,
             headers={},
-            text='{"error":"the prompt is longer than the context length currently available to the model"}',
-            json=lambda: {"error": "the prompt is longer than the context length currently available to the model"},
+            read=lambda: err_bytes,
         )
 
-    monkeypatch.setattr(llm_mod.httpx, "post", _fake_post)
+    monkeypatch.setattr(llm_mod.httpx, "stream", _fake_stream)
 
     llm = OpenAICompatibleLLM(base_url="http://localhost:11434/v1", model="gemma3:12b")
     with caplog.at_level(logging.INFO):

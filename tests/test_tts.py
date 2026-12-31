@@ -606,3 +606,80 @@ def test_curated_kokoro_blended_presets_validated_against_voices_bin(tmp_path: P
         )
     full_ids = [v["id"] for v in get_curated_tts_voices(provider="kokoro", language="en", kokoro_cache_dir=full_dir)]
     assert {"edge_like_doc_us", "edge_like_doc_uk", "edge_like_calm"}.issubset(set(full_ids))
+
+
+def test_kokoro_float32_headroom_scales_1_15_peaks_before_int16_without_clipping(tmp_path: Path) -> None:
+    import numpy as np
+
+    from src.media_qa_gate import measure_wav_clipping_details
+    from src.providers.tts import normalize_float32_audio_headroom
+
+    # Array float32 con picos de 1.15 en 5 muestras consecutivas
+    n_samples = TTS_SAMPLE_RATE // 2
+    t = np.arange(n_samples, dtype=np.float32) / TTS_SAMPLE_RATE
+    raw = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    raw[1000:1005] = np.float32(1.15)
+
+    scaled = normalize_float32_audio_headroom(raw)
+    assert float(np.max(np.abs(scaled))) <= 0.841
+
+    # Verificar end-to-end en KokoroTTSProvider al escribir PCM_16
+    cache_dir = tmp_path / "kokoro_headroom"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / KOKORO_MODEL_FILENAME).write_bytes(b"onnx")
+    (cache_dir / KOKORO_VOICES_FILENAME).write_bytes(b"voices")
+
+    class FakeHotKokoro:
+        def __init__(self, model_path: str, voices_path: str) -> None:
+            pass
+
+        def create(self, text: str, voice: str, speed: float = 1.0, lang: str = "en-us"):
+            return raw.copy(), TTS_SAMPLE_RATE
+
+    with patch.dict(sys.modules, {"kokoro_onnx": SimpleNamespace(Kokoro=FakeHotKokoro)}):
+        provider = KokoroTTSProvider(language="en", cache_dir=cache_dir)
+        out_wav = tmp_path / "scene_001.wav"
+        provider.synthesize_with_metadata("Hot peak test sentence.", "am_michael", out_wav)
+
+    _assert_standard_wav(out_wav)
+    _, peak_dbfs, _, max_consec_clipped, clipped_ratio = measure_wav_clipping_details(out_wav)
+    assert peak_dbfs <= -1.4
+    assert max_consec_clipped == 0
+    assert clipped_ratio == 0.0
+
+
+def test_edge_tts_decode_ffmpeg_filter_uses_level_disabled(tmp_path: Path) -> None:
+    from src.providers.tts import TTS_DECODE_HEADROOM_FILTER
+
+    wav_payload = _make_sine_wav_bytes(duration_sec=0.2, sample_rate=44100, channels=2)
+    seen_cmds: list[list[str]] = []
+
+    class FakeCommunicate:
+        def __init__(self, text: str, voice: str, rate: str) -> None:
+            pass
+
+        async def save(self, filename: str) -> None:
+            Path(filename).write_bytes(wav_payload)
+
+    from src.utils import run_cmd as real_run_cmd
+
+    def _spy_run_cmd(cmd: list[str], **kwargs):
+        seen_cmds.append(list(cmd))
+        return real_run_cmd(cmd, **kwargs)
+
+    with (
+        patch.dict(sys.modules, {"edge_tts": SimpleNamespace(Communicate=FakeCommunicate)}),
+        patch("src.providers.tts.run_cmd", side_effect=_spy_run_cmd),
+    ):
+        provider = EdgeTTSProvider(max_chars=350)
+        out_wav = tmp_path / "edge_headroom.wav"
+        provider.synthesize("Testing decode headroom.", "en-US-ChristopherNeural", out_wav)
+
+    _assert_standard_wav(out_wav)
+    ffmpeg_cmds = [cmd for cmd in seen_cmds if cmd and cmd[0] == "ffmpeg"]
+    assert ffmpeg_cmds, "Debe invocar ffmpeg para decodificar la salida de EdgeTTS"
+    af_args = [cmd[cmd.index("-af") + 1] for cmd in ffmpeg_cmds if "-af" in cmd]
+    assert any(
+        "volume=-1.5dB" in af and "alimiter=limit=0.841:level=disabled" in af
+        for af in af_args
+    ), f"No se encontró el filtro esperado ({TTS_DECODE_HEADROOM_FILTER}) en {af_args}"

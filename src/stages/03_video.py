@@ -20,7 +20,11 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from src.checkpoints import compute_stage_input_hash, record_stage_status
+from src.checkpoints import (
+    compute_stage_input_components,
+    hash_input_components,
+    record_stage_status,
+)
 from src.db import create_job, get_job, init_db, update_job_stage
 from src.media_qa_gate import run_pre_render_audio_qa_gate, run_subtitles_qa_gate
 from src.models import (
@@ -55,6 +59,8 @@ from src.script_guards import (
 )
 from src.subtitles import (
     CAPTIONS_SRT_FILENAME,
+    DEFAULT_SRT_MAX_CHARS,
+    DEFAULT_SUBTITLE_HARD_MAX_CHARS,
     SUBTITLES_FILENAME,
     TIMESTAMPS_FILENAME,
     align_timestamps_with_script,
@@ -64,7 +70,9 @@ from src.subtitles import (
     count_ass_dialogue_lines,
     count_srt_cue_blocks,
     export_srt_from_ass,
+    normalize_subtitle_file,
     resolve_subtitle_style,
+    subtitle_file_needs_rewrap,
     validate_subtitle_token_coverage,
 )
 from src.utils import get_logger, load_effective_channel_config, load_job_run_config, run_cmd
@@ -382,6 +390,7 @@ def run_video_stage(
     test_mode: bool = False,
     smoke: bool = False,
     force: bool = False,
+    ignore_stale_checkpoint: bool = False,
     clean_tmp: bool = False,
     fade_out_sec: float | None = None,
     runs_dir: str | Path = "runs",
@@ -480,12 +489,31 @@ def run_video_stage(
         story_bible = blueprint.story_bible
 
     # Exportar siempre `05_captions.srt` limpio alineado contra `02_script.json` si hay timestamps
-    # (y regenerar `04_subtitles.ass` si falta o si se fuerza regeneración).
+    # (y regenerar/normalizar `04_subtitles.ass`/`.srt` si faltan, si se fuerza regeneración o si
+    # algún cue existente excede 42 chars/línea para reparar jobs con `03_master.wav` ya generado).
     if timestamps_path.is_file():
-        need_srt = force or not captions_srt_path.is_file() or captions_srt_path.stat().st_size == 0
+        srt_needs_rewrap = captions_srt_path.is_file() and subtitle_file_needs_rewrap(
+            captions_srt_path,
+            max_chars_per_line=DEFAULT_SRT_MAX_CHARS,
+            max_lines=2,
+            max_repairable_line_chars=DEFAULT_SUBTITLE_HARD_MAX_CHARS,
+            skip_over_max_lines=True,
+        )
+        ass_needs_rewrap = (
+            resolved_channel.visual.should_burn_subtitles
+            and subtitles_path.is_file()
+            and subtitle_file_needs_rewrap(
+                subtitles_path,
+                max_chars_per_line=DEFAULT_SRT_MAX_CHARS,
+                max_lines=2,
+                max_repairable_line_chars=DEFAULT_SUBTITLE_HARD_MAX_CHARS,
+                skip_over_max_lines=True,
+            )
+        )
+        need_srt = force or srt_needs_rewrap or not captions_srt_path.is_file() or captions_srt_path.stat().st_size == 0
         need_ass = (
             resolved_channel.visual.should_burn_subtitles
-            and (force or not subtitles_path.is_file() or count_ass_dialogue_lines(subtitles_path) == 0)
+            and (force or ass_needs_rewrap or not subtitles_path.is_file() or count_ass_dialogue_lines(subtitles_path) == 0)
         )
         if need_srt or need_ass:
             try:
@@ -497,7 +525,12 @@ def run_video_stage(
                         captions_srt_path,
                         channel_mode=resolved_channel.channel_mode,
                     )
-                    logger.info("Job %s: subtítulos limpios exportados en %s.", job_id, captions_srt_path.name)
+                    logger.info(
+                        "Job %s: subtítulos limpios %s en %s.",
+                        job_id,
+                        "re-normalizados desde timestamps" if srt_needs_rewrap else "exportados",
+                        captions_srt_path.name,
+                    )
                 if need_ass:
                     doc_style = resolve_subtitle_style(
                         resolved_channel.visual.subtitle_style,
@@ -509,16 +542,45 @@ def run_video_stage(
                         subtitles_path,
                         channel_mode=resolved_channel.channel_mode,
                     )
-                    logger.info("Job %s: subtítulos ASS compilados en %s.", job_id, subtitles_path.name)
+                    logger.info(
+                        "Job %s: subtítulos ASS %s en %s.",
+                        job_id,
+                        "re-normalizados desde timestamps" if ass_needs_rewrap else "compilados",
+                        subtitles_path.name,
+                    )
             except Exception as exc:
                 logger.warning("Job %s: no se pudieron preparar subtítulos desde timestamps: %s", job_id, exc)
-    elif (
-        subtitles_path.is_file()
-        and count_ass_dialogue_lines(subtitles_path) > 0
-        and (force or not captions_srt_path.is_file() or captions_srt_path.stat().st_size == 0)
-    ):
-        export_srt_from_ass(subtitles_path, captions_srt_path)
-        logger.info("Job %s: subtítulos SRT derivados desde %s en %s.", job_id, subtitles_path.name, captions_srt_path.name)
+    else:
+        for existing_sub in (subtitles_path, captions_srt_path):
+            if existing_sub.is_file() and subtitle_file_needs_rewrap(
+                existing_sub,
+                max_chars_per_line=DEFAULT_SRT_MAX_CHARS,
+                max_lines=2,
+                max_repairable_line_chars=DEFAULT_SUBTITLE_HARD_MAX_CHARS,
+                skip_over_max_lines=True,
+            ):
+                repaired, count = normalize_subtitle_file(
+                    existing_sub,
+                    max_chars_per_line=DEFAULT_SRT_MAX_CHARS,
+                    max_lines=2,
+                    max_repairable_line_chars=DEFAULT_SUBTITLE_HARD_MAX_CHARS,
+                    skip_over_max_lines=True,
+                )
+                if repaired:
+                    logger.info(
+                        "Job %s: normalizados %d cue(s) en `%s` (re-wrap <= %d chars/línea).",
+                        job_id,
+                        count,
+                        existing_sub.name,
+                        DEFAULT_SRT_MAX_CHARS,
+                    )
+        if (
+            subtitles_path.is_file()
+            and count_ass_dialogue_lines(subtitles_path) > 0
+            and (force or not captions_srt_path.is_file() or captions_srt_path.stat().st_size == 0)
+        ):
+            export_srt_from_ass(subtitles_path, captions_srt_path)
+            logger.info("Job %s: subtítulos SRT derivados desde %s en %s.", job_id, subtitles_path.name, captions_srt_path.name)
 
     if not force:
         existing = _try_load_existing_outputs(
@@ -562,13 +624,15 @@ def run_video_stage(
     width, height = parse_resolution(visual.resolution)
     selected_encoder = encoder or detect_video_encoder(logger=logger)
     image_cost_usd = 0.0
-    video_input_hash = compute_stage_input_hash(
+    _ = ignore_stale_checkpoint
+    video_input_components = compute_stage_input_components(
         "video",
         run_dir,
         resolved_channel,
         test_mode=test_mode,
         smoke=smoke,
     )
+    video_input_hash = hash_input_components(video_input_components)
 
     try:
         job_cfg = load_job_run_config(run_dir)
@@ -833,6 +897,7 @@ def run_video_stage(
             stage="video",
             status="completed",
             input_hash=video_input_hash,
+            input_components=video_input_components,
             output_files=stage_output_files,
         )
 
@@ -878,6 +943,7 @@ def run_video_stage(
             stage="video",
             status="failed",
             input_hash=video_input_hash,
+            input_components=video_input_components,
             output_files=[],
             error=str(exc)[:1000],
         )

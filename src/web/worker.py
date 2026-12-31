@@ -30,6 +30,7 @@ from typing import Any, TypeVar
 
 from dotenv import load_dotenv
 
+from src.checkpoints import load_stage_status
 from src.db import (
     create_job,
     enqueue_job_queue_item,
@@ -1408,6 +1409,35 @@ class StudioWorker:
 
                 # Etapa exitosa: limpiar estado de error previo si existía
                 (stage_logs_dir / LAST_ERROR_FILENAME).unlink(missing_ok=True)
+
+                # Guard de checkpoint: antes de avanzar de `script` a `audio`, verificar que
+                # `stage_status.json` (si fue escrito por la etapa) confirme `script=completed` sin error
+                # y que `02_script.json` exista en disco.
+                if stage == "script":
+                    stage_doc = load_stage_status(run_dir)
+                    if stage_doc is not None:
+                        script_ck = stage_doc.stages.get("script")
+                        script_file = run_dir / "02_script.json"
+                        if (
+                            script_ck is None
+                            or script_ck.status != "completed"
+                            or script_ck.error
+                            or not script_file.is_file()
+                        ):
+                            ck_err = (
+                                "Etapa `script` no completó correctamente según `stage_status.json` "
+                                f"(status={script_ck.status if script_ck else 'missing'}, "
+                                f"02_script_exists={script_file.is_file()}); se bloquea avance a `audio`."
+                            )
+                            self._write_last_error(
+                                run_dir,
+                                stage=stage,
+                                return_code=1,
+                                summary=ck_err,
+                                log_rel_path=stage_log_rel,
+                            )
+                            await self._finalize_job(req, lane, "failed", return_code=1, error_msg=ck_err)
+                            return
 
                 # Etapa exitosa: determinar si pausa tras script, avanza a la siguiente etapa o termina el job
                 if stage == "script" and req.pause_after_script:
