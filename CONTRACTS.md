@@ -95,7 +95,7 @@ Origen de la historia capturada para un job.
 
 ## 2a-00. `02a_fact_pack.json` — `FactPack`
 
-Paquete de grounding externo verificado obtenido desde Wikipedia (MediaWiki API en inglés) antes del `HistoricalCard` y el `outline` únicamente en modos documentales/históricos (`archive_documentary`). Actúa como lista cerrada de entidades, hitos, hechos comprobables y citas verificadas para evitar alucinaciones.
+Paquete de grounding externo verificado obtenido desde Wikipedia (MediaWiki API en inglés) antes del `HistoricalCard` y el `outline` únicamente en modos documentales/históricos (`archive_documentary`). Actúa como lista cerrada de entidades, hitos, hechos comprobables y citas verificadas para evitar alucinaciones. Si el job no tiene `custom_topic`, la búsqueda usa el nicho del canal y puede traer el artículo de otro caso: cuando no menciona al sujeto del blueprint, la etapa 01 lo ignora y borra el archivo del run.
 
 | Campo | Tipo | Requerido | Restricciones |
 | --- | --- | --- | --- |
@@ -175,7 +175,8 @@ Single Source of Truth bloqueada generada antes de redactar las escenas en `arch
 
 - `SceneRegenerationOutput`: salida JSON estructurada usada por `prompts/01h_regenerate_scene_archive.md` y `prompts/01m_repair_scene_qa.md` al regenerar selectivamente una escena individual de `02_script.json` que falló el QA determinista contra `StoryBible` o `VISUAL_PAYLOAD_VALIDATION` (hasta 3 reintentos). Contiene `narration_text` (`string` no vacía) y opcionalmente `chapter_title` (`string | null`), `visual_prompt` (`string | null`), `evidence_bullets` (`list[string] | null`), `primary_year` (`string | null`) y `date_label` (`string | null`).
 - `ContemporarySceneRegenerationOutput`: variante contemporánea minimalista usada exclusivamente en `confesiones_venganza` (sin `primary_year`, `date_label` ni `evidence_bullets`) con `narration_text`, `chapter_title` (`string | null`) y `visual_prompt` (`string | null`).
-- `ContemporaryConfessionOutline` / `ContemporaryOutlineBlock`: schema JSON de outline contemporáneo minimalista enviado al LLM en `confesiones_venganza` (`working_topic`, `setting`, `core_angle`, `characters`, `relationship`, `conflict`, `relative_timeline`, `modern_props`, `visual_anchors`, `blocks`) sin `story_bible`, `era_and_setting`, `fact_sheet.key_dates` ni campos de años/época, mapeado internamente a `ScriptBlueprint`.
+- `ContemporaryBlockWriterOutput`: salida del redactor (Paso 2) en `confesiones_venganza`, con `narration_text`, `updated_rolling_summary`, `updated_active_props_and_setting`, `new_facts_or_names_introduced` y `used_imagery`. `BlockWriterOutput` hereda de este modelo y agrega `evidence_bullets` y `world_state` para el resto de los canales (mismo esquema que antes). El bloque del Acto 4 se pide en texto plano, sin `json_schema`: el código arma esta misma salida con la narración recibida, su última oración como resumen y la utilería del bloque anterior.
+- `ContemporaryConfessionOutline` / `ContemporaryOutlineBlock`: schema JSON de outline contemporáneo minimalista enviado al LLM en `confesiones_venganza` (`working_topic`, `premise_archetype` opcional, `setting`, `core_angle`, `characters`, `relationship`, `conflict`, `timeline` cronológica estricta, `relative_timeline`, `modern_props`, `visual_anchors`, `blocks` con `time_anchor` y `foreshadowing_clues` opcionales) sin `story_bible`, `era_and_setting`, `fact_sheet.key_dates` ni campos de años/época, mapeado internamente a `ScriptBlueprint`.
 
 ### `02a_cast_bible.json` — `CastBible`
 
@@ -189,6 +190,7 @@ Ficha JSON compacta (< 15 líneas) generada antes de redactar las escenas en `co
 | `antagonist_relation` | `string` | Sí | No vacía; vínculo único y fijo entre el narrador y el antagonista (ej. `"cuñada"`). |
 | `supporting_characters` | `list[string]` | No (`[]`) | Máximo 4 elementos (2–3 recomendados); nombres fijos con rol breve de los únicos personajes secundarios permitidos. |
 | `core_asset_or_conflict` | `string` | Sí | No vacía; bien, dinero o contrato en disputa especificando exactamente quién es dueño, inquilino o pagador. |
+| `entities` | `list[CastEntity]` | No (`[]`) | Máximo 12. Tabla de entidades: `name` (no vacío) y `role` (`"protagonista" \| "antagonista" \| "empleador" \| "cliente" \| "tercero"`). Roles excluyentes: un nombre repetido en dos roles provoca un segundo intento de la ficha y, si persiste, conserva solo el de mayor prioridad (en el orden listado). También se reintenta, y después se descarta, una empresa sin nombre propio (`"Cliente1"`, `"Empresa Contable"`). `QA GATE SCRIPT-FINAL` bloquea con `confession_entity_collision` si la narración presenta como cliente al `empleador` o al antagonista. Las fichas anteriores sin este campo siguen siendo válidas. |
 | `scene_beats` | `list[string]` | No (`[]`) | Resumen causal de 1 línea por escena en orden estricto. |
 
 ### `02a_sleep_scene_bible.json` — `SleepSceneBible`
@@ -267,7 +269,7 @@ Guion estructurado y narrable.
 | --- | --- | --- | --- |
 | `scene_id` | `integer` | Sí | `>= 1`. |
 | `chapter_title` | `string \| null` | No (`null`) | Si está presente, no vacía. |
-| `narration_text` | `string` | Sí | No vacía. |
+| `narration_text` | `string` | Sí | No vacía. En canales con `audio.dialogue_voice_shift` puede llevar etiquetas de segunda voz pegadas a la cita (`[VOZ_FEMENINA]"..."`, también `[VOZ_MASCULINA]`, `[ANTAGONISTA]` y `[VOZ_SECUNDARIA]`). Solo las lee el segmentador de TTS: QA, alineación, subtítulos, video y metadatos usan el texto sin etiquetas. En `confesiones_venganza` con 5 escenas o más, el Acto 4 (la penúltima si hay `narrator_outro`, la última con 5) lleva 2 párrafos que empiezan con `Actualización:` y `Segunda actualización[, salto temporal]:`; la etapa `script` normaliza las variantes a esas formas. |
 | `visual_prompt` | `string` | Sí | No vacía. |
 | `mood` | `string` | Sí | No vacía. |
 | `environment` | `string \| null` | No (`null`) | Si está presente, no vacía; etiqueta temática de escenario heredada del blueprint o inferida para filtrar b-roll, escenas procedurales y miniaturas. |
@@ -312,10 +314,14 @@ Metadatos del audio generado y sincronización por escena.
 
 | Campo | Tipo | Requerido | Restricciones |
 | --- | --- | --- | --- |
-| `voice_clean_path` | `string` | Sí | No vacía. |
-| `master_audio_path` | `string` | Sí | No vacía. |
+| `voice_clean_path` | `string` | Sí | No vacía. WAV mono a 24 kHz (frecuencia del TTS); es la pista que alinea Whisper. |
+| `master_audio_path` | `string` | Sí | No vacía. WAV mono a 48 kHz (`MASTER_SAMPLE_RATE`), con la misma duración que la voz limpia. |
 | `duration_sec` | `float` | Sí | `> 0`. |
 | `lufs_measured` | `float` | Sí | `<= 0.0`. |
+| `selected_music_file` | `string \| null` | No (`null`) | Si está presente, no vacía; nombre de archivo de la pista de música seleccionada de `audio.music_dir` (ej. `"lukrembo_biscuit.mp3"`). |
+| `title_intro_end_ms` | `integer \| null` | No (`null`) | Si está presente, `>= 0`; timestamp exacto en milisegundos de fin de la lectura del título introductorio (usado para sincronizar la tarjeta inicial y suprimir subtítulos mientras se lee). `null` si el título no se lee. |
+| `hook_end_sec` | `float \| null` | No (`null`) | Si está presente, `>= 0.0`; fin en segundos de la tarjeta inicial. Si se lee el título, es `title_intro_end_ms` + la pausa de 450 ms: sin CTA coincide con el inicio de la Escena 1. Si no (jobs de `confesiones_venganza` con `enable_title_intro: false`), es el fin hablado de la pregunta de apertura de la Escena 1 (acotado a 3–12 s) y se completa tras alinear la voz. |
+| `update_timestamps` | `list[[float, float]]` | No (`[]`) | Lista de intervalos `[start_sec, end_sec]` de cada placa visual `ACTUALIZACIÓN` de `1.6 s`. La etapa `audio` los completa tras alinear la voz: la placa entra con el SFX, en el hueco previo al anuncio hablado (también a mitad de escena). Nunca suprime ni recorta subtítulos. |
 | `scene_timings` | `list[SceneTiming]` | Sí | `min_length = 1`. |
 
 ### `SceneTiming`
@@ -365,6 +371,8 @@ Palabras alineadas temporalmente para subtítulos y sincronización fina.
 
 **Invariantes:**
 - Los `start_ms` deben ser monótonos no decrecientes (`words[i].start_ms >= words[i - 1].start_ms`).
+- El archivo final que escribe la etapa `audio` contiene exactamente los tokens de `02_script.json` (Whisper solo aporta anclas temporales), con `start_ms < end_ms` y `words[i].end_ms <= words[i + 1].start_ms`. El título/CTA introductorio no se incluye.
+- En `confesiones_venganza`, las palabras son las de `build_spoken_script(02_script.json)`, es decir, el texto que se sintetiza: siglas, símbolos, monedas y porcentajes van como se pronuncian (`CEO` -> `director general`, `&` -> `y`). `02_script.json` no cambia y el léxico fonético no aparece en pantalla.
 
 ```json
 {
@@ -416,14 +424,16 @@ Empaquetado final para publicación en YouTube.
 | `chapters` | `list[Chapter]` | No (`[]`) | Si no está vacía: primer capítulo con `start_sec == 0` y `start_sec` estrictamente creciente. |
 | `tags` | `list[string]` | No (`[]`) | Cada elemento no vacío. |
 | `thumbnail_eyebrow` | `string \| null` | No (`null`) | Dato concreto del episodio de 2 a 5 palabras para el badge superior de la miniatura (ej. `"1845 · 129 MEN VANISHED"`); si está presente, no vacía. |
-| `thumbnail_hook` | `string \| null` | No (`null`) | Texto ultra corto de 2 a 4 palabras para la miniatura seleccionada (sincronizado con `thumbnail_variants[selected_thumbnail_index].hook_text`); si está presente, no vacía. |
-| `thumbnail_hooks` | `list[string]` | No (`[]`) | Lista de hasta 3 hooks psicológicamente distintos de 2 a 4 palabras para las variantes de miniatura; cada elemento no vacío. |
+| `thumbnail_hook` | `string \| null` | No (`null`) | Texto corto para la miniatura seleccionada (2–4 palabras en documental, 2–3 en sleep o 4–7 palabras en primera persona en `confesiones_venganza`, según `resolve_hook_word_limits` en `src/metadata_gen.py`, sincronizado con `thumbnail_variants[selected_thumbnail_index].hook_text`); si está presente, no vacía. |
+| `thumbnail_highlight_span` | `string \| null` | No (`null`) | Frase marcada dentro de `thumbnail_hook` para resaltado en rojo/amarillo en las plantillas de `confesiones_venganza` (ej. `"VENDÍ TODO"`). |
+| `thumbnail_hooks` | `list[string]` | No (`[]`) | Lista de hasta 3 hooks psicológicamente distintos para las variantes de miniatura; cada elemento no vacío. |
 | `thumbnail_anchor_entities` | `list[string]` | No (`[]`) | Sustantivos/entidades verificadas del `fact_sheet` o título que anclan la miniatura al episodio; cada elemento no vacío. |
 | `thumbnail_bg_prompt` | `string \| null` | No (`null`) | Prompt técnico en inglés para generar el fondo 16:9 de la miniatura; si está presente, no vacía. |
 | `thumbnail_path` | `string` | Sí | No vacía. |
 | `thumbnail_params` | `ThumbnailParams \| null` | No (`null`) | Parámetros opcionales guardados por Thumbnail Studio (`template_id`, `subtitle_badge`, `accent_color`, `background_path`). |
 | `thumbnail_variants` | `list[ThumbnailVariantMeta]` | No (`[]`) | Variantes de miniatura generadas automáticamente en Etapa 04 (`thumb_variants/variant_1..3.png`). |
 | `selected_thumbnail_index` | `integer` | No (`0`) | Índice `>= 0` de la variante activa; si `thumbnail_variants` no está vacía, debe ser `< len(thumbnail_variants)`. |
+| `selected_music_file` | `string \| null` | No (`null`) | Si está presente, no vacía; nombre de archivo de la pista seleccionada de `audio.music_dir` usado para atribución automática desde `credits.json`. |
 | `youtube_video_id` | `string \| null` | No (`null`) | Si está presente, no vacía. |
 
 ### `ThumbnailVariantMeta`
@@ -485,6 +495,7 @@ Empaquetado final para publicación en YouTube.
 | `name` | `string` | Sí | No vacía. |
 | `tagline` | `string \| null` | No (`null`) | Eslogan opcional del canal; si está presente, no vacía (usado para rechazar eslóganes en `thumbnail_eyebrow`). |
 | `description` | `string \| null` | No (`null`) | Descripción opcional del canal; si está presente, no vacía (usado para rechazar texto genérico del canal en `thumbnail_eyebrow`). |
+| `expected_youtube_handle` | `string \| null` | No (`null`) | Handle `@canal` esperado en YouTube para validar la cuenta OAuth conectada; si está presente, no vacía. |
 | `channel_mode` | `"sleep_history" \| "archive_documentary" \| "relatos_nocturnos" \| "confesiones_venganza"` | No (`"archive_documentary"`) | Modo editorial del canal inyectado como `{{channel_mode}}` en las plantillas de guion y packaging. |
 | `language` | `string` | Sí | No vacía, longitud entre 2 y 10. |
 | `niche` | `string` | Sí | No vacía. |
@@ -523,21 +534,24 @@ Empaquetado final para publicación en YouTube.
 | `forbidden_patterns` | `list[string]` | No (`[]`) | Lista configurable por canal de patrones regex prohibidos (Cross-Genre Guard, ej. efemérides `< 1990` o lenguaje enciclopédico en confesiones). |
 | `forbidden_topics` | `list[string]` | No (`[]`) | Lista configurable por canal de temas/términos prohibidos (matching case-insensitive con límite de palabra, ej. `"Titanic"`, `"Tlatelolco"`, `"Tratado de"`, `"paperbacks"`). |
 | `max_same_starter_ratio` | `float` | No (`0.4`) | `0.0 <= max_same_starter_ratio <= 1.0`. Proporción máxima permitida de oraciones en una escena que arrancan con el mismo patrón inicial (`en`: palabra/artículo inicial; `es`: bigrama/trigrama cuando abre con artículo/preposición). |
+| `min_dialogue_ratio` | `float \| null` | No (`null`) | Si está presente, `0.0 <= min_dialogue_ratio <= 1.0`. Proporción objetivo de palabras en diálogo directo (entre comillas) del guion en `confesiones_venganza`. Se mide con las citas ya unificadas en `"..."` y sin `narrator_outro` ni separadores puros. Si el guion queda por debajo de este valor, la etapa `script` reescribe hasta 3 escenas antes del QA gate final. El gate solo rechaza por debajo del piso duro `max(0.18, min_dialogue_ratio - 0.03)`, que nunca supera el objetivo: con `0.22`, el piso es 19%. Entre el piso y el objetivo es un aviso. Los Actos 2, 3 y 4 apuntan a 1.6, 1.4 y 1.2 veces este valor (35%, 31% y 26% con `0.22`) para compensar las escenas narrativas. No se exige en `--test-mode`. |
 | `narrative_tense` | `"past" \| "present" \| null` | No (`null`) | Tiempo verbal único obligatorio por escena (ej. `"past"` en `relatos_nocturnos_es`) validado por el QA determinista. |
 | `pov_mode` | `"second_person_pure" \| "third_person_intimate" \| null` | No (`null`) | Modo estricto de perspectiva para `sleep_history`: `"second_person_pure"` prohíbe un protagonista paralelo en 3.ª persona; `"third_person_intimate"` prohíbe `you/your` y limita el nombre completo del protagonista a máx. 1 vez cada 3 escenas. |
 | `disable_historical_anchors` | `bool` | No (`false`) | Si es `true` (o en canales `confesiones_venganza`), desactiva por completo `historical_card`/anclas históricas, fechas históricas y reglas enciclopédicas. |
 
 ### `LLMConfig`
 
+Prioridad del modelo: `prose_model` / `structured_model` del canal > `LLM_PROSE_MODEL` / `LLM_STRUCTURED_MODEL` > `model` del canal > `LLM_DEFAULT_MODEL`. Las etapas `script` y `package` loguean al iniciar el proveedor y el modelo efectivos de cada paso y su origen.
+
 | Campo | Tipo | Requerido | Restricciones |
 | --- | --- | --- | --- |
-| `provider` | `string` | Sí | No vacía. |
+| `provider` | `string` | Sí | No vacía. Informativo: el endpoint real lo define `LLM_BASE_URL`; si no coinciden, se loguea un warning. |
 | `model` | `string \| null` | No (`null`) | Si está presente, no vacía. Si es `null`, delega en `LLM_DEFAULT_MODEL` de `.env`. |
 | `structured_model` | `string \| null` | No (`null`) | Opcional. Modelo especializado para tareas JSON (`story_bible`, `outline`, metadata). Si es `null`, usa `LLM_STRUCTURED_MODEL` con fallback a `model` / `LLM_DEFAULT_MODEL`. |
 | `prose_model` | `string \| null` | No (`null`) | Opcional. Modelo especializado para redacción y reescritura de prosa narrada. Si es `null`, usa `LLM_PROSE_MODEL` con fallback a `model` / `LLM_DEFAULT_MODEL`. |
 | `temperature` | `float` | No (`0.7`) | `0.0 <= temperature <= 2.0`. |
-| `max_tokens` | `integer \| null` | No (`null`) | Si está presente, `>= 1`. Límite base de tokens de salida para el proveedor LLM. |
-| `num_ctx` | `integer \| null` | No (`null`) | Si está presente, `>= 1024`. Piso explícito de ventana de contexto para endpoints locales (Ollama). |
+| `max_tokens` | `integer \| null` | No (`null`) | Si está presente, `>= 1`. Límite base de tokens de salida para JSON de múltiples escenas; las llamadas de una sola escena usan un presupuesto propio de ~2000–2500. |
+| `num_ctx` | `integer \| null` | No (`null`) | Si está presente, `>= 1024`. Ventana de contexto para endpoints locales (Ollama). Nunca supera el techo `OLLAMA_MAX_NUM_CTX` / `OLLAMA_CONTEXT_LENGTH` (default `8192` en modelos >= 12B). |
 
 ### `TTSConfig`
 
@@ -549,11 +563,29 @@ Empaquetado final para publicación en YouTube.
 | `pitch` | `string \| null` | No (`null`) | Ajuste opcional de tono para Edge-TTS con patrón `^[+-]\d{1,3}(?:Hz\|st\|%)$` (ej. `"-4Hz"` para voz más grave y cálida en `Relatos Nocturnos`). |
 | `voice_pool` | `list[string]` | No (`[]`) | Lista opcional de hasta 3 voces no vacías y sin duplicados para rotación de narradores del canal. |
 | `voice_rotation` | `"fixed" \| "round_robin" \| "random"` | No (`"fixed"`) | Literal exacto. Si es `"fixed"` o `voice_pool` está vacío, siempre se usa `voice`. |
-| `pacing_profile` | `"auto" \| "sleep_history" \| "archive_documentary" \| "uniform"` | No (`"auto"`) | Perfil de pausas orgánicas entre oraciones, párrafos y escenas (`"auto"` deriva de `channel_mode`). |
+| `pacing_profile` | `"auto" \| "sleep_history" \| "archive_documentary" \| "audiobook" \| "uniform"` | No (`"auto"`) | Perfil de pausas orgánicas entre oraciones, párrafos y escenas (`"auto"` deriva de `channel_mode`; `"audiobook"` usa 250 ms en oración/cláusula, 500 ms en cambio de párrafo y 900 ms antes de bloques de `"Actualización"`). |
 | `sentence_pause_ms_range` | `[int, int] \| null` | No (`null`) | Rango opcional `[min_ms, max_ms]` para pausas entre oraciones (`0 <= min_ms <= max_ms <= 10000`). |
 | `paragraph_pause_ms_range` | `[int, int] \| null` | No (`null`) | Rango opcional `[min_ms, max_ms]` para pausas entre párrafos (`0 <= min_ms <= max_ms <= 10000`). |
 | `scene_pause_ms_range` | `[int, int] \| null` | No (`null`) | Rango opcional `[min_ms, max_ms]` para pausas entre escenas (`0 <= min_ms <= max_ms <= 10000`). |
-| `pronunciation_overrides` | `dict[string, string]` | No (`{}`) | Diccionario opcional `{término: pronunciación}` aplicado exclusivamente al texto enviado al motor TTS (sin alterar `02_script.json`, subtítulos ni visuales); se combina sobre `config/pronunciation_overrides.yaml` teniendo prioridad los overrides del canal. |
+| `emphasis_pause_ms_range` | `[int, int] \| null` | No (`null`) | Solo perfil `"audiobook"`. Pausa al entrar o salir de un diálogo y antes o después de un giro (`"Pero entonces..."`), con los mismos límites que las demás. Entre réplicas de un mismo diálogo rige `sentence_pause_ms_range`. Con `null`, no hay énfasis. |
+| `update_pause_ms_range` | `[int, int] \| null` | No (`null`) | Solo perfil `"audiobook"`. Pausa antes de un bloque de `"Actualización"` (el SFX, si está activo, suena después). Con `null`, 700 ms. |
+| `chunk_words_range` | `[int, int] \| null` | No (`null`) | Solo perfil `"audiobook"`. Palabras por fragmento de síntesis (`3 <= min < max <= 60`). Divide las oraciones que superan `max` en puntuación interna o antes de una conjunción; es un objetivo: una oración corta o sin corte natural queda entera. No cambia palabras ni subtítulos. |
+| `dialogue_speed_factor` | `float` | No (`1.0`) | `0.85 <= dialogue_speed_factor <= 1.15`. Multiplica la velocidad de los fragmentos que son mayormente cita (ej. `0.97` = 3% más lento). Vale para Edge y Kokoro. |
+| `kokoro` | `KokoroVoiceConfig \| null` | No (`null`) | Voz local del canal. Se usa si `provider` es `"kokoro"` y `voice` es una voz de Edge (`...Neural`), y como reserva de esa voz si Edge falla. Una voz de Kokoro puesta en `voice` tiene prioridad. Ver abajo. |
+| `pronunciation_overrides` | `dict[string, string]` | No (`{}`) | Diccionario opcional `{término: pronunciación}` aplicado exclusivamente al texto enviado al motor TTS (sin alterar `02_script.json`, subtítulos ni visuales; en `confesiones_venganza` usar solo respeldeos de la misma palabra, porque los subtítulos no los muestran); se combina sobre `config/pronunciation_overrides.yaml` teniendo prioridad los overrides del canal. |
+
+Los cinco campos anteriores a `pronunciation_overrides` solo entran en el hash de la etapa `tts` si difieren de su valor por defecto, para no invalidar jobs anteriores.
+
+### `KokoroVoiceConfig`
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `voice` | `string \| null` | Uno de los dos | Voz simple o preset de Kokoro (ej. `"em_alex"`, `"es_nocturno_grave"`). Excluyente con `voice_blend`. |
+| `voice_blend` | `dict[string, float]` | Uno de los dos | Mezcla de al menos 2 voces `{voz: peso}`, `0 < peso <= 1`. Los pesos se normalizan. |
+| `speed` | `float` | No (`1.0`) | `0.5 <= speed <= 2.0`. Reemplaza a `tts.speed` cuando se usa esta voz como motor principal. |
+| `pitch_semitones` | `float` | No (`0.0`) | `-3.0 <= pitch_semitones <= 3.0`. Tono del narrador (no de la segunda voz), por remuestreo y sin cambiar la duración. |
+| `lang_variant` | `"es" \| "es-419" \| null` | No (`null`) | Fonemas de espeak: `"es-419"` sesea (Latinoamérica); `"es"` o `null` cecean (España). |
+| `pronunciation_overrides` | `dict[string, string]` | No (`{}`) | Respeldeos que solo oye Kokoro (ej. `Reddit: Rédit`); tienen prioridad sobre `tts.pronunciation_overrides` y nunca llegan a los subtítulos. |
 
 ### `AudioConfig`
 
@@ -563,12 +595,21 @@ Empaquetado final para publicación en YouTube.
 | `ambient_db` | `float` | No (`-24.0`) | `<= 0.0`. Fallback retrocompatible si `music_gain_db_under_voice` es `null`. |
 | `target_lufs` | `float` | No (`-16.0`) | `-36.0 <= target_lufs <= 0.0`. Fallback retrocompatible si `target_voice_lufs` es `null`. |
 | `target_voice_lufs` | `float \| null` | No (`null`) | Si está presente, `-36.0 <= target_voice_lufs <= 0.0`. Objetivo de sonoridad para la pista de voz (ej. `-15.0`). |
-| `music_gain_db_under_voice` | `float \| null` | No (`null`) | Si está presente, `<= 0.0`. Ganancia en dB de la cama musical bajo la voz (ej. `-26` a `-30` dB en `sleep_history`, `-23` a `-26` dB en `archive_documentary`). |
+| `music_gain_db_under_voice` | `float \| null` | No (`null`) | Si está presente, `<= 0.0`. Ganancia en dB de la cama musical bajo la voz (ej. `-26` a `-30` dB en `sleep_history`, `-23` a `-26` dB en `archive_documentary`). En `confesiones_venganza` (o `music_mode="lofi"`) es relativa a la sonoridad medida de cada pista: antes del ducking, la música queda a esa distancia de la voz. |
 | `enable_ducking` | `bool` | No (`true`) | Habilita compresión dinámica `sidechaincompress` de la música usando la pista de voz como sidechain. |
-| `voice_postprocess_profile` | `"auto" \| "sleep_warm" \| "documentary_clear" \| "edge_broadcast" \| "none"` | No (`"auto"`) | Perfil de post-procesamiento FFmpeg sobre la voz antes de `loudnorm` (`"auto"` usa `"sleep_warm"` en `sleep_history` y `"documentary_clear"` en `archive_documentary`; `"sleep_warm"` recorta agudos/sibilancia con `equalizer` en 4.2 kHz y `lowpass=f=6500` más compresión suave; `"documentary_clear"` y `"edge_broadcast"` aplican la cadena cálida/presencia tipo broadcast antes de mezclar con música). |
+| `voice_postprocess_profile` | `"auto" \| "sleep_warm" \| "documentary_clear" \| "edge_broadcast" \| "audiobook_clean" \| "none"` | No (`"auto"`) | Perfil de post-procesamiento FFmpeg sobre la voz antes de `loudnorm` (`"auto"` usa `"sleep_warm"` en `sleep_history`, `"audiobook_clean"` en `confesiones_venganza` y `"documentary_clear"` en `archive_documentary`; `"audiobook_clean"` aplica `highpass=f=80`, compresión suave ratio 3:1, de-esser ligero en 6.5 kHz y normalización `-16 LUFS` / `-1.5 dBTP`). |
 | `flatten_music_dynamics` | `bool \| null` | No (`null`) | Si es `true` (o `null` en `sleep_history`), aplica compresión y limitador sobre la pista musical para aplanar crescendos antes de atenuar su volumen. |
 | `ambient_bed_track` | `string \| null` | No (`null`) | Lecho ambiental continuo opcional ultra suave: ruta a archivo de audio (loopeado con crossfade `acrossfade`), `"auto"` (coherente con la escena/entorno) o preset procedural `"fireplace"`, `"wind"`, `"rain"`, `"night"`, `"hum"`, `"white_noise"` u `"ocean"`. |
 | `ambient_bed_db` | `float` | No (`-34.0`) | `<= 0.0`. Ganancia en dB del lecho ambiental continuo respecto a la voz (ej. `-26` a `-30` dB en `sleep_history`). |
+| `music_dir` | `string \| null` | No (`null`) | Carpeta opcional de pistas musicales de fondo por canal (ej. `"assets/music/confesiones"` para pistas Lo-Fi chill en loop con crossfade). |
+| `music_mode` | `"default" \| "lofi" \| "none" \| null` | No (`"default"`) | Modo de cama musical del canal (`"default"` conserva el comportamiento estándar del canal; `"lofi"` usa cama Lo-Fi chill en loop con crossfade y sidechain ducking; `"none"` desactiva completamente la música para estilo limpio tipo TK - Stories). |
+| `music_loop_crossfade_sec` | `float` | No (`3.0`) | `0.0 <= music_loop_crossfade_sec <= 10.0`. Duración en segundos del crossfade al loopeo de música de fondo. |
+| `enable_title_intro` | `bool` | No (`false`) | Si es `true`, sintetiza un clip dedicado para el título exacto al inicio (`0:00`) + pausa limpia de 450 ms y registra `title_intro_end_ms` en `03_audio_manifest.json`. En `confesiones_venganza_es` está en `true`: la voz lee el mismo título que muestra la tarjeta, sin subtítulos, y la narración arranca cuando la tarjeta se va. Si el título cambia, el clip se vuelve a sintetizar sin `--force`. |
+| `enable_intro_cta` | `bool` | No (`false`) | Si es `true` (junto con `enable_title_intro`), agrega un micro-CTA breve de ~4s tras el título antes del relato. |
+| `intro_cta_text` | `string \| null` | No (`null`) | Texto opcional del micro-CTA introductorio (por defecto `"Antes de empezar, suscríbete para nuevas historias todos los días."`). |
+| `enable_update_sfx` | `bool` | No (`false`) | Si es `true`, inserta una pausa de 900 ms y un SFX sutil de transición (swoosh/chime suave) antes de cada bloque de `"Actualización"`. |
+| `dialogue_voice_shift` | `bool` | No (`false`) | Si es `true`, activa la diferenciación vocal de citas de personajes secundarios mediante `secondary_voice` o micro-variación natural. |
+| `secondary_voice` | `string \| null` | No (`null`) | Voz secundaria opcional. Lee **todas** las citas etiquetadas en el guion, sea cual sea la etiqueta; los prompts de `confesiones_venganza` solo piden `[VOZ_FEMENINA]`, así que debe ser una voz femenina. Si el job usa Kokoro, una voz de Edge se traduce a su equivalente local. |
 | `music_style_hint` | `string \| null` | No (`null`) | Etiqueta descriptiva opcional del estilo musical esperado para el canal (si está presente, no vacía). |
 
 ### `VisualConfig`
@@ -585,6 +626,10 @@ Empaquetado final para publicación en YouTube.
 | `image_provider` | `string \| null` | No (`null`) | Si está presente, no vacía. Obligatoria cuando `mode == "scenes"`. |
 | `loop_asset` | `string \| null` | No (`null`) | Si está presente, no vacía. Archivo opcional dentro de `assets/loops/` (ej. `"assets/loops/rain.mp4"` o `"rain.mp4"`) usado en modo `atmosphere`; `null` selecciona automáticamente según época/atmósfera del blueprint. |
 | `fallback_loop_asset` | `string \| null` | No (`null`) | Si está presente, no vacía. Loop seguro dentro de `assets/loops/` usado cuando no hay match de época o el `loop_asset` es incompatible con `era_and_setting`. |
+| `gameplay_backgrounds_dir` | `string \| null` | No (`null`) | Carpeta opcional de clips de gameplay/fondos dinámicos por canal (ej. `"assets/backgrounds/confesiones"`) con filtro `eq`+`vignette` en `confesiones_venganza`. El orden de los clips y los tramos (35–45 s, nunca desde el segundo 0 ni fuera de la duración real) se derivan del `job_id`: el mismo job siempre produce el mismo fondo. Los tramos se unen con `xfade` de 0.35 s, también en los cortes que el clip ya trae grabados, sin cambiar la duración total. |
+| `gameplay_crop_margin_pct` | `float` | No (`0.0`) | `0.0 <= gameplay_crop_margin_pct <= 0.15`. Margen proporcional opcional de recorte perimetral para eliminar HUD o carteles de servidor en clips de gameplay. |
+| `intro_card_enabled` | `bool` | No (`false`) | Si es `true`, muestra la tarjeta inicial solo de `0.0` a `hook_end_sec`, suprimiendo subtítulos únicamente si en ese tramo se lee el título; si es `false`, arranca directo con subtítulos desde `0.0s`. |
+| `intro_card_theme` | `"light" \| "dark"` | No (`"dark"`) | Tema visual de la tarjeta inicial estilo post viral (`"light"` tipo TK - Stories con resaltado rojo `#D90429`; `"dark"` limpio con resaltado amarillo `#FFD60A`). |
 | `rotation_clip_count` | `integer \| null` | No (`null`) | Si está presente, `1 <= rotation_clip_count <= 20`. Cantidad base de segmentos visuales (en `archive_documentary` largos se subdivide automáticamente en segmentos de `doc_segment_min_sec`–`doc_segment_max_sec`). |
 | `crossfade_sec` | `float` | No (`1.5`) | `0.0 <= crossfade_sec <= 6.0`. Duración del crossfade suave entre clips/escenas (`0.6`–`1.0`s en `archive_documentary`, `4.0`–`6.0`s en `sleep_history`). |
 | `doc_segment_min_sec` | `float` | No (`6.5`) | `3.0 <= doc_segment_min_sec <= 18.0`. Duración mínima objetivo por segmento visual en `archive_documentary`. |

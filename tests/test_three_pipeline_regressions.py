@@ -152,7 +152,7 @@ def test_relatos_nocturnos_audio_stage_calls_trim_dead_silences_without_error(tm
         patch.object(stage_audio, "run_audio_clips_qa_gate", return_value=SimpleNamespace(passed=True, warnings=[], errors=[])),
         patch.object(stage_audio, "run_subtitles_qa_gate", return_value=SimpleNamespace(passed=True, warnings=[], errors=[])),
         patch.object(stage_audio, "enforce_script_qa_gate", return_value=None),
-        patch.object(stage_audio, "align_timestamps_with_script", side_effect=lambda ts, sc: ts),
+        patch.object(stage_audio, "align_timestamps_with_script", side_effect=lambda ts, sc, **_kw: ts),
         patch.object(
             stage_audio,
             "validate_subtitle_token_coverage",

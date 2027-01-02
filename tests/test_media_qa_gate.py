@@ -221,7 +221,7 @@ def test_sleep_history_142_wpm_and_minus_0_88_dbfs_normalizes_and_passes(tmp_pat
     cfg, _ = load_channel_config("scifi_hfy_en")  # sleep_history: ideal 100-155 WPM, crítico 65-225 WPM
     assert resolve_wpm_bounds(cfg.channel_mode) == (100.0, 155.0)
     assert resolve_critical_wpm_bounds(cfg.channel_mode) == (65.0, 225.0)
-    assert 0.88 <= cfg.tts.speed <= 0.92
+    assert 0.85 <= cfg.tts.speed <= 0.92
 
     # 71 palabras en 30.0s = 142.0 WPM; amplitud 10^(-0.88/20) ~= 0.90365 -> pico -0.88 dBFS
     amp_minus_0_88 = 10.0 ** (-0.88 / 20.0)

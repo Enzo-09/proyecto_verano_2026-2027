@@ -438,12 +438,16 @@ export async function regenerateSceneImage(
 export async function rerenderJob(
   jobId: string,
   fromStage: "audio" | "video" | "package",
+  ignoreStaleCheckpoint = false,
 ): Promise<RerenderJobResponse> {
   return requestJson<RerenderJobResponse>(
     `/api/jobs/${encodeURIComponent(jobId)}/rerender`,
     {
       method: "POST",
-      body: JSON.stringify({ from_stage: fromStage }),
+      body: JSON.stringify({
+        from_stage: fromStage,
+        ignore_stale_checkpoint: ignoreStaleCheckpoint,
+      }),
     },
   );
 }

@@ -5,17 +5,19 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 import importlib
+import inspect
 import os
 import re
 import tempfile
+import wave
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence, TypeVar
 
 import numpy as np
 from dotenv import load_dotenv
 
 from src.i18n import normalize_language_code
-from src.models import ScriptDocument, TimestampsDocument, WordTimestamp, save_json_model
+from src.models import AudioManifest, SceneTiming, ScriptDocument, TimestampsDocument, WordTimestamp, save_json_model
 from src.tts_text_normalizer import (
     detect_markdown_syntax,
     sanitize_display_text,
@@ -46,9 +48,23 @@ DEFAULT_SRT_MAX_CHARS = 42
 DEFAULT_SUBTITLE_HARD_MAX_CHARS = 65
 DEFAULT_SRT_PAUSE_BREAK_MS = 500
 DEFAULT_MAX_CUE_DURATION_MS = 4500
+DEFAULT_SUBTITLE_MIN_CUE_GAP_MS = 10
+DEFAULT_SUBTITLE_MIN_CUE_DURATION_MS = 80
+DEFAULT_ACTIVE_GAP_RECOVERY_SEC = 2.0
+DEFAULT_ACTIVE_AUDIO_DBFS = -35.0
 DEFAULT_LEXICAL_MIN_SIMILARITY = 0.72
+# Alineación por escena: mínimos por palabra y umbrales del fallback determinista
+MIN_INTERPOLATED_WORD_MS = 60
+MIN_WORD_DURATION_MS = 20
+IMPLAUSIBLE_WORD_RATE_MS = 120
+MAX_LOCAL_STRETCH_MS_PER_WORD = 900
+SCENE_MAX_LOST_WORD_RATIO = 0.25
+SCENE_MIN_EQUAL_WORD_RATIO = 0.40
+FIRST_SCENE_LEAD_TOLERANCE_MS = 250
 DEFAULT_SUBTITLE_MAX_MISSING_RATIO = 0.02
 DEFAULT_SUBTITLE_MAX_CONSECUTIVE_MISSING = 3
+
+_CuePayloadT = TypeVar("_CuePayloadT")
 
 _ALIGNMENT_COMPOUND_SPLIT_RE = re.compile(r"[—–\-/]+")
 _SRT_TIMING_LINE_RE = re.compile(
@@ -231,12 +247,211 @@ DOCUMENTARY_SUBTITLE_STYLE: dict[str, Any] = {
 }
 
 
+def resolve_dastories_font_name() -> str:
+    """Detecta la mejor fuente sans condensada bold instalada (Anton / Impact / Condensed) con fallback Linux."""
+    candidates = (
+        "Anton",
+        "Impact",
+        "Barlow Condensed",
+        "Roboto Condensed",
+        "Liberation Sans Narrow",
+        "DejaVu Sans Condensed",
+        "Montserrat ExtraBold",
+        "Montserrat",
+        "DejaVu Sans",
+        "Liberation Sans",
+    )
+    try:
+        proc = subprocess.run(
+            ["fc-list", ":", "family"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=2,
+        )
+        installed_raw = (proc.stdout or "").casefold()
+        for font in candidates:
+            if font.casefold() in installed_raw:
+                return font
+    except Exception:
+        pass
+    return "Liberation Sans"
+
+
+DASTORIES_SUBTITLE_STYLE: dict[str, Any] = {
+    "style_name": "Default",
+    "font_name": "Liberation Sans",
+    "font_size": 62,
+    "primary_color": "&H00FFFFFF",
+    "secondary_color": "&H00FFFFFF",
+    "outline_color": "&H00000000",
+    "back_color": "&H80000000",
+    "bold": -1,
+    "italic": -1,
+    "border_style": 1,
+    "outline": 5,
+    "shadow": 2,
+    "alignment": 2,
+    "margin_l": 110,
+    "margin_r": 110,
+    "margin_v": 120,
+    "karaoke": False,
+    "uppercase": True,
+    "pop_in": True,
+    "max_chars": 28,
+    "max_lines": 2,
+    "max_words": 5,
+    "pause_break_ms": 340,
+}
+
+PRESET_DASTORIES_SUBTITLE_STYLE: dict[str, Any] = dict(DASTORIES_SUBTITLE_STYLE)
+
+DASTORIES_CLEAN_SUBTITLE_STYLE: dict[str, Any] = {
+    "style_name": "Default",
+    "font_name": "Liberation Sans",
+    "font_size": 62,
+    "primary_color": "&H00FFFFFF",
+    "secondary_color": "&H00FFFFFF",
+    "outline_color": "&H00000000",
+    "back_color": "&H80000000",
+    "bold": -1,
+    "italic": 0,
+    "border_style": 1,
+    "outline": 5,
+    "shadow": 2,
+    "alignment": 2,
+    "margin_l": 180,
+    "margin_r": 180,
+    "margin_v": 135,
+    "karaoke": False,
+    "uppercase": False,
+    "pop_in": False,
+    "highlight_active_word": True,
+    "max_chars": 34,
+    "max_lines": 1,
+    "max_words": 5,
+    "pause_break_ms": 340,
+}
+
+ACTIVE_WORD_COLOR = "&H000AD6FF&"  # #FFD60A en BGR ASS
+
+
+def _highlight_active_word_ass(
+    line_text: str,
+    group: Sequence[WordTimestamp],
+    *,
+    cue_start_ms: int,
+    base_color: str,
+) -> str:
+    """Pinta en amarillo solo la palabra que se está diciendo, con los timestamps de la alineación.
+
+    Cada palabra queda activa hasta que empieza la siguiente: en todo momento del cue hay exactamente una resaltada.
+    """
+    owners = [idx for idx, w in enumerate(group) for _ in w.word.split()]
+    starts = [max(0, w.start_ms - cue_start_ms) for w in group]
+    starts[0] = 0
+    base = f"{base_color}&"
+    out: list[str] = []
+    token_idx = 0
+    for part in re.split(r"(\\N| )", line_text):
+        if part in ("", " ", "\\N"):
+            out.append(part)
+            continue
+        idx = owners[min(token_idx, len(owners) - 1)]
+        token_idx += 1
+        if starts[idx] == 0:
+            tags = f"\\c{ACTIVE_WORD_COLOR}"
+        else:
+            tags = f"\\c{base}\\t({starts[idx]},{starts[idx] + 1},\\c{ACTIVE_WORD_COLOR})"
+        if idx + 1 < len(group):
+            end = max(starts[idx] + 1, starts[idx + 1])
+            tags += f"\\t({end},{end + 1},\\c{base})"
+        out.append(f"{{{tags}}}{part}")
+    return "".join(out)
+
+
+def _suppress_intro_words(
+    words: list[WordTimestamp],
+    suppress_before_ms: int | None,
+) -> list[WordTimestamp]:
+    """Omite las palabras leídas mientras la tarjeta inicial (con el título impreso) está en pantalla.
+
+    Es la única supresión existente: la placa `ACTUALIZACIÓN` convive con los subtítulos y nunca los recorta.
+    """
+    if not suppress_before_ms or suppress_before_ms <= 0:
+        return list(words)
+    kept = [
+        w.model_copy(update={"start_ms": suppress_before_ms}) if w.start_ms < suppress_before_ms else w
+        for w in words
+        if w.end_ms > suppress_before_ms
+    ]
+    return kept or list(words)
+
+
+def resolve_intro_suppression_ms(manifest: AudioManifest, *, intro_card_enabled: bool) -> int | None:
+    """Fin de la tarjeta inicial en ms si durante ella se lee el título, o `None` si no hay nada que omitir.
+
+    Sin título hablado (`title_intro_end_ms=None`, `enable_title_intro: false`), la tarjeta acompaña el gancho de la Escena 1: esas palabras
+    son parte del guion y llevan subtítulo, que va debajo de la tarjeta.
+    """
+    if not intro_card_enabled or not manifest.title_intro_end_ms:
+        return None
+    return max(manifest.title_intro_end_ms or 0, round((manifest.hook_end_sec or 0.0) * 1000)) or None
+
+
+def resolve_title_intro_range_sec(manifest: AudioManifest) -> tuple[float, float] | None:
+    """Rango `[0, inicio de la primera escena]` con título/CTA hablados que no pertenecen al guion."""
+    if not manifest.title_intro_end_ms or not manifest.scene_timings:
+        return None
+    return 0.0, min(t.start_ms for t in manifest.scene_timings) / 1000.0
+
+
+PRESET_TK_SUBTITLE_STYLE: dict[str, Any] = {
+    "style_name": "Default",
+    "font_name": "Liberation Sans",
+    "font_size": 60,
+    "primary_color": "&H00111111",
+    "secondary_color": "&H00111111",
+    "outline_color": "&H0000E6FF",  # #FFE600 en BGR ASS (&H00BBGGRR)
+    "back_color": "&H0000E6FF",
+    "bold": -1,
+    "italic": -1,
+    "border_style": 3,
+    "outline": 10,
+    "shadow": 0,
+    "alignment": 5,
+    "margin_l": 120,
+    "margin_r": 120,
+    "margin_v": 40,
+    "karaoke": False,
+    "uppercase": False,
+    "pop_in": True,
+    "soft_edge": True,
+    "max_chars": 26,
+    "max_lines": 2,
+    "max_words": 5,
+    "pause_break_ms": 320,
+}
+
+
 def resolve_subtitle_style(
     subtitle_style: str | None = None,
     channel_mode: str | None = None,
 ) -> dict[str, Any]:
     """Resuelve el diccionario de estilo ASS según el canal y `subtitle_style`."""
     style_key = (subtitle_style or "").strip().lower()
+    if style_key == "dastories_clean":
+        resolved = dict(DASTORIES_CLEAN_SUBTITLE_STYLE)
+        resolved["font_name"] = resolve_dastories_font_name()
+        return resolved
+    if style_key in {"preset_dastories", "dastories_bold", "dastories"}:
+        resolved = dict(PRESET_DASTORIES_SUBTITLE_STYLE)
+        resolved["font_name"] = resolve_dastories_font_name()
+        return resolved
+    if style_key in {"preset_tk", "tk", "tk_stories"}:
+        resolved = dict(PRESET_TK_SUBTITLE_STYLE)
+        resolved["font_name"] = resolve_dastories_font_name()
+        return resolved
     if channel_mode == "archive_documentary" or style_key in {"clean_bottom", "documentary", "archive_documentary"}:
         return dict(DOCUMENTARY_SUBTITLE_STYLE)
     if style_key == "subtle_bottom":
@@ -324,17 +539,28 @@ def _run_whisper_transcribe(
     whisper_lang: str,
     *,
     cpu_threads: int = 0,
+    condition_on_previous_text: bool = False,
+    no_speech_threshold: float = 0.85,
 ) -> list[Any]:
     kwargs: dict[str, Any] = {"device": device, "compute_type": compute_type}
     if device == "cpu" and cpu_threads > 0:
         kwargs["cpu_threads"] = cpu_threads
     model = fw_mod.WhisperModel(model_size, **kwargs)
-    segments, _info = model.transcribe(
-        audio_array,
-        language=whisper_lang,
-        word_timestamps=True,
-        vad_filter=False,
-    )
+    transcribe_kwargs: dict[str, Any] = {
+        "language": whisper_lang,
+        "word_timestamps": True,
+        "vad_filter": False,
+    }
+    try:
+        sig = inspect.signature(model.transcribe)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_var_kw or "condition_on_previous_text" in sig.parameters:
+            transcribe_kwargs["condition_on_previous_text"] = condition_on_previous_text
+        if has_var_kw or "no_speech_threshold" in sig.parameters:
+            transcribe_kwargs["no_speech_threshold"] = no_speech_threshold
+    except (TypeError, ValueError):
+        pass
+    segments, _info = model.transcribe(audio_array, **transcribe_kwargs)
     return list(segments)
 
 
@@ -583,19 +809,65 @@ def _can_fit_words_in_lines(
     return True
 
 
+_SUBTITLE_DANGLING_TAIL_WORDS: frozenset[str] = frozenset(
+    {
+        "the", "a", "an", "of", "in", "on", "at", "to", "for", "with", "by", "from", "into", "their", "his", "her", "our", "your",
+        "el", "la", "los", "las", "un", "una", "de", "del", "en", "al", "por", "para", "con", "su", "sus", "mi", "mis",
+    }
+)
+_SUBTITLE_CLAUSE_LEAD_WORDS: frozenset[str] = frozenset(
+    {
+        "and", "but", "which", "while", "where", "when", "because", "although", "though", "until", "before", "after", "that", "who",
+        "pero", "porque", "mientras", "donde", "cuando", "aunque", "hasta", "antes", "después", "que", "quien",
+    }
+)
+
+
+def _is_capitalized_proper_token(token: str) -> bool:
+    stripped = token.strip("\"'“”«»()[].,;:!?—–-")
+    return bool(stripped) and stripped[0].isupper() and any(ch.islower() for ch in stripped[1:])
+
+
+def _subtitle_split_syntax_cost(left_words: Sequence[str], right_words: Sequence[str]) -> float:
+    """Calcula costo/bonificación sintáctica de un corte entre `left_words` y `right_words`.
+
+    - Prioriza cortes en puntuación (`, ; : . ! ? —`) y límites de cláusula.
+    - Penaliza fuerte cortar en medio de un nombre propio multi-palabra (`Northern Lighthouse | Board`)
+      o dejar un artículo/preposición colgando al final de la línea (`The`, `of`, `de`).
+    """
+    if not left_words or not right_words:
+        return 0.0
+    prev_raw = left_words[-1].strip()
+    next_raw = right_words[0].strip()
+    prev_clean = prev_raw.strip("\"'“”«»()[].,;:!?—–-").lower()
+    next_clean = next_raw.strip("\"'“”«»()[].,;:!?—–-").lower()
+
+    cost = 0.0
+    if prev_raw.endswith((".", "?", "!")):
+        cost -= 16.0
+    elif prev_raw.endswith((",", ";", ":", "—", "–")):
+        cost -= 14.0
+    else:
+        if prev_clean in _SUBTITLE_DANGLING_TAIL_WORDS or _is_orphan_cue_word(prev_raw):
+            cost += 14.0
+        # Penalizar cortar un nombre propio multi-palabra (ej. "The Northern Lighthouse" | "Board,")
+        if _is_capitalized_proper_token(prev_raw) and _is_capitalized_proper_token(next_raw):
+            cost += 16.0
+        elif next_clean in _SUBTITLE_CLAUSE_LEAD_WORDS and prev_clean not in _SUBTITLE_DANGLING_TAIL_WORDS:
+            cost -= 6.0
+    return cost
+
+
 def _choose_balanced_word_split_index(word_strs: list[str]) -> int:
-    """Elige el índice `k` en `1..len-1` que mejor balancea las mitades en caracteres."""
+    """Elige el índice `k` en `1..len-1` que mejor balancea las mitades respetando puntuación y nombres propios."""
     best_idx = max(1, len(word_strs) // 2)
     best_score: float | None = None
     for idx in range(1, len(word_strs)):
-        left_len = len(" ".join(word_strs[:idx]))
-        right_len = len(" ".join(word_strs[idx:]))
-        score = float(abs(left_len - right_len))
-        prev_tok = word_strs[idx - 1].rstrip()
-        if prev_tok.endswith((".", "?", "!", ",", ":")):
-            score -= 6.0
-        elif _is_orphan_cue_word(prev_tok):
-            score += 4.0
+        left_words = word_strs[:idx]
+        right_words = word_strs[idx:]
+        left_len = len(" ".join(left_words))
+        right_len = len(" ".join(right_words))
+        score = float(abs(left_len - right_len)) + _subtitle_split_syntax_cost(left_words, right_words)
         if best_score is None or score < best_score:
             best_score = score
             best_idx = idx
@@ -647,24 +919,24 @@ def wrap_text_balanced_lines(
         return [cleaned]
 
     words = cleaned.split(" ")
-    best_valid: tuple[int, str, str] | None = None
-    best_fallback: tuple[int, int, str, str] | None = None
+    best_valid: tuple[float, str, str] | None = None
+    best_fallback: tuple[int, float, str, str] | None = None
     for idx in range(1, len(words)):
         left_words = words[:idx]
         right_words = words[idx:]
         left = " ".join(left_words)
         right = " ".join(right_words)
-        diff = abs(len(left) - len(right))
-        orphan_penalty = 4 if _is_orphan_cue_word(words[idx - 1]) else 0
+        diff = float(abs(len(left) - len(right)))
+        syntax_cost = _subtitle_split_syntax_cost(left_words, right_words)
         left_ok = len(left_words) == 1 or len(left) <= max_chars_per_line
         right_ok = len(right_words) == 1 or len(right) <= max_chars_per_line
         if left_ok and right_ok:
-            score = diff + orphan_penalty
+            score = diff + syntax_cost
             if best_valid is None or score < best_valid[0]:
                 best_valid = (score, left, right)
         else:
             # Fallback balanceado por longitud máxima de línea (nunca volcar palabras sobrantes en línea 2)
-            fb_score = (max(len(left), len(right)), diff + orphan_penalty)
+            fb_score = (max(len(left), len(right)), diff + syntax_cost)
             if best_fallback is None or fb_score < (best_fallback[0], best_fallback[1]):
                 best_fallback = (fb_score[0], fb_score[1], left, right)
 
@@ -875,23 +1147,75 @@ def group_words_for_documentary_ass(
 CONFESIONES_SUBTITLE_END_PADDING_MS = 150
 
 
+def sanitize_cue_timings_monotonic(
+    cues: Sequence[tuple[int, int, _CuePayloadT]],
+    *,
+    min_gap_ms: int = DEFAULT_SUBTITLE_MIN_CUE_GAP_MS,
+    min_duration_ms: int = DEFAULT_SUBTITLE_MIN_CUE_DURATION_MS,
+    quantize_ms: int = 1,
+) -> list[tuple[int, int, _CuePayloadT]]:
+    """Pasada final obligatoria de sanitización monotónica sobre cues de `.ass` o `.srt`.
+
+    - Ordena de forma estable por `start_ms`.
+    - Garantiza duración positiva (`end_ms >= start_ms + min_duration_ms`).
+    - Garantiza estrictamente `cue[i].end_ms + min_gap_ms <= cue[i+1].start_ms` sin solapamientos
+      (incluyendo redondeo a centisegundos cuando `quantize_ms=10` para `.ass`).
+    """
+    if not cues:
+        return []
+
+    step = max(1, int(quantize_ms))
+
+    def _quant(ms: int) -> int:
+        val = max(0, int(ms))
+        return int(round(val / step)) * step if step > 1 else val
+
+    eff_gap = max(step, _quant(min_gap_ms)) if min_gap_ms > 0 else 0
+    eff_min_dur = max(step, _quant(min_duration_ms))
+
+    indexed = sorted(enumerate(cues), key=lambda item: (max(0, int(item[1][0])), item[0]))
+    out: list[tuple[int, int, _CuePayloadT]] = []
+
+    for _, (raw_start, raw_end, payload) in indexed:
+        s_ms = _quant(raw_start)
+        e_ms = max(s_ms + eff_min_dur, _quant(raw_end))
+
+        if out:
+            prev_s, prev_e, prev_payload = out[-1]
+            if prev_e + eff_gap > s_ms:
+                clamped_prev_e = s_ms - eff_gap
+                if clamped_prev_e >= prev_s + eff_min_dur:
+                    out[-1] = (prev_s, clamped_prev_e, prev_payload)
+                else:
+                    # Sin espacio previo suficiente (p. ej. cues colapsados al mismo start_ms):
+                    # recortar el exceso de cola del cue anterior y avanzar el inicio del actual.
+                    tight_prev_e = max(prev_s + eff_min_dur, min(prev_e, s_ms))
+                    out[-1] = (prev_s, tight_prev_e, prev_payload)
+                    s_ms = tight_prev_e + eff_gap
+                    e_ms = max(e_ms, s_ms + eff_min_dur)
+
+        out.append((s_ms, e_ms, payload))
+
+    return out
+
+
 def _build_clean_dialogue_line(
     group: list[WordTimestamp],
     *,
     max_chars_per_line: int = DEFAULT_DOC_MAX_CHARS_PER_LINE,
     end_padding_ms: int = 0,
     next_start_ms: int | None = None,
-) -> tuple[str, str, str]:
-    """Construye `(start_ts, end_ts, clean_text)` en 1-2 líneas cortas sin flash karaoke."""
+) -> tuple[int, int, str]:
+    """Construye `(start_ms, end_ms, clean_text)` en 1-2 líneas cortas sin flash karaoke."""
     start_ms = max(0, group[0].start_ms)
     end_ms = max(start_ms + 100, group[-1].end_ms + max(0, end_padding_ms))
-    if next_start_ms is not None and next_start_ms > start_ms:
-        end_ms = min(end_ms, next_start_ms)
+    if next_start_ms is not None and next_start_ms > start_ms + DEFAULT_SUBTITLE_MIN_CUE_GAP_MS:
+        end_ms = min(end_ms, next_start_ms - DEFAULT_SUBTITLE_MIN_CUE_GAP_MS)
     raw_text = " ".join(w.word.strip() for w in group if w.word.strip())
     raw_text = strip_markdown_formatting(raw_text, drop_heading_lines=False)
     escaped = _escape_ass_text(raw_text)
     wrapped = _wrap_two_balanced_lines(escaped, max_chars_per_line=max_chars_per_line)
-    return format_ass_timestamp(start_ms), format_ass_timestamp(end_ms), wrapped
+    return start_ms, end_ms, wrapped
 
 
 def normalize_conversational_subtitle_punctuation(text: str) -> str:
@@ -966,11 +1290,16 @@ def compile_ass_subtitles(
     output_ass: Path,
     *,
     channel_mode: str | None = None,
+    suppress_before_ms: int | None = None,
 ) -> Path:
-    """Compila `TimestampsDocument` en un archivo `04_subtitles.ass` (karaoke `\\kf` o limpio documental)."""
+    """Compila `TimestampsDocument` en un archivo `04_subtitles.ass` (karaoke `\\kf`, documental o presets Dastories/TK)."""
     timestamps = sanitize_subtitle_timestamps(timestamps)
     cfg = {**DEFAULT_STYLE, **(style_cfg or {})}
     use_karaoke = bool(cfg.get("karaoke", True))
+    use_uppercase = bool(cfg.get("uppercase", False))
+    use_pop_in = bool(cfg.get("pop_in", False))
+    use_soft_edge = bool(cfg.get("soft_edge", False))
+    use_active_highlight = bool(cfg.get("highlight_active_word", False)) and not use_karaoke
     max_words = int(cfg.get("max_words", DEFAULT_MAX_WORDS_PER_LINE if use_karaoke else 14))
     max_chars = int(cfg.get("max_chars", DEFAULT_MAX_CHARS_PER_LINE if use_karaoke else DEFAULT_DOC_MAX_CHARS_PER_LINE))
     max_lines = int(cfg.get("max_lines", 1 if use_karaoke else DEFAULT_DOC_MAX_LINES))
@@ -978,16 +1307,18 @@ def compile_ass_subtitles(
     border_style = int(cfg.get("border_style", 1))
     style_name = str(cfg["style_name"])
 
+    active_words = _suppress_intro_words(list(timestamps.words), suppress_before_ms)
+
     if use_karaoke:
         groups = group_words_for_subtitles(
-            timestamps.words,
+            active_words,
             max_words=max_words,
             max_chars=max_chars,
             pause_break_ms=pause_break_ms,
         )
     else:
         groups = group_words_for_documentary_ass(
-            timestamps.words,
+            active_words,
             max_chars_per_line=max_chars,
             max_lines=max_lines,
             max_words=max_words,
@@ -1022,23 +1353,59 @@ def compile_ass_subtitles(
 
     is_confesiones = (channel_mode or "").strip().lower() == "confesiones_venganza"
     end_pad_ms = CONFESIONES_SUBTITLE_END_PADDING_MS if is_confesiones else 0
+    raw_ass_cues: list[tuple[int, int, tuple[str, str, list[WordTimestamp]]]] = []
     for idx_g, group in enumerate(groups):
         next_start = groups[idx_g + 1][0].start_ms if idx_g + 1 < len(groups) else None
+        fx_prefix = ""
         if use_karaoke:
             start_ts, end_ts, line_text = _build_karaoke_line(group)
+            cue_start_ms = _parse_ass_ts_to_ms(start_ts)
+            cue_end_ms = _parse_ass_ts_to_ms(end_ts)
             if end_pad_ms > 0:
-                padded_end_ms = group[-1].end_ms + end_pad_ms
-                if next_start is not None and next_start > group[0].start_ms + 100:
-                    padded_end_ms = min(padded_end_ms, next_start)
-                end_ts = format_ass_timestamp(max(group[0].start_ms + 100, padded_end_ms))
+                padded_end_ms = max(cue_end_ms, group[-1].end_ms + end_pad_ms)
+                if next_start is not None and next_start > cue_start_ms + DEFAULT_SUBTITLE_MIN_CUE_GAP_MS:
+                    padded_end_ms = min(padded_end_ms, next_start - DEFAULT_SUBTITLE_MIN_CUE_GAP_MS)
+                cue_end_ms = max(cue_start_ms + 100, padded_end_ms)
         else:
-            start_ts, end_ts, line_text = _build_clean_dialogue_line(
+            cue_start_ms, cue_end_ms, line_text = _build_clean_dialogue_line(
                 group,
                 max_chars_per_line=max_chars,
                 end_padding_ms=end_pad_ms,
                 next_start_ms=next_start,
             )
-        lines.append(f"Dialogue: 0,{start_ts},{end_ts},{style_name},,0,0,0,,{line_text}")
+            if use_uppercase:
+                line_text = "\\N".join(part.upper() for part in line_text.split("\\N"))
+            if use_pop_in or use_soft_edge:
+                fx_tags = ""
+                if use_soft_edge:
+                    fx_tags += "\\blur1.2"
+                if use_pop_in:
+                    fx_tags += "\\fscx92\\fscy92\\t(0,80,\\fscx100\\fscy100)"
+                fx_prefix = f"{{{fx_tags}}}"
+        raw_ass_cues.append((cue_start_ms, cue_end_ms, (fx_prefix, line_text, group)))
+
+    sanitized_ass_cues = sanitize_cue_timings_monotonic(
+        raw_ass_cues,
+        min_gap_ms=DEFAULT_SUBTITLE_MIN_CUE_GAP_MS,
+        min_duration_ms=DEFAULT_SUBTITLE_MIN_CUE_DURATION_MS,
+        quantize_ms=10,
+    )
+    force_uppercase = bool(cfg.get("uppercase", False))
+    for cue_start_ms, cue_end_ms, (fx_prefix, line_text, group) in sanitized_ass_cues:
+        if use_active_highlight:
+            # Después de sanear los tiempos: los `\\t` son relativos al inicio definitivo del cue.
+            line_text = _highlight_active_word_ass(
+                line_text, group, cue_start_ms=cue_start_ms, base_color=str(cfg["primary_color"])
+            )
+        line_text = f"{fx_prefix}{line_text}"
+        start_ts = format_ass_timestamp(cue_start_ms)
+        end_ts = format_ass_timestamp(cue_end_ms)
+        final_text = (
+            re.sub(r"(\\N|\\n|\{[^}]*\})|([^\\{]+)", lambda m: m.group(1) if m.group(1) else m.group(2).upper(), line_text)
+            if force_uppercase
+            else line_text
+        )
+        lines.append(f"Dialogue: 0,{start_ts},{end_ts},{style_name},,0,0,0,,{final_text}")
 
     target = Path(output_ass)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -1093,8 +1460,7 @@ def _parse_ass_ts_to_ms(ts: str) -> int:
 def export_srt_from_ass(ass_path: str | Path, output_srt: str | Path) -> Path:
     """Deriva un archivo `.srt` limpio desde un `.ass` existente cuando no hay `04_timestamps.json`."""
     src = Path(ass_path)
-    blocks: list[str] = []
-    idx = 0
+    raw_cues: list[tuple[int, int, str]] = []
     for line in src.read_text(encoding="utf-8", errors="replace").splitlines():
         match = _ASS_DIALOGUE_LINE_RE.match(line.strip())
         if not match:
@@ -1104,12 +1470,17 @@ def export_srt_from_ass(ass_path: str | Path, output_srt: str | Path) -> Path:
         text = _ASS_TAG_RE.sub("", match.group(3)).replace(r"\N", "\n").replace(r"\n", "\n").strip()
         if not text:
             continue
-        idx += 1
-        blocks.append(
-            f"{idx}\n"
-            f"{format_srt_timestamp(start_ms)} --> {format_srt_timestamp(end_ms)}\n"
-            f"{text}"
-        )
+        raw_cues.append((start_ms, end_ms, text))
+    sanitized = sanitize_cue_timings_monotonic(
+        raw_cues,
+        min_gap_ms=DEFAULT_SUBTITLE_MIN_CUE_GAP_MS,
+        min_duration_ms=DEFAULT_SUBTITLE_MIN_CUE_DURATION_MS,
+        quantize_ms=1,
+    )
+    blocks = [
+        f"{idx}\n{format_srt_timestamp(s_ms)} --> {format_srt_timestamp(e_ms)}\n{text}"
+        for idx, (s_ms, e_ms, text) in enumerate(sanitized, start=1)
+    ]
     target = Path(output_srt)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("\n\n".join(blocks) + ("\n" if blocks else ""), encoding="utf-8")
@@ -1167,6 +1538,7 @@ def _align_replace_span(
     script_span: list[str],
     *,
     min_similarity: float,
+    prev_end_ms: int | None = None,
 ) -> list[WordTimestamp]:
     """Alinea forzosamente un bloque `replace` al texto real del guion usando los timestamps de Whisper.
 
@@ -1245,9 +1617,14 @@ def _align_replace_span(
                     )
                 elif s_end > si:
                     anchor_ts = whisper_span[min(wi, len(whisper_span) - 1)]
+                    span_start_ms = (
+                        prev_end_ms
+                        if (wi == 0 and prev_end_ms is not None and prev_end_ms < anchor_ts.start_ms)
+                        else (out[-1].end_ms if out and out[-1].end_ms < anchor_ts.start_ms else anchor_ts.start_ms)
+                    )
                     out.extend(
                         _distribute_span_to_script_tokens(
-                            [WordTimestamp(word=anchor_ts.word, start_ms=anchor_ts.start_ms, end_ms=anchor_ts.start_ms, probability=anchor_ts.probability)],
+                            [WordTimestamp(word=anchor_ts.word, start_ms=span_start_ms, end_ms=anchor_ts.start_ms, probability=anchor_ts.probability)],
                             script_span[si:s_end],
                         )
                     )
@@ -1323,45 +1700,206 @@ def _merge_adjacent_delete_insert_opcodes(
     return merged
 
 
-def align_timestamps_with_script(
-    timestamps: TimestampsDocument,
-    script: ScriptDocument | str,
+def _layout_tokens_in_span(
+    tokens: Sequence[str],
+    start_ms: int,
+    end_ms: int,
     *,
-    min_similarity: float = DEFAULT_LEXICAL_MIN_SIMILARITY,
-) -> TimestampsDocument:
-    """Alinea forzosamente los timestamps de Whisper contra el texto normalizado de `02_script.json`.
+    probability: float = 0.8,
+    min_word_ms: int = MIN_INTERPOLATED_WORD_MS,
+) -> list[WordTimestamp]:
+    """Reparte `tokens` de forma contigua en `[start_ms, end_ms]`: piso por palabra + resto proporcional al largo."""
+    if not tokens:
+        return []
+    total_ms = max(0, end_ms - start_ms)
+    floor_ms = min(float(min_word_ms), total_ms / len(tokens))
+    spare_ms = total_ms - floor_ms * len(tokens)
+    weights = [max(1, len(_normalize_lexical_token(tok))) for tok in tokens]
+    total_weight = sum(weights)
+    out: list[WordTimestamp] = []
+    cursor = start_ms
+    acc = 0.0
+    for tok, weight in zip(tokens, weights):
+        acc += floor_ms + spare_ms * weight / total_weight
+        tok_end = max(cursor, min(start_ms + total_ms, start_ms + round(acc)))
+        out.append(WordTimestamp(word=tok, start_ms=cursor, end_ms=tok_end, probability=probability))
+        cursor = tok_end
+    return out
 
-    Garantiza que:
-    - Ninguna palabra del guion se descarte ni colapse (incluso en spans largos o con em-dashes `—`).
-    - El texto impreso respete siempre el guion real (nunca errores ASR crudos).
-    - Los timestamps sean estrictamente monótonos y sin congelamientos artificiales de varios segundos.
+
+def _detect_voice_intervals_ms(
+    audio_path: str | Path | None,
+    start_ms: int,
+    end_ms: int,
+    *,
+    frame_ms: int = 20,
+    merge_gap_ms: int = 200,
+    min_interval_ms: int = 80,
+) -> list[tuple[int, int]]:
+    """Intervalos con voz activa dentro de `[start_ms, end_ms]` según la envolvente RMS del WAV.
+
+    Si no hay audio legible o no se detecta voz devuelve el rango completo.
     """
-    if isinstance(script, ScriptDocument):
-        script_text = " ".join(
-            sanitize_display_text(scene.narration_text, language=script.language, drop_heading_lines=True)
-            for scene in script.scenes
-        )
-    else:
-        script_text = sanitize_display_text(
-            str(script),
-            language=timestamps.language,
-            drop_heading_lines=True,
-        )
+    full = [(start_ms, end_ms)]
+    if audio_path is None or end_ms <= start_ms or not Path(audio_path).is_file():
+        return full
+    try:
+        samples, rate = _read_wav_slice_mono(Path(audio_path), start_ms / 1000.0, end_ms / 1000.0)
+    except (OSError, EOFError, wave.Error):
+        return full
+    hop = rate * frame_ms // 1000
+    n_frames = samples.size // hop if hop > 0 else 0
+    if n_frames == 0:
+        return full
+    frames = samples[: n_frames * hop].reshape(n_frames, hop)
+    levels_db = 10.0 * np.log10(np.mean(frames * frames, axis=1) + 1e-12)
+    threshold_db = max(-50.0, float(np.percentile(levels_db, 90)) - 25.0)
 
-    script_tokens = script_text.split()
-    if not script_tokens or not timestamps.words:
-        return timestamps
+    intervals: list[tuple[int, int]] = []
+    for idx in np.flatnonzero(levels_db > threshold_db):
+        f_start = start_ms + int(idx) * frame_ms
+        f_end = min(end_ms, f_start + frame_ms)
+        if intervals and f_start - intervals[-1][1] <= merge_gap_ms:
+            intervals[-1] = (intervals[-1][0], f_end)
+        else:
+            intervals.append((f_start, f_end))
+    return [iv for iv in intervals if iv[1] - iv[0] >= min_interval_ms] or full
 
-    whisper_words = timestamps.words
+
+def _layout_tokens_over_voice(
+    tokens: Sequence[str],
+    start_ms: int,
+    end_ms: int,
+    audio_path: str | Path | None,
+) -> list[WordTimestamp]:
+    """Reparte `tokens` proporcionalmente al largo, ocupando solo los tramos con voz activa del WAV."""
+    intervals = _detect_voice_intervals_ms(audio_path, start_ms, end_ms)
+    voiced_ms = sum(e - s for s, e in intervals)
+    virtual = _layout_tokens_in_span(tokens, 0, voiced_ms)
+    out: list[WordTimestamp] = []
+    offset = 0
+    pos = 0
+    for iv_idx, (iv_start, iv_end) in enumerate(intervals):
+        offset += iv_end - iv_start
+        stop = pos
+        while stop < len(virtual) and (
+            iv_idx == len(intervals) - 1 or (virtual[stop].start_ms + virtual[stop].end_ms) / 2 < offset
+        ):
+            stop += 1
+        out.extend(_layout_tokens_in_span(tokens[pos:stop], iv_start, iv_end))
+        pos = stop
+    return out
+
+
+def _expand_compressed_runs(
+    words: list[WordTimestamp],
+    interpolated: list[bool],
+    *,
+    lo_ms: int | None = None,
+    hi_ms: int | None = None,
+    max_neighbors: int = 16,
+) -> list[WordTimestamp]:
+    """Da aire a las palabras interpoladas que quedaron con < `MIN_INTERPOLATED_WORD_MS` promedio.
+
+    Usa primero el margen libre hasta los vecinos y, si no alcanza, absorbe de a una las palabras
+    vecinas con más holgura y reparte el tramo conjunto, por lo que nunca genera solapamientos.
+    """
+    out = list(words)
+    n = len(out)
+    i = 0
+    while i < n:
+        if not interpolated[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and interpolated[j]:
+            j += 1
+        if out[j - 1].end_ms - out[i].start_ms >= MIN_INTERPOLATED_WORD_MS * (j - i):
+            i = j
+            continue
+
+        def _left_edge(a: int) -> int:
+            if a > 0:
+                return out[a - 1].end_ms
+            return out[0].start_ms if lo_ms is None else lo_ms
+
+        def _right_edge(b: int) -> int:
+            if b < n:
+                return out[b].start_ms
+            return out[-1].end_ms if hi_ms is None else hi_ms
+
+        a, b = i, j
+        while (
+            _right_edge(b) - _left_edge(a) < MIN_INTERPOLATED_WORD_MS * (b - a)
+            and (b - a) - (j - i) < max_neighbors
+        ):
+            left_gain = _left_edge(a) - _left_edge(a - 1) if a > 0 else -1
+            right_gain = _right_edge(b + 1) - _right_edge(b) if b < n else -1
+            if left_gain < 0 and right_gain < 0:
+                break
+            if left_gain >= right_gain:
+                a -= 1
+            else:
+                b += 1
+        left, right = _left_edge(a), _right_edge(b)
+        if right > left:
+            laid = _layout_tokens_in_span([w.word for w in out[a:b]], left, right)
+            out[a:b] = [
+                new.model_copy(update={"probability": old.probability}) for new, old in zip(laid, out[a:b])
+            ]
+        i = max(b, j)
+    return out
+
+
+def _finalize_word_timings(words: Sequence[WordTimestamp]) -> list[WordTimestamp]:
+    """Garantiza `start < end` y `end[i] <= start[i+1]` sin descartar ninguna palabra."""
+    out: list[WordTimestamp] = []
+    prev_end = 0
+    for idx, w in enumerate(words):
+        start_ms = max(prev_end, w.start_ms)
+        end_ms = max(w.end_ms, start_ms + MIN_WORD_DURATION_MS)
+        if idx + 1 < len(words):
+            end_ms = min(end_ms, max(words[idx + 1].start_ms, start_ms + MIN_WORD_DURATION_MS))
+        out.append(w.model_copy(update={"start_ms": start_ms, "end_ms": end_ms}))
+        prev_end = end_ms
+    return out
+
+
+@dataclass
+class _TokenAlignment:
+    """Resultado de alinear una lista de tokens del guion contra palabras de Whisper."""
+
+    words: list[WordTimestamp]
+    lost_count: int
+    equal_count: int
+
+
+def _align_tokens_with_whisper(
+    whisper_words: Sequence[WordTimestamp],
+    script_tokens: list[str],
+    *,
+    min_similarity: float,
+    span_start_ms: int | None = None,
+    span_end_ms: int | None = None,
+) -> _TokenAlignment:
+    """Alinea `script_tokens` contra `whisper_words` devolviendo exactamente una entrada por token del guion.
+
+    `span_start_ms`/`span_end_ms` son los límites reales de la escena (si se conocen) y acotan la
+    interpolación de palabras omitidas al inicio o al final.
+    """
     whisper_norms = [_normalize_lexical_token(w.word) for w in whisper_words]
     expanded_parts, expanded_norms, expanded_orig_idx = _expand_script_tokens_for_alignment(script_tokens)
 
     matcher = SequenceMatcher(None, whisper_norms, expanded_norms, autojunk=False)
     opcodes = _merge_adjacent_delete_insert_opcodes(list(matcher.get_opcodes()))
     aligned_expanded: list[tuple[int, WordTimestamp]] = []
+    interpolated_orig: set[int] = set()
+    lost_orig: set[int] = set()
+    equal_orig: set[int] = set()
 
     for tag, i1, i2, j1, j2 in opcodes:
         if tag == "equal":
+            equal_orig.update(expanded_orig_idx[j1:j2])
             for w, part, orig_i in zip(
                 whisper_words[i1:i2],
                 expanded_parts[j1:j2],
@@ -1379,11 +1917,28 @@ def align_timestamps_with_script(
                     )
                 )
         elif tag == "replace":
+            prev_end_before_replace = aligned_expanded[-1][1].end_ms if aligned_expanded else span_start_ms
             rep_ts = _align_replace_span(
                 whisper_words[i1:i2],
                 expanded_parts[j1:j2],
                 min_similarity=min_similarity,
+                prev_end_ms=prev_end_before_replace,
             )
+            n_script, n_whisper = j2 - j1, i2 - i1
+            if n_script != n_whisper:
+                interpolated_orig.update(expanded_orig_idx[j1:j2])
+            if n_script > n_whisper:
+                lost_orig.update(expanded_orig_idx[j1 + n_whisper : j2])
+                # Whisper oyó solo una parte del tramo: usar todo el hueco entre las anclas vecinas.
+                span_ms = whisper_words[i2 - 1].end_ms - whisper_words[i1].start_ms
+                if span_ms < IMPLAUSIBLE_WORD_RATE_MS * n_script:
+                    left = whisper_words[i1].start_ms if prev_end_before_replace is None else prev_end_before_replace
+                    if i2 < len(whisper_words):
+                        right = whisper_words[i2].start_ms
+                    else:
+                        right = whisper_words[i2 - 1].end_ms if span_end_ms is None else span_end_ms
+                    if right - left > span_ms:
+                        rep_ts = _layout_tokens_in_span(expanded_parts[j1:j2], left, right)
             for orig_i, wt in zip(expanded_orig_idx[j1:j2], rep_ts):
                 aligned_expanded.append((orig_i, wt))
         elif tag == "delete":
@@ -1407,24 +1962,21 @@ def align_timestamps_with_script(
             # Nunca descartar tokens del guion (sin importar cuántos sean): distribuir en el hueco temporal.
             ins_parts = expanded_parts[j1:j2]
             ins_origs = expanded_orig_idx[j1:j2]
-            prev_end = (
-                aligned_expanded[-1][1].end_ms
-                if aligned_expanded
-                else (whisper_words[i1].start_ms if i1 < len(whisper_words) else 0)
-            )
-            next_start = whisper_words[i1].start_ms if i1 < len(whisper_words) else prev_end
-            span_start = min(prev_end, next_start)
-            span_end = max(prev_end, next_start)
-            ins_ts = _distribute_span_to_script_tokens(
-                [WordTimestamp(word="x", start_ms=span_start, end_ms=span_end, probability=0.8)],
-                ins_parts,
-            )
+            interpolated_orig.update(ins_origs)
+            lost_orig.update(ins_origs)
+            next_start = whisper_words[i1].start_ms if i1 < len(whisper_words) else span_end_ms
+            if aligned_expanded:
+                prev_end = aligned_expanded[-1][1].end_ms
+            elif span_start_ms is not None:
+                prev_end = span_start_ms
+            else:
+                prev_end = next_start or 0
+            if next_start is None:
+                next_start = prev_end
+            ins_ts = _layout_tokens_in_span(ins_parts, min(prev_end, next_start), max(prev_end, next_start))
             for orig_i, wt in zip(ins_origs, ins_ts):
                 aligned_expanded.append((orig_i, wt))
             continue
-
-    if not aligned_expanded:
-        return timestamps
 
     # Recombinar sub-tokens expandidos (ej. `tie—an`) a los tokens exactos de `script_tokens` sin perder ninguno.
     buckets: dict[int, list[WordTimestamp]] = {}
@@ -1449,6 +2001,8 @@ def align_timestamps_with_script(
             )
             last_end_ms = max(last_end_ms, e_ms)
         else:
+            interpolated_orig.add(idx)
+            lost_orig.add(idx)
             collapsed.append(
                 WordTimestamp(
                     word=tok,
@@ -1458,23 +2012,140 @@ def align_timestamps_with_script(
                 )
             )
 
-    # Garantizar invariante monótona estricta del contrato TimestampsDocument.
-    sanitized: list[WordTimestamp] = []
-    prev_start = 0
-    for item in collapsed:
-        start_ms = max(prev_start, item.start_ms)
-        end_ms = max(start_ms, item.end_ms)
-        sanitized.append(
-            WordTimestamp(
-                word=item.word,
-                start_ms=start_ms,
-                end_ms=end_ms,
-                probability=item.probability,
-            )
-        )
-        prev_start = start_ms
+    interpolated = [
+        idx in interpolated_orig or w.end_ms - w.start_ms < MIN_WORD_DURATION_MS for idx, w in enumerate(collapsed)
+    ]
+    collapsed = _expand_compressed_runs(collapsed, interpolated, lo_ms=span_start_ms, hi_ms=span_end_ms)
+    return _TokenAlignment(
+        words=collapsed,
+        lost_count=len(lost_orig),
+        equal_count=len(equal_orig),
+    )
 
-    return TimestampsDocument(language=timestamps.language, words=sanitized)
+
+def _align_script_by_scene(
+    timestamps: TimestampsDocument,
+    script: ScriptDocument,
+    scene_timings: Sequence[SceneTiming],
+    *,
+    min_similarity: float,
+    audio_path: str | Path | None,
+    logger: Any = None,
+) -> TimestampsDocument | None:
+    """Alinea cada escena solo contra las palabras de Whisper de su ventana real en el audio ensamblado.
+
+    Devuelve `None` si falta el timing de alguna escena (el llamador usa la alineación global).
+    """
+    log = logger or get_logger(__name__)
+    timing_by_id = {t.scene_id: t for t in scene_timings}
+    if any(scene.scene_id not in timing_by_id for scene in script.scenes):
+        return None
+    scenes = sorted(script.scenes, key=lambda sc: timing_by_id[sc.scene_id].start_ms)
+    windows = [timing_by_id[sc.scene_id] for sc in scenes]
+
+    out: list[WordTimestamp] = []
+    for idx, (scene, window) in enumerate(zip(scenes, windows)):
+        tokens = sanitize_display_text(
+            scene.narration_text, language=script.language, drop_heading_lines=True
+        ).split()
+        if not tokens:
+            continue
+        lo, hi = window.start_ms, window.end_ms
+        # Frontera entre escenas = centro del silencio que las separa (Whisper suele adelantar el ataque).
+        cut_lo = (windows[idx - 1].end_ms + lo) / 2 if idx > 0 else lo - FIRST_SCENE_LEAD_TOLERANCE_MS
+        cut_hi = (hi + windows[idx + 1].start_ms) / 2 if idx + 1 < len(windows) else float("inf")
+        scene_words = [
+            w.model_copy(
+                update={"start_ms": min(hi, max(lo, w.start_ms)), "end_ms": min(hi, max(lo, w.end_ms))}
+            )
+            for w in timestamps.words
+            if cut_lo <= (w.start_ms + w.end_ms) / 2 < cut_hi
+        ]
+
+        result = (
+            _align_tokens_with_whisper(
+                scene_words,
+                tokens,
+                min_similarity=min_similarity,
+                span_start_ms=lo,
+                span_end_ms=hi,
+            )
+            if scene_words
+            else None
+        )
+        if (
+            result is None
+            or result.lost_count > SCENE_MAX_LOST_WORD_RATIO * len(tokens)
+            or result.equal_count < SCENE_MIN_EQUAL_WORD_RATIO * len(tokens)
+        ):
+            log.warning(
+                "Alineación de subtítulos: escena %d con anclas insuficientes (%d/%d palabras omitidas por "
+                "Whisper, %d exactas); se usa reparto determinista sobre voz activa (%.2fs–%.2fs).",
+                scene.scene_id,
+                len(tokens) if result is None else result.lost_count,
+                len(tokens),
+                0 if result is None else result.equal_count,
+                lo / 1000.0,
+                hi / 1000.0,
+            )
+            out.extend(_layout_tokens_over_voice(tokens, lo, hi, audio_path))
+        else:
+            out.extend(result.words)
+
+    if not out:
+        return None
+    return TimestampsDocument(language=timestamps.language, words=_finalize_word_timings(out))
+
+
+def align_timestamps_with_script(
+    timestamps: TimestampsDocument,
+    script: ScriptDocument | str,
+    *,
+    min_similarity: float = DEFAULT_LEXICAL_MIN_SIMILARITY,
+    scene_timings: Sequence[SceneTiming] | None = None,
+    audio_path: str | Path | None = None,
+    logger: Any = None,
+) -> TimestampsDocument:
+    """Alinea forzosamente los timestamps de Whisper contra el texto normalizado de `02_script.json`.
+
+    El guion es la fuente de verdad y Whisper solo aporta anclas temporales. Garantiza que:
+    - Ninguna palabra del guion se descarte ni colapse (incluso en spans largos o con em-dashes `—`).
+    - El texto impreso respete siempre el guion real (nunca errores ASR crudos).
+    - Los timestamps sean estrictamente monótonos, con `start < end` y sin solapamientos.
+
+    Con `scene_timings` la alineación se restringe a la ventana de cada escena y, si Whisper perdió
+    demasiadas palabras en una, esa escena usa un reparto determinista sobre la voz activa de `audio_path`.
+    """
+    if not timestamps.words:
+        return timestamps
+    if isinstance(script, ScriptDocument):
+        if scene_timings:
+            by_scene = _align_script_by_scene(
+                timestamps,
+                script,
+                scene_timings,
+                min_similarity=min_similarity,
+                audio_path=audio_path,
+                logger=logger,
+            )
+            if by_scene is not None:
+                return by_scene
+        script_text = " ".join(
+            sanitize_display_text(scene.narration_text, language=script.language, drop_heading_lines=True)
+            for scene in script.scenes
+        )
+    else:
+        script_text = sanitize_display_text(
+            str(script),
+            language=timestamps.language,
+            drop_heading_lines=True,
+        )
+
+    script_tokens = script_text.split()
+    if not script_tokens:
+        return timestamps
+    result = _align_tokens_with_whisper(timestamps.words, script_tokens, min_similarity=min_similarity)
+    return TimestampsDocument(language=timestamps.language, words=_finalize_word_timings(result.words))
 
 
 def format_srt_timestamp(ms: int) -> str:
@@ -1552,11 +2223,13 @@ def compile_srt_captions(
     max_chars: int = DEFAULT_SRT_MAX_CHARS,
     pause_break_ms: int = DEFAULT_SRT_PAUSE_BREAK_MS,
     channel_mode: str | None = None,
+    suppress_before_ms: int | None = None,
 ) -> Path:
     """Exporta un archivo `05_captions.srt` limpio sin estilos ni karaoke (máx. 2 líneas <= 42 chars)."""
     timestamps = sanitize_subtitle_timestamps(timestamps)
+    active_words = _suppress_intro_words(list(timestamps.words), suppress_before_ms)
     groups = group_words_for_srt(
-        timestamps.words,
+        active_words,
         max_words=max_words,
         max_chars=max_chars,
         pause_break_ms=pause_break_ms,
@@ -1564,25 +2237,32 @@ def compile_srt_captions(
 
     is_confesiones_srt = (channel_mode or "").strip().lower() == "confesiones_venganza"
     srt_pad_ms = CONFESIONES_SUBTITLE_END_PADDING_MS if is_confesiones_srt else 0
-    blocks: list[str] = []
+    raw_srt_cues: list[tuple[int, int, str]] = []
     for idx, group in enumerate(groups, start=1):
         start_ms = group[0].start_ms
         end_ms = max(start_ms + 100, group[-1].end_ms + srt_pad_ms)
         if idx < len(groups):
             next_start = groups[idx][0].start_ms
-            if next_start > start_ms:
-                end_ms = min(end_ms, next_start)
+            if next_start > start_ms + DEFAULT_SUBTITLE_MIN_CUE_GAP_MS:
+                end_ms = min(end_ms, next_start - DEFAULT_SUBTITLE_MIN_CUE_GAP_MS)
         text = " ".join(w.word.strip() for w in group if w.word.strip())
         text = strip_markdown_formatting(text, drop_heading_lines=False).strip()
         if not text:
             continue
         if len(text) > max_chars:
             text = _wrap_two_balanced_lines(text, max_chars_per_line=max_chars).replace("\\N", "\n")
-        blocks.append(
-            f"{idx}\n"
-            f"{format_srt_timestamp(start_ms)} --> {format_srt_timestamp(end_ms)}\n"
-            f"{text}"
-        )
+        raw_srt_cues.append((start_ms, end_ms, text))
+
+    sanitized_srt_cues = sanitize_cue_timings_monotonic(
+        raw_srt_cues,
+        min_gap_ms=DEFAULT_SUBTITLE_MIN_CUE_GAP_MS,
+        min_duration_ms=DEFAULT_SUBTITLE_MIN_CUE_DURATION_MS,
+        quantize_ms=1,
+    )
+    blocks = [
+        f"{idx}\n{format_srt_timestamp(s_ms)} --> {format_srt_timestamp(e_ms)}\n{text}"
+        for idx, (s_ms, e_ms, text) in enumerate(sanitized_srt_cues, start=1)
+    ]
 
     target = Path(output_srt)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -1692,6 +2372,7 @@ def normalize_subtitle_file(
     max_lines: int = 2,
     max_repairable_line_chars: int | None = None,
     skip_over_max_lines: bool = False,
+    repair_timing_overlaps: bool = False,
 ) -> tuple[bool, int]:
     """Normaliza/re-envuelve cues que excedan `max_chars_per_line` en un `.ass` o `.srt` existente.
 
@@ -1708,15 +2389,18 @@ def normalize_subtitle_file(
     repaired_cues = 0
 
     if suffix == ".ass":
-        out_lines: list[str] = []
+        header_lines: list[str] = []
+        raw_dialogue_cues: list[tuple[int, int, list[str]]] = []
         for line in raw.splitlines():
             if not line.startswith("Dialogue:"):
-                out_lines.append(line)
+                header_lines.append(line)
                 continue
             parts = line.split(",", 9)
             if len(parts) < 10:
-                out_lines.append(line)
+                header_lines.append(line)
                 continue
+            start_ms = _parse_ass_ts_to_ms(parts[1])
+            end_ms = _parse_ass_ts_to_ms(parts[2])
             raw_body = parts[9]
             plain_body = _ASS_TAG_RE.sub("", raw_body)
             visual_lines = [ln.strip() for ln in re.split(r"\\[Nn]", plain_body)]
@@ -1727,7 +2411,7 @@ def normalize_subtitle_file(
                 max_repairable_line_chars=max_repairable_line_chars,
                 skip_over_max_lines=skip_over_max_lines,
             ):
-                out_lines.append(line)
+                raw_dialogue_cues.append((start_ms, end_ms, parts))
                 continue
 
             joined_plain = " ".join(ln for ln in visual_lines if ln)
@@ -1737,33 +2421,50 @@ def normalize_subtitle_file(
                 max_lines=max_lines,
             )
             if not split_cues:
-                out_lines.append(line)
+                raw_dialogue_cues.append((start_ms, end_ms, parts))
                 continue
 
-            start_ms = _parse_ass_ts_to_ms(parts[1])
-            end_ms = _parse_ass_ts_to_ms(parts[2])
             if len(split_cues) == 1 or end_ms <= start_ms:
-                new_body = "\\N".join(split_cues[0])
-                parts[9] = new_body
-                out_lines.append(",".join(parts))
+                new_parts = list(parts)
+                new_parts[9] = "\\N".join(split_cues[0])
+                raw_dialogue_cues.append((start_ms, end_ms, new_parts))
             else:
                 spans = _interpolate_cue_time_spans(start_ms, end_ms, split_cues, min_step_ms=10)
                 for (sub_s, sub_e), cue_lines in zip(spans, split_cues):
                     sub_parts = list(parts)
-                    sub_parts[1] = format_ass_timestamp(sub_s)
-                    sub_parts[2] = format_ass_timestamp(sub_e)
                     sub_parts[9] = "\\N".join(cue_lines)
-                    out_lines.append(",".join(sub_parts))
+                    raw_dialogue_cues.append((sub_s, sub_e, sub_parts))
             repaired_cues += 1
 
-        if repaired_cues > 0:
+        has_timing_issue = False
+        if repair_timing_overlaps:
+            prev_e_chk = -1
+            for s_chk, e_chk, _ in raw_dialogue_cues:
+                if e_chk <= s_chk or (prev_e_chk > 0 and s_chk < prev_e_chk):
+                    has_timing_issue = True
+                    break
+                prev_e_chk = max(prev_e_chk, e_chk)
+
+        if repaired_cues > 0 or has_timing_issue:
+            sanitized_dialogues = sanitize_cue_timings_monotonic(
+                raw_dialogue_cues,
+                min_gap_ms=DEFAULT_SUBTITLE_MIN_CUE_GAP_MS,
+                min_duration_ms=DEFAULT_SUBTITLE_MIN_CUE_DURATION_MS,
+                quantize_ms=10,
+            )
+            out_lines = list(header_lines)
+            for s_ms, e_ms, parts in sanitized_dialogues:
+                final_parts = list(parts)
+                final_parts[1] = format_ass_timestamp(s_ms)
+                final_parts[2] = format_ass_timestamp(e_ms)
+                out_lines.append(",".join(final_parts))
             _write_text_atomic(file_path, "\n".join(out_lines) + "\n")
-            return True, repaired_cues
+            return True, max(repaired_cues, 1 if has_timing_issue else 0)
         return False, 0
 
     if suffix == ".srt":
         blocks = re.split(r"\r?\n\r?\n+", raw.strip())
-        rebuilt_blocks: list[tuple[str, str, list[str]]] = []
+        rebuilt_blocks: list[tuple[int, int, list[str]]] = []
         for blk in blocks:
             blk_lines = [ln.rstrip("\r") for ln in blk.splitlines() if ln.strip() != ""]
             if len(blk_lines) < 3 or "-->" not in blk_lines[1]:
@@ -1771,9 +2472,10 @@ def normalize_subtitle_file(
             timing_line = blk_lines[1].strip()
             tm = _SRT_TIMING_LINE_RE.match(timing_line)
             if not tm:
-                rebuilt_blocks.append((timing_line, "", blk_lines[2:]))
                 continue
             start_str, end_str = tm.group(1), tm.group(2)
+            start_ms = _parse_srt_ts_to_ms(start_str)
+            end_ms = _parse_srt_ts_to_ms(end_str)
             visual_lines = [ln.strip() for ln in blk_lines[2:]]
             if not _cue_lines_need_rewrap(
                 visual_lines,
@@ -1782,7 +2484,7 @@ def normalize_subtitle_file(
                 max_repairable_line_chars=max_repairable_line_chars,
                 skip_over_max_lines=skip_over_max_lines,
             ):
-                rebuilt_blocks.append((start_str, end_str, visual_lines))
+                rebuilt_blocks.append((start_ms, end_ms, visual_lines))
                 continue
 
             joined_plain = " ".join(ln for ln in visual_lines if ln)
@@ -1792,28 +2494,41 @@ def normalize_subtitle_file(
                 max_lines=max_lines,
             )
             if not split_cues:
-                rebuilt_blocks.append((start_str, end_str, visual_lines))
+                rebuilt_blocks.append((start_ms, end_ms, visual_lines))
                 continue
 
-            start_ms = _parse_srt_ts_to_ms(start_str)
-            end_ms = _parse_srt_ts_to_ms(end_str)
             if len(split_cues) == 1 or end_ms <= start_ms:
-                rebuilt_blocks.append((start_str, end_str, split_cues[0]))
+                rebuilt_blocks.append((start_ms, end_ms, split_cues[0]))
             else:
                 spans = _interpolate_cue_time_spans(start_ms, end_ms, split_cues, min_step_ms=1)
                 for (sub_s, sub_e), cue_lines in zip(spans, split_cues):
-                    rebuilt_blocks.append(
-                        (format_srt_timestamp(sub_s), format_srt_timestamp(sub_e), cue_lines)
-                    )
+                    rebuilt_blocks.append((sub_s, sub_e, cue_lines))
             repaired_cues += 1
 
-        if repaired_cues > 0:
+        has_srt_timing_issue = False
+        if repair_timing_overlaps:
+            prev_e_chk = -1
+            for s_chk, e_chk, _ in rebuilt_blocks:
+                if e_chk <= s_chk or (prev_e_chk > 0 and s_chk < prev_e_chk):
+                    has_srt_timing_issue = True
+                    break
+                prev_e_chk = max(prev_e_chk, e_chk)
+
+        if repaired_cues > 0 or has_srt_timing_issue:
+            sanitized_blocks = sanitize_cue_timings_monotonic(
+                rebuilt_blocks,
+                min_gap_ms=DEFAULT_SUBTITLE_MIN_CUE_GAP_MS,
+                min_duration_ms=DEFAULT_SUBTITLE_MIN_CUE_DURATION_MS,
+                quantize_ms=1,
+            )
             formatted: list[str] = []
-            for idx, (s_str, e_str, lines_list) in enumerate(rebuilt_blocks, start=1):
-                timing = f"{s_str} --> {e_str}" if e_str else s_str
-                formatted.append(f"{idx}\n{timing}\n" + "\n".join(lines_list))
+            for idx, (s_ms, e_ms, lines_list) in enumerate(sanitized_blocks, start=1):
+                formatted.append(
+                    f"{idx}\n{format_srt_timestamp(s_ms)} --> {format_srt_timestamp(e_ms)}\n"
+                    + "\n".join(lines_list)
+                )
             _write_text_atomic(file_path, "\n\n".join(formatted) + "\n")
-            return True, repaired_cues
+            return True, max(repaired_cues, 1 if has_srt_timing_issue else 0)
         return False, 0
 
     return False, 0
@@ -1992,3 +2707,377 @@ def validate_subtitle_token_coverage(
     if raise_on_error and not report.ok:
         raise SubtitleCoverageError(" | ".join(report.errors))
     return report
+
+
+def _measure_wav_duration_sec(audio_path: Path) -> float:
+    """Devuelve la duración en segundos de un WAV PCM sin invocar subprocesos."""
+    with wave.open(str(audio_path), "rb") as wf:
+        rate = wf.getframerate()
+        frames = wf.getnframes()
+        return (frames / float(rate)) if rate > 0 else 0.0
+
+
+def _read_wav_slice_mono(audio_path: Path, start_sec: float, end_sec: float) -> tuple[np.ndarray, int]:
+    """Lee `[start_sec, end_sec]` de un WAV PCM como mono `float64` en `[-1, 1]`; devuelve `(samples, rate)`."""
+    empty = np.zeros(0, dtype=np.float64)
+    with wave.open(str(audio_path), "rb") as wf:
+        rate = wf.getframerate()
+        nch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        total_frames = wf.getnframes()
+        if rate <= 0 or total_frames <= 0:
+            return empty, rate
+        s_frame = max(0, min(total_frames, int(round(start_sec * rate))))
+        e_frame = max(s_frame, min(total_frames, int(round(end_sec * rate))))
+        wf.setpos(s_frame)
+        raw = wf.readframes(e_frame - s_frame)
+
+    if sw == 2:
+        samples = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
+    elif sw == 4:
+        samples = np.frombuffer(raw, dtype="<i4").astype(np.float64) / 2147483648.0
+    elif sw == 1:
+        samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float64) - 128.0) / 128.0
+    else:
+        return empty, rate
+    if nch > 1 and samples.size >= nch:
+        samples = samples.reshape(-1, nch).mean(axis=1)
+    return samples, rate
+
+
+def _measure_wav_slice_rms_dbfs(audio_path: Path, start_sec: float, end_sec: float) -> float:
+    """Mide el RMS en dBFS de un rango `[start_sec, end_sec]` de un WAV PCM."""
+    if end_sec <= start_sec:
+        return -120.0
+    samples, _rate = _read_wav_slice_mono(audio_path, start_sec, end_sec)
+    if samples.size == 0:
+        return -120.0
+    rms = float(np.sqrt(np.mean(samples * samples)))
+    if rms <= 1e-12:
+        return -120.0
+    return float(20.0 * np.log10(rms))
+
+
+def find_active_audio_subtitle_gaps(
+    words: Sequence[WordTimestamp],
+    audio_path: str | Path,
+    *,
+    min_gap_sec: float = DEFAULT_ACTIVE_GAP_RECOVERY_SEC,
+    active_audio_threshold_db: float = DEFAULT_ACTIVE_AUDIO_DBFS,
+    scene_timings: Sequence[SceneTiming] | None = None,
+) -> list[tuple[float, float, float]]:
+    """Detecta huecos sin subtítulos > `min_gap_sec` donde el WAV tiene voz activa (> `active_audio_threshold_db`).
+
+    Con `scene_timings`, solo cuenta la parte del hueco dentro de una escena: el título/CTA inicial y los
+    SFX entre escenas suenan pero no tienen texto en el guion.
+
+    Devuelve lista de `(gap_start_sec, gap_end_sec, rms_dbfs)`.
+    """
+    wav_path = Path(audio_path)
+    if not wav_path.is_file() or not words:
+        return []
+    try:
+        audio_dur_sec = _measure_wav_duration_sec(wav_path)
+    except Exception:
+        return []
+    if audio_dur_sec <= 0.0:
+        return []
+
+    candidate_gaps: list[tuple[float, float]] = []
+    first_start_s = words[0].start_ms / 1000.0
+    if first_start_s > min_gap_sec:
+        candidate_gaps.append((0.0, first_start_s))
+
+    for i in range(1, len(words)):
+        prev_e = words[i - 1].end_ms / 1000.0
+        curr_s = words[i].start_ms / 1000.0
+        if curr_s - prev_e > min_gap_sec:
+            candidate_gaps.append((prev_e, curr_s))
+
+    last_end_s = words[-1].end_ms / 1000.0
+    if audio_dur_sec - last_end_s > min_gap_sec:
+        candidate_gaps.append((last_end_s, audio_dur_sec))
+
+    if scene_timings:
+        candidate_gaps = [
+            (max(g_start, st.start_ms / 1000.0), min(g_end, st.end_ms / 1000.0))
+            for g_start, g_end in candidate_gaps
+            for st in scene_timings
+            if min(g_end, st.end_ms / 1000.0) - max(g_start, st.start_ms / 1000.0) > min_gap_sec
+        ]
+
+    active_gaps: list[tuple[float, float, float]] = []
+    for g_start, g_end in candidate_gaps:
+        rms_db = _measure_wav_slice_rms_dbfs(wav_path, g_start, g_end)
+        if rms_db > active_audio_threshold_db:
+            active_gaps.append((g_start, g_end, rms_db))
+    return active_gaps
+
+
+def _transcribe_wav_slice_with_whisper(
+    voice_clean_path: Path,
+    slice_start_sec: float,
+    slice_end_sec: float,
+    language: str,
+    *,
+    test_mode: bool = False,
+    model_name: str | None = None,
+    logger: Any = None,
+) -> list[WordTimestamp]:
+    """Re-transcribe únicamente un rango `[slice_start_sec, slice_end_sec]` sin VAD agresivo."""
+    log = logger or get_logger(__name__)
+    audio_16k = _load_audio_16k_mono(voice_clean_path, logger=log)
+    s_idx = max(0, int(round(slice_start_sec * WHISPER_SAMPLE_RATE)))
+    e_idx = min(audio_16k.size, int(round(slice_end_sec * WHISPER_SAMPLE_RATE)))
+    if e_idx <= s_idx:
+        return []
+    sub_audio = audio_16k[s_idx:e_idx]
+    fw_mod = importlib.import_module("faster_whisper")
+    device, compute_type = _detect_whisper_device()
+    model_size = _select_whisper_model(test_mode=test_mode, model_name=model_name)
+    whisper_lang = normalize_language_code(language)
+    cpu_threads = _detect_whisper_cpu_threads()
+    segments = _run_whisper_transcribe(
+        fw_mod,
+        model_size,
+        device,
+        compute_type,
+        sub_audio,
+        whisper_lang,
+        cpu_threads=cpu_threads,
+        condition_on_previous_text=False,
+        no_speech_threshold=0.95,
+    )
+    offset_ms = int(round(slice_start_sec * 1000))
+    recovered: list[WordTimestamp] = []
+    for seg in segments:
+        seg_words = getattr(seg, "words", None) or []
+        for w in seg_words:
+            text = str(getattr(w, "word", "") or "").strip()
+            if not text:
+                continue
+            w_s = max(0, offset_ms + int(round(float(getattr(w, "start", 0.0) or 0.0) * 1000)))
+            w_e = max(w_s + 20, offset_ms + int(round(float(getattr(w, "end", 0.0) or 0.0) * 1000)))
+            prob = float(getattr(w, "probability", 0.8) or 0.8)
+            recovered.append(
+                WordTimestamp(
+                    word=text,
+                    start_ms=w_s,
+                    end_ms=w_e,
+                    probability=min(1.0, max(0.0, prob)),
+                )
+            )
+    return recovered
+
+
+def _redistribute_words_across_active_gap(
+    words: list[WordTimestamp],
+    gap_start_ms: int,
+    gap_end_ms: int,
+    *,
+    scene_timings: Sequence[SceneTiming] | None = None,
+    audio_path: str | Path | None = None,
+    min_gap_sec: float = DEFAULT_ACTIVE_GAP_RECOVERY_SEC,
+    active_audio_threshold_db: float = DEFAULT_ACTIVE_AUDIO_DBFS,
+) -> list[WordTimestamp]:
+    """Cubre `[gap_start_ms, gap_end_ms]` redistribuyendo solo las palabras colapsadas en su borde o, si no
+    las hay, las pocas palabras vecinas de la misma escena. El resto conserva sus anclas de Whisper."""
+    if not words or gap_end_ms <= gap_start_ms:
+        return words
+
+    updated = list(words)
+    mid_ms = (gap_start_ms + gap_end_ms) / 2
+    scene = next((st for st in scene_timings or [] if st.start_ms <= mid_ms <= st.end_ms), None)
+    first_i, stop_i = 0, len(updated)
+    if scene is not None:
+        first_i = next((i for i, w in enumerate(updated) if w.start_ms >= scene.start_ms), len(updated))
+        stop_i = next((i for i, w in enumerate(updated) if w.start_ms >= scene.end_ms), len(updated))
+
+    # 1) Detectar palabras amontonadas / colapsadas al borde derecho del hueco (ej. start_ms == gap_end_ms)
+    right_idx = next((i for i in range(first_i, stop_i) if updated[i].start_ms >= gap_end_ms - 50), stop_i)
+    if right_idx < stop_i:
+        bunch_end = right_idx
+        while bunch_end < stop_i:
+            w = updated[bunch_end]
+            is_bunched = (
+                w.start_ms <= gap_end_ms + 250
+                and (w.end_ms - w.start_ms <= 80 or w.start_ms == updated[right_idx].start_ms)
+            )
+            if not is_bunched:
+                break
+            bunch_end += 1
+
+        if bunch_end - right_idx >= 2:
+            span_end_ms = max(gap_end_ms, updated[bunch_end - 1].end_ms)
+            if bunch_end < len(updated):
+                span_end_ms = min(span_end_ms, max(gap_end_ms, updated[bunch_end].start_ms - 20))
+            redist = _distribute_span_to_script_tokens(
+                [WordTimestamp(word="x", start_ms=gap_start_ms + 40, end_ms=max(gap_start_ms + 200, span_end_ms), probability=0.8)],
+                [w.word for w in updated[right_idx:bunch_end]],
+            )
+            updated[right_idx:bunch_end] = redist
+            return updated
+
+    # 2) Sin palabras colapsadas: estirar la menor cantidad posible de vecinas de la misma escena
+    a = b = right_idx
+    span_start, span_end = gap_start_ms, gap_end_ms
+    for reach in (2, 4, 8):
+        a = max(first_i, right_idx - reach)
+        b = min(stop_i, right_idx + reach)
+        if b <= a:
+            return updated
+        span_start = min(gap_start_ms, updated[a].start_ms)
+        span_end = max(gap_end_ms, updated[b - 1].end_ms)
+        if span_end - span_start <= MAX_LOCAL_STRETCH_MS_PER_WORD * (b - a):
+            break
+    tokens = [w.word for w in updated[a:b]]
+    candidate = updated[:a] + _layout_tokens_over_voice(tokens, span_start, span_end, audio_path) + updated[b:]
+    if audio_path is not None and any(
+        g_start * 1000 < span_end and g_end * 1000 > span_start
+        for g_start, g_end, _ in find_active_audio_subtitle_gaps(
+            candidate,
+            audio_path,
+            min_gap_sec=min_gap_sec,
+            active_audio_threshold_db=active_audio_threshold_db,
+            scene_timings=scene_timings,
+        )
+    ):
+        candidate[a:b] = _layout_tokens_in_span(tokens, span_start, span_end)
+    return candidate
+
+
+def recover_active_audio_subtitle_gaps(
+    timestamps: TimestampsDocument,
+    script: ScriptDocument,
+    voice_clean_path: str | Path,
+    language: str,
+    *,
+    raw_timestamps: TimestampsDocument | None = None,
+    scene_timings: Sequence[SceneTiming] | None = None,
+    test_mode: bool = False,
+    min_gap_sec: float = DEFAULT_ACTIVE_GAP_RECOVERY_SEC,
+    active_audio_threshold_db: float = DEFAULT_ACTIVE_AUDIO_DBFS,
+    retranscribe_slice_fn: Any | None = None,
+    logger: Any = None,
+) -> TimestampsDocument:
+    """Detecta huecos > `min_gap_sec` con voz activa (> `active_audio_threshold_db`) y los recupera
+    antes de escribir `04_subtitles.ass` y `05_captions.srt`:
+    1. Re-transcribe solo el rango de audio del hueco sin VAD agresivo y re-alinea contra el guion.
+    2. Si el hueco persiste (ej. palabras colapsadas en el borde o audio suave), redistribuye las
+       palabras colapsadas o las vecinas inmediatas sobre el rango activo, sin tocar el resto de la escena.
+    """
+    log = logger or get_logger(__name__)
+    wav_path = Path(voice_clean_path)
+    gaps = find_active_audio_subtitle_gaps(
+        timestamps.words,
+        wav_path,
+        min_gap_sec=min_gap_sec,
+        active_audio_threshold_db=active_audio_threshold_db,
+        scene_timings=scene_timings,
+    )
+    if not gaps:
+        return timestamps
+
+    log.warning(
+        "Subtitles gap recovery: detectado(s) %d hueco(s) > %.1fs con audio activo (> %.1f dBFS) en %s; iniciando recuperación...",
+        len(gaps),
+        min_gap_sec,
+        active_audio_threshold_db,
+        wav_path.name,
+    )
+
+    current = timestamps
+    base_raw = raw_timestamps or timestamps
+    slice_fn = retranscribe_slice_fn or _transcribe_wav_slice_with_whisper
+    recovered_raw_words: list[WordTimestamp] = []
+
+    for g_start_s, g_end_s, rms_db in gaps:
+        slice_start = max(0.0, g_start_s - 0.25)
+        slice_end = g_end_s + 0.25
+        try:
+            if retranscribe_slice_fn is not None:
+                slice_words = list(slice_fn(wav_path, slice_start, slice_end, language))
+            else:
+                slice_words = _transcribe_wav_slice_with_whisper(
+                    wav_path,
+                    slice_start,
+                    slice_end,
+                    language,
+                    test_mode=test_mode,
+                    logger=log,
+                )
+            # El rango re-transcrito tiene margen extra: descartar duplicados de las palabras vecinas ya ancladas.
+            slice_words = [
+                w for w in slice_words if g_start_s * 1000 < (w.start_ms + w.end_ms) / 2 < g_end_s * 1000
+            ]
+            if slice_words:
+                log.info(
+                    "Subtitles gap recovery: re-transcripción del rango %.2fs–%.2fs (%.1f dBFS) recuperó %d palabra(s).",
+                    g_start_s,
+                    g_end_s,
+                    rms_db,
+                    len(slice_words),
+                )
+                recovered_raw_words.extend(slice_words)
+        except Exception as exc:
+            log.warning(
+                "Subtitles gap recovery: re-transcripción del rango %.2fs–%.2fs falló (%s); usando fallback de re-alineación.",
+                g_start_s,
+                g_end_s,
+                exc,
+            )
+
+    if recovered_raw_words:
+        # Fusionar las palabras recuperadas en los huecos con el raw original y re-alinear al guion
+        gap_intervals_ms = [(int(round(gs * 1000)), int(round(ge * 1000))) for gs, ge, _ in gaps]
+        kept_raw = [
+            w
+            for w in base_raw.words
+            if not any(gs < (w.start_ms + w.end_ms) / 2 < ge for gs, ge in gap_intervals_ms)
+        ]
+        merged_words = sorted(kept_raw + recovered_raw_words, key=lambda w: (w.start_ms, w.end_ms))
+        # Asegurar start_ms monótono para el contrato TimestampsDocument
+        mono_raw: list[WordTimestamp] = []
+        prev_s = 0
+        for w in merged_words:
+            s_ms = max(prev_s, w.start_ms)
+            e_ms = max(s_ms, w.end_ms)
+            mono_raw.append(w.model_copy(update={"start_ms": s_ms, "end_ms": e_ms}))
+            prev_s = s_ms
+        current = align_timestamps_with_script(
+            TimestampsDocument(language=base_raw.language, words=mono_raw),
+            script,
+            scene_timings=scene_timings,
+            audio_path=wav_path,
+            logger=log,
+        )
+
+    # Re-verificar si todavía quedan huecos activos -> redistribución determinística de palabras colapsadas/escena
+    remaining_gaps = find_active_audio_subtitle_gaps(
+        current.words,
+        wav_path,
+        min_gap_sec=min_gap_sec,
+        active_audio_threshold_db=active_audio_threshold_db,
+        scene_timings=scene_timings,
+    )
+    if remaining_gaps:
+        words_mut = list(current.words)
+        for g_start_s, g_end_s, rms_db in remaining_gaps:
+            log.info(
+                "Subtitles gap recovery (fallback): re-alineando palabras sobre hueco activo %.2fs–%.2fs (%.1f dBFS).",
+                g_start_s,
+                g_end_s,
+                rms_db,
+            )
+            words_mut = _redistribute_words_across_active_gap(
+                words_mut,
+                int(round(g_start_s * 1000)),
+                int(round(g_end_s * 1000)),
+                scene_timings=scene_timings,
+                audio_path=wav_path,
+                min_gap_sec=min_gap_sec,
+                active_audio_threshold_db=active_audio_threshold_db,
+            )
+        current = TimestampsDocument(language=current.language, words=_finalize_word_timings(words_mut))
+
+    return current

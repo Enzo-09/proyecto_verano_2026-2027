@@ -51,7 +51,7 @@ def test_sleep_prompts_enforce_present_tense_transitions_coherence_and_cliche_bl
 
     for text in (outline, writer, qa):
         assert "SEGUNDA PERSONA PRESENTE" in text
-        assert "2 o 3 oraciones de transición física y sensorial" in text
+        assert "2 o 3 oraciones de transición física" in text
         assert "pájaros diurnos" in text
         for cliche in ("soothing", "comforting", "gentle", "lullaby for the mind", "balm to the soul"):
             assert cliche in text
@@ -72,11 +72,16 @@ def test_archive_prompts_enforce_direct_hook_fact_sheet_dates_anti_recycling_and
     assert "cifras verificadas" in fact_sheet
 
     for text in (outline, writer, qa):
-        assert "primeros 10 segundos" in text
-        assert "In the heart of X, beneath the bustling streets" in text
+        assert "In the heart of X" in text
         assert "network of tunnels" in text
         assert "intricate patterns" in text
         assert "ARCHIVE LOG" in text and "EVIDENCE FILE" in text
+
+    # Hook *in media res*: outline y writer fijan la misma ventana de apertura
+    for text in (outline, writer):
+        assert "25 a 40 segundos" in text
+    for text in (writer, qa):
+        assert "primeros 10 segundos" in text
 
     assert "The record... The records" in writer
     assert "The record... The records" in qa

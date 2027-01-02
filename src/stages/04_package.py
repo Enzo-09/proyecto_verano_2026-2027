@@ -23,6 +23,7 @@ from src.thumbnails import (
     THUMBNAIL_FILENAME,
     generate_thumbnail_variants_for_job,
 )
+from src.tts_text_normalizer import strip_script_dialogue_voice_tags
 from src.utils import get_logger, load_effective_channel_config
 
 SCRIPT_FILENAME = "02_script.json"
@@ -85,7 +86,7 @@ def run_package_stage(
             f"Manifiesto de audio no encontrado: {audio_manifest_path}. Ejecutá primero la etapa `audio`."
         )
 
-    script = load_json_model(ScriptDocument, script_path)
+    script = strip_script_dialogue_voice_tags(load_json_model(ScriptDocument, script_path))
     resolved_channel = (
         channel_cfg
         or load_effective_channel_config(run_dir, script.channel_id, channels_dir=channels_dir)[0]
@@ -175,6 +176,7 @@ def run_package_stage(
             job_id,
             channel_cfg=resolved_channel,
             hooks=base_metadata.thumbnail_hooks or None,
+            highlight_span=base_metadata.thumbnail_highlight_span,
             existing_variants=base_metadata.thumbnail_variants or None,
             subtitle_badge=base_metadata.thumbnail_eyebrow,
             force=force,

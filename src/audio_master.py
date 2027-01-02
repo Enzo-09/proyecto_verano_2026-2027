@@ -13,9 +13,12 @@ import re
 import shutil
 import tempfile
 import uuid
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from src.models import Scene, SceneTiming
 from src.providers.tts import (
@@ -26,15 +29,21 @@ from src.providers.tts import (
     get_audio_duration_sec,
 )
 from src.tts_text_normalizer import (
+    DIALOGUE_VOICE_TAG_RE,
     PreTTSSanitizationError,
     clean_single_newlines,
     count_alnum_chars,
     normalize_tts_punctuation,
+    protect_dialogue_voice_tags,
+    restore_dialogue_voice_tags,
     sanitize_pre_tts_text,
     sanitize_text_for_tts,
     split_sentences_safe,
 )
 from src.utils import get_logger, run_cmd
+
+# Frecuencia nativa de YouTube para `03_master.wav`. La voz limpia que alinea Whisper sigue en `TTS_SAMPLE_RATE`.
+MASTER_SAMPLE_RATE = 48000
 
 VOICE_CLEAN_FILENAME = "03_voice_clean.wav"
 MASTER_AUDIO_FILENAME = "03_master.wav"
@@ -75,7 +84,8 @@ DOC_CHAPTER_SCENE_PAUSE_MS = (750, 900)
 AMBIENT_BED_PRESETS: dict[str, str] = {
     # Calibrados alrededor de -12 a -13 LUFS previos a `volume={ambient_bed_db}dB` con recorte
     # de subgraves (`highpass`) para que suenen cálidos y suaves (brisa/oleaje) y nunca como drone oscuro.
-    "wind": "anoisesrc=c=brown:r={sample_rate}:a=0.45,highpass=f=120:p=1,bandpass=f=240:width_type=q:w=0.65,lowpass=f=650:p=1,volume=+15dB",
+    # `wind` filtra ráfagas agudas (> 480 Hz) para ser apto para sueño.
+    "wind": "anoisesrc=c=brown:r={sample_rate}:a=0.42,highpass=f=110:p=1,bandpass=f=210:width_type=q:w=0.60,lowpass=f=480:p=1,volume=+14dB",
     "rain": "anoisesrc=c=pink:r={sample_rate}:a=0.45,highpass=f=220:p=1,lowpass=f=1800:p=1,highshelf=f=1400:t=q:w=0.7:g=-3.0,volume=+16dB",
     "night": "anoisesrc=c=brown:r={sample_rate}:a=0.45,highpass=f=130:p=1,lowpass=f=520:p=1,equalizer=f=90:t=q:w=1.2:g=-5.0,volume=+14dB",
     "fireplace": "anoisesrc=c=brown:r={sample_rate}:a=0.45,highpass=f=110:p=1,lowpass=f=380:p=1,tremolo=f=0.35:d=0.3,volume=+14dB",
@@ -83,11 +93,71 @@ AMBIENT_BED_PRESETS: dict[str, str] = {
     "white_noise": "anoisesrc=c=pink:r={sample_rate}:a=0.40,highpass=f=140:p=1,lowpass=f=2200:p=1,highshelf=f=1500:t=q:w=0.7:g=-3.5,volume=+16dB",
     "ocean": "anoisesrc=c=brown:r={sample_rate}:a=0.48,highpass=f=120:p=1,lowpass=f=920:p=1,tremolo=f=0.12:d=0.45,volume=+15dB",
     "room_tone": "anoisesrc=c=brown:r={sample_rate}:a=0.35,highpass=f=130:p=1,lowpass=f=420:p=1,volume=+13dB",
+    # Bed específico para Relatos Nocturnos: noche rural sutil + sub-drone oscuro controlado (-28 a -32 dB bajo voz)
+    "relatos_nocturnos": "anoisesrc=c=brown:r={sample_rate}:a=0.44,highpass=f=55:p=1,lowpass=f=460:p=1,equalizer=f=72:t=q:w=1.6:g=3.5,tremolo=f=0.12:d=0.22,volume=+13dB",
 }
 
-CONFESIONES_MAX_SILENCE_SEC = 0.7
+TREMOLO_MIN_FREQ_HZ = 0.1
+TREMOLO_MAX_FREQ_HZ = 20000.0
+_TREMOLO_FREQ_RE = re.compile(r"(tremolo=[^,;]*?\bf=)(-?\d+(?:\.\d+)?)", re.IGNORECASE)
+
+
+def clamp_tremolo_freq(freq: float) -> float:
+    """Clampea la frecuencia de FFmpeg `tremolo` al rango válido [0.1, 20000.0] Hz."""
+    return max(TREMOLO_MIN_FREQ_HZ, min(TREMOLO_MAX_FREQ_HZ, float(freq)))
+
+
+def sanitize_tremolo_filters(filter_str: str) -> str:
+    """Aplica clamp defensivo [0.1, 20000.0] a todo parámetro `tremolo=f=...` en una cadena FFmpeg."""
+    if not filter_str or "tremolo=" not in filter_str.lower():
+        return filter_str
+
+    def _repl(match: re.Match[str]) -> str:
+        prefix, raw_val = match.group(1), match.group(2)
+        clamped = clamp_tremolo_freq(float(raw_val))
+        return f"{prefix}{clamped:g}"
+
+    return _TREMOLO_FREQ_RE.sub(_repl, filter_str)
+
+CONFESIONES_MAX_SILENCE_SEC = 0.38
 RELATOS_MAX_INTRA_SCENE_SILENCE_SEC = 0.85
 SLEEP_CONTINUOUS_BED_TARGET_LUFS = -32.0
+CHANNEL_MUSIC_EXTENSIONS: tuple[str, ...] = (".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac")
+
+
+def list_channel_music_tracks(music_dir: str | Path | None) -> list[Path]:
+    """Lista pistas musicales válidas dentro de una carpeta de música por canal (ej. `assets/music/confesiones/`)."""
+    if not music_dir:
+        return []
+    folder = Path(music_dir)
+    if not folder.is_dir():
+        return []
+    tracks = [
+        p
+        for p in sorted(folder.iterdir(), key=lambda x: x.name.lower())
+        if p.is_file() and p.suffix.lower() in CHANNEL_MUSIC_EXTENSIONS
+    ]
+    return tracks
+
+
+def resolve_channel_ambient_track(
+    ambient_track: str | None,
+    *,
+    music_dir: str | None = None,
+    seed: str | None = None,
+) -> tuple[str | None, bool]:
+    """Resuelve la pista de música de fondo priorizando `music_dir` del canal si tiene pistas cargadas.
+
+    Devuelve `(ruta_pista, viene_de_music_dir)`.
+    """
+    tracks = list_channel_music_tracks(music_dir)
+    if tracks:
+        if seed:
+            idx = sum(ord(ch) for ch in seed) % len(tracks)
+            return str(tracks[idx]), True
+        import random
+        return str(random.choice(tracks)), True
+    return ambient_track, False
 
 _ENVIRONMENT_TO_AMBIENT_BED: dict[str, str] = {
     "space_station": "hum",
@@ -366,11 +436,13 @@ def resolve_pacing_profile(
     pacing_profile: str | None,
     channel_mode: str | None = None,
 ) -> str:
-    """Resuelve el perfil de pausas efectivo (`sleep_history`, `archive_documentary` o `uniform`)."""
-    if pacing_profile in {"sleep_history", "archive_documentary", "uniform"}:
+    """Resuelve el perfil de pausas efectivo (`sleep_history`, `archive_documentary`, `audiobook` o `uniform`)."""
+    if pacing_profile in {"sleep_history", "archive_documentary", "audiobook", "uniform"}:
         return pacing_profile
     if channel_mode == "sleep_history":
         return "sleep_history"
+    if channel_mode == "confesiones_venganza":
+        return "audiobook"
     if channel_mode == "archive_documentary":
         return "archive_documentary"
     return "uniform"
@@ -382,7 +454,371 @@ EDGE_BROADCAST_VOICE_EQ_FILTER = (
     "equalizer=f=3500:t=q:w=1.5:g=1.5,"
     "acompressor=threshold=-18dB:ratio=2.5:attack=20:release=200:knee=4:makeup=1"
 )
+AUDIOBOOK_VOICE_EQ_FILTER = (
+    "highpass=f=80,"
+    "equalizer=f=6500:t=q:w=1.8:g=-3.0,"
+    "acompressor=threshold=-18dB:ratio=3:attack=20:release=200:knee=4:makeup=1"
+)
 EDGE_BROADCAST_LOUDNORM_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=11"
+
+AUDIOBOOK_CLAUSE_PAUSE_MS: int = 250
+AUDIOBOOK_SENTENCE_PAUSE_MS: tuple[int, int] = (250, 250)
+AUDIOBOOK_PARAGRAPH_PAUSE_MS: tuple[int, int] = (500, 500)
+# Pausa dramática antes de una Actualización; es la única que puede superar el techo intra-escena.
+AUDIOBOOK_UPDATE_PAUSE_MS: int = 700
+AUDIOBOOK_UPDATE_SFX_MS: int = 380
+# Techo duro de silencio dentro de una escena y margen que se conserva en los bordes de cada fragmento TTS
+AUDIOBOOK_MAX_INTRA_SCENE_SILENCE_MS: int = 600
+AUDIOBOOK_EDGE_PAD_MS: int = 25
+# Micro-fade de cada fragmento (10–15 ms): cae sobre el margen de silencio, no sobre la voz
+AUDIOBOOK_CHUNK_FADE_MS: int = 12
+# Cortes dentro de una misma oración (solo con `chunk_words_range`): respiro en la coma y casi nada en la conjunción
+AUDIOBOOK_COMMA_CHUNK_PAUSE_MS: tuple[int, int] = (120, 160)
+AUDIOBOOK_BREATH_CHUNK_PAUSE_MS: int = 60
+CONFESIONES_TITLE_PAUSE_MS: int = 450
+CONFESIONES_CTA_PAUSE_MS: int = 350
+DEFAULT_INTRO_CTA_TEXT = "Antes de empezar, suscríbete para nuevas historias todos los días."
+
+LOFI_DUCKING_ATTACK_MS: float = 40.0
+LOFI_DUCKING_RELEASE_MS: float = 600.0
+LOFI_DUCKING_THRESHOLD: float = 0.05
+LOFI_DUCKING_RATIO: float = 1.5
+# -1.5 dBFS por muestra: deja margen para que el true peak entre muestras no pase de -1.0 dBFS
+LOFI_LIMITER_CEILING: float = 0.8414
+# Corrección máxima al igualar la sonoridad de la pista con la voz (evita amplificar pistas casi mudas)
+MAX_MUSIC_LOUDNESS_OFFSET_DB: float = 12.0
+
+# Pausa entre una réplica con segunda voz y su acotación ("...", me dijo)
+DIALOGUE_INLINE_PAUSE_MS: int = 120
+_DIALOGUE_PITCH_SHIFT_MAP: dict[str, float] = {
+    "VOZ_FEMENINA": 1.035,
+    "VOZ_MASCULINA": 0.965,
+    "ANTAGONISTA": 0.97,
+    "VOZ_SECUNDARIA": 1.025,
+}
+_AUDIOBOOK_UPDATE_START_RE = re.compile(
+    r"^\s*(?:(?:primera|segunda|tercera|[uú]ltima|nueva)\s+actualizaci[oó]n|actualizaci[oó]n\s+final|actualizaci[oó]n\b)",
+    re.IGNORECASE,
+)
+
+
+def _apply_subtle_voice_shift_wav(
+    input_wav: str | Path,
+    output_wav: str | Path,
+    *,
+    pitch_factor: float,
+    sample_rate: int = TTS_SAMPLE_RATE,
+    channels: int = TTS_CHANNELS,
+    logger: Any = None,
+) -> Path:
+    """Aplica un micro-ajuste sutil de tono sin alterar la duración perceptible (vía FFmpeg `asetrate`+`atempo`)."""
+    log = logger or get_logger(__name__)
+    src = Path(input_wav)
+    dst = Path(output_wav)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    clamped = max(0.92, min(1.08, float(pitch_factor)))
+    shifted_rate = max(8000, int(round(sample_rate * clamped)))
+    tempo_comp = round(1.0 / clamped, 4)
+    af = f"asetrate={shifted_rate},aresample={sample_rate},atempo={tempo_comp}"
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(src),
+        "-af",
+        af,
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        str(channels),
+        "-c:a",
+        TTS_CODEC,
+        str(dst),
+    ]
+    run_cmd(cmd, logger=log)
+    return dst
+
+
+def parse_dialogue_voice_segments(text: str) -> list[tuple[str, str | None]]:
+    """Separa bloques con etiquetas de voz secundaria (`[VOZ_FEMENINA]`, `[ANTAGONISTA]`, etc.) sin filtrarlos al TTS.
+
+    Devuelve una lista de `(texto_limpio, etiqueta_en_mayusculas | None)`.
+    """
+    if not text or not DIALOGUE_VOICE_TAG_RE.search(text):
+        cleaned = (text or "").strip()
+        return [(cleaned, None)] if cleaned else []
+
+    segments: list[tuple[str, str | None]] = []
+
+    def _add_narration(raw: str) -> None:
+        # La puntuación que cerraba la cita (`"...", me dijo` / `"...".`) no se sintetiza sola.
+        chunk = raw.strip()
+        if segments and segments[-1][1] is not None:
+            chunk = re.sub(r"^[\s,.;:…]+", "", chunk)
+        if count_alnum_chars(chunk) > 0:
+            segments.append((chunk, None))
+
+    pos = 0
+    for match in DIALOGUE_VOICE_TAG_RE.finditer(text):
+        if match.start() < pos:
+            continue  # etiqueta repetida dentro de un tramo ya asignado
+        _add_narration(text[pos : match.start()])
+        tag = match.group(1).upper().replace(" ", "_")
+        rest = text[match.end() :]
+        # Capturar hasta el cierre de cita (`"` / `”` / `»`) o fin de oración/línea
+        quote_m = re.match(r'^\s*("[^"\n]+"|“[^”\n]+”|«[^»\n]+»)', rest)
+        if quote_m:
+            seg_text = quote_m.group(1).strip()
+            pos = match.end() + quote_m.end()
+        else:
+            sent_m = re.match(r"^\s*[^\n.!?]+[.!?]?", rest)
+            seg_text = sent_m.group(0).strip() if sent_m else rest.strip()
+            pos = match.end() + (sent_m.end() if sent_m else len(rest))
+        seg_text = DIALOGUE_VOICE_TAG_RE.sub("", seg_text)
+        if count_alnum_chars(seg_text) > 0:
+            segments.append((seg_text, tag))
+
+    _add_narration(text[pos:])
+    return segments
+
+
+def _split_tagged_paragraph(paragraph: str) -> list[tuple[str, str]]:
+    """Divide un párrafo con etiquetas de voz en `(fragmento, tipo_de_pausa)`.
+
+    Cada réplica etiquetada queda entera, aunque tenga varias oraciones, para que no vuelva a la voz del narrador
+    a mitad de la cita. Entre la réplica y su acotación la pausa es `inline`.
+    """
+    units: list[tuple[str, str]] = []
+    parts = parse_dialogue_voice_segments(paragraph)
+    for idx, (part, tag) in enumerate(parts):
+        following = parts[idx + 1][0] if idx + 1 < len(parts) else ""
+        if tag is not None:
+            units.append((f"[{tag}]{part}", "inline" if following[:1].islower() else "sentence"))
+            continue
+        sentences = split_sentences_safe(part)
+        units.extend((sentence, "sentence") for sentence in sentences)
+        if sentences and following and not re.search(r"[.!?…][\"”»]?$", part):
+            units[-1] = (units[-1][0], "inline")
+    return units
+
+
+_CHUNK_STRONG_BREAK_RE = re.compile(r"[;:—…][\"”»]?$")
+_CHUNK_COMMA_BREAK_RE = re.compile(r",[\"”»]?$|[\"”»],$")
+_CHUNK_CONJUNCTIONS = frozenset(
+    "y e o u ni pero porque que cuando mientras aunque como donde sino pues para hasta desde sin".split()
+)
+# Giros de la historia: llevan un respiro más largo antes y después
+_STORY_TWIST_RE = re.compile(
+    r"^[¡¿\"“«\s]*(?:pero entonces|entonces lo (?:vi|entendí|supe)|fue entonces|fue ahí|ahí fue cuando|hasta que|"
+    r"de repente|de pronto|resulta que|resultó que|lo que (?:\w+ ){1,3}no sab[íi]an?|lo peor|"
+    r"y ahí (?:lo )?(?:entendí|supe|vi)|en ese momento|esa misma (?:tarde|noche))\b",
+    re.IGNORECASE,
+)
+
+
+def split_sentence_into_chunks(sentence: str, words_range: tuple[int, int]) -> list[tuple[str, str]]:
+    """Divide una oración en fragmentos de síntesis de `words_range` palabras: `(fragmento, tipo_de_corte)`.
+
+    Solo corta en `;`, `:`, `—`, `…`, en comas o, si no hay, antes de una conjunción (`comma` / `breath`); sin un
+    corte natural deja la oración entera. No cambia ninguna palabra: en un corte sin puntuación agrega una coma,
+    que solo oye el motor, para que no cierre la entonación como si terminara la frase. El último tipo es `end`.
+    """
+    min_words, max_words = words_range
+    words = sentence.split()
+    total = len(words)
+    if total <= max_words:
+        return [(sentence, "end")]
+
+    break_costs: dict[int, float] = {0: 0.0, total: 0.0}
+    for idx in range(1, total):
+        prev_word, next_word = words[idx - 1], words[idx]
+        if prev_word.lower().rstrip(",") in _CHUNK_CONJUNCTIONS:
+            continue  # "...durante meses y, / en la reunión" dejaría la conjunción colgada
+        if _CHUNK_STRONG_BREAK_RE.search(prev_word):
+            break_costs[idx] = 0.5
+        elif _CHUNK_COMMA_BREAK_RE.search(prev_word):
+            break_costs[idx] = 1.0
+        elif next_word.lower().rstrip(",") in _CHUNK_CONJUNCTIONS:
+            # "Sánchez y Asociados" no se parte
+            following = words[idx + 1] if idx + 1 < total else ""
+            if not (prev_word[:1].isupper() and following[:1].isupper()):
+                break_costs[idx] = 4.0
+
+    def _length_cost(length: int) -> float:
+        return 3.0 * max(0, length - max_words) + 1.0 * max(0, min_words - length)
+
+    # Partición de costo mínimo entre los cortes posibles
+    best: dict[int, tuple[float, int]] = {0: (0.0, 0)}
+    positions = sorted(break_costs)
+    for end in positions[1:]:
+        best[end] = min(
+            (best[start][0] + _length_cost(end - start) + break_costs[end], start)
+            for start in positions
+            if start < end
+        )
+    cuts = [total]
+    while cuts[-1] > 0:
+        cuts.append(best[cuts[-1]][1])
+    cuts.reverse()
+
+    chunks: list[tuple[str, str]] = []
+    for start, end in zip(cuts[:-1], cuts[1:]):
+        text = " ".join(words[start:end])
+        if end == total:
+            chunks.append((text, "end"))
+        elif break_costs[end] >= 4.0:
+            chunks.append((f"{text},", "breath"))
+        else:
+            chunks.append((text, "comma"))
+    return chunks
+
+
+@dataclass(slots=True, frozen=True)
+class _DialogueSpan:
+    """Relación de un fragmento con los diálogos: si arranca en uno, si contiene uno y si es mayormente cita.
+
+    Una palabra entre comillas en medio de la narración (las llamadas "urgentes") no es diálogo.
+    """
+
+    starts_quoted: bool
+    has_dialogue: bool
+    mostly_quoted: bool
+
+
+def _dialogue_spans(fragments: list[str]) -> list[_DialogueSpan]:
+    """Sigue las comillas a lo largo de fragmentos consecutivos: una cita puede abarcar varios."""
+    spans: list[_DialogueSpan] = []
+    inside = False
+    for fragment in fragments:
+        text = DIALOGUE_VOICE_TAG_RE.sub("", fragment).strip()
+        starts = inside or text[:1] in tuple("\"“«")
+        introduces = re.search(r":\s*[\"“«]", text) is not None
+        quoted_chars = spoken_chars = 0
+        for ch in text:
+            if ch == '"':
+                inside = not inside
+            elif ch in "“«":
+                inside = True
+            elif ch in "”»":
+                inside = False
+            elif ch.isalnum():
+                spoken_chars += 1
+                quoted_chars += inside
+        mostly = quoted_chars * 2 >= max(1, spoken_chars)
+        spans.append(_DialogueSpan(starts, starts or introduces or mostly, mostly))
+    return spans
+
+
+def _chunk_break_pause_ms(kind: str, seed: str) -> int:
+    if kind == "breath":
+        return AUDIOBOOK_BREATH_CHUNK_PAUSE_MS
+    return _deterministic_pause_in_range(*AUDIOBOOK_COMMA_CHUNK_PAUSE_MS, seed)
+
+
+def generate_update_transition_sfx_wav(
+    output_wav: str | Path,
+    *,
+    duration_ms: int = AUDIOBOOK_UPDATE_SFX_MS,
+    sample_rate: int = TTS_SAMPLE_RATE,
+    channels: int = TTS_CHANNELS,
+    logger: Any = None,
+) -> Path:
+    """Genera un SFX sutil procedural (chime/swoosh suave) para transiciones de 'Actualización' vía FFmpeg."""
+    log = logger or get_logger(__name__)
+    target = Path(output_wav)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    dur_sec = max(0.15, duration_ms / 1000.0)
+    fade_out_st = max(0.05, dur_sec - 0.22)
+    expr = "0.09*sin(2*PI*528*t)+0.045*sin(2*PI*792*t)"
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"aevalsrc='{expr}':s={sample_rate}:d={dur_sec:.3f}",
+        "-af",
+        f"afade=t=in:st=0:d=0.04,afade=t=out:st={fade_out_st:.3f}:d=0.22,volume=-14dB",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        str(channels),
+        "-c:a",
+        TTS_CODEC,
+        str(target),
+    ]
+    run_cmd(cmd, logger=log)
+    return target
+
+
+def build_crossfaded_music_loop_wav(
+    input_music: str | Path,
+    output_wav: str | Path,
+    *,
+    target_duration_sec: float,
+    crossfade_sec: float = 3.0,
+    sample_rate: int = MASTER_SAMPLE_RATE,
+    channels: int = TTS_CHANNELS,
+    logger: Any = None,
+) -> Path:
+    """Crea un loop limpio de música Lo-Fi con crossfade suave (`acrossfade`) hasta cubrir `target_duration_sec`."""
+    log = logger or get_logger(__name__)
+    src = Path(input_music)
+    dst = Path(output_wav)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    track_dur = max(1.0, get_audio_duration_sec(src, logger=log))
+    effective_xfade = min(max(0.0, crossfade_sec), track_dur * 0.25)
+
+    if track_dur >= target_duration_sec or effective_xfade < 0.2:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-stream_loop",
+            "-1",
+            "-i",
+            str(src),
+            "-t",
+            f"{target_duration_sec:.3f}",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            str(channels),
+            "-c:a",
+            TTS_CODEC,
+            str(dst),
+        ]
+        run_cmd(cmd, logger=log)
+        return dst
+
+    effective_step = max(1.0, track_dur - effective_xfade)
+    repeats = min(40, max(2, int(target_duration_sec / effective_step) + 2))
+    cmd = ["ffmpeg", "-y"]
+    for _ in range(repeats):
+        cmd.extend(["-i", str(src)])
+    filter_parts: list[str] = []
+    prev = "[0:a]"
+    for idx in range(1, repeats):
+        out_lbl = f"[m{idx}]"
+        filter_parts.append(f"{prev}[{idx}:a]acrossfade=d={effective_xfade:.3f}:c1=tri:c2=tri{out_lbl}")
+        prev = out_lbl
+    filter_parts.append(f"{prev}atrim=0:{target_duration_sec:.3f},asetpts=PTS-STARTPTS[mout]")
+    cmd.extend(
+        [
+            "-filter_complex",
+            ";".join(filter_parts),
+            "-map",
+            "[mout]",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            str(channels),
+            "-c:a",
+            TTS_CODEC,
+            str(dst),
+        ]
+    )
+    run_cmd(cmd, logger=log)
+    return dst
 
 
 def resolve_voice_postprocess_profile(
@@ -390,10 +826,12 @@ def resolve_voice_postprocess_profile(
     channel_mode: str | None = None,
 ) -> str:
     """Resuelve el perfil de post-procesamiento FFmpeg de voz."""
-    if profile in {"sleep_warm", "documentary_clear", "edge_broadcast", "none"}:
+    if profile in {"sleep_warm", "documentary_clear", "edge_broadcast", "audiobook_clean", "none"}:
         return profile
     if channel_mode == "sleep_history":
         return "sleep_warm"
+    if channel_mode == "confesiones_venganza":
+        return "audiobook_clean"
     if channel_mode == "archive_documentary":
         return "documentary_clear"
     return "none"
@@ -450,18 +888,28 @@ def segment_narration_for_pauses(
     pacing_profile: str = "archive_documentary",
     sentence_pause_ms_range: tuple[int, int] | None = None,
     paragraph_pause_ms_range: tuple[int, int] | None = None,
+    emphasis_pause_ms_range: tuple[int, int] | None = None,
+    update_pause_ms_range: tuple[int, int] | None = None,
+    chunk_words_range: tuple[int, int] | None = None,
     seed_key: str = "",
 ) -> list[tuple[str, int]]:
     """Segmenta un texto narrado en `(fragmento, pausa_posterior_ms)` según perfil.
 
     - `uniform`: devuelve un único fragmento sin pausas internas.
     - `sleep_history`: pausas largas y orgánicas entre oraciones (1.0–1.4s) y párrafos (2.0–2.8s).
+    - `audiobook`: pausas controladas (250 ms en coma/oración, 500 ms en párrafo, 900 ms antes de "Actualización").
+      Con `chunk_words_range` divide las oraciones largas en fragmentos de esa cantidad de palabras, y con
+      `emphasis_pause_ms_range` alarga la pausa al entrar o salir de un diálogo y alrededor de un giro.
     - `archive_documentary`: pausas variables según puntuación (cláusulas/comas breves,
       oraciones normales, preguntas/elipsis, citas más largas y saltos de párrafo).
     """
-    sanitized = sanitize_text_for_tts(text)
-    cleaned = normalize_tts_punctuation(clean_single_newlines(sanitized))
-    if not cleaned or count_alnum_chars(cleaned) == 0:
+    protected_text, voice_tags = protect_dialogue_voice_tags(text)
+    sanitized = sanitize_text_for_tts(protected_text)
+    cleaned = restore_dialogue_voice_tags(
+        normalize_tts_punctuation(clean_single_newlines(sanitized)),
+        voice_tags,
+    )
+    if not cleaned or count_alnum_chars(DIALOGUE_VOICE_TAG_RE.sub("", cleaned)) == 0:
         return []
     if pacing_profile == "uniform":
         return [(cleaned, 0)]
@@ -473,27 +921,53 @@ def segment_narration_for_pauses(
     # Construir lista plana de (texto, tipo_de_pausa) solo en límites de oración completa (sin partir en Dr./Mr./U.S.)
     raw_items: list[tuple[str, str]] = []
     for p_idx, paragraph in enumerate(paragraphs):
-        sentences = split_sentences_safe(paragraph)
+        sentences = (
+            _split_tagged_paragraph(paragraph)
+            if DIALOGUE_VOICE_TAG_RE.search(paragraph)
+            else [(sentence, "sentence") for sentence in split_sentences_safe(paragraph)]
+        )
         if not sentences:
             continue
         is_last_para = p_idx == len(paragraphs) - 1
-        for s_idx, sentence in enumerate(sentences):
+        for s_idx, (sentence, inner_kind) in enumerate(sentences):
             is_last_sent = s_idx == len(sentences) - 1
             if is_last_sent and not is_last_para:
-                kind = "paragraph"
+                final_kind = "paragraph"
             elif is_last_sent and is_last_para:
-                kind = "end"
+                final_kind = "end"
             else:
-                kind = "sentence"
-            raw_items.append((sentence, kind))
+                final_kind = inner_kind
+
+            is_tagged = DIALOGUE_VOICE_TAG_RE.search(sentence) is not None
+            if pacing_profile == "audiobook" and chunk_words_range is not None and not is_tagged:
+                for chunk, cut in split_sentence_into_chunks(sentence, chunk_words_range):
+                    raw_items.append((chunk, final_kind if cut == "end" else cut))
+            elif pacing_profile == "audiobook" and len(sentence) > 110 and not DIALOGUE_VOICE_TAG_RE.search(sentence):
+                clauses = _split_long_documentary_sentence(sentence)
+                for c_idx, clause in enumerate(clauses):
+                    c_kind = final_kind if c_idx == len(clauses) - 1 else "clause"
+                    raw_items.append((clause, c_kind))
+            else:
+                raw_items.append((sentence, final_kind))
 
     if len(raw_items) <= 1:
         return [(cleaned, 0)]
+
+    spans = _dialogue_spans([text for text, _ in raw_items])
+    # Un giro puede ocupar varios fragmentos: se marca la oración completa
+    twists: list[bool] = []
+    for idx, (seg_text, _kind) in enumerate(raw_items):
+        continues = idx > 0 and raw_items[idx - 1][1] in {"comma", "breath", "clause", "inline"}
+        twists.append(twists[-1] if continues else _STORY_TWIST_RE.search(seg_text) is not None)
 
     result: list[tuple[str, int]] = []
     for idx, (seg_text, kind) in enumerate(raw_items):
         if kind == "end" or idx == len(raw_items) - 1:
             result.append((seg_text, 0))
+            continue
+
+        if kind == "inline":
+            result.append((seg_text, DIALOGUE_INLINE_PAUSE_MS))
             continue
 
         seed = f"{seed_key}:{idx}:{seg_text[-32:]}"
@@ -503,6 +977,31 @@ def segment_narration_for_pauses(
             else:
                 low, high = sentence_pause_ms_range or SLEEP_SENTENCE_PAUSE_MS
             pause_ms = _deterministic_pause_in_range(low, high, seed)
+        elif pacing_profile == "audiobook":
+            next_text = raw_items[idx + 1][0] if idx + 1 < len(raw_items) else ""
+            if _AUDIOBOOK_UPDATE_START_RE.search(next_text):
+                pause_ms = resolve_update_pause_ms(update_pause_ms_range, seed)
+            elif kind == "comma" and emphasis_pause_ms_range and seg_text.endswith(":") and spans[idx + 1].starts_quoted:
+                # `...y añadió en voz baja:` / `"No me digas..."`
+                pause_ms = _deterministic_pause_in_range(*emphasis_pause_ms_range, seed)
+            elif kind in {"comma", "breath"}:
+                pause_ms = _chunk_break_pause_ms(kind, seed)
+            elif kind == "clause":
+                pause_ms = AUDIOBOOK_CLAUSE_PAUSE_MS
+            elif kind == "paragraph":
+                low, high = paragraph_pause_ms_range or AUDIOBOOK_PARAGRAPH_PAUSE_MS
+                pause_ms = min(AUDIOBOOK_MAX_INTRA_SCENE_SILENCE_MS, _deterministic_pause_in_range(low, high, seed))
+            else:
+                # Entre réplicas de un mismo diálogo la pausa es la normal: solo pesa entrar y salir de la cita.
+                is_emphasis = (
+                    spans[idx].has_dialogue != spans[idx + 1].starts_quoted or twists[idx] or twists[idx + 1]
+                )
+                low, high = (
+                    emphasis_pause_ms_range
+                    if emphasis_pause_ms_range is not None and is_emphasis
+                    else sentence_pause_ms_range or AUDIOBOOK_SENTENCE_PAUSE_MS
+                )
+                pause_ms = min(AUDIOBOOK_MAX_INTRA_SCENE_SILENCE_MS, _deterministic_pause_in_range(low, high, seed))
         else:
             # archive_documentary: pausas variables según puntuación
             if kind == "paragraph":
@@ -536,6 +1035,13 @@ def segment_narration_for_pauses(
     return result
 
 
+def resolve_update_pause_ms(update_pause_ms_range: tuple[int, int] | None, seed: str) -> int:
+    """Silencio antes de una Actualización: el rango del canal o la pausa dramática por defecto."""
+    if update_pause_ms_range is None:
+        return AUDIOBOOK_UPDATE_PAUSE_MS
+    return _deterministic_pause_in_range(*update_pause_ms_range, seed)
+
+
 def resolve_scene_pause_ms(
     scene: Scene,
     *,
@@ -543,6 +1049,7 @@ def resolve_scene_pause_ms(
     next_scene: Scene | None = None,
     pacing_profile: str = "uniform",
     scene_pause_ms_range: tuple[int, int] | None = None,
+    update_pause_ms_range: tuple[int, int] | None = None,
 ) -> int:
     """Calcula la pausa posterior de una escena respetando el perfil de ritmo del canal."""
     if pacing_profile == "uniform" or is_last:
@@ -551,6 +1058,15 @@ def resolve_scene_pause_ms(
     seed = f"scene:{scene.scene_id}:{scene.narration_text[-32:]}"
     if pacing_profile == "sleep_history":
         low, high = scene_pause_ms_range or SLEEP_SCENE_PAUSE_MS
+        return _deterministic_pause_in_range(low, high, seed)
+
+    if pacing_profile == "audiobook":
+        if next_scene is not None and (
+            _AUDIOBOOK_UPDATE_START_RE.search(next_scene.chapter_title or "")
+            or _AUDIOBOOK_UPDATE_START_RE.search(next_scene.narration_text or "")
+        ):
+            return resolve_update_pause_ms(update_pause_ms_range, seed)
+        low, high = scene_pause_ms_range or AUDIOBOOK_PARAGRAPH_PAUSE_MS
         return _deterministic_pause_in_range(low, high, seed)
 
     # archive_documentary: pausas sutiles (~0.6s–0.9s) entre secciones/escenas
@@ -564,6 +1080,114 @@ def resolve_scene_pause_ms(
     return _deterministic_pause_in_range(low, high, seed)
 
 
+def resolve_audiobook_sentence_pause_ms(sentence_pause_ms_range: tuple[int, int] | None) -> int:
+    """Silencio objetivo entre frases del canal (ms), acotado por el techo intra-escena."""
+    _low, high = sentence_pause_ms_range or AUDIOBOOK_SENTENCE_PAUSE_MS
+    return min(AUDIOBOOK_MAX_INTRA_SCENE_SILENCE_MS, int(high))
+
+
+def scene_opens_with_update(scene: Scene) -> bool:
+    """Indica si la transición a una Actualización ocurre al inicio de la escena.
+
+    Manda la narración; el título del capítulo solo cuenta si la escena no anuncia ninguna en voz alta.
+    """
+    if _AUDIOBOOK_UPDATE_START_RE.search(scene.narration_text or ""):
+        return True
+    if not _AUDIOBOOK_UPDATE_START_RE.search(scene.chapter_title or ""):
+        return False
+    return not any(_AUDIOBOOK_UPDATE_START_RE.search(s) for s in split_sentences_safe(scene.narration_text))
+
+
+def tighten_speech_silences_wav(
+    wav_path: str | Path,
+    *,
+    max_silence_ms: int,
+    target_silence_ms: int,
+    edge_pad_ms: int = AUDIOBOOK_EDGE_PAD_MS,
+    threshold_db: float = -50.0,
+    fade_ms: int = 5,
+    fill_edge_pad: bool = False,
+    logger: Any = None,
+) -> bool:
+    """Ajusta in-place los silencios de un WAV PCM16: bordes a `edge_pad_ms` y huecos internos
+    > `max_silence_ms` exactamente a `target_silence_ms`.
+
+    A diferencia de `trim_dead_silences_wav`, no usa `silenceremove`, que deja
+    `stop_duration + stop_silence` y por eso no puede bajar de su propio umbral. Con `fill_edge_pad` completa con
+    silencio los bordes que tengan menos de `edge_pad_ms` (Kokoro entrega la voz pegada al corte). Un WAV sin voz
+    detectable o en otro formato queda intacto. Devuelve `True` si modificó el archivo.
+    """
+    log = logger or get_logger(__name__)
+    src = Path(wav_path)
+    try:
+        with wave.open(str(src), "rb") as wf:
+            params = wf.getparams()
+            raw = wf.readframes(params.nframes)
+    except (OSError, EOFError, wave.Error) as exc:
+        log.warning("No se pudieron ajustar silencios de `%s`: %s", src.name, exc)
+        return False
+    if params.sampwidth != 2:
+        log.warning("No se ajustan silencios de `%s`: se esperaba PCM 16-bit.", src.name)
+        return False
+
+    samples = np.frombuffer(raw, dtype="<i2").reshape(-1, params.nchannels)
+    rate = params.framerate
+    hop = max(1, rate // 100)  # ventanas de 10 ms
+    n_frames = len(samples) // hop
+    frames = samples[: n_frames * hop].astype(np.float64).reshape(n_frames, -1) / 32768.0
+    levels_db = 10.0 * np.log10(np.mean(frames * frames, axis=1) + 1e-12) if n_frames else np.zeros(0)
+    voiced = np.flatnonzero(levels_db >= threshold_db)
+    if voiced.size == 0:
+        return False
+
+    def _samples(ms: float) -> int:
+        return int(round(ms * rate / 1000.0))
+
+    # Tramos a conservar: desde el primer al último frame con voz, abriendo un corte por hueco excesivo.
+    pad, half_target = _samples(edge_pad_ms), _samples(target_silence_ms / 2.0)
+    starts = [max(0, int(voiced[0]) * hop - pad)]
+    ends: list[int] = []
+    for prev_f, next_f in zip(voiced[:-1], voiced[1:]):
+        gap_start, gap_end = (int(prev_f) + 1) * hop, int(next_f) * hop
+        if gap_end - gap_start > max(_samples(max_silence_ms), 2 * half_target):
+            ends.append(gap_start + half_target)
+            starts.append(gap_end - half_target)
+    ends.append(min(len(samples), (int(voiced[-1]) + 1) * hop + pad))
+
+    kept = sum(e - s for s, e in zip(starts, ends))
+    head_fill = max(0, pad - int(voiced[0]) * hop) if fill_edge_pad else 0
+    tail_fill = max(0, pad - (len(samples) - (int(voiced[-1]) + 1) * hop)) if fill_edge_pad else 0
+    if kept == len(samples) and not head_fill and not tail_fill:
+        return False
+    kept += head_fill + tail_fill
+    fade = _samples(fade_ms)
+    pieces: list[np.ndarray] = []
+    for s, e in zip(starts, ends):
+        piece = samples[s:e].astype(np.float64)
+        n_fade = min(fade, len(piece) // 2)
+        if n_fade > 0:
+            ramp = np.linspace(0.0, 1.0, n_fade)[:, None]
+            piece[:n_fade] *= ramp
+            piece[-n_fade:] *= ramp[::-1]
+        pieces.append(piece)
+    pieces.insert(0, np.zeros((head_fill, params.nchannels)))
+    pieces.append(np.zeros((tail_fill, params.nchannels)))
+    out = np.round(np.concatenate(pieces)).astype("<i2")
+
+    tmp_out = src.with_name(f".{src.stem}.{uuid.uuid4().hex}.tight.wav")
+    try:
+        with wave.open(str(tmp_out), "wb") as wf:
+            wf.setnchannels(params.nchannels)
+            wf.setsampwidth(params.sampwidth)
+            wf.setframerate(rate)
+            wf.writeframes(out.tobytes())
+        tmp_out.replace(src)
+    finally:
+        tmp_out.unlink(missing_ok=True)
+    log.debug("Silencios de `%s`: %.2fs -> %.2fs.", src.name, len(samples) / rate, kept / rate)
+    return True
+
+
 def _synthesize_segmented_scene(
     segments: list[tuple[str, int]],
     tts: TTSProvider,
@@ -571,26 +1195,80 @@ def _synthesize_segmented_scene(
     clip_path: Path,
     *,
     speed: float,
+    secondary_voice: str | None = None,
+    dialogue_voice_shift: bool = False,
+    enable_update_sfx: bool = False,
     fade_ms: int = DEFAULT_FADE_MS,
     scene_id: int | None = None,
+    tight_silence_ms: int | None = None,
+    chunk_words_range: tuple[int, int] | None = None,
+    dialogue_speed_factor: float = 1.0,
     logger: Any = None,
 ) -> None:
-    """Sintetiza múltiples segmentos con pausas orgánicas intercaladas y concatena en `clip_path`."""
+    """Sintetiza múltiples segmentos con pausas orgánicas y soporte opcional de voz secundaria en citas.
+
+    Con `tight_silence_ms` se quita el silencio que el motor TTS agrega en los bordes de cada fragmento
+    (Edge TTS: ~0.2s al inicio y ~0.86s al final), de modo que la pausa real sea la configurada.
+    `dialogue_speed_factor` multiplica la velocidad de los fragmentos que son mayormente cita.
+    """
     log = logger or get_logger(__name__)
+
+    def _tighten(path: Path) -> None:
+        if tight_silence_ms is not None:
+            tighten_speech_silences_wav(
+                path,
+                max_silence_ms=AUDIOBOOK_MAX_INTRA_SCENE_SILENCE_MS,
+                target_silence_ms=tight_silence_ms,
+                fade_ms=AUDIOBOOK_CHUNK_FADE_MS,
+                fill_edge_pad=True,
+                logger=log,
+            )
+
     clip_path.parent.mkdir(parents=True, exist_ok=True)
     had_scene_attr = hasattr(tts, "_current_scene_id")
     prev_scene_id = getattr(tts, "_current_scene_id", None) if had_scene_attr else None
     if had_scene_attr:
         setattr(tts, "_current_scene_id", scene_id)
     try:
-        if len(segments) == 1:
-            tts.synthesize(segments[0][0], voice, clip_path, speed=speed)
+        # Expandir etiquetas de voz secundaria (`[VOZ_FEMENINA]`, `[ANTAGONISTA]`, etc.)
+        expanded_segments: list[tuple[str, int, str | None]] = []
+        for seg_text, pause_ms in segments:
+            sub_parts = parse_dialogue_voice_segments(seg_text)
+            if not sub_parts:
+                continue
+            for sub_idx, (sub_text, speaker_tag) in enumerate(sub_parts):
+                sub_pause = pause_ms if sub_idx == len(sub_parts) - 1 else DIALOGUE_INLINE_PAUSE_MS
+                if speaker_tag is None or chunk_words_range is None or len(sub_text.split()) <= chunk_words_range[1]:
+                    expanded_segments.append((sub_text, sub_pause, speaker_tag))
+                    continue
+                # Una réplica con segunda voz queda entera salvo que supere el máximo; nunca vuelve al narrador
+                for sentence in (sentences := split_sentences_safe(sub_text)):
+                    chunks = split_sentence_into_chunks(sentence, chunk_words_range)
+                    for chunk, cut in chunks:
+                        if cut != "end":
+                            chunk_pause = _chunk_break_pause_ms(cut, chunk)
+                        elif sentence is not sentences[-1]:
+                            chunk_pause = tight_silence_ms or AUDIOBOOK_SENTENCE_PAUSE_MS[0]
+                        else:
+                            chunk_pause = sub_pause
+                        expanded_segments.append((chunk, chunk_pause, speaker_tag))
+
+        spans = _dialogue_spans([text for text, _, _ in expanded_segments])
+
+        def _speed_for(idx: int) -> float:
+            is_dialogue = expanded_segments[idx][2] is not None or spans[idx].mostly_quoted
+            return round(speed * dialogue_speed_factor, 4) if is_dialogue else speed
+
+        if len(expanded_segments) == 1 and expanded_segments[0][2] is None:
+            tts.synthesize(expanded_segments[0][0], voice, clip_path, speed=_speed_for(0))
+            _tighten(clip_path)
             return
 
+        use_shift = bool(dialogue_voice_shift or secondary_voice)
         with tempfile.TemporaryDirectory(prefix="scene_seg_") as tmp_dir_str:
             tmp_dir = Path(tmp_dir_str)
             ordered_parts: list[Path] = []
-            for idx, (seg_text, pause_ms) in enumerate(segments):
+            for idx, (seg_text, pause_ms, speaker_tag) in enumerate(expanded_segments):
                 if count_alnum_chars(seg_text) == 0:
                     log.warning(
                         "Escena %s: omitiendo segmento vacío/no pronunciable idx=%d (%r).",
@@ -599,11 +1277,43 @@ def _synthesize_segmented_scene(
                         seg_text,
                     )
                     continue
+                if enable_update_sfx and idx > 0 and _AUDIOBOOK_UPDATE_START_RE.search(seg_text):
+                    sfx_part = tmp_dir / f"intra_update_sfx_{idx:03d}.wav"
+                    generate_update_transition_sfx_wav(sfx_part, logger=log)
+                    ordered_parts.append(sfx_part)
                 raw_part = tmp_dir / f"seg_{idx:03d}_raw.wav"
                 faded_part = tmp_dir / f"seg_{idx:03d}.wav"
-                tts.synthesize(seg_text, voice, raw_part, speed=speed)
-                apply_edge_fades(raw_part, faded_part, fade_ms=fade_ms, logger=log)
+                if speaker_tag is not None and use_shift:
+                    use_voice = secondary_voice or voice
+                    use_speed = (
+                        _speed_for(idx)
+                        if secondary_voice or dialogue_speed_factor != 1.0
+                        else min(4.0, round(speed * 1.02, 3))
+                    )
+                else:
+                    use_voice = voice
+                    use_speed = _speed_for(idx)
+                tts.synthesize(seg_text, use_voice, raw_part, speed=use_speed)
+                _tighten(raw_part)
+                source_for_fade = raw_part
+                if speaker_tag is not None and use_shift and not secondary_voice:
+                    pitch_factor = _DIALOGUE_PITCH_SHIFT_MAP.get(speaker_tag.upper(), 1.025)
+                    shifted_part = tmp_dir / f"seg_{idx:03d}_shifted.wav"
+                    source_for_fade = _apply_subtle_voice_shift_wav(
+                        raw_part,
+                        shifted_part,
+                        pitch_factor=pitch_factor,
+                        logger=log,
+                    )
+                apply_edge_fades(
+                    source_for_fade,
+                    faded_part,
+                    fade_ms=fade_ms if tight_silence_ms is None else AUDIOBOOK_CHUNK_FADE_MS,
+                    logger=log,
+                )
                 ordered_parts.append(faded_part)
+                if tight_silence_ms is not None:
+                    pause_ms -= 2 * AUDIOBOOK_EDGE_PAD_MS  # margen ya presente en ambos bordes
                 if pause_ms > 0:
                     sil_part = tmp_dir / f"sil_{idx:03d}.wav"
                     generate_silence_wav(pause_ms, sil_part, logger=log)
@@ -651,11 +1361,18 @@ def synthesize_script_scenes(
     output_dir: str | Path,
     *,
     speed: float = 1.0,
+    secondary_voice: str | None = None,
+    dialogue_voice_shift: bool = False,
+    enable_update_sfx: bool = False,
     force: bool = False,
     pacing_profile: str = "uniform",
     sentence_pause_ms_range: tuple[int, int] | None = None,
     paragraph_pause_ms_range: tuple[int, int] | None = None,
     scene_pause_ms_range: tuple[int, int] | None = None,
+    emphasis_pause_ms_range: tuple[int, int] | None = None,
+    update_pause_ms_range: tuple[int, int] | None = None,
+    chunk_words_range: tuple[int, int] | None = None,
+    dialogue_speed_factor: float = 1.0,
     logger: Any = None,
 ) -> list[SceneAudioClip]:
     """Sintetiza cada escena con `tts` y devuelve la lista de clips en orden.
@@ -709,6 +1426,9 @@ def synthesize_script_scenes(
                 pacing_profile=pacing_profile,
                 sentence_pause_ms_range=sentence_pause_ms_range,
                 paragraph_pause_ms_range=paragraph_pause_ms_range,
+                emphasis_pause_ms_range=emphasis_pause_ms_range,
+                update_pause_ms_range=update_pause_ms_range,
+                chunk_words_range=chunk_words_range,
                 seed_key=f"scene_{scene.scene_id}",
             )
             if not segments:
@@ -728,7 +1448,17 @@ def synthesize_script_scenes(
                 voice,
                 clip_path,
                 speed=speed,
+                secondary_voice=secondary_voice,
+                dialogue_voice_shift=dialogue_voice_shift,
+                enable_update_sfx=enable_update_sfx,
                 scene_id=scene.scene_id,
+                tight_silence_ms=(
+                    resolve_audiobook_sentence_pause_ms(sentence_pause_ms_range)
+                    if pacing_profile == "audiobook"
+                    else None
+                ),
+                chunk_words_range=chunk_words_range,
+                dialogue_speed_factor=dialogue_speed_factor,
                 logger=log,
             )
 
@@ -740,6 +1470,7 @@ def synthesize_script_scenes(
             next_scene=next_scene,
             pacing_profile=pacing_profile,
             scene_pause_ms_range=scene_pause_ms_range,
+            update_pause_ms_range=update_pause_ms_range,
         )
 
         clips.append(
@@ -757,9 +1488,13 @@ def concat_scene_clips(
     output_wav: str | Path,
     *,
     fade_ms: int = DEFAULT_FADE_MS,
+    prefix_parts: list[Path] | None = None,
+    update_scene_ids: set[int] | None = None,
+    enable_update_sfx: bool = False,
+    min_update_pause_ms: int = AUDIOBOOK_UPDATE_PAUSE_MS,
     logger: Any = None,
 ) -> tuple[list[SceneTiming], float]:
-    """Concatena clips de escena con fades y silencios en `03_voice_clean.wav`.
+    """Concatena clips de escena con fades, prefijo introductorio opcional y silencios/SFX en `03_voice_clean.wav`.
 
     Devuelve `(scene_timings, total_duration_sec)`.
     """
@@ -774,12 +1509,29 @@ def concat_scene_clips(
     ordered_parts: list[Path] = []
     cursor_sec = 0.0
     prev_end_ms = 0
+    upd_ids = update_scene_ids or set()
 
     with tempfile.TemporaryDirectory(prefix="voice_clean_") as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
+        for p_idx, part_path in enumerate(prefix_parts or []):
+            faded_prefix = tmp_dir / f"prefix_{p_idx:03d}.wav"
+            apply_edge_fades(part_path, faded_prefix, fade_ms=fade_ms, logger=log)
+            part_dur = get_audio_duration_sec(faded_prefix, logger=log)
+            ordered_parts.append(faded_prefix)
+            cursor_sec += part_dur
+            prev_end_ms = max(prev_end_ms, round(cursor_sec * 1000))
+
         for idx, clip in enumerate(clips):
             if clip.pause_after_ms < 0:
                 raise ValueError(f"Escena {clip.scene_id}: `pause_after_ms` no puede ser negativo.")
+
+            if enable_update_sfx and clip.scene_id in upd_ids:
+                sfx_path = tmp_dir / f"update_sfx_{idx:03d}.wav"
+                generate_update_transition_sfx_wav(sfx_path, logger=log)
+                sfx_dur = get_audio_duration_sec(sfx_path, logger=log)
+                ordered_parts.append(sfx_path)
+                cursor_sec += sfx_dur
+                prev_end_ms = max(prev_end_ms, round(cursor_sec * 1000))
 
             faded_path = tmp_dir / f"clip_{idx:03d}.wav"
             apply_edge_fades(clip.wav_path, faded_path, fade_ms=fade_ms, logger=log)
@@ -793,9 +1545,17 @@ def concat_scene_clips(
             cursor_sec += clip_dur
             prev_end_ms = end_ms
 
-            if clip.pause_after_ms > 0:
+            next_is_update = (
+                idx + 1 < len(clips) and clips[idx + 1].scene_id in upd_ids
+            )
+            effective_pause_ms = (
+                max(clip.pause_after_ms, min_update_pause_ms)
+                if next_is_update
+                else clip.pause_after_ms
+            )
+            if effective_pause_ms > 0:
                 silence_path = tmp_dir / f"silence_{idx:03d}.wav"
-                generate_silence_wav(clip.pause_after_ms, silence_path, logger=log)
+                generate_silence_wav(effective_pause_ms, silence_path, logger=log)
                 silence_dur = get_audio_duration_sec(silence_path, logger=log)
                 ordered_parts.append(silence_path)
                 cursor_sec += silence_dur
@@ -883,7 +1643,7 @@ def _normalize_voice_wav(
     two_pass: bool,
     logger: Any = None,
 ) -> float:
-    """Normaliza la voz a `target_lufs` y devuelve el LUFS medido (`<= 0.0`)."""
+    """Normaliza la voz a `target_lufs` en `MASTER_SAMPLE_RATE` y devuelve el LUFS medido (`<= 0.0`)."""
     log = logger or get_logger(__name__)
     output_wav.parent.mkdir(parents=True, exist_ok=True)
 
@@ -916,7 +1676,7 @@ def _normalize_voice_wav(
         "-af",
         af,
         "-ar",
-        str(TTS_SAMPLE_RATE),
+        str(MASTER_SAMPLE_RATE),
         "-ac",
         str(TTS_CHANNELS),
         "-c:a",
@@ -948,6 +1708,9 @@ def build_voice_postprocess_filter(profile: str) -> str | None:
             "lowpass=f=6500:p=1,"
             "acompressor=threshold=-20dB:ratio=2.0:attack=30:release=250:knee=6:makeup=1"
         )
+    if profile == "audiobook_clean":
+        # Cadena limpia de audiobook: pasa-altos 80 Hz, de-esser ligero 6.5 kHz, compresión suave 3:1
+        return AUDIOBOOK_VOICE_EQ_FILTER
     if profile in {"documentary_clear", "edge_broadcast"}:
         # Cadena liviana tipo Edge/broadcast (antes de loudnorm y mezcla con música):
         # - highpass=f=80: limpia retumbe sub-grave
@@ -1199,7 +1962,7 @@ def build_crossfaded_loop_tile(
     output_wav: str | Path,
     *,
     crossfade_sec: float = DEFAULT_AMBIENT_BED_CROSSFADE_SEC,
-    sample_rate: int = TTS_SAMPLE_RATE,
+    sample_rate: int = MASTER_SAMPLE_RATE,
     channels: int = TTS_CHANNELS,
     logger: Any = None,
 ) -> Path:
@@ -1297,7 +2060,7 @@ def build_master_mix_filter(
     ducking_threshold: float = DEFAULT_DUCKING_THRESHOLD,
     ducking_ratio: float = DEFAULT_DUCKING_RATIO,
     limiter_ceiling: float = DEFAULT_LIMITER_CEILING,
-    sample_rate: int = TTS_SAMPLE_RATE,
+    sample_rate: int = MASTER_SAMPLE_RATE,
     channels: int = TTS_CHANNELS,
     has_music: bool = True,
     flatten_music_dynamics: bool = False,
@@ -1402,11 +2165,11 @@ def build_master_mix_filter(
             raise ValueError(f"Preset de lecho ambiental no soportado: {ambient_bed_preset!r}")
         if ambient_bed_preset == "fireplace":
             parts.append(
-                f"anoisesrc=c=brown:r={sample_rate}:a=0.45,"
+                f"anoisesrc=c=brown:r={TTS_SAMPLE_RATE}:a=0.45,"
                 f"lowpass=f=350:p=1,tremolo=f=0.35:d=0.3,volume=+14dB[bed_fire_low]"
             )
             parts.append(
-                f"anoisesrc=c=pink:r={sample_rate}:a=0.14,"
+                f"anoisesrc=c=pink:r={TTS_SAMPLE_RATE}:a=0.14,"
                 f"bandpass=f=2400:width_type=q:w=1.8,tremolo=f=6.5:d=0.85,volume=+7dB[bed_fire_crackle]"
             )
             parts.append(
@@ -1418,19 +2181,22 @@ def build_master_mix_filter(
                 f"afade=t=out:st={fade_out_start:.6f}:d={clamped_fade:.6f}[bed_layer]"
             )
         else:
-            preset_chain = AMBIENT_BED_PRESETS[ambient_bed_preset].format(sample_rate=sample_rate)
+            # El ruido se genera a la frecuencia del TTS: a 48 kHz la misma energía se reparte en más banda
+            # y el lecho calibrado de los canales que lo usan sonaría más bajo.
+            preset_chain = AMBIENT_BED_PRESETS[ambient_bed_preset].format(sample_rate=TTS_SAMPLE_RATE)
             preset_soften_prefix = (
-                "highpass=f=130:p=1,lowpass=f=1800:p=1,"
+                "highpass=f=120:p=1,lowpass=f=900:p=1,"
                 if soften_ambient_bed
                 else ""
             )
+            bed_fade_in = max(clamped_fade, min(3.0, voice_duration * 0.25)) if soften_ambient_bed else clamped_fade
             parts.append(
                 f"{preset_chain},"
                 f"{preset_soften_prefix}"
                 f"aformat=sample_rates={sample_rate}:channel_layouts={channel_layout},"
                 f"atrim=0:{voice_duration:.6f},asetpts=PTS-STARTPTS,"
                 f"{bed_level_filter},"
-                f"afade=t=in:st=0:d={clamped_fade:.6f},"
+                f"afade=t=in:st=0:d={bed_fade_in:.6f},"
                 f"afade=t=out:st={fade_out_start:.6f}:d={clamped_fade:.6f}[bed_layer]"
             )
         if use_bed_ducking:
@@ -1449,7 +2215,7 @@ def build_master_mix_filter(
         f"{mix_labels}amix=inputs={len(mix_inputs)}:duration=first:dropout_transition=0:normalize=0,"
         f"{limiter}[out]"
     )
-    return ";".join(parts)
+    return sanitize_tremolo_filters(";".join(parts))
 
 
 def master_audio(
@@ -1468,6 +2234,7 @@ def master_audio(
     ducking_ratio: float = DEFAULT_DUCKING_RATIO,
     ambient_dir: str | Path = DEFAULT_AMBIENT_DIR,
     ambient_fade_sec: float = DEFAULT_AMBIENT_FADE_SEC,
+    music_loop_crossfade_sec: float = 0.0,
     voice_postprocess_profile: str = "none",
     flatten_music_dynamics: bool = False,
     ambient_bed_track: str | Path | None = None,
@@ -1475,10 +2242,16 @@ def master_audio(
     ambient_bed_target_lufs: float | None = None,
     ambient_bed_crossfade_sec: float = DEFAULT_AMBIENT_BED_CROSSFADE_SEC,
     enable_ambient_bed_ducking: bool | None = None,
+    match_music_to_voice_lufs: bool = False,
+    limiter_ceiling: float = DEFAULT_LIMITER_CEILING,
     two_pass: bool = True,
     logger: Any = None,
 ) -> MasterResult:
-    """Post-procesa y normaliza la voz, y mezcla música y/o lecho ambiental hacia `03_master.wav`."""
+    """Post-procesa y normaliza la voz, y mezcla música y/o lecho ambiental hacia `03_master.wav` (48 kHz).
+
+    Con `match_music_to_voice_lufs`, la ganancia de música es relativa a la sonoridad real de la pista: todas quedan
+    a la misma distancia de la voz antes del ducking, aunque estén masterizadas a niveles distintos.
+    """
     effective_voice_lufs = target_voice_lufs if target_voice_lufs is not None else target_lufs
     effective_music_db = music_gain_db_under_voice if music_gain_db_under_voice is not None else ambient_db
 
@@ -1521,6 +2294,28 @@ def master_audio(
 
         ambient_path = _resolve_ambient_path(ambient_track, amb_dir)
         bed_kind, bed_path = _resolve_ambient_bed(ambient_bed_track, amb_dir)
+        if ambient_path is not None and match_music_to_voice_lufs:
+            track_lufs, _ = measure_ebur128(ambient_path, logger=log)
+            if track_lufs is not None:
+                offset_db = effective_voice_lufs - track_lufs
+                offset_db = max(-MAX_MUSIC_LOUDNESS_OFFSET_DB, min(MAX_MUSIC_LOUDNESS_OFFSET_DB, offset_db))
+                effective_music_db = round(effective_music_db + offset_db, 2)
+                log.info(
+                    "Música `%s` a %.1f LUFS: ganancia compensada a %.2f dB.",
+                    ambient_path.name,
+                    track_lufs,
+                    effective_music_db,
+                )
+        if ambient_path is not None and music_loop_crossfade_sec > 0.0:
+            voice_dur_est = get_audio_duration_sec(normalized_wav, logger=log)
+            looped_music_wav = tmp_dir / "music_crossfaded_loop.wav"
+            ambient_path = build_crossfaded_music_loop_wav(
+                ambient_path,
+                looped_music_wav,
+                target_duration_sec=voice_dur_est + 1.0,
+                crossfade_sec=music_loop_crossfade_sec,
+                logger=log,
+            )
         if ambient_bed_track and bed_kind is None:
             log.warning(
                 "Lecho ambiental `%s` no encontrado ni reconocido como preset (`fireplace`/`wind`/`rain`/`night`/`hum`/`white_noise`/`ocean`); se omite.",
@@ -1580,6 +2375,7 @@ def master_audio(
             ducking_release_ms=ducking_release_ms,
             ducking_threshold=ducking_threshold,
             ducking_ratio=ducking_ratio,
+            limiter_ceiling=limiter_ceiling,
             has_music=has_music,
             flatten_music_dynamics=flatten_music_dynamics,
             ambient_bed_preset=bed_kind if bed_kind in AMBIENT_BED_PRESETS else None,
@@ -1614,7 +2410,7 @@ def master_audio(
                 "-t",
                 f"{voice_duration:.6f}",
                 "-ar",
-                str(TTS_SAMPLE_RATE),
+                str(MASTER_SAMPLE_RATE),
                 "-ac",
                 str(TTS_CHANNELS),
                 "-c:a",

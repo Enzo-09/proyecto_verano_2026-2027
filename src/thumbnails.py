@@ -31,6 +31,7 @@ from src.metadata_gen import (
     BLUEPRINT_FILENAME,
     HISTORICAL_CARD_FILENAME,
     STORY_BIBLE_FILENAME,
+    load_script_facts,
     normalize_thumbnail_hooks,
     resolve_verified_eyebrow,
 )
@@ -53,6 +54,7 @@ from src.providers.image import (
     build_image_provider,
     scene_image_path,
 )
+from src.tts_text_normalizer import strip_script_dialogue_voice_tags
 from src.utils import get_logger, load_effective_channel_config, run_cmd
 from src.visual_scenes import (
     _is_modern_era,
@@ -65,6 +67,10 @@ from src.visual_scenes import (
 THUMBNAIL_WIDTH = 1280
 THUMBNAIL_HEIGHT = 720
 MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024  # Límite de YouTube: 2 MB
+CONFESIONES_MAX_THUMBNAIL_BYTES = 1_500_000  # Tope estricto para miniaturas de confesiones (< 1.5 MB)
+CONFESIONES_MIN_HOOK_FONT_PX = 52
+DASTORIES_MIN_HOOK_FONT_PX = 68
+YOUTUBE_DURATION_BADGE_SAFE_ZONE: tuple[int, int, int, int] = (1040, 610, 1280, 720)
 
 SCRIPT_FILENAME = "02_script.json"
 METADATA_FILENAME = "06_metadata.json"
@@ -86,6 +92,10 @@ AVAILABLE_TEMPLATES: tuple[str, ...] = (
     "mystery_editorial.html",
     "relatos_nocturnos.html",
     "confesiones_venganza.html",
+    "confesiones_venganza_reddit_card.html",
+    "template_reddit_card.html",
+    "template_split_drama.html",
+    "dastories_high_contrast.html",
     "scifi_cinematic.html",
     "horror_high_contrast.html",
 )
@@ -118,7 +128,11 @@ TEMPLATE_DEFAULT_ACCENTS: dict[str, str] = {
     "horror_high_contrast.html": "#DC2626",
     "mystery_editorial.html": "#F59E0B",
     "relatos_nocturnos.html": "#38BDF8",
-    "confesiones_venganza.html": "#DC2626",
+    "confesiones_venganza.html": "#FFD400",
+    "confesiones_venganza_reddit_card.html": "#FF4500",
+    "template_reddit_card.html": "#E11D48",
+    "template_split_drama.html": "#E11D48",
+    "dastories_high_contrast.html": "#FFE600",
 }
 
 MOOD_INTENSITY_SCORES: dict[str, int] = {
@@ -264,15 +278,17 @@ def pick_template_for_channel(
     templates_dir: str | Path = DEFAULT_TEMPLATES_DIR,
 ) -> Path:
     """Resuelve la plantilla del canal o elige una adecuada según nicho e idioma."""
-    configured = Path(channel_cfg.packaging.thumbnail_template)
-    if configured.suffix.lower() == ".html":
+    raw_configured = (channel_cfg.packaging.thumbnail_template or "").strip()
+    if raw_configured:
         try:
-            return resolve_template_path(configured, templates_dir)
+            return resolve_template_path(raw_configured, templates_dir)
         except FileNotFoundError:
             pass
 
     if channel_cfg.channel_mode == "sleep_history":
         return resolve_template_path("sleep_history.html", templates_dir)
+    if channel_cfg.channel_mode == "confesiones_venganza":
+        return resolve_template_path("template_reddit_card.html", templates_dir)
 
     niche = channel_cfg.niche.strip().lower()
     if any(token in niche for token in ("sleep", "bedtime")):
@@ -297,11 +313,112 @@ def _pick_accent_color(channel_cfg: ChannelConfig, template_name: str) -> str:
     return TEMPLATE_DEFAULT_ACCENTS.get(template_name, "#F59E0B")
 
 
+def compute_confesiones_hook_font_size(
+    hook_text: str,
+    *,
+    min_px: int = CONFESIONES_MIN_HOOK_FONT_PX,
+    max_px: int = 76,
+) -> int:
+    """Calcula el font-size en px para miniaturas de confesiones (68–76px en hooks de 4–7 palabras, piso 52px)."""
+    char_len = len(" ".join((hook_text or "").strip().split()))
+    if char_len <= 36:
+        size = max_px
+    elif char_len <= 58:
+        size = 68
+    elif char_len <= 78:
+        size = 64
+    elif char_len <= 96:
+        size = 56
+    else:
+        size = min_px
+    return max(min_px, min(max_px, size))
+
+
+def build_highlighted_hook_html(
+    hook_text: str,
+    highlight_span: str | None = None,
+) -> str:
+    """Construye HTML seguro resaltando `highlight_span` dentro de `hook_text` con `<span class="hook-highlight">`."""
+    cleaned = " ".join((hook_text or "").strip().split())
+    if not cleaned:
+        return ""
+    span = " ".join((highlight_span or "").strip().split())
+    if span:
+        pattern = re.compile(re.escape(span), re.IGNORECASE)
+        match = pattern.search(cleaned)
+        if match:
+            before = html.escape(cleaned[: match.start()], quote=True)
+            mid = html.escape(cleaned[match.start() : match.end()], quote=True)
+            after = html.escape(cleaned[match.end() :], quote=True)
+            return f'{before}<span class="hook-highlight">{mid}</span>{after}'
+    # Fallback determinista: resaltar hasta `…` / `:` / `,` o las primeras 3–4 palabras
+    for sep in ("…", "...", ":"):
+        if sep in cleaned:
+            head, tail = cleaned.split(sep, 1)
+            if head.strip():
+                return (
+                    f'<span class="hook-highlight">{html.escape(head.strip() + sep, quote=True)}</span>'
+                    f"{html.escape(tail, quote=True)}"
+                )
+    words = cleaned.split()
+    split_n = min(4, max(2, len(words) // 2))
+    head_txt = " ".join(words[:split_n])
+    tail_txt = " ".join(words[split_n:])
+    if tail_txt:
+        return (
+            f'<span class="hook-highlight">{html.escape(head_txt, quote=True)}</span> '
+            f"{html.escape(tail_txt, quote=True)}"
+        )
+    return f'<span class="hook-highlight">{html.escape(cleaned, quote=True)}</span>'
+
+
+def validate_thumbnail_layout_qa(
+    html_content: str,
+    *,
+    output_path: str | Path | None = None,
+    max_bytes: int = CONFESIONES_MAX_THUMBNAIL_BYTES,
+    min_font_px: int = CONFESIONES_MIN_HOOK_FONT_PX,
+) -> list[str]:
+    """Control de calidad automático para miniaturas de `confesiones_venganza`:
+    - Ningún texto principal baja de `min_font_px` (52px).
+    - Ningún elemento fijo invade la esquina inferior derecha reservada al badge de duración de YouTube.
+    - Peso final del archivo exportado `<= max_bytes` (< 1.5 MB).
+    """
+    issues: list[str] = []
+    font_matches = [
+        int(m.group(1))
+        for m in re.finditer(r"(?:--hook-font-size\s*:\s*|(?:\.hook\s*\{[^}]*font-size\s*:\s*))(\d+)px", html_content)
+    ]
+    if font_matches:
+        effective_px = font_matches[-1]
+        if effective_px < min_font_px:
+            issues.append(
+                f"Tamaño de fuente efectivo del hook ({effective_px}px) es menor al mínimo obligatorio ({min_font_px}px)."
+            )
+    if re.search(r"bottom\s*:\s*0(?:px)?\s*;\s*right\s*:\s*0(?:px)?", html_content, re.IGNORECASE):
+        issues.append(
+            "Elemento posicionado en la esquina inferior derecha (bottom:0; right:0), "
+            "que colisiona con el badge de duración de YouTube."
+        )
+    if output_path is not None:
+        out_file = Path(output_path)
+        if not out_file.is_file():
+            issues.append(f"Archivo de miniatura no encontrado: {out_file}")
+        else:
+            size_bytes = out_file.stat().st_size
+            if size_bytes > max_bytes:
+                issues.append(
+                    f"La miniatura excede el límite de peso ({size_bytes} bytes > {max_bytes} bytes)."
+                )
+    return issues
+
+
 def render_thumbnail_html(
     template_path: str | Path,
     *,
     image_data_uri: str,
     hook_text: str,
+    highlight_span: str | None = None,
     subtitle_badge: str | None = "",
     accent_color: str = "#F59E0B",
     extra_css: str | None = "",
@@ -324,9 +441,11 @@ def render_thumbnail_html(
         cleaned_badge = _sanitize_sleep_thumbnail_badge(cleaned_badge)
 
     raw_html = path.read_text(encoding="utf-8")
+    hook_html = build_highlighted_hook_html(cleaned_hook, highlight_span=highlight_span)
     replacements = {
         "{{image_data_uri}}": image_data_uri,
         "{{hook_text}}": html.escape(cleaned_hook, quote=True),
+        "{{hook_html}}": hook_html,
         "{{subtitle_badge}}": html.escape(cleaned_badge, quote=True),
         "{{accent_color}}": accent_color.strip(),
     }
@@ -337,6 +456,23 @@ def render_thumbnail_html(
     if is_sleep_template:
         hook_px = _compute_sleep_hook_font_size(cleaned_hook)
         extra_blocks.append(f":root {{ --hook-font-size: {hook_px}px; }}")
+    elif path.name.lower() == "dastories_high_contrast.html":
+        hook_px = compute_confesiones_hook_font_size(cleaned_hook, min_px=DASTORIES_MIN_HOOK_FONT_PX, max_px=92)
+        extra_blocks.append(f":root {{ --hook-font-size: {hook_px}px; }}")
+    elif path.name.lower() in {"template_reddit_card.html", "template_split_drama.html"}:
+        max_px = 76
+        hook_px = compute_confesiones_hook_font_size(cleaned_hook, min_px=CONFESIONES_MIN_HOOK_FONT_PX, max_px=max_px)
+        extra_blocks.append(f":root {{ --hook-font-size: {hook_px}px; }}")
+    elif path.name.lower() == "confesiones_venganza.html":
+        if len(cleaned_hook) > 22:
+            extra_blocks.append(".hook { font-size: 94px !important; }")
+        elif len(cleaned_hook) > 16:
+            extra_blocks.append(".hook { font-size: 106px !important; }")
+    elif path.name.lower() == "confesiones_venganza_reddit_card.html":
+        if len(cleaned_hook) > 26:
+            extra_blocks.append(".hook { font-size: 68px !important; }")
+        elif len(cleaned_hook) > 18:
+            extra_blocks.append(".hook { font-size: 76px !important; }")
     cleaned_css = (extra_css or "").strip()
     if cleaned_css:
         extra_blocks.append(cleaned_css)
@@ -996,6 +1132,7 @@ def render_thumbnail(
     output_path: str | Path,
     *,
     hook_text: str,
+    highlight_span: str | None = None,
     subtitle_badge: str = "",
     accent_color: str = "#F59E0B",
     extra_css: str = "",
@@ -1007,16 +1144,41 @@ def render_thumbnail(
     template_path = resolve_template_path(template, templates_dir)
     bg_path = Path(background_image)
     data_uri = image_to_data_uri(bg_path)
+    is_confesiones_tpl = template_path.name.lower() in {
+        "template_reddit_card.html",
+        "template_split_drama.html",
+        "dastories_high_contrast.html",
+    }
+    effective_max_bytes = min(max_bytes, CONFESIONES_MAX_THUMBNAIL_BYTES) if is_confesiones_tpl else max_bytes
     rendered_html = render_thumbnail_html(
         template_path,
         image_data_uri=data_uri,
         hook_text=hook_text,
+        highlight_span=highlight_span,
         subtitle_badge=subtitle_badge,
         accent_color=accent_color,
         extra_css=extra_css,
     )
     png_bytes = render_html_batch_to_png([rendered_html], executable_path=executable_path)[0]
-    saved_path, size_bytes, compressed = enforce_thumbnail_size(png_bytes, output_path, max_bytes=max_bytes)
+    saved_path, size_bytes, compressed = enforce_thumbnail_size(
+        png_bytes,
+        output_path,
+        max_bytes=effective_max_bytes,
+    )
+    if is_confesiones_tpl:
+        min_px = (
+            DASTORIES_MIN_HOOK_FONT_PX
+            if template_path.name.lower() == "dastories_high_contrast.html"
+            else CONFESIONES_MIN_HOOK_FONT_PX
+        )
+        qa_issues = validate_thumbnail_layout_qa(
+            rendered_html,
+            output_path=saved_path,
+            max_bytes=effective_max_bytes,
+            min_font_px=min_px,
+        )
+        if qa_issues:
+            raise RuntimeError(f"THUMBNAIL_LAYOUT_QA_FAILED ({template_path.name}): {' | '.join(qa_issues)}")
     width, height = _read_image_dimensions(saved_path)
     if (width, height) != (THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT):
         raise RuntimeError(
@@ -1047,6 +1209,7 @@ class ThumbnailVariantRequest:
     accent_color: str
     background_path: Path
     output_path: Path
+    highlight_span: str | None = None
     extra_css: str = ""
     label: str = ""
 
@@ -1055,6 +1218,7 @@ def render_thumbnail_from_params(
     *,
     template_id: str | Path,
     hook_text: str,
+    highlight_span: str | None = None,
     subtitle_badge: str = "",
     accent_color: str = "#F59E0B",
     background_path: str | Path,
@@ -1070,6 +1234,7 @@ def render_thumbnail_from_params(
         background_path,
         output_path,
         hook_text=hook_text,
+        highlight_span=highlight_span,
         subtitle_badge=subtitle_badge,
         accent_color=accent_color,
         extra_css=extra_css,
@@ -1104,6 +1269,7 @@ def render_thumbnail_variants(
                 tpl_path,
                 image_data_uri=data_uri_cache[bg_resolved],
                 hook_text=spec.hook_text,
+                highlight_span=spec.highlight_span,
                 subtitle_badge=spec.subtitle_badge,
                 accent_color=spec.accent_color,
                 extra_css=spec.extra_css,
@@ -1114,12 +1280,32 @@ def render_thumbnail_variants(
     png_list = render_html_batch_to_png(html_docs, executable_path=executable_path)
 
     results: list[ThumbnailResult] = []
-    for spec, tpl_path, png_bytes in zip(variants, resolved_templates, png_list):
+    for spec, tpl_path, rendered_html, png_bytes in zip(variants, resolved_templates, html_docs, png_list):
+        is_confesiones_tpl = tpl_path.name.lower() in {
+            "template_reddit_card.html",
+            "template_split_drama.html",
+            "dastories_high_contrast.html",
+        }
+        effective_max_bytes = min(max_bytes, CONFESIONES_MAX_THUMBNAIL_BYTES) if is_confesiones_tpl else max_bytes
         saved_path, size_bytes, compressed = enforce_thumbnail_size(
             png_bytes,
             spec.output_path,
-            max_bytes=max_bytes,
+            max_bytes=effective_max_bytes,
         )
+        if is_confesiones_tpl:
+            min_px = (
+                DASTORIES_MIN_HOOK_FONT_PX
+                if tpl_path.name.lower() == "dastories_high_contrast.html"
+                else CONFESIONES_MIN_HOOK_FONT_PX
+            )
+            qa_issues = validate_thumbnail_layout_qa(
+                rendered_html,
+                output_path=saved_path,
+                max_bytes=effective_max_bytes,
+                min_font_px=min_px,
+            )
+            if qa_issues:
+                raise RuntimeError(f"THUMBNAIL_LAYOUT_QA_FAILED ({tpl_path.name}): {' | '.join(qa_issues)}")
         width, height = _read_image_dimensions(saved_path)
         if (width, height) != (THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT):
             raise RuntimeError(
@@ -1178,6 +1364,9 @@ def _build_variant_templates_and_accents(
         allowed_pool = ("sleep_history.html",)
     elif channel_cfg.channel_mode == "archive_documentary":
         allowed_pool = ("archive_documentary.html", "mystery_editorial.html", "horror_high_contrast.html")
+    elif channel_cfg.channel_mode == "confesiones_venganza":
+        # Exclusivamente Estilo A (Escena dramática + texto 2 colores) y Estilo B (Tarjeta Reddit viral)
+        allowed_pool = ("dastories_high_contrast.html", "template_reddit_card.html", "template_split_drama.html")
     else:
         allowed_pool = AVAILABLE_TEMPLATES
 
@@ -1194,8 +1383,11 @@ def _build_variant_templates_and_accents(
 
     accents: list[str] = []
     seen_accents: set[str] = set()
-    primary_accent = _pick_accent_color(channel_cfg, primary_tpl.name).upper()
-    for raw_color in (primary_accent, *channel_cfg.packaging.brand_colors, *_VARIANT_ACCENT_FALLBACKS):
+    if channel_cfg.channel_mode == "confesiones_venganza":
+        preferred_accents: tuple[str, ...] = ("#FFD400", "#FF2E2E", "#FF4500")
+    else:
+        preferred_accents = (_pick_accent_color(channel_cfg, primary_tpl.name).upper(), *channel_cfg.packaging.brand_colors, *_VARIANT_ACCENT_FALLBACKS)
+    for raw_color in (*preferred_accents, *_VARIANT_ACCENT_FALLBACKS):
         norm = raw_color.strip().upper()
         if not _HEX_COLOR_RE.match(norm) or norm in seen_accents:
             continue
@@ -1420,6 +1612,7 @@ def generate_thumbnail_variants_for_job(
     *,
     channel_cfg: ChannelConfig | None = None,
     hooks: list[str] | None = None,
+    highlight_span: str | None = None,
     existing_variants: list[ThumbnailVariantMeta] | None = None,
     subtitle_badge: str | None = None,
     force: bool = False,
@@ -1462,7 +1655,7 @@ def generate_thumbnail_variants_for_job(
     script_path = run_dir / SCRIPT_FILENAME
     if not script_path.is_file():
         raise FileNotFoundError(f"Guion no encontrado: {script_path}. Ejecutá primero la etapa `script`.")
-    script = load_json_model(ScriptDocument, script_path)
+    script = strip_script_dialogue_voice_tags(load_json_model(ScriptDocument, script_path))
 
     resolved_channel = (
         channel_cfg
@@ -1474,6 +1667,7 @@ def generate_thumbnail_variants_for_job(
     metadata_hooks: list[str] = list(hooks or [])
     metadata_titles: list[str] = []
     primary_hook: str | None = None
+    metadata_highlight_span: str | None = highlight_span
     metadata_eyebrow: str | None = None
     metadata_bg_prompt: str | None = None
     metadata_path = run_dir / METADATA_FILENAME
@@ -1484,6 +1678,8 @@ def generate_thumbnail_variants_for_job(
                 metadata_hooks = list(meta.thumbnail_hooks)
                 metadata_titles = list(meta.title_options)
                 primary_hook = meta.thumbnail_hook
+            if not metadata_highlight_span and meta.thumbnail_highlight_span:
+                metadata_highlight_span = meta.thumbnail_highlight_span
             metadata_eyebrow = meta.thumbnail_eyebrow
             metadata_bg_prompt = meta.thumbnail_bg_prompt
         except ValidationError:
@@ -1499,6 +1695,9 @@ def generate_thumbnail_variants_for_job(
         eyebrow=metadata_eyebrow,
         historical_card=historical_card,
         channel_mode=resolved_channel.channel_mode,
+        script_facts=(
+            load_script_facts(script, run_dir) if resolved_channel.channel_mode == "confesiones_venganza" else None
+        ),
     )
 
     backgrounds, image_cost = _resolve_variant_backgrounds(
@@ -1530,17 +1729,27 @@ def generate_thumbnail_variants_for_job(
         if subtitle_badge is not None
         else (metadata_eyebrow.strip() if metadata_eyebrow else "")
     )
-    resolved_badge = resolve_verified_eyebrow(raw_badge, historical_card=historical_card)
+    resolved_badge = resolve_verified_eyebrow(
+        raw_badge,
+        historical_card=None if resolved_channel.channel_mode == "confesiones_venganza" else historical_card,
+        channel_mode=resolved_channel.channel_mode,
+    )
 
     variants_dir = run_dir / THUMB_VARIANTS_DIRNAME
     variants_dir.mkdir(parents=True, exist_ok=True)
 
+    effective_batch_max_bytes = (
+        min(max_bytes, CONFESIONES_MAX_THUMBNAIL_BYTES)
+        if resolved_channel.channel_mode == "confesiones_venganza"
+        else max_bytes
+    )
     specs: list[ThumbnailVariantRequest] = []
     for idx, filename in enumerate(VARIANT_FILENAMES):
         specs.append(
             ThumbnailVariantRequest(
                 template_id=templates[idx].name,
                 hook_text=resolved_hooks[idx],
+                highlight_span=metadata_highlight_span if idx == 0 else None,
                 subtitle_badge=resolved_badge,
                 accent_color=accents[idx],
                 background_path=backgrounds[idx],
@@ -1553,7 +1762,7 @@ def generate_thumbnail_variants_for_job(
     rendered_results = render_thumbnail_variants(
         specs,
         templates_dir=templates_dir,
-        max_bytes=max_bytes,
+        max_bytes=effective_batch_max_bytes,
         executable_path=executable_path,
     )
 
@@ -1641,7 +1850,7 @@ def generate_thumbnail(
     script_path = run_dir / SCRIPT_FILENAME
     if not script_path.is_file():
         raise FileNotFoundError(f"Guion no encontrado: {script_path}. Ejecutá primero la etapa `script`.")
-    script = load_json_model(ScriptDocument, script_path)
+    script = strip_script_dialogue_voice_tags(load_json_model(ScriptDocument, script_path))
 
     resolved_channel = (
         channel_cfg
@@ -1657,6 +1866,7 @@ def generate_thumbnail(
     resolved_hook = (hook_text or "").strip()
     metadata_eyebrow: str | None = None
     metadata_bg_prompt: str | None = None
+    metadata_highlight_span: str | None = None
     metadata_path = run_dir / METADATA_FILENAME
     if metadata_path.is_file():
         try:
@@ -1665,8 +1875,18 @@ def generate_thumbnail(
                 resolved_hook = metadata.thumbnail_hook.strip()
             metadata_eyebrow = metadata.thumbnail_eyebrow
             metadata_bg_prompt = metadata.thumbnail_bg_prompt
+            metadata_highlight_span = metadata.thumbnail_highlight_span
         except ValidationError:
             pass
+    if not resolved_hook and resolved_channel.channel_mode == "confesiones_venganza":
+        resolved_hook = normalize_thumbnail_hooks(
+            [],
+            story_title=script.title,
+            language=resolved_channel.language,
+            count=1,
+            channel_mode=resolved_channel.channel_mode,
+            script_facts=load_script_facts(script, run_dir),
+        )[0]
     if not resolved_hook:
         resolved_hook = _fallback_hook_from_title(script.title)
 
@@ -1675,7 +1895,11 @@ def generate_thumbnail(
         if subtitle_badge is not None
         else (metadata_eyebrow.strip() if metadata_eyebrow else "")
     )
-    resolved_badge = resolve_verified_eyebrow(raw_badge, historical_card=historical_card)
+    resolved_badge = resolve_verified_eyebrow(
+        raw_badge,
+        historical_card=None if resolved_channel.channel_mode == "confesiones_venganza" else historical_card,
+        channel_mode=resolved_channel.channel_mode,
+    )
     resolved_accent = accent_color or _pick_accent_color(resolved_channel, template_path.name)
 
     if background_path is not None:
@@ -1695,15 +1919,21 @@ def generate_thumbnail(
             blueprint=blueprint,
         )
 
+    effective_max_bytes = (
+        min(max_bytes, CONFESIONES_MAX_THUMBNAIL_BYTES)
+        if resolved_channel.channel_mode == "confesiones_venganza"
+        else max_bytes
+    )
     result = render_thumbnail(
         template_path,
         bg_path,
         target_output,
         hook_text=resolved_hook,
+        highlight_span=metadata_highlight_span,
         subtitle_badge=resolved_badge,
         accent_color=resolved_accent,
         templates_dir=templates_dir,
-        max_bytes=max_bytes,
+        max_bytes=effective_max_bytes,
         executable_path=executable_path,
     )
     result.scene_id = scene_id

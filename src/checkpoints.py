@@ -18,6 +18,7 @@ from src.models import (
     StageCheckpointStatus,
     StageName,
     StageStatusDocument,
+    TTSConfig,
     load_json_model,
     save_json_model,
 )
@@ -105,11 +106,7 @@ def _extract_script_job_config_payload(run_dir: Path) -> dict[str, Any] | None:
         "target_duration_minutes": job_cfg.target_duration_minutes,
         "target_words": job_cfg.target_words,
         "pinned_reddit_post_id": job_cfg.pinned_reddit_post_id,
-        "pinned_reddit_post": (
-            job_cfg.pinned_reddit_post.model_dump(mode="json")
-            if job_cfg.pinned_reddit_post is not None
-            else None
-        ),
+        "pinned_reddit_post": job_cfg.pinned_reddit_post,
         "test_mode": bool(job_cfg.test_mode),
     }
 
@@ -157,6 +154,25 @@ def _collect_script_prompt_files(
 
     candidates.sort(key=lambda item: item[0])
     return candidates
+
+
+# Campos agregados después de que existieran jobs: en su valor por defecto no cambian el audio ni el hash,
+# así un job ya narrado no se vuelve a masterizar solo porque creció el esquema.
+_TTS_FIELDS_HASHED_ONLY_IF_SET = (
+    "emphasis_pause_ms_range",
+    "update_pause_ms_range",
+    "chunk_words_range",
+    "dialogue_speed_factor",
+    "kokoro",
+)
+
+
+def _tts_config_payload(tts: TTSConfig) -> dict[str, Any]:
+    payload = tts.model_dump(mode="json")
+    for name in _TTS_FIELDS_HASHED_ONLY_IF_SET:
+        if getattr(tts, name) == TTSConfig.model_fields[name].default:
+            payload.pop(name)
+    return payload
 
 
 def compute_stage_input_components(
@@ -210,7 +226,7 @@ def compute_stage_input_components(
         ):
             components[f"prompt:{rel_posix}"] = _sha256_file(p_file)
     elif stage == "tts":
-        components["config.tts"] = _sha256_json(channel_cfg.tts.model_dump(mode="json"))
+        components["config.tts"] = _sha256_json(_tts_config_payload(channel_cfg.tts))
         components["config.audio"] = _sha256_json(channel_cfg.audio.model_dump(mode="json"))
         components["file:02_script.json"] = _sha256_file(root / "02_script.json")
     elif stage == "subtitles":

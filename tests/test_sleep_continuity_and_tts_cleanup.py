@@ -474,10 +474,10 @@ def test_sleep_channel_config_preserves_voice_pacing_ambience_and_dark_visuals()
     cfg, _ = load_channel_config("scifi_hfy_en")
     assert cfg.channel_mode == "sleep_history"
     assert cfg.tts.voice == "edge_like_calm"
-    assert cfg.tts.speed == 0.90
+    assert cfg.tts.speed == 0.85
     assert cfg.tts.pacing_profile == "sleep_history"
     assert cfg.tts.sentence_pause_ms_range == (850, 1200)
-    assert cfg.tts.paragraph_pause_ms_range == (1800, 2500)
+    assert cfg.tts.paragraph_pause_ms_range == (2100, 2900)
     assert cfg.audio.voice_postprocess_profile == "sleep_warm"
     assert cfg.audio.ambient_db == -28.0
     assert cfg.visual.mode == "atmosphere"

@@ -542,7 +542,7 @@ def test_spanish_1400_char_paragraph_splits_under_800_for_edge_and_synthesizes_w
     assert all(0 < len(chunk) <= 800 for chunk in edge_chunks_sent)
     assert all(count_alnum_chars(chunk) > 0 for chunk in edge_chunks_sent)
     joined_edge = " ".join(edge_chunks_sent)
-    for expected in ("electrónico", "saña", "¿En serio", "¡No me pude", "500 dólares"):
+    for expected in ("electrónico", "saña", "¿En serio", "¡No me pude", "quinientos dólares"):
         assert expected in joined_edge
 
     # 2) KokoroTTSProvider.synthesize_with_metadata (ruta línea ~1270): fuerza lang="es" para em_*/ef_*

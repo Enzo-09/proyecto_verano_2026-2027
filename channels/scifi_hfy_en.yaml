@@ -58,7 +58,7 @@ llm:
 tts:
   provider: kokoro
   voice: edge_like_calm
-  speed: 0.90
+  speed: 0.85
   voice_pool: []
   voice_rotation: fixed
   pacing_profile: sleep_history
@@ -66,16 +66,16 @@ tts:
   - 850
   - 1200
   paragraph_pause_ms_range:
-  - 1800
-  - 2500
+  - 2100
+  - 2900
   scene_pause_ms_range:
-  - 1800
-  - 2500
+  - 2000
+  - 2800
 audio:
   ambient_track: assets/music/music_for_stress_relief_-_ultimate_workday_chill.mp3
   ambient_db: -28.0
-  target_lufs: -16.0
-  target_voice_lufs: -16.0
+  target_lufs: -19.0
+  target_voice_lufs: -19.0
   music_gain_db_under_voice: -28.0
   enable_ducking: false
   voice_postprocess_profile: sleep_warm
@@ -97,7 +97,7 @@ visual:
   crossfade_sec: 5.0
   doc_segment_min_sec: 10.0
   doc_segment_max_sec: 18.0
-  enable_doc_overlays: true
+  enable_doc_overlays: false
   sleep_dim_start_sec: 300.0
   sleep_dim_end_sec: 600.0
   sleep_dim_max_opacity: 0.55
@@ -107,7 +107,7 @@ visual:
     min_std_luma: 3.5
     min_entropy: 1.8
     expect_intro_card: true
-    expected_lufs: -18.0
+    expected_lufs: -19.0
     lufs_tolerance: 2.0
 packaging:
   thumbnail_template: templates/thumbnails/sleep_history.html

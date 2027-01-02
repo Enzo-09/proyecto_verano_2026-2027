@@ -52,15 +52,15 @@ def test_spanish_narrative_channels_validate_against_channel_config_and_preserve
     assert confesiones.niche == "confesiones_venganza_reddit"
     assert confesiones.channel_mode == "confesiones_venganza"
     assert confesiones.source.type == "original"
-    assert confesiones.source.min_words == 2200
+    assert confesiones.source.min_words == 2800
     assert confesiones.source.min_score == 0
     assert confesiones.llm.provider == "openai"
     assert confesiones.llm.model is None
-    assert confesiones.llm.temperature == pytest.approx(0.78)
-    assert confesiones.llm.max_tokens == 4200
+    assert confesiones.llm.temperature == pytest.approx(0.70)
+    assert confesiones.llm.max_tokens == 6000
     assert confesiones.tts.provider == "edge"
-    assert confesiones.tts.voice == "es-CO-GonzaloNeural"
-    assert confesiones.tts.speed == pytest.approx(1.02)
+    assert confesiones.tts.voice == "es-MX-JorgeNeural"
+    assert confesiones.tts.speed == pytest.approx(1.05)
     assert confesiones.tts.voice_rotation == "fixed"
     assert confesiones.visual.mode == "atmosphere"
     assert confesiones.visual.resolution == "1920x1080"

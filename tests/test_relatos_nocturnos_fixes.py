@@ -135,7 +135,7 @@ def test_relatos_nocturnos_tts_pauses_and_reactive_ambient_bed() -> None:
     assert tuple(cfg.tts.sentence_pause_ms_range or ()) == (350, 520)
     assert tuple(cfg.tts.paragraph_pause_ms_range or ()) == (650, 900)
     assert tuple(cfg.tts.scene_pause_ms_range or ()) == (900, 1250)
-    assert cfg.audio.ambient_bed_track == "auto"
+    assert cfg.audio.ambient_bed_track in {"auto", "relatos_nocturnos"}
 
     text = (
         "Apagué el motor de la camioneta al borde del monte cerrado. "

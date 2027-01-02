@@ -14,6 +14,7 @@ BLOQUEO AMBIENTAL Y ESTADO FÍSICO PERSISTENTE (`world_state`):
 - Ya cubierto (NO repetir): {{covered_facts}}
 - Imágenes ya usadas: {{used_imagery}}
 - Motivos sensoriales recientes (NO reutilizar): {{used_sensory_motifs}}
+- Frases/motivos de la escena anterior a EVITAR (`avoid_phrases` — NO repetir ni parafrasear): {{avoid_phrases}}
 
 REGLAS OBLIGATORIAS DE SUEÑO E INMERSIÓN EN ESPAÑOL:
 1. ESPAÑOL NATIVO PAUSADO: español neutro latinoamericano natural y sereno, sin modismos regionales marcados. PROHIBIDOS calcos robóticos del inglés ("en lo que ahora llamamos", "evidencia convincente", "tejiendo un tapiz", "en última instancia", "tomas un paso", "en el sentido tradicional", "haciendo su camino"), tokens en inglés (`BC`, `AD`, `BCE`, `CE`, `Evidence`, `Scene`) y clichés ("bálsamo para el alma", "abrazo acogedor", "el aire era denso", "un silencio ensordecedor"). Usa siempre fechas en español (`1250 a. C.`, `siglo XIII a. C.`, `1912`).

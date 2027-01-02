@@ -312,8 +312,8 @@ def test_audio_and_tts_profile_configs_and_channel_yamls() -> None:
     assert 0.85 <= sleep_cfg.tts.speed <= 0.92
     assert sleep_cfg.tts.pacing_profile == "sleep_history"
     assert sleep_cfg.tts.sentence_pause_ms_range == (850, 1200)
-    assert sleep_cfg.tts.paragraph_pause_ms_range == (1800, 2500)
-    assert sleep_cfg.tts.scene_pause_ms_range == (1800, 2500)
+    assert sleep_cfg.tts.paragraph_pause_ms_range == (2100, 2900)
+    assert sleep_cfg.tts.scene_pause_ms_range == (2000, 2800)
     assert sleep_cfg.audio.voice_postprocess_profile == "sleep_warm"
     assert -30.0 <= sleep_cfg.audio.effective_music_gain_db <= -26.0
     assert sleep_cfg.audio.flatten_music_dynamics is True

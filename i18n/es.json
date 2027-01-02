@@ -27,6 +27,8 @@
     "network_topology": "TOPOLOGÍA DE RED",
     "seismic_trace": "TRAZA SÍSMICA",
     "signal_trace": "TRAZA DE SEÑAL",
+    "chronology_strip": "LÍNEA CRONOLÓGICA",
+    "telegram_transcript": "DESPACHO TELEGRÁFICO",
     "evidence_card_page_title": "Expediente de Evidencia",
     "chapters_header": "Capítulos:",
     "chapter_intro": "Introducción",

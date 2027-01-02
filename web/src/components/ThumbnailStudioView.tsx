@@ -273,7 +273,10 @@ export function ThumbnailStudioView({
   };
 
   const wordCount = countWords(hookText);
-  const isHookValid = wordCount >= 2 && wordCount <= 4;
+  // Mismo rango que `resolve_hook_word_limits` en `src/metadata_gen.py`
+  const [minHookWords, maxHookWords] =
+    channelInfo?.config.channel_mode === "confesiones_venganza" ? [4, 7] : [2, 4];
+  const isHookValid = wordCount >= minHookWords && wordCount <= maxHookWords;
   const isHexValid = HEX_COLOR_RE.test(accentColor);
   const canRender =
     Boolean(selectedJobId) &&
@@ -695,7 +698,7 @@ export function ThumbnailStudioView({
                 3. Texto gancho y estilo
               </h3>
 
-              {/* Hook text con contador estricto 2-4 palabras */}
+              {/* Hook text con contador estricto de palabras según el canal */}
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
                   <label
@@ -711,7 +714,7 @@ export function ThumbnailStudioView({
                         : "border border-rose-500/40 bg-rose-500/15 text-rose-300"
                     }`}
                   >
-                    {wordCount} / 2–4 palabras
+                    {wordCount} / {minHookWords}–{maxHookWords} palabras
                   </span>
                 </div>
                 <input
@@ -728,7 +731,7 @@ export function ThumbnailStudioView({
                 />
                 {!isHookValid && (
                   <p className="text-[11px] text-rose-300">
-                    El contrato exige estrictamente entre 2 y 4 palabras (tenés {wordCount}).
+                    El contrato exige estrictamente entre {minHookWords} y {maxHookWords} palabras (tenés {wordCount}).
                   </p>
                 )}
               </div>

@@ -1,0 +1,1 @@
+ALERTA DE DIÁLOGO: el guión acumulado va en {{pct}}%. En esta escena convertí discusiones o reacciones en al menos 2-3 intercambios textuales directos entre comillas dobles ("...") para superar el 30% de diálogo.

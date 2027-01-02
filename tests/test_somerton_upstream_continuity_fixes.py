@@ -329,12 +329,15 @@ def test_continuity_gate_remains_strict_and_localized_retry_injects_scope_and_co
             Scene(scene_id=2, chapter_title="2004 Archival Reassessment", narration_text=scene_8_loop, visual_prompt="Dossier", mood="reflective"),
         ],
     )
+    # El gate solo admite personas declaradas en la ficha; figurar en los beats del blueprint no alcanza
+    fact_sheet = _make_somerton_fact_sheet()
+    fact_sheet = fact_sheet.model_copy(update={"key_people": [*fact_sheet.key_people, "Gerry Feltus"]})
     bp = ScriptBlueprint(
         working_topic="The Somerton Man",
         era_and_setting="1948, Adelaide, South Australia",
         core_angle="Investigate the Somerton Man.",
         tone_profile="investigative_documentary",
-        fact_sheet=_make_somerton_fact_sheet(),
+        fact_sheet=fact_sheet,
         visual_anchors=["Archive"],
         blocks=[
             BlueprintBlock(

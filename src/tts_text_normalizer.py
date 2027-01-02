@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
-from typing import Callable
+from typing import Any, Callable
 import unicodedata
 
 import yaml
@@ -101,6 +101,18 @@ _CHAPTER_SCENE_PREFIX_RE = re.compile(
 )
 _NUMBERED_LINE_PREFIX_RE = re.compile(r"^\s*\d{1,3}[.)]\s+")
 _BRACKET_STAGE_DIR_RE = re.compile(r"\[[^\]\n]{1,80}\]")
+# Etiquetas de segunda voz. Son las únicas acotaciones entre corchetes que llegan hasta el segmentador de TTS.
+DIALOGUE_VOICE_TAG_RE = re.compile(
+    r"\[[ \t]*(VOZ[_ ]FEMENINA|VOZ[_ ]MASCULINA|ANTAGONISTA|VOZ[_ ]SECUNDARIA)[ \t]*\](?:[ \t]*:)?[ \t]*",
+    re.IGNORECASE,
+)
+_DIALOGUE_VOICE_PLACEHOLDER_RE = re.compile(r"\bxttsvoicetag(\d+)x\b[ \t]*", re.IGNORECASE)
+# La comilla debe abrir la cita: `"Hola." [VOZ_FEMENINA]"Chau."` no se toca.
+_QUOTED_DIALOGUE_VOICE_TAG_RE = re.compile(rf"(?<![^\s(:])([\"“«'‘])({DIALOGUE_VOICE_TAG_RE.pattern})", re.IGNORECASE)
+# `"[VOZ_FEMENINA]"Hola."`: `gemma3:12b` abre la comilla antes y después de la etiqueta; la primera sobra.
+_DOUBLE_OPENED_VOICE_TAG_RE = re.compile(
+    rf"(?<![^\s(:])[\"“«]({DIALOGUE_VOICE_TAG_RE.pattern})[\"“”«](?=[^\s\"“”»])", re.IGNORECASE
+)
 _MD_BOLD_RE = re.compile(r"\*\*([^*\n]+)\*\*|__([^_\n]+)__")
 _MD_DETECT_UNDERSCORE_RE = re.compile(r"(?<!\w)_{1,3}[^\s_\n](?:[^_\n]*?[^\s_\n])?_{1,3}(?!\w)")
 _MD_DETECT_HEADING_RE = re.compile(r"(?:^|\n)\s*#{1,6}\s+\S")
@@ -669,6 +681,105 @@ def _balance_straight_double_quotes(text: str) -> str:
     return result
 
 
+def normalize_dialogue_voice_tags(text: str) -> str:
+    """Unifica las etiquetas de voz como `[VOZ_FEMENINA]"réplica"`.
+
+    Van pegadas a la comilla para no sumar palabras en los conteos por espacios. Corrige variantes del LLM:
+    minúsculas, `[VOZ FEMENINA]`, dos puntos, la etiqueta escrita dentro de la cita y la comilla de apertura doble.
+    """
+    if not text or not DIALOGUE_VOICE_TAG_RE.search(text):
+        return text
+    text = _DOUBLE_OPENED_VOICE_TAG_RE.sub(lambda m: f'{m.group(1)}"', text)
+    moved = _QUOTED_DIALOGUE_VOICE_TAG_RE.sub(lambda m: f"{m.group(2)}{m.group(1)}", text)
+
+    def _canonical(match: re.Match[str]) -> str:
+        glue = "" if moved[match.end() : match.end() + 1] in tuple("\"“«'‘\n") else " "
+        return f"[{match.group(1).upper().replace(' ', '_')}]{glue}"
+
+    return DIALOGUE_VOICE_TAG_RE.sub(_canonical, moved)
+
+
+def strip_dialogue_voice_tags(text: str) -> str:
+    """Quita las etiquetas de voz sin tocar el resto del texto."""
+    return DIALOGUE_VOICE_TAG_RE.sub("", text) if text else text
+
+
+def protect_dialogue_voice_tags(text: str) -> tuple[str, list[str]]:
+    """Reemplaza las etiquetas de voz por marcadores que sobreviven a los sanitizadores de corchetes."""
+    if not text or not DIALOGUE_VOICE_TAG_RE.search(text):
+        return text, []
+    tags: list[str] = []
+
+    def _repl(match: re.Match[str]) -> str:
+        tags.append(match.group(1))
+        return f"xttsvoicetag{len(tags) - 1}x "
+
+    return DIALOGUE_VOICE_TAG_RE.sub(_repl, normalize_dialogue_voice_tags(text)), tags
+
+
+def restore_dialogue_voice_tags(text: str, tags: list[str]) -> str:
+    """Restaura las etiquetas de voz protegidas tras la sanitización."""
+    if not tags or not text:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        idx = int(match.group(1))
+        return f"[{tags[idx]}] " if idx < len(tags) else ""
+
+    return normalize_dialogue_voice_tags(_DIALOGUE_VOICE_PLACEHOLDER_RE.sub(_repl, text))
+
+
+def strip_script_dialogue_voice_tags(script: Any) -> Any:
+    """Copia de un `ScriptDocument` sin etiquetas de voz, para subtítulos, QA, video y metadatos.
+
+    Devuelve el mismo objeto si no hay etiquetas.
+    """
+    if not any(DIALOGUE_VOICE_TAG_RE.search(scene.narration_text or "") for scene in script.scenes):
+        return script
+    scenes = [
+        scene.model_copy(update={"narration_text": strip_dialogue_voice_tags(scene.narration_text)})
+        for scene in script.scenes
+    ]
+    return script.model_copy(update={"scenes": scenes})
+
+
+def _normalize_spoken_text(text: str, *, language: str) -> str:
+    """Texto hablado estable: volver a normalizarlo (como hace cada proveedor TTS) ya no cambia ninguna palabra."""
+    spoken = normalize_text_for_tts(text, language=language)
+    for _ in range(3):
+        again = normalize_text_for_tts(spoken, language=language)
+        if again == spoken:
+            break
+        spoken = again
+    return spoken
+
+
+def resolve_spoken_title(title: str, *, language: str) -> str:
+    """Título único para la tarjeta inicial y la voz.
+
+    Conserva la puntuación original si la voz lee las mismas palabras; si no (`CEO`, `$5,000`), usa las habladas.
+    """
+    display = sanitize_display_text(title, language=language, drop_heading_lines=False).strip()
+    spoken = _normalize_spoken_text(display, language=language)
+    same_words = re.findall(r"\w+", display.casefold()) == re.findall(r"\w+", spoken.casefold())
+    return display if same_words or not spoken else spoken
+
+
+def build_spoken_script(script: Any) -> Any:
+    """Copia de un `ScriptDocument` con el texto que realmente pronuncia la voz (`CEO` -> `director general`).
+
+    Es la fuente única para síntesis, alineación, subtítulos y tarjeta. Conserva las etiquetas de voz y no incluye
+    el léxico fonético (`WiFi` -> `Guai-fai`), que cambia la pronunciación pero no las palabras.
+    """
+    scenes = []
+    for scene in script.scenes:
+        protected, tags = protect_dialogue_voice_tags(scene.narration_text)
+        spoken = restore_dialogue_voice_tags(_normalize_spoken_text(protected, language=script.language), tags)
+        scenes.append(scene.model_copy(update={"narration_text": spoken or scene.narration_text}))
+    title = resolve_spoken_title(script.title, language=script.language) or script.title
+    return script.model_copy(update={"title": title, "scenes": scenes})
+
+
 def strip_markdown_formatting(text: str, *, drop_heading_lines: bool = False) -> str:
     """Elimina de forma determinística todo formato Markdown dejando solo texto plano limpio.
 
@@ -1066,7 +1177,7 @@ _CURRENCY_SCALED_RE = re.compile(
     re.IGNORECASE,
 )
 _CURRENCY_PLAIN_RE = re.compile(
-    r"(US\$|\$|€|£)\s*(\d{1,3}(?:,\d{3})+|\d+(?:[.,]\d+)?)\b"
+    r"(US\$|\$|€|£)\s*(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d+)?)\b"
 )
 _PERCENT_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
 _AMPERSAND_BETWEEN_WORDS_RE = re.compile(r"(?<=\w)\s*&\s*(?=\w)")
@@ -1395,24 +1506,353 @@ def split_sentences_safe(text: str) -> list[str]:
 
 
 _ES_ABBREVIATION_EXPANSIONS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bDra\.\s+", re.IGNORECASE), "Doctora "),
-    (re.compile(r"\bDr\.\s+", re.IGNORECASE), "Doctor "),
-    (re.compile(r"\bSra\.\s+", re.IGNORECASE), "Señora "),
-    (re.compile(r"\bSrta\.\s+", re.IGNORECASE), "Señorita "),
-    (re.compile(r"\bSr\.\s+", re.IGNORECASE), "Señor "),
-    (re.compile(r"\bProf\.\s+", re.IGNORECASE), "Profesor "),
-    (re.compile(r"\bAv\.\s+", re.IGNORECASE), "Avenida "),
+    (re.compile(r"\bDra\.\s*", re.IGNORECASE), "Doctora "),
+    (re.compile(r"\bDr\.\s*", re.IGNORECASE), "Doctor "),
+    (re.compile(r"\bSra\.\s*", re.IGNORECASE), "Señora "),
+    (re.compile(r"\bSrta\.\s*", re.IGNORECASE), "Señorita "),
+    (re.compile(r"\bSr\.\s*", re.IGNORECASE), "Señor "),
+    (re.compile(r"\bProf\.\s*", re.IGNORECASE), "Profesor "),
+    (re.compile(r"\bLic\.\s*", re.IGNORECASE), "Licenciado "),
+    (re.compile(r"\bIng\.\s*", re.IGNORECASE), "Ingeniero "),
+    (re.compile(r"\bArq\.\s*", re.IGNORECASE), "Arquitecto "),
+    (re.compile(r"\bAbg\.\s*", re.IGNORECASE), "Abogado "),
+    (re.compile(r"\b(?:Depto|Dpto)\.\s*", re.IGNORECASE), "departamento "),
+    (re.compile(r"\bTel\.\s*", re.IGNORECASE), "teléfono "),
+    (re.compile(r"\bP[aá]g\.\s*", re.IGNORECASE), "página "),
+    (re.compile(r"\bAv\.\s*", re.IGNORECASE), "Avenida "),
     (re.compile(r"\b(?:Nro\.|Núm\.|N°|N\.º)\s*", re.IGNORECASE), "número "),
+    (re.compile(r"\bp\.\s*ej\.", re.IGNORECASE), "por ejemplo"),
+    (re.compile(r"\bej\.", re.IGNORECASE), "ejemplo"),
+    (re.compile(r"\bvs\.?(?=\s|$|[,;:!?])", re.IGNORECASE), "contra"),
     (re.compile(r"\baprox\.", re.IGNORECASE), "aproximadamente"),
     (re.compile(r"\betc\.", re.IGNORECASE), "etcétera"),
     (re.compile(r"\b(\d+(?:[.,]\d+)?)\s*km/h\b", re.IGNORECASE), r"\1 kilómetros por hora"),
+    (re.compile(r"\b(\d+(?:[.,]\d+)?)\s*m/s\b", re.IGNORECASE), r"\1 metros por segundo"),
     (re.compile(r"\b(\d+(?:[.,]\d+)?)\s*km\b", re.IGNORECASE), r"\1 kilómetros"),
     (re.compile(r"\b(\d+(?:[.,]\d+)?)\s*(?:mts\.?|m)\b(?!\w)", re.IGNORECASE), r"\1 metros"),
     (re.compile(r"\b(\d+(?:[.,]\d+)?)\s*cm\b", re.IGNORECASE), r"\1 centímetros"),
     (re.compile(r"\b(\d+(?:[.,]\d+)?)\s*kg\b", re.IGNORECASE), r"\1 kilogramos"),
+    (re.compile(r"\b(\d+(?:[.,]\d+)?)\s*(?:hrs\.?|hs\.)(?=\s|$|[,;:!?])", re.IGNORECASE), r"\1 horas"),
+    (re.compile(r"\b(\d+(?:[.,]\d+)?)\s*min\.(?=\s|$|[,;:!?])", re.IGNORECASE), r"\1 minutos"),
+    (re.compile(r"\b(\d+(?:[.,]\d+)?)\s*seg\.(?=\s|$|[,;:!?])", re.IGNORECASE), r"\1 segundos"),
 )
 _ES_NESTED_PARENS_RE = re.compile(r"\(([^()]*)\(([^()]*)\)([^()]*)\)")
 _ES_EXCESS_EMDASH_RE = re.compile(r"\s*—\s*")
+
+_ES_UNITS: tuple[str, ...] = (
+    "cero",
+    "uno",
+    "dos",
+    "tres",
+    "cuatro",
+    "cinco",
+    "seis",
+    "siete",
+    "ocho",
+    "nueve",
+    "diez",
+    "once",
+    "doce",
+    "trece",
+    "catorce",
+    "quince",
+    "dieciséis",
+    "diecisiete",
+    "dieciocho",
+    "diecinueve",
+)
+_ES_TWENTIES: tuple[str, ...] = (
+    "veinte",
+    "veintiuno",
+    "veintidós",
+    "veintitrés",
+    "veinticuatro",
+    "veinticinco",
+    "veintiséis",
+    "veintisiete",
+    "veintiocho",
+    "veintinueve",
+)
+_ES_TENS: dict[int, str] = {
+    3: "treinta",
+    4: "cuarenta",
+    5: "cincuenta",
+    6: "sesenta",
+    7: "setenta",
+    8: "ochenta",
+    9: "noventa",
+}
+_ES_HUNDREDS: dict[int, str] = {
+    1: "ciento",
+    2: "doscientos",
+    3: "trescientos",
+    4: "cuatrocientos",
+    5: "quinientos",
+    6: "seiscientos",
+    7: "setecientos",
+    8: "ochocientos",
+    9: "novecientos",
+}
+
+
+def number_to_spanish_words(value: int, *, apocope: bool = False) -> str:
+    """Convierte un entero no negativo a español hablado natural (hasta miles de millones)."""
+    if value < 0:
+        return f"menos {number_to_spanish_words(-value, apocope=apocope)}"
+    if value < 20:
+        if value == 1 and apocope:
+            return "un"
+        return _ES_UNITS[value]
+    if value < 30:
+        if value == 21 and apocope:
+            return "veintiún"
+        return _ES_TWENTIES[value - 20]
+    if value < 100:
+        tens = value // 10
+        ones = value % 10
+        if ones == 0:
+            return _ES_TENS[tens]
+        ones_word = "un" if (ones == 1 and apocope) else _ES_UNITS[ones]
+        return f"{_ES_TENS[tens]} y {ones_word}"
+    if value == 100:
+        return "cien"
+    if value < 1000:
+        hundreds = value // 100
+        rest = value % 100
+        if rest == 0:
+            return _ES_HUNDREDS[hundreds]
+        return f"{_ES_HUNDREDS[hundreds]} {number_to_spanish_words(rest, apocope=apocope)}"
+    if value < 1_000_000:
+        thousands = value // 1000
+        rest = value % 1000
+        prefix = "mil" if thousands == 1 else f"{number_to_spanish_words(thousands, apocope=True)} mil"
+        if rest == 0:
+            return prefix
+        return f"{prefix} {number_to_spanish_words(rest, apocope=apocope)}"
+    if value < 1_000_000_000:
+        millions = value // 1_000_000
+        rest = value % 1_000_000
+        prefix = "un millón" if millions == 1 else f"{number_to_spanish_words(millions, apocope=True)} millones"
+        if rest == 0:
+            return prefix
+        return f"{prefix} {number_to_spanish_words(rest, apocope=apocope)}"
+    billions = value // 1_000_000_000
+    rest = value % 1_000_000_000
+    prefix = "mil millones" if billions == 1 else f"{number_to_spanish_words(billions, apocope=True)} mil millones"
+    if rest == 0:
+        return prefix
+    return f"{prefix} {number_to_spanish_words(rest, apocope=apocope)}"
+
+
+def _parse_numeric_string(raw_num: str) -> tuple[int, str | None]:
+    """Parsea un número con separadores de miles/decimales (`12,500`, `5.000`, `12,500.50`, `12.5`)."""
+    token = raw_num.strip()
+    if "," in token and "." in token:
+        last_comma = token.rfind(",")
+        last_dot = token.rfind(".")
+        dec_sep = "," if last_comma > last_dot else "."
+        thou_sep = "." if dec_sep == "," else ","
+        int_part_str, dec_part_str = token.rsplit(dec_sep, 1)
+        int_val = int(int_part_str.replace(thou_sep, ""))
+        return int_val, dec_part_str
+    if "," in token:
+        if re.fullmatch(r"\d{1,3}(?:,\d{3})+", token):
+            return int(token.replace(",", "")), None
+        int_part_str, dec_part_str = token.rsplit(",", 1)
+        return int(int_part_str or "0"), dec_part_str
+    if "." in token:
+        if re.fullmatch(r"\d{1,3}(?:\.\d{3})+", token):
+            return int(token.replace(".", "")), None
+        int_part_str, dec_part_str = token.rsplit(".", 1)
+        return int(int_part_str or "0"), dec_part_str
+    return int(token), None
+
+
+def _format_spanish_currency_amount(raw_num: str, unit_singular: str, unit_plural: str) -> str:
+    int_val, dec_str = _parse_numeric_string(raw_num)
+    if int_val == 1 and not dec_str:
+        return f"un {unit_singular}"
+    int_words = number_to_spanish_words(int_val, apocope=True)
+    if int_val >= 1_000_000 and int_val % 1_000_000 == 0:
+        base = f"{int_words} de {unit_plural}"
+    else:
+        base = f"{int_words} {unit_plural}"
+    if dec_str:
+        dec_clean = dec_str.rstrip("0")
+        if not dec_clean:
+            return base
+        if len(dec_str) == 2:
+            cents_val = int(dec_str)
+            if cents_val == 1:
+                return f"{base} con un centavo"
+            return f"{base} con {number_to_spanish_words(cents_val)} centavos"
+        return f"{int_words} punto {number_to_spanish_words(int(dec_clean))} {unit_plural}"
+    return base
+
+
+_ES_CODE_CURRENCY_RE = re.compile(
+    r"\b(USD|US\$|EUR|MXN|ARS|COP)\s*(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d+)?)\b"
+)
+_ES_SPOKEN_CURRENCY_RE = re.compile(
+    r"\b(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d+)?)\s+"
+    r"(d[oó]lares?|euros?|pesos?|libras?)\b",
+    re.IGNORECASE,
+)
+_ES_SCALED_SPOKEN_CURRENCY_RE = re.compile(
+    r"\b(\d+(?:[.,]\d+)?)\s+(mil|millones\s+de|mil\s+millones\s+de)\s+(d[oó]lares?|euros?|pesos?|libras?)\b",
+    re.IGNORECASE,
+)
+_ES_SPOKEN_PERCENT_RE = re.compile(
+    r"\b(\d+(?:[.,]\d+)?)\s+por\s+ciento\b",
+    re.IGNORECASE,
+)
+_ES_FRACTION_SLASH_RE = re.compile(r"\b(\d{1,4})\s*/\s*(\d{1,4})\b")
+_ES_WORD_SLASH_RE = re.compile(r"\b([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+)\s*/\s*([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+)\b")
+_ES_PARENS_CONTENT_RE = re.compile(r"\(([^()\n]+)\)")
+_ES_ACRONYM_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bOP\b"), "yo"),
+    (re.compile(r"\bDMs\b"), "mensajes directos"),
+    (re.compile(r"\bDM\b"), "mensaje directo"),
+    (re.compile(r"\bAITA\b"), "soy el malo"),
+    (re.compile(r"\bDIY\b"), "hecho en casa"),
+    (re.compile(r"\bCEO\b"), "director general"),
+    (re.compile(r"\bRR\.?\s*HH\.?\b"), "recursos humanos"),
+    (re.compile(r"\b(?:RH|HR)\b"), "recursos humanos"),
+    (re.compile(r"\bUSD\b"), "dólares"),
+    (re.compile(r"\bEUR\b"), "euros"),
+)
+_ES_SPECIAL_NUMERIC_SLASHES: dict[tuple[str, str], str] = {
+    ("50", "50"): "cincuenta y cincuenta",
+    ("24", "7"): "veinticuatro siete",
+    ("1", "2"): "un medio",
+    ("1", "3"): "un tercio",
+    ("2", "3"): "dos tercios",
+    ("1", "4"): "un cuarto",
+    ("3", "4"): "tres cuartos",
+}
+
+
+def normalize_spanish_tts_spoken_forms(text: str) -> str:
+    """Normaliza fracciones, barras, montos, porcentajes, paréntesis y siglas en español solo para TTS.
+
+    Ejemplos:
+    - `"50/50"` -> `"cincuenta y cincuenta"`
+    - `"24/7"` -> `"veinticuatro siete"`
+    - `"$12,500"` / `"12,500 dólares"` -> `"doce mil quinientos dólares"`
+    - `"USD 5.000"` -> `"cinco mil dólares"`
+    - `"(mi hermano)"` -> `", mi hermano,"` (sin paréntesis)
+    - `"OP"` -> `"yo"` (preservando `"WhatsApp"` pronunciable)
+    """
+    if not text:
+        return ""
+    result = text
+
+    # 0. Montos crudos con `$` (`$12,500`, `$500`) y porcentajes crudos (`100%`, `15%`)
+    result = re.sub(
+        r"\$\s*(\d[\d.,]*)",
+        lambda m: _format_spanish_currency_amount(m.group(1), "dólar", "dólares"),
+        result,
+    )
+    def _replace_raw_percent(match: re.Match[str]) -> str:
+        int_val, dec_str = _parse_numeric_string(match.group(1))
+        if dec_str and dec_str.rstrip("0"):
+            return f"{number_to_spanish_words(int_val)} punto {number_to_spanish_words(int(dec_str.rstrip('0')))} por ciento"
+        return f"{number_to_spanish_words(int_val)} por ciento"
+
+    result = re.sub(r"(\d[\d.,]*)\s*%", _replace_raw_percent, result)
+
+    # 1. Montos con código de moneda (`USD 5.000`, `EUR 3.000`, `MXN 20,000`, etc.)
+    def _replace_code_currency(match: re.Match[str]) -> str:
+        code = match.group(1).upper()
+        raw_num = match.group(2)
+        if code in {"USD", "US$"}:
+            return _format_spanish_currency_amount(raw_num, "dólar", "dólares")
+        if code == "EUR":
+            return _format_spanish_currency_amount(raw_num, "euro", "euros")
+        return _format_spanish_currency_amount(raw_num, "peso", "pesos")
+
+    result = _ES_CODE_CURRENCY_RE.sub(_replace_code_currency, result)
+
+    # 2. Montos escalados ya convertidos por `normalize_symbols_and_currencies_for_tts` (`1.5 millones de dólares`)
+    def _replace_scaled_currency(match: re.Match[str]) -> str:
+        int_val, dec_str = _parse_numeric_string(match.group(1))
+        scale = match.group(2)
+        unit = match.group(3)
+        if dec_str and dec_str.rstrip("0"):
+            num_words = f"{number_to_spanish_words(int_val)} punto {number_to_spanish_words(int(dec_str.rstrip('0')))}"
+        else:
+            num_words = number_to_spanish_words(int_val, apocope=True)
+        return f"{num_words} {scale} {unit}"
+
+    result = _ES_SCALED_SPOKEN_CURRENCY_RE.sub(_replace_scaled_currency, result)
+
+    # 3. Montos con unidad hablada (`12,500 dólares`, `500 dólares`, `100 euros`, `20.000 pesos`)
+    def _replace_spoken_currency(match: re.Match[str]) -> str:
+        raw_num = match.group(1)
+        unit_raw = match.group(2).lower()
+        if unit_raw.startswith("d"):
+            return _format_spanish_currency_amount(raw_num, "dólar", "dólares")
+        if unit_raw.startswith("e"):
+            return _format_spanish_currency_amount(raw_num, "euro", "euros")
+        if unit_raw.startswith("l"):
+            return _format_spanish_currency_amount(raw_num, "libra", "libras")
+        return _format_spanish_currency_amount(raw_num, "peso", "pesos")
+
+    result = _ES_SPOKEN_CURRENCY_RE.sub(_replace_spoken_currency, result)
+
+    # 4. Porcentajes (`15 por ciento`, `12.5 por ciento`)
+    def _replace_percent(match: re.Match[str]) -> str:
+        int_val, dec_str = _parse_numeric_string(match.group(1))
+        if dec_str and dec_str.rstrip("0"):
+            return f"{number_to_spanish_words(int_val)} punto {number_to_spanish_words(int(dec_str.rstrip('0')))} por ciento"
+        return f"{number_to_spanish_words(int_val)} por ciento"
+
+    result = _ES_SPOKEN_PERCENT_RE.sub(_replace_percent, result)
+
+    # 5. Fracciones y barras numéricas (`50/50`, `24/7`, `1/2`, `10/10`)
+    def _replace_num_slash(match: re.Match[str]) -> str:
+        a, b = match.group(1), match.group(2)
+        special = _ES_SPECIAL_NUMERIC_SLASHES.get((a, b))
+        if special is not None:
+            return special
+        return f"{number_to_spanish_words(int(a))} de {number_to_spanish_words(int(b))}"
+
+    result = _ES_FRACTION_SLASH_RE.sub(_replace_num_slash, result)
+
+    # 6. Barras entre palabras (`y/o`, `el/ella`, `casa/departamento`) y cualquier `/` residual
+    def _replace_word_slash(match: re.Match[str]) -> str:
+        w1, w2 = match.group(1), match.group(2)
+        pair = (w1.lower(), w2.lower())
+        if pair == ("y", "o"):
+            return "y o"
+        if pair == ("o", "y"):
+            return "o y"
+        return f"{w1} o {w2}"
+
+    result = _ES_WORD_SLASH_RE.sub(_replace_word_slash, result)
+    result = result.replace("/", " ")
+
+    # 7. Eliminar paréntesis manteniendo el texto interno natural
+    for _ in range(3):
+        prev = result
+        result = _ES_PARENS_CONTENT_RE.sub(lambda m: f", {m.group(1).strip()}, ", result)
+        if result == prev:
+            break
+    result = result.replace("(", " ").replace(")", " ")
+
+    # 8. Siglas en inglés / corporativas sin adaptar (`OP` -> `yo`, etc., preservando `WhatsApp`)
+    for pattern, replacement in _ES_ACRONYM_REPLACEMENTS:
+        result = pattern.sub(replacement, result)
+
+    # 8b. Eliminar guiones sueltos y cualquier símbolo residual no pronunciable (`$`, `%`, `/`, `*`, `#`)
+    result = re.sub(r"(?:^|\n)\s*[-–—]+\s+", "\n", result)
+    result = re.sub(r"\s+[-–—]+\s+", ", ", result)
+    result = result.replace("$", " ").replace("%", " ").replace("/", " ").replace("*", " ").replace("#", " ")
+
+    # 9. Limpieza final de puntuación y espacios
+    result = normalize_tts_punctuation(result)
+    result = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", result)
+    return result.strip()
 
 
 def _is_spanish_language(language: str | None) -> bool:
@@ -1845,6 +2285,7 @@ def normalize_text_for_tts(
     elif _is_spanish_language(language):
         cleaned = normalize_spanish_historical_for_tts(cleaned)
         cleaned = normalize_tts_abbreviations(cleaned, language=language)
+        cleaned = normalize_spanish_tts_spoken_forms(cleaned)
     cleaned = apply_tts_phonetic_lexicon(cleaned, language=language, custom_lexicon=phonetic_lexicon)
     for registered_hook in _TTS_PHONETIC_HOOKS:
         cleaned = registered_hook(cleaned, language)

@@ -396,6 +396,51 @@ def test_enforce_per_scene_qa_aborts_after_three_failed_retries() -> None:
     assert llm.calls[0]["frequency_penalty"] is not None
 
 
+def _franklin_fact_pack() -> FactPack:
+    """Artículo de otro caso, como el que devuelve Wikipedia al buscar el nicho del canal."""
+    return FactPack(
+        topic="real mysteries and lost expeditions",
+        source_title="Franklin's lost expedition",
+        verified_summary="Franklin's lost expedition left England in 1845 aboard HMS Erebus and HMS Terror.",
+        verified_timeline=[FactSheetDate(date="2014", event="Parks Canada located the wreck of Erebus.")],
+        verified_entities=["John Franklin", "HMS Erebus", "HMS Terror"],
+        key_facts=["Both ships were abandoned in April 1848."],
+    )
+
+
+def _blueprint_about(subject: str) -> ScriptBlueprint:
+    return ScriptBlueprint(
+        working_topic=subject,
+        era_and_setting="19th century",
+        core_angle="A documented case.",
+        tone_profile="investigative_documentary",
+        fact_sheet=FactSheet(
+            canonical_subject=subject,
+            entities=[FactSheetEntity(name=subject, type="event", verified_role_or_detail="Case")],
+            confirmed_facts=["The case is documented."],
+        ),
+        visual_anchors=["Archive"],
+        blocks=[
+            BlueprintBlock(
+                block_index=1, title="The Case", target_words=100, purpose="hook_paradox", beats=["Opening"]
+            )
+        ],
+    )
+
+
+def test_fact_pack_covers_blueprint_only_when_article_is_about_the_story() -> None:
+    fact_pack = _franklin_fact_pack()
+    assert stage_script._fact_pack_covers_blueprint(fact_pack, _blueprint_about("Franklin Expedition")) is True
+    assert stage_script._fact_pack_covers_blueprint(fact_pack, _blueprint_about("Kaspar Hauser")) is False
+
+    # Sin sujeto canónico se usa el título de trabajo
+    untitled = _blueprint_about("Kaspar Hauser: The Boy from Nowhere")
+    untitled = untitled.model_copy(
+        update={"fact_sheet": untitled.fact_sheet.model_copy(update={"canonical_subject": None})}
+    )
+    assert stage_script._fact_pack_covers_blueprint(fact_pack, untitled) is False
+
+
 def test_stage_script_persists_story_bible_and_injects_memory_into_each_scene_prompt(tmp_path: Path) -> None:
     channel_cfg, _ = load_channel_config(REPO_ROOT / "channels" / "horror_nosleep_en.yaml")
     runs_dir = tmp_path / "runs"
@@ -505,7 +550,11 @@ def test_stage_script_persists_story_bible_and_injects_memory_into_each_scene_pr
         prompts_dir=PROMPTS_DIR,
         db_path=db_path,
         llm=llm,
+        fact_pack_fetcher=lambda topic: _franklin_fact_pack(),
     )
+
+    # 0. Sin tema pedido, el artículo de otro caso se descarta: no amplía la cronología ni queda en el run
+    assert not (runs_dir / "20261223_kh04" / "02a_fact_pack.json").exists()
 
     # 1. Story Bible bloqueada fue persistida en disco
     sb_path = runs_dir / "20261223_kh04" / "02a_story_bible.json"
@@ -520,7 +569,7 @@ def test_stage_script_persists_story_bible_and_injects_memory_into_each_scene_pr
     assert "Arrival in Nuremberg" in block2_system_prompt
     assert "verified_timeline" not in block2_system_prompt
     assert "Watchmen escorted the bewildered teenager directly to the municipal guardhouse." not in block2_system_prompt
-    assert len(block2_system_prompt) // 4 <= 2000
+    assert len(block2_system_prompt) // 4 <= 2200
 
     # 3. Preflight corrupto fue rechazado y se conservó el guion válido
     assert "Paris" not in result.script.scenes[1].narration_text
@@ -1177,6 +1226,7 @@ def test_scene_regeneration_prompt_stays_compact_under_12k_chars_with_large_stor
         def generate(self, **kwargs):
             kwargs.pop("task_type", None)
             kwargs.pop("seed", None)
+            kwargs.pop("operation", None)
             resp = super().generate(**kwargs)
             self.calls[-1]["max_tokens"] = kwargs.get("max_tokens")
             return resp

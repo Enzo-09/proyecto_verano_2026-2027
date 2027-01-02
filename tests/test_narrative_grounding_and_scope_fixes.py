@@ -70,10 +70,10 @@ def test_archive_prompts_include_scope_contract_grounding_and_no_filler() -> Non
     regen_txt = (PROMPTS_DIR / "01h_regenerate_scene_archive.md").read_text(encoding="utf-8")
 
     # 1) Hook vs Scene 2+ scope contract & no canned reset openings
-    assert "0:00–0:45" in outline_txt
-    assert "historiografía de periódicos" in outline_txt
+    assert "0:00–0:40" in outline_txt
+    assert "SIN dedicar los primeros 2 minutos a construcción, botadura o registros administrativos" in outline_txt
     assert "The year was <YEAR>." in outline_txt
-    assert "0:00–0:45" in writer_txt
+    assert "0:00–0:40" in writer_txt
     assert "The year was <YEAR>." in writer_txt
     assert "The year was <YEAR>." in qa_txt
     assert "The year was <YEAR>." in preflight_txt

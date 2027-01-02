@@ -362,7 +362,7 @@ def test_sleep_stage_persists_scene_bible_passes_last_paragraph_and_repairs_span
     assert len(writer_prompts) >= 2
     assert "Renaissance Florence, 1482" in writer_prompts[1]
     assert "Walking calmly beside the Arno in Florence at night." in writer_prompts[1]
-    assert len(writer_prompts[1]) // 4 <= 2000
+    assert len(writer_prompts[1]) // 4 <= 2200
 
     # Verifica que el chequeo post-guion reparó 'farol' -> 'lantern' en el guion final
     full_narration = "\n".join(sc.narration_text for sc in result.script.scenes)

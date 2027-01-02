@@ -413,7 +413,7 @@ def _check_channel_tts(cfg: ChannelConfig, *, kokoro_dir: Path = DEFAULT_KOKORO_
         return CheckResult(
             name="tts_model",
             passed=True,
-            detail=f"kokoro ({cfg.tts.voice}) ONNX+voices OK",
+            detail=f"kokoro ({cfg.tts.effective_voice}) ONNX+voices OK",
             critical=True,
         )
 

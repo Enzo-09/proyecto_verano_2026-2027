@@ -227,7 +227,7 @@ def test_safe_sentence_splitter_ignores_abbreviations_and_normalizes_homographs(
     assert "Doctor Smith" in expanded
     assert "Mister Jones" in expanded
     assert "Saint Paul" in expanded
-    assert "US" in expanded
+    assert "the U S" in expanded  # se deletrea para la voz
 
     # Homógrafo `lead` metal (/lɛd/ -> `led`) vs verbo (`lead` -> sin tocar)
     phonetic = apply_tts_phonetic_lexicon(

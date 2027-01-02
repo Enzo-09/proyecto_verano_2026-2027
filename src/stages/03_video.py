@@ -26,7 +26,7 @@ from src.checkpoints import (
     record_stage_status,
 )
 from src.db import create_job, get_job, init_db, update_job_stage
-from src.media_qa_gate import run_pre_render_audio_qa_gate, run_subtitles_qa_gate
+from src.media_qa_gate import SubtitlesQAGateError, run_pre_render_audio_qa_gate, run_subtitles_qa_gate
 from src.models import (
     AudioManifest,
     ChannelConfig,
@@ -71,10 +71,14 @@ from src.subtitles import (
     count_srt_cue_blocks,
     export_srt_from_ass,
     normalize_subtitle_file,
+    recover_active_audio_subtitle_gaps,
+    resolve_intro_suppression_ms,
     resolve_subtitle_style,
+    resolve_title_intro_range_sec,
     subtitle_file_needs_rewrap,
     validate_subtitle_token_coverage,
 )
+from src.tts_text_normalizer import build_spoken_script, strip_script_dialogue_voice_tags
 from src.utils import get_logger, load_effective_channel_config, load_job_run_config, run_cmd
 from src.video_render import (
     DEFAULT_LOOPS_DIR,
@@ -202,6 +206,14 @@ def validate_subtitles_for_burn_in(
                 validate_subtitle_token_coverage(script, Path(captions_srt_path), raise_on_error=True)
 
     return ass_file, dialogue_count
+
+
+def _subtitles_differ_from_voice(spoken_script: ScriptDocument, subtitle_path: Path) -> bool:
+    """Indica si a un archivo de subtítulos existente le falta alguna palabra de las que pronuncia la voz."""
+    return (
+        subtitle_path.is_file()
+        and validate_subtitle_token_coverage(spoken_script, subtitle_path).missing_token_count > 0
+    )
 
 
 def assemble_final_video(
@@ -423,7 +435,7 @@ def run_video_stage(
             f"Manifiesto de audio no encontrado: {audio_manifest_path}. Ejecutá primero la etapa `audio`."
         )
 
-    script = load_json_model(ScriptDocument, script_path)
+    script = strip_script_dialogue_voice_tags(load_json_model(ScriptDocument, script_path))
     audio_manifest = load_json_model(AudioManifest, audio_manifest_path)
 
     resolved_channel = channel_cfg
@@ -433,6 +445,15 @@ def run_video_stage(
             script.channel_id,
             channels_dir=channels_dir,
         )
+
+    # Mismo texto que sintetizó la etapa 02: los subtítulos y la tarjeta muestran exactamente lo que se escucha.
+    spoken_script = (
+        build_spoken_script(script) if resolved_channel.channel_mode == "confesiones_venganza" else script
+    )
+    suppress_before_ms = resolve_intro_suppression_ms(
+        audio_manifest,
+        intro_card_enabled=resolved_channel.visual.intro_card_enabled,
+    )
 
     final_video_path = run_dir / FINAL_VIDEO_FILENAME
     video_manifest_path = run_dir / VIDEO_MANIFEST_FILENAME
@@ -510,6 +531,13 @@ def run_video_stage(
                 skip_over_max_lines=True,
             )
         )
+        if spoken_script is not script and not video_manifest_path.is_file():
+            # Jobs anteriores pueden tener subtítulos con siglas o cifras que la voz lee de otra forma.
+            srt_needs_rewrap = srt_needs_rewrap or _subtitles_differ_from_voice(spoken_script, captions_srt_path)
+            ass_needs_rewrap = ass_needs_rewrap or (
+                resolved_channel.visual.should_burn_subtitles
+                and _subtitles_differ_from_voice(spoken_script, subtitles_path)
+            )
         need_srt = force or srt_needs_rewrap or not captions_srt_path.is_file() or captions_srt_path.stat().st_size == 0
         need_ass = (
             resolved_channel.visual.should_burn_subtitles
@@ -518,12 +546,13 @@ def run_video_stage(
         if need_srt or need_ass:
             try:
                 ts_doc = load_json_model(TimestampsDocument, timestamps_path)
-                aligned_ts = align_timestamps_with_script(ts_doc, script)
+                aligned_ts = align_timestamps_with_script(ts_doc, spoken_script)
                 if need_srt:
                     compile_srt_captions(
                         aligned_ts,
                         captions_srt_path,
                         channel_mode=resolved_channel.channel_mode,
+                        suppress_before_ms=suppress_before_ms,
                     )
                     logger.info(
                         "Job %s: subtítulos limpios %s en %s.",
@@ -541,6 +570,7 @@ def run_video_stage(
                         doc_style,
                         subtitles_path,
                         channel_mode=resolved_channel.channel_mode,
+                        suppress_before_ms=suppress_before_ms,
                     )
                     logger.info(
                         "Job %s: subtítulos ASS %s en %s.",
@@ -712,17 +742,103 @@ def run_video_stage(
             _, validated_dialogue_count = validate_subtitles_for_burn_in(
                 subtitles_path,
                 captions_srt_path,
-                script=script,
+                script=spoken_script,
             )
             voice_ref_path = Path(audio_manifest.voice_clean_path)
             qa_audio_ref = voice_ref_path if voice_ref_path.is_file() else master_audio_path
-            run_subtitles_qa_gate(
-                subtitles_path,
-                captions_srt_path,
-                audio_path=qa_audio_ref,
-                check_audio_gaps=not test_mode,
-                logger=logger,
-            )
+            try:
+                run_subtitles_qa_gate(
+                    subtitles_path,
+                    captions_srt_path,
+                    audio_path=qa_audio_ref,
+                    check_audio_gaps=not test_mode,
+                    uncaptioned_range_sec=resolve_title_intro_range_sec(audio_manifest),
+                    logger=logger,
+                )
+            except SubtitlesQAGateError as first_sub_err:
+                logger.warning(
+                    "Job %s: SUBTITLES_QA_GATE falló sobre subtítulos existentes (%s); "
+                    "intentando auto-reparación / regeneración desde timestamps antes de abortar...",
+                    job_id,
+                    first_sub_err,
+                )
+                repaired_any = False
+                if timestamps_path.is_file():
+                    try:
+                        ts_doc = load_json_model(TimestampsDocument, timestamps_path)
+                        aligned_ts = align_timestamps_with_script(ts_doc, spoken_script)
+                        if not test_mode and qa_audio_ref.is_file():
+                            whisper_lang = (resolved_channel.language or script.language or "en").strip()
+                            aligned_ts = recover_active_audio_subtitle_gaps(
+                                aligned_ts,
+                                spoken_script,
+                                qa_audio_ref,
+                                whisper_lang,
+                                raw_timestamps=ts_doc,
+                                scene_timings=audio_manifest.scene_timings,
+                                test_mode=test_mode,
+                                logger=logger,
+                            )
+                        save_json_model(aligned_ts, timestamps_path)
+                        doc_style = resolve_subtitle_style(
+                            resolved_channel.visual.subtitle_style,
+                            resolved_channel.channel_mode,
+                        )
+                        compile_ass_subtitles(
+                            aligned_ts,
+                            doc_style,
+                            subtitles_path,
+                            channel_mode=resolved_channel.channel_mode,
+                            suppress_before_ms=suppress_before_ms,
+                        )
+                        compile_srt_captions(
+                            aligned_ts,
+                            captions_srt_path,
+                            channel_mode=resolved_channel.channel_mode,
+                            suppress_before_ms=suppress_before_ms,
+                        )
+                        repaired_any = True
+                    except Exception as regen_exc:
+                        logger.warning(
+                            "Job %s: falló la regeneración de subtítulos desde `04_timestamps.json` (%s); "
+                            "intentando `normalize_subtitle_file`...",
+                            job_id,
+                            regen_exc,
+                        )
+                if not repaired_any:
+                    for sub_target in (subtitles_path, captions_srt_path):
+                        if sub_target.is_file():
+                            was_mod, _ = normalize_subtitle_file(
+                                sub_target,
+                                max_chars_per_line=DEFAULT_SRT_MAX_CHARS,
+                                max_lines=2,
+                                max_repairable_line_chars=DEFAULT_SUBTITLE_HARD_MAX_CHARS,
+                                skip_over_max_lines=True,
+                                repair_timing_overlaps=True,
+                            )
+                            repaired_any = repaired_any or was_mod
+
+                try:
+                    run_subtitles_qa_gate(
+                        subtitles_path,
+                        captions_srt_path,
+                        audio_path=qa_audio_ref,
+                        check_audio_gaps=not test_mode,
+                        uncaptioned_range_sec=resolve_title_intro_range_sec(audio_manifest),
+                        logger=logger,
+                    )
+                    logger.info(
+                        "Job %s: subtítulos reparados automáticamente en etapa `video` y validados por SUBTITLES_QA_GATE.",
+                        job_id,
+                    )
+                except SubtitlesQAGateError as second_sub_err:
+                    resume_cmd = (
+                        f"uv run python -m src.cli run --channel {resolved_channel.channel_id} "
+                        f"--job-id {job_id} --resume-from subtitles"
+                    )
+                    raise SubtitlesQAGateError(
+                        f"{second_sub_err} | Sugerencia: regenerá solo subtítulos sin repetir TTS con: `{resume_cmd}`"
+                    ) from second_sub_err
             logger.info(
                 "Job %s: QA de subtítulos OK (%d líneas en %s, SRT presente en %s).",
                 job_id,
@@ -795,11 +911,15 @@ def run_video_stage(
                 loops_dir=loops_dir,
                 loop_asset=visual.loop_asset,
                 fallback_loop_asset=visual.fallback_loop_asset,
+                gameplay_backgrounds_dir=visual.gameplay_backgrounds_dir,
+                gameplay_crop_margin_pct=visual.gameplay_crop_margin_pct,
+                intro_card_enabled=visual.intro_card_enabled,
+                intro_card_theme=visual.intro_card_theme,
                 blueprint=blueprint,
                 historical_card=historical_card,
                 fact_sheet=fact_sheet,
                 story_bible=story_bible,
-                script=script,
+                script=spoken_script,
                 audio_manifest=audio_manifest,
                 channel_mode=resolved_channel.channel_mode,
                 language=resolved_channel.language or script.language,

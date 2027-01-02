@@ -336,6 +336,7 @@ export interface ChannelConfig {
     ambient_track: string | null;
     ambient_db: number;
     target_lufs: number;
+    music_dir?: string | null;
   };
   visual: {
     mode: "scenes" | "atmosphere";
@@ -345,6 +346,7 @@ export interface ChannelConfig {
     subtitle_style: string | null;
     image_provider: string | null;
     loop_asset?: string | null;
+    gameplay_backgrounds_dir?: string | null;
   };
   packaging: {
     thumbnail_template: string;
@@ -674,11 +676,19 @@ export interface RerenderJobResponse {
 // Fase E — Canales, Prompts, Assets y Armador Visual de Batch
 // ---------------------------------------------------------------------------
 
+export interface ChannelAssetsStatus {
+  gameplay_backgrounds_dir: string | null;
+  gameplay_backgrounds_count: number;
+  music_dir: string | null;
+  music_dir_tracks_count: number;
+}
+
 export interface ChannelRecord {
   slug: string;
   filename: string;
   config: ChannelConfig;
   raw_yaml: string;
+  assets_status?: ChannelAssetsStatus;
 }
 
 export interface PromptListItem {

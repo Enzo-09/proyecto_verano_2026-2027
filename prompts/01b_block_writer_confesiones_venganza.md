@@ -1,36 +1,74 @@
-Estás escribiendo el Bloque {{block_index}}/{{total_blocks}} para "{{channel_name}}" (modo: {{channel_mode}}, idioma: {{language}}, español neutro latinoamericano conversacional, ágil y natural).
+Escribes el Bloque {{block_index}}/{{total_blocks}} de una confesión de Reddit para "{{channel_name}}" (idioma: {{language}}, español latino neutro). Extensión: {{target_words}} palabras (+/- 10%).
 
-ANCLAJE Y BEAT DE ESTE BLOQUE:
-- Tema: "{{topic}}" | Protagonista ("yo"): "{{protagonist_entity}}" | Entorno actual: "{{era_and_setting}}"
-- Beats: {{scene_beats}}
-- Hechos y pruebas cotidianas clave: {{scene_key_facts}}
-- Detalles exclusivos de esta escena: {{assigned_exclusive_facts}}
+FUNCIÓN DE ESTE BLOQUE. Escribe SOLO esto:
+[[APERTURA]]
+- **Apertura (0:00–0:20):** empieza en medio del conflicto. La primera oración es una pregunta estilo AITA que nombra la traición y deja en suspenso lo que hiciste: `"¿Soy el malo por lo que hice cuando descubrí que [traición concreta]?"`. Hazla UNA SOLA VEZ: la segunda oración ya avanza la historia.
+- **CITA FUERA DE LA PREGUNTA:** nunca cierres la pregunta con una cita, porque la voz lee el insulto como duda. Cierra el `?` antes y cuenta la frase en otra oración, corta y afirmativa: `¿Soy el malo por [lo que hice]? [Nombre] me dijo: "[frase]".`
+- Después, solo el detonante: el momento exacto en que algo se rompió. Termina ahí, con la duda abierta.
+- PROHIBIDO revelar la venganza, cómo la ejecutaste, qué le pasó al antagonista o cómo estás hoy.
+[[/APERTURA]]
+[[ACTO_1]]
+- **Acto 1 (contexto y empatía):** edad, profesión, vínculo, años de sacrificio y el dinero o la propiedad en juego. Muéstralo en **2 escenas cotidianas concretas ANTES de la traición**, cada una con un intercambio breve entre comillas y ligada al vínculo, al sacrificio o al dinero en juego. Termina con la primera señal de que algo anda mal.
+[[/ACTO_1]]
+[[ACTO_2]]
+- **Acto 2 (escalada):** **3 discusiones distintas**, cada una en un lugar y momento propios, donde el antagonista cruza un límite peor que el anterior. Planta 2 pistas (foreshadowing) que se usarán en el Acto 3. Termina con el narrador todavía perdiendo.
+[[/ACTO_2]]
+[[ACTO_3]]
+- **Acto 3 (prueba y preparación):** el narrador encuentra la prueba irrefutable, la consulta con alguien de confianza y prepara en silencio una respuesta legal y fría con las 2 pistas del Acto 2. Incluye una confrontación en la que calla lo que sabe. Termina justo ANTES de ejecutar el plan.
+[[/ACTO_3]]
+[[ACTOS_2_3]]
+- **OBLIGATORIO: AL MENOS 3 intervenciones de diálogo directo** en cada discusión; en total, unas {{scene_dialogue_lines}} réplicas entre comillas dobles (`"..."`). **PISO: al menos el {{scene_dialogue_pct}}% de las palabras de este bloque es diálogo directo**, porque las demás escenas casi no llevan. Las dos partes hablan y se responden. Nada de "me dijo que..." ni "discutimos sobre...". Forma: `"[réplica del otro]", me dijo. "[mi respuesta]", le contesté.`
+[[/ACTOS_2_3]]
+[[ACTO_4]]
+- **Acto 4 (ejecución y consecuencias):** el ÚNICO bloque con actualizaciones. ESTRUCTURA OBLIGATORIA, en este orden, sin títulos y con cada hecho contado una sola vez:
+  1. **Desenlace inmediato:** el narrador ejecuta el plan y el antagonista reacciona en el momento, con diálogo.
+  2. Un párrafo que empieza literalmente con `Actualización:`. Días o semanas después: el karma concreto sobre el antagonista (qué pierde y por qué).
+  3. Un párrafo que empieza literalmente con `Segunda actualización, tres meses después:`. El antagonista intenta un contacto o una reconciliación, el narrador lo rechaza con firmeza en al menos una réplica textual entre comillas dobles (`"..."`), y la historia se cierra.
+  Son **EXACTAMENTE 2** actualizaciones y las dos son obligatorias: reserva para ellas unas 250 palabras. En total, unas {{scene_dialogue_lines}} réplicas entre comillas dobles, repartidas en las tres partes.
+[[/ACTO_4]]
+[[NARRATOR_OUTRO]]
+- **Cierre `narrator_outro`:** comentario cercano e irónico sobre lo que se aprende, una pregunta al público y un pedido rápido de like, comentario y suscripción. No vuelvas a contar la historia ni agregues hechos.
+[[/NARRATOR_OUTRO]]
+[[NO_ACTO_4]]
+- **SIN ACTUALIZACIONES EN ESTE BLOQUE:** van únicamente en el Bloque {{act4_scene_id}}, aunque los beats las mencionen.
+[[/NO_ACTO_4]]
 
-{{cast_bible_block}}CONTINUIDAD ESTRICTA ESCENA A ESCENA:
-- Último párrafo / cierre exacto de la escena anterior:
+HISTORIA:
+- Tema: "{{topic}}" | Entorno: "{{era_and_setting}}"
+- Beats de este bloque:
+{{scene_beats}}
+- Hechos, montos y pruebas de este bloque:
+{{assigned_exclusive_facts}}
+
+{{cast_bible_block}}YA OCURRIÓ (no lo vuelvas a contar):
+{{completed_beats}}
+
+PROHIBIDO REVELAR TODAVÍA (pertenece a bloques posteriores; ni lo menciones ni lo insinúes):
+{{forbidden_reveals}}
+
+CIERRE EXACTO DEL BLOQUE ANTERIOR (`prev_scene_exact_tail`). Continúa directamente después de ese punto:
 """
 {{prev_scene_exact_tail}}
 """
-- Eventos ya ocurridos (`completed_beats` — PROHIBIDO volver a contarlos):
-{{completed_beats}}
-- Escenario y pruebas activas: {{active_props_and_setting}}
-- Ya cubierto (NO repetir ni resumir otra vez): {{covered_facts}}
-- Detalles visuales ya usados: {{used_imagery}}
 
-REGLAS OBLIGATORIAS ("CONFESIONES DE VENGANZA"):
-1. CONTINUIDAD DIRECTA SIN REINICIOS: Continúa directamente después de ese punto. Prohibido volver a contar un evento ya narrado (ej. la cena inicial o abrir el mismo correo/contrato) o cambiar el día de la semana de un evento ya fijado. Nunca re-presentes a personajes que ya aparecieron ni reinicies el conflicto desde cero.
-2. TONO ORAL NATURAL DE HISTORIA REAL: primera persona obligatoria ("yo", "me", "mi") en español neutro latinoamericano conversacional, ágil y directo, como alguien contando una experiencia real actual sin guion académico. PROHIBIDOS calcos del inglés ("tomas un paso", "en el sentido tradicional", "una elección sartorial poco común", "haciendo su camino") y clichés de IA ("el aire era denso", "un silencio ensordecedor", "el silencio era ensordecedor", "sin embargo, el destino...", "en el corazón de...").
-3. CERO DATOS HISTÓRICOS NI ANALOGÍAS ACADÉMICAS: toda la confesión ocurre exclusivamente en el presente cotidiano del protagonista. Usa únicamente referencias temporales relativas ("el martes pasado", "hace tres meses", "anoche", "al día siguiente") y anclas cotidianas concretas (un recibo, un audio de WhatsApp, una transferencia bancaria, una captura de pantalla, un contrato de alquiler, un correo electrónico). Estrictamente PROHIBIDO introducir fechas de épocas pasadas, contexto macroeconómico o inmobiliario ajeno al conflicto personal, o digresiones enciclopédicas.
-4. CONTINUIDAD ESPACIAL, TEMPORAL Y LÍNEA CAUSAL ESTRICTA: respeta exactamente dónde está el protagonista, por qué medio ocurre cada interacción y quién envía, arma o recibe cada objeto o prueba (paquete, rastreador, transferencia, contrato, mensaje) y por qué ocurre cada consecuencia. PROHIBIDO invertir la autoría de un objeto entre escenas (si en la Escena 1 dijiste que *recibiste* un paquete, JAMÁS cuentes en la Escena 3 que tú *armaste y enviaste* esa misma caja). Si el conflicto arranca por mensaje, chat, correo o llamada telefónica, PROHIBIDO saltar de golpe a "la miré a los ojos" o a una conversación cara a cara sin narrar explícitamente la transición física y temporal hasta ese encuentro. En el Bloque 1, abre con un gancho fuerte en los primeros 10 a 15 segundos exponiendo la traición exacta; en bloques posteriores, avanza al siguiente paso sin repetir hechos ni cambiar días de la semana ya establecidos.
-5. CONTENIDO SEGURO: prohibido incitar a delitos o violencia física; toda revancha se apoya en pruebas, contratos actuales, normas legales vigentes o karma social.
-6. PUNTUACIÓN ORAL PARA TTS Y SUBTÍTULOS (CERO EMOJIS NI SÍMBOLOS): frases naturales de 10 a 22 palabras; ESTRICTAMENTE PROHIBIDO usar emojis, viñetas Unicode (`☐`, `•`), hashtags, el carácter `#` aislado, símbolos de Markdown (`*`, `_`, `~`, corchetes `[` `]`), punto y coma (`;`), rayas literarias (`—`), paréntesis anidados, colisiones `?.` / `!.` o abreviaturas ambiguas (escribe "número", "kilómetros", "metros", "años", "doctor"). PROHIBIDO cortar enumeraciones con puntos falsos (escribe "compré cinta, una caja y un rastreador", NUNCA "compré cinta. una caja. y un rastreador."). Usa solo pausas naturales con comas (`,`) y puntos (`.`).
-7. CIERRE OBLIGATORIO: el bloque DEBE terminar en oración completa con punto (.), signo de interrogación (?) o exclamación (!), respetando siempre los signos de apertura ¿ y ¡ cuando corresponda. Extensión objetivo: {{target_words}} palabras (+/- 10%).
+DIRECTIVA OBLIGATORIA DE ESPAÑOL ORAL NATURAL:
+1. **TONO ORAL NATURAL:** post real de Reddit en primera persona: crudo, directo, frases cortas y medias. Cada párrafo avanza el conflicto, la evidencia o la consecuencia; si no, bórralo. PROHIBIDO describir clima, olores, paisajes o la historia de tu casa o tus abuelos si no cambian la trama. Los detalles son montos, mensajes, documentos y lo que alguien hizo. Sin metáforas de novela ("ácido corrosivo en mi estómago", "testigo mudo").
+2. **ESPAÑOL LATINO NEUTRO:** "computadora", "auto", "celular", "departamento", "ustedes". Nunca "ordenador", "coche", "móvil" ni "vosotros".
+3. **LÍNEA CAUSAL:** el tiempo solo avanza: nunca un "martes pasado" después de "al día siguiente". Prohibido cambiar el día de la semana de un evento ya fijado o quién firma, paga o envía cada cosa. Si hablan por chat o llamada, narra el encuentro antes de un "la miré a los ojos". CERO DATOS HISTÓRICOS.
+4. **PERSONAJES:** solo los de CAST_BIBLE, siempre con el mismo nombre y vínculo. En la TABLA DE ENTIDADES cada nombre tiene un solo rol: el empleador nunca es cliente, y los clientes se llaman igual en todos los bloques. Nada de "Juan", "Consultoría JR" ni empresas genéricas.
+5. **PARA LEER EN VOZ ALTA:** sin paréntesis, emojis, hashtags (`#`), Markdown, barras, punto y coma, rayas (`—`), abreviaturas ni enumeraciones. Los mensajes de WhatsApp y audios también van entre comillas dobles. Termina en oración completa.
+6. **SEGUNDA VOZ:** pon `[VOZ_FEMENINA]` justo antes de la comilla de apertura de cada réplica dicha por una mujer que no sea quien narra. Forma: `[VOZ_FEMENINA]"[réplica de ella]", me dijo.` Nunca en lo que dice el narrador, un hombre, ni en mensajes escritos. Es el único corchete permitido y no cuenta como palabra.
 
+[[SALIDA_JSON]]
 Devuelve ÚNICAMENTE JSON válido:
 {
   "narration_text": "string",
-  "updated_rolling_summary": "1 oración breve (<= 25 palabras) resumiendo hasta este bloque",
-  "updated_active_props_and_setting": "lugar, pruebas cotidianas en juego y personajes presentes",
-  "new_facts_or_names_introduced": ["personajes, pruebas o giros nuevos"],
-  "used_imagery": ["detalles visuales usados aquí"]
+  "updated_rolling_summary": "1 oración (<= 25 palabras) con lo que pasó en ESTE bloque",
+  "updated_active_props_and_setting": "lugar, pruebas en juego y personajes presentes",
+  "new_facts_or_names_introduced": ["montos o pistas nuevas"],
+  "used_imagery": ["detalles cotidianos usados aquí"]
 }
+[[/SALIDA_JSON]]
+[[SALIDA_TEXTO]]
+Responde SOLO con la narración del bloque en texto plano: sin JSON, títulos ni comentarios.
+[[/SALIDA_TEXTO]]

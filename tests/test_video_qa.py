@@ -208,7 +208,7 @@ def test_channel_yamls_load_with_qa_thresholds() -> None:
         cfg, _ = load_channel_config(ch, channels_dir="channels")
         assert cfg.visual.qa.enabled is True
         if ch == "scifi_hfy_en":
-            assert cfg.visual.qa.expected_lufs == -18.0
+            assert cfg.visual.qa.expected_lufs == -19.0
             assert cfg.visual.qa.expect_intro_card is True
         elif ch in {"relatos_nocturnos_es", "confesiones_venganza_es"}:
             assert cfg.visual.qa.expected_lufs == -16.0

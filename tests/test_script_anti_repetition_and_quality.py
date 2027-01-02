@@ -92,7 +92,7 @@ def test_prompts_contain_anti_repetition_placeholders_and_mode_rules() -> None:
 
     archive_writer = (PROMPTS_DIR / "01b_block_writer_archive.md").read_text(encoding="utf-8")
     assert "primeros 30 segundos" in archive_writer
-    assert "Wikipedia" in archive_writer
+    assert "enciclopedia cronológica" in archive_writer
     assert "CONTRADICCIONES RETÓRICAS" in archive_writer
 
     sleep_writer = (PROMPTS_DIR / "01b_block_writer_sleep.md").read_text(encoding="utf-8")
@@ -503,7 +503,7 @@ def test_sleep_prompts_and_guards_environment_lock_transitions_and_adjectives() 
     assert "visual_mood" in outline_sleep
     assert "105" in outline_sleep
     assert "{{environment_lock_json}}" in writer_sleep
-    assert "150 palabras" in writer_sleep
+    assert "200 palabras" in writer_sleep
     assert "Next," in writer_sleep
     assert "{{environment_lock_json}}" in qa_sleep
     assert "environment_lock" in qa_sleep

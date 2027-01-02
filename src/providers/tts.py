@@ -17,7 +17,7 @@ import time
 import wave
 from abc import ABC, abstractmethod
 from collections.abc import Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn, TypeVar
 
@@ -484,6 +484,21 @@ class KokoroVoicePreset:
     edge_inspiration: str
 
 
+@dataclass(frozen=True, slots=True)
+class KokoroNarratorSettings:
+    """Ajustes del narrador local de un canal (`tts.kokoro` en el YAML).
+
+    El tono se aplica solo a `voice`, para no oscurecer también la segunda voz.
+    `replaces_edge_voice` es la voz de Edge que este narrador sustituye en el fallback sin red.
+    """
+
+    voice: str
+    pitch_semitones: float = 0.0
+    lang_variant: str | None = None
+    pronunciation_overrides: dict[str, str] = field(default_factory=dict)
+    replaces_edge_voice: str | None = None
+
+
 KOKORO_VOICE_PRESETS: dict[str, KokoroVoicePreset] = {
     "edge_like_doc_us": KokoroVoicePreset(
         name="edge_like_doc_us",
@@ -683,6 +698,18 @@ def resolve_kokoro_fallback_for_edge_voice(
     return ("edge_like_doc_us", 0.94)
 
 
+def resolve_secondary_voice_for_provider(secondary_voice: str | None, provider_name: str) -> str | None:
+    """Traduce una segunda voz de Edge a su equivalente local si el job usa Kokoro.
+
+    `audio.secondary_voice` es un solo campo por canal; sin esto, cambiar el proveedor de un job haría fallar
+    la primera réplica etiquetada.
+    """
+    is_edge_voice = bool(secondary_voice) and secondary_voice.strip().lower().endswith("neural")
+    if is_edge_voice and provider_name.strip().lower().startswith("kokoro"):
+        return resolve_kokoro_fallback_for_edge_voice(secondary_voice)[0]
+    return secondary_voice
+
+
 def _is_transient_edge_error(exc: Exception, edge_tts_mod: Any) -> bool:
     """Detecta errores de red, rate-limit o transitorios de `edge-tts` / WebSocket."""
     if isinstance(exc, (ConnectionError, TimeoutError, OSError, httpx.HTTPError)):
@@ -749,8 +776,10 @@ class EdgeTTSProvider(TTSProvider):
         pronunciation_overrides: dict[str, str] | None = None,
         job_dir: str | Path | None = None,
         pitch: str | None = None,
+        narrator: KokoroNarratorSettings | None = None,
     ) -> None:
         self.language = language
+        self.narrator = narrator
         self.max_chars = max_chars
         self.max_retries = max(0, max_retries)
         self.retry_base_delay_sec = max(0.0, retry_base_delay_sec)
@@ -786,6 +815,7 @@ class EdgeTTSProvider(TTSProvider):
                 max_chars=kokoro_max_chars,
                 pronunciation_overrides=self.pronunciation_overrides,
                 job_dir=self.job_dir,
+                narrator=self.narrator,
             )
         self._kokoro_fallback._current_scene_id = self._current_scene_id
         return self._kokoro_fallback
@@ -981,6 +1011,11 @@ class EdgeTTSProvider(TTSProvider):
                 cleaned_voice,
                 language=effective_lang,
             )
+            if (
+                self.narrator is not None
+                and (self.narrator.replaces_edge_voice or "").lower() == cleaned_voice.lower()
+            ):
+                fallback_voice = self.narrator.voice
             fallback_speed = fallback_default_speed if speed == 1.0 else speed
             self._logger.warning(
                 "EdgeTTS falló por red/rate-limit (%s) usando voz `%s` (scene_id=%s); "
@@ -1205,8 +1240,10 @@ class KokoroTTSProvider(TTSProvider):
         voices_url: str = KOKORO_VOICES_URL,
         pronunciation_overrides: dict[str, str] | None = None,
         job_dir: str | Path | None = None,
+        narrator: KokoroNarratorSettings | None = None,
     ) -> None:
         self.language = language
+        self.narrator = narrator
         self.lang = resolve_kokoro_lang(language)
         self.cache_dir = Path(cache_dir)
         self.max_chars = max_chars
@@ -1226,8 +1263,22 @@ class KokoroTTSProvider(TTSProvider):
         return load_pronunciation_lexicon(
             self.language,
             job_dir=self.job_dir,
-            extra_overrides=self.pronunciation_overrides or None,
+            extra_overrides={
+                **self.pronunciation_overrides,
+                **(self.narrator.pronunciation_overrides if self.narrator is not None else {}),
+            },
         )
+
+    def _resolve_engine_lang(self, effective_lang: str) -> str:
+        """Variante de fonemas para espeak: `es` cecea como en España; `es-419` sesea como en Latinoamérica."""
+        if effective_lang == "es" and self.narrator is not None and self.narrator.lang_variant:
+            return self.narrator.lang_variant
+        return effective_lang
+
+    def _resolve_pitch_ratio(self, voice: str) -> float:
+        if self.narrator is None or voice != self.narrator.voice:
+            return 1.0
+        return 2.0 ** (self.narrator.pitch_semitones / 12.0)
 
     @property
     def model_path(self) -> Path:
@@ -1364,6 +1415,11 @@ class KokoroTTSProvider(TTSProvider):
         engine = self._get_engine()
         resolved_voice, effective_lang = self.resolve_voice_and_lang(cleaned_voice, engine=engine)
         norm_lang = "es" if effective_lang == "es" else self.language
+        engine_lang = self._resolve_engine_lang(effective_lang)
+        # Tono: se sintetiza más rápido (o lento) y se remuestrea en la misma proporción. Cambia tono y timbre sin
+        # estirar el tiempo, que es lo que mete artefactos, y la duración final respeta `speed`.
+        pitch_ratio = self._resolve_pitch_ratio(cleaned_voice)
+        engine_speed = speed if pitch_ratio == 1.0 else min(2.0, max(0.5, speed / pitch_ratio))
         normalized_text = normalize_text_for_tts(
             cleaned_text,
             language=norm_lang,
@@ -1390,7 +1446,7 @@ class KokoroTTSProvider(TTSProvider):
 
         for chunk_idx, chunk in enumerate(chunks):
             try:
-                samples, sr = engine.create(chunk, voice=resolved_voice, speed=speed, lang=effective_lang)
+                samples, sr = engine.create(chunk, voice=resolved_voice, speed=engine_speed, lang=engine_lang)
             except Exception as exc:
                 self._logger.error(
                     "Kokoro ONNX falló en scene_id=%s chunk_idx=%d/%d (voice=%s, lang=%s, len=%d): %s | texto=%r",
@@ -1444,6 +1500,7 @@ class KokoroTTSProvider(TTSProvider):
                 _apply_pcm_chunk_fade_and_trim(part, sample_rate, fade_ms=DEFAULT_CHUNK_FADE_MS)
                 for part in audio_parts
             ]
+        sample_rate = round(sample_rate * pitch_ratio)
         merged = np.concatenate(audio_parts)
         merged = normalize_float32_audio_headroom(merged)
         merged = np.clip(merged, -1.0, 1.0)
@@ -1482,6 +1539,7 @@ def build_tts_provider(
     pronunciation_overrides: dict[str, str] | None = None,
     job_dir: str | Path | None = None,
     pitch: str | None = None,
+    narrator: KokoroNarratorSettings | None = None,
 ) -> TTSProvider:
     """Factory centralizada para instanciar el proveedor TTS configurado en un canal."""
     normalized = provider_name.strip().lower()
@@ -1492,12 +1550,14 @@ def build_tts_provider(
             pronunciation_overrides=pronunciation_overrides,
             job_dir=job_dir,
             pitch=pitch,
+            narrator=narrator,
         )
     if normalized == "kokoro":
         return KokoroTTSProvider(
             language=language,
             pronunciation_overrides=pronunciation_overrides,
             job_dir=job_dir,
+            narrator=narrator,
         )
     if normalized in {"kokoro_local", "kokoro-local"}:
         return KokoroLocalProvider(

@@ -232,8 +232,8 @@ def test_archive_prompts_include_meta_ban_hook_continuity_and_historical_precisi
     assert "{{last_one_sentence}}" in regen
     assert "{{covered_facts}}" in regen
 
-    assert "15 a 25 segundos" in writer
-    assert "15 a 25 segundos" in outline
+    assert "25 a 40 segundos" in writer
+    assert "25 a 40 segundos" in outline
     assert "early 12th century" in fact_sheet
     assert "early 12th century" in writer
     assert "early 12th century" in regen

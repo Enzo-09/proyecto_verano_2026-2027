@@ -566,6 +566,7 @@ class StudioWorker:
         force: bool = False,
         pause_after_script: bool = False,
         from_stage: str | None = None,
+        ignore_stale_checkpoint: bool = False,
     ) -> list[str]:
         """Construye el comando monolítico de CLI (mantenido por retrocompatibilidad)."""
         cmd = [
@@ -586,6 +587,8 @@ class StudioWorker:
             cmd.extend(["--stop-after", "script"])
         if from_stage:
             cmd.extend(["--from-stage", from_stage])
+        if ignore_stale_checkpoint:
+            cmd.append("--ignore-stale-checkpoint")
         return cmd
 
     def build_stage_command(

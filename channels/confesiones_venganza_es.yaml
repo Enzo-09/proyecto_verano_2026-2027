@@ -1,114 +1,177 @@
 channel_id: confesiones_venganza_es
 name: Confesiones de Venganza
-tagline: "Confesiones en primera persona sobre traición, karma y justicia"
-description: "Confesiones e historias de venganza y karma estilo Reddit en primera persona (@Confesiones-de-Venganza-Reddit)."
-expected_youtube_handle: "@Confesiones-de-Venganza-Reddit"
+tagline: Confesiones en primera persona sobre traición, karma y justicia
+description: Confesiones e historias de venganza y karma estilo Reddit en primera
+  persona (@Confesiones-de-Venganza-Reddit).
+expected_youtube_handle: '@Confesiones-de-Venganza-Reddit'
 channel_mode: confesiones_venganza
 language: es
 niche: confesiones_venganza_reddit
-
 source:
   type: original
   subreddits: []
   min_score: 0
-  min_words: 2200
+  min_words: 2800
   max_age_days: null
-
 script:
-  # Calibrado a WPM efectivo en español narrativo ágil (~144 WPM con es-CO-GonzaloNeural @ 1.02x y pausas cortas)
-  target_duration_sec: 900
-  target_words: 2150
+  target_duration_sec: 1320
+  target_words: 3200
   wpm: 144.0
-  min_words: 1950
-  max_words: 2300
-  min_scenes: 8
-  max_scenes: 10
+  min_words: 2800
+  max_words: 3600
+  min_scenes: 6
+  max_scenes: 6
   banned_cliches:
-    - en el corazón de
-    - en lo que ahora llamamos
-    - evidencia convincente
-    - tejiendo un tapiz
-    - en última instancia
-    - un escalofriante recordatorio
-    - un testimonio silencioso
-    - sumergirse en el tapiz de
-    - el velo del misterio
-    - bálsamo para el alma
-    - abrazo acogedor
-    - un enigma envuelto en un misterio
-    - el silencio era ensordecedor
-    - escalofrío recorrió su espalda
-    - sigue siendo un misterio hasta hoy
-    - envuelto en misterio
-    - aquel fatídico día
-    - solo el tiempo lo dirá
+  - en el corazón de
+  - en lo que ahora llamamos
+  - evidencia convincente
+  - tejiendo un tapiz
+  - en última instancia
+  - un escalofriante recordatorio
+  - un testimonio silencioso
+  - sumergirse en el tapiz de
+  - el velo del misterio
+  - bálsamo para el alma
+  - abrazo acogedor
+  - un enigma envuelto en un misterio
+  - el silencio era ensordecedor
+  - escalofrío recorrió su espalda
+  - sigue siendo un misterio hasta hoy
+  - envuelto en misterio
+  - aquel fatídico día
+  - solo el tiempo lo dirá
+  - la noche era oscura
+  - sombras amenazantes
+  - ácido corrosivo en mi estómago
+  - acido corrosivo en mi estomago
+  - testigo mudo
+  - plan meticulosamente orquestado
+  - suspiro amargo
+  - esta maldición
+  - esta maldicion
+  - veneno silencioso
+  - sonrisa maquiavélica
+  - mirada gélida
+  - el silencio cortaba el aire
+  - arquitecto de mi venganza
+  - corazón destrozado en mil pedazos
+  - puñal en la espalda
   banned_names:
-    - Elena Vásquez
-    - Elena Vasquez
-    - Dr. Vance
-    - Mateo Vance
-    - Marcus Vance
-    - Vance
-    - Elías
-    - Elias
-    - Kael
-    - Aria
-  max_same_starter_ratio: 0.60
-  disable_historical_anchors: true
-  forbidden_topics:
-    - Titanic
-    - Tlatelolco
-    - Tratado de
-    - guerra mundial
-    - primera guerra
-    - segunda guerra
-    - imperio romano
-    - edad media
+  - Juan
+  - Juan Pérez
+  - Juan Perez
+  - Consultoría JR
+  - Consultoria JR
+  - Empresa X
+  - Compañía ABC
+  - Elena Vásquez
+  - Elena Vasquez
+  - Dr. Vance
+  - Mateo Vance
+  - Marcus Vance
+  - Vance
+  - Elías
+  - Elias
+  - Kael
+  - Aria
   forbidden_patterns:
-    - '\b(?:en|hacia|durante|desde)\s+(?:el\s+a[ñn]o\s+)?1[0-8]\d{2}\b'
-    - '\b(?:en|hacia|durante)\s+19[0-8]\d\b'
-    - '\bsiglo\s+(?:xx|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|viii|vii|vi|v|iv|iii|ii|i|1\d|20|[1-9])\b'
-    - '\b(?:seg[uú]n\s+los\s+historiadores|fuentes\s+enciclop[eé]dicas|registro\s+arqueol[oó]gico)\b'
-
+  - \b(?:en|hacia|durante|desde)\s+(?:el\s+a[ñn]o\s+)?1[0-8]\d{2}\b
+  - \b(?:en|hacia|durante)\s+19[0-8]\d\b
+  - \bsiglo\s+(?:xx|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|viii|vii|vi|v|iv|iii|ii|i|1\d|20|[1-9])\b
+  - \b(?:seg[uú]n\s+los\s+historiadores|fuentes\s+enciclop[eé]dicas|registro\s+arqueol[oó]gico)\b
+  forbidden_topics:
+  - Titanic
+  - Tlatelolco
+  - Tratado de
+  - guerra mundial
+  - primera guerra
+  - segunda guerra
+  - imperio romano
+  - edad media
+  max_same_starter_ratio: 0.6
+  min_dialogue_ratio: 0.22
+  narrative_tense: null
+  pov_mode: null
+  disable_historical_anchors: true
 llm:
   provider: openai
   model: null
-  temperature: 0.70
-  max_tokens: 4800
-
+  structured_model: null
+  prose_model: null
+  temperature: 0.7
+  max_tokens: 6000
+  num_ctx: null
 tts_provider: edge
 tts:
-  # Voz expresiva y narrativa en español latinoamericano (fallback offline Kokoro ONNX: em_alex @ 0.98x)
-  # Velocidad 1.02x + pausas ágiles estilo Reddit story: 250-400ms (oración), 350-500ms (párrafo) y 700-900ms (cambio de escena/giro)
   provider: edge
-  voice: es-CO-GonzaloNeural
-  speed: 1.02
+  voice: es-MX-JorgeNeural
+  speed: 1.05
+  pitch: null
   voice_pool: []
   voice_rotation: fixed
-  pacing_profile: archive_documentary
+  pacing_profile: audiobook
   sentence_pause_ms_range:
-    - 250
-    - 400
+  - 180
+  - 260
   paragraph_pause_ms_range:
-    - 350
-    - 500
+  - 450
+  - 600
   scene_pause_ms_range:
-    - 700
-    - 900
-
+  - 500
+  - 600
+  emphasis_pause_ms_range:
+  - 320
+  - 420
+  update_pause_ms_range:
+  - 450
+  - 600
+  chunk_words_range:
+  - 12
+  - 22
+  dialogue_speed_factor: 0.97
+  kokoro:
+    voice: null
+    voice_blend:
+      em_alex: 0.65
+      im_nicola: 0.35
+    speed: 1.08
+    pitch_semitones: 0.0
+    lang_variant: es-419
+    pronunciation_overrides:
+      Excel: Éksel
+      Gmail: Yímeil
+      Google: Gúguel
+      LinkedIn: Línkedin
+      Netflix: Nétflix
+      PayPal: Péipal
+      Reddit: Rédit
+      screenshot: scrínshot
+      Tinder: Tínder
+      Uber: Úber
+      WhatsApp: Uátsap
+      YouTube: Yutúb
+  pronunciation_overrides: {}
 audio:
   ambient_track: assets/music/demo_ambient.wav
-  ambient_db: -24.0
-  target_lufs: -15.0
-  target_voice_lufs: -15.0
-  music_gain_db_under_voice: -24.0
+  ambient_db: -25.0
+  target_lufs: -16.0
+  target_voice_lufs: -16.0
+  music_gain_db_under_voice: -12.5
   enable_ducking: true
-  voice_postprocess_profile: documentary_clear
+  voice_postprocess_profile: audiobook_clean
   flatten_music_dynamics: false
   ambient_bed_track: null
   ambient_bed_db: -34.0
-  music_style_hint: urban_noir_dramatic_tension
-
+  music_dir: assets/music/confesiones
+  music_mode: lofi
+  music_loop_crossfade_sec: 3.0
+  enable_title_intro: true
+  enable_intro_cta: false
+  intro_cta_text: Antes de empezar, suscríbete para nuevas historias todos los días.
+  enable_update_sfx: true
+  dialogue_voice_shift: true
+  secondary_voice: es-CO-SalomeNeural
+  music_style_hint: lofi_chill_instrumental
 visual:
   mode: atmosphere
   resolution: 1920x1080
@@ -116,33 +179,52 @@ visual:
   subtitles_enabled: true
   enable_subtitles: true
   burn_subtitles: true
-  subtitle_style: clean_bottom
+  subtitle_style: dastories_clean
   image_provider: null
+  loop_asset: null
   fallback_loop_asset: assets/loops/synthetic_dark_loop.mp4
+  gameplay_backgrounds_dir: assets/backgrounds/confesiones
+  gameplay_crop_margin_pct: 0.0
+  intro_card_enabled: true
+  intro_card_theme: light
   rotation_clip_count: 8
   crossfade_sec: 0.8
   doc_segment_min_sec: 10.0
   doc_segment_max_sec: 16.0
   enable_doc_overlays: false
+  sleep_dim_start_sec: 300.0
+  sleep_dim_end_sec: 600.0
+  sleep_dim_max_opacity: 0.55
   qa:
     enabled: true
     min_mean_luma: 6.0
     min_std_luma: 4.5
     min_entropy: 2.2
     expect_intro_card: true
+    intro_min_mean_diff: 3.0
+    intro_max_psnr: 34.0
+    intro_center_min_std: 6.0
+    intro_center_min_bright_ratio: 0.004
+    motion_min_mean_diff: 1.2
+    motion_max_psnr: 42.0
+    subtitle_band_top_ratio: 0.72
+    subtitle_band_bottom_ratio: 0.98
+    subtitle_min_contrast_std: 12.0
+    subtitle_min_bright_ratio: 0.003
+    expected_video_codec: h264
     expected_lufs: -16.0
     lufs_tolerance: 2.0
-
+    fps_tolerance: 1.0
 packaging:
-  thumbnail_template: templates/thumbnails/confesiones_venganza.html
+  thumbnail_template: templates/thumbnails/dastories_high_contrast.html
   brand_colors:
-    - "#12090D"
-    - "#DC2626"
-    - "#D4AF37"
+  - '#12090D'
+  - '#DC2626'
+  - '#D4AF37'
   default_tags:
-    - confesiones de venganza
-    - historias de reddit
-    - karma instantáneo
-    - venganza inteligente
-    - relatos en primera persona
-    - historias de traición y karma
+  - confesiones de venganza
+  - historias de reddit
+  - karma instantáneo
+  - venganza inteligente
+  - relatos en primera persona
+  - historias de traición y karma

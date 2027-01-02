@@ -46,6 +46,11 @@ script:
     - espectros silenciosos
     - silencio casi palpable
     - cala los huesos
+    - palpitar con vida propia
+    - latir con vida propia
+    - promesa y presagio entrelazados
+    - troncos retorcidos
+    - ojos ocultos acechando
   banned_names:
     - Elena Vásquez
     - Elena Vasquez
@@ -106,8 +111,8 @@ audio:
   enable_ducking: true
   voice_postprocess_profile: documentary_clear
   flatten_music_dynamics: false
-  ambient_bed_track: auto
-  ambient_bed_db: -32.0
+  ambient_bed_track: relatos_nocturnos
+  ambient_bed_db: -30.0
   music_style_hint: nocturnal_suspense_fog_minimal
 
 visual:

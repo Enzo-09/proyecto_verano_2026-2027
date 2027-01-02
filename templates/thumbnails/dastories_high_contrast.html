@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, height=720, initial-scale=1.0" />
+  <style>
+    :root {
+      --accent: {{accent_color}};
+      --hook-font-size: 84px;
+    }
+
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    html, body {
+      width: 1280px;
+      height: 720px;
+      overflow: hidden;
+      background: #080a0f;
+      font-family: "Liberation Sans", "DejaVu Sans", "Cantarell", sans-serif;
+    }
+
+    /* Zona de seguridad estricta: 20% inferior derecho libre para el reloj de YouTube */
+    .canvas {
+      position: relative;
+      width: 1280px;
+      height: 720px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 40px 260px 150px 64px;
+    }
+
+    /* Fondo dramático o captura de Minecraft shaders con blur ligero */
+    .bg-image {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center;
+      filter: blur(4px) contrast(1.18) saturate(1.20) brightness(0.84);
+      transform: scale(1.05);
+    }
+
+    /* Degradado oscuro en el lado del texto */
+    .bg-scrim {
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(
+        90deg,
+        rgba(0, 0, 0, 0.78) 0%,
+        rgba(0, 0, 0, 0.62) 52%,
+        rgba(0, 0, 0, 0.14) 100%
+      );
+    }
+
+    /* Badge discreto de identidad Reddit/Drama arriba a la izquierda */
+    .identity-badge {
+      position: relative;
+      z-index: 2;
+      align-self: flex-start;
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      padding: 8px 20px 8px 10px;
+      border-radius: 999px;
+      background: rgba(15, 17, 23, 0.88);
+      border: 2px solid rgba(255, 255, 255, 0.18);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+    }
+
+    .reddit-dot {
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      background: #FF4500;
+      color: #FFFFFF;
+      font-size: 18px;
+      font-weight: 900;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .badge-label {
+      color: #F3F4F6;
+      font-size: 20px;
+      font-weight: 900;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+    }
+
+    /* Bloque de texto gigante: máx 3 líneas, 78-92px (mínimo estricto 68px) */
+    .hook-wrap {
+      position: relative;
+      z-index: 2;
+      max-width: 940px;
+    }
+
+    .hook {
+      font-size: var(--hook-font-size);
+      font-weight: 900;
+      line-height: 1.08;
+      padding-top: 6px;
+      letter-spacing: -0.02em;
+      text-transform: uppercase;
+      color: #FFFFFF;
+      -webkit-text-stroke: 3px #000000;
+      paint-order: stroke fill;
+      text-shadow:
+        0 6px 0 #000000,
+        0 12px 28px rgba(0, 0, 0, 0.85);
+      display: -webkit-box;
+      -webkit-line-clamp: 5;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .hook-highlight {
+      color: var(--accent, #FFE600);
+    }
+  </style>
+</head>
+<body>
+  <div class="canvas">
+    <img class="bg-image" src="{{image_data_uri}}" alt="" />
+    <div class="bg-scrim"></div>
+    <div class="identity-badge">
+      <span class="reddit-dot">r/</span>
+      <span class="badge-label">{{subtitle_badge}}</span>
+    </div>
+    <div class="hook-wrap">
+      <h1 class="hook" id="hook-text" aria-label="{{hook_text}}">{{hook_html}}</h1>
+    </div>
+  </div>
+</body>
+</html>

@@ -17,6 +17,7 @@ OFFENDING SENTENCE TO REWRITE (rewrite ONLY this single sentence):
 RULES:
 - Rewrite ONLY the single offending sentence in {{language}}, keeping the same factual meaning, tone, and approximate length.
 - NEVER use any forbidden cliché, duplicated sentence, or phrase listed above.
+- If ISSUE TYPE is `confession_filler_prose`, drop the weather, smell, scenery or family backstory and keep only the fact that moves the story. A much shorter sentence is fine.
 - Do NOT return the context sentence or extra sentences — return ONLY the single rewritten replacement sentence inside `"narration_text"`.
 - Output ONLY valid JSON:
 {

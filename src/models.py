@@ -31,8 +31,17 @@ ChannelMode = Literal[
 VisualMode = Literal["scenes", "atmosphere"]
 TTSProviderType = Literal["edge", "kokoro", "elevenlabs", "openai"]
 VoiceRotationMode = Literal["fixed", "round_robin", "random"]
-TTSPacingProfile = Literal["auto", "sleep_history", "archive_documentary", "uniform"]
-VoicePostProcessProfile = Literal["auto", "sleep_warm", "documentary_clear", "edge_broadcast", "none"]
+TTSPacingProfile = Literal["auto", "sleep_history", "archive_documentary", "audiobook", "uniform"]
+VoicePostProcessProfile = Literal[
+    "auto",
+    "sleep_warm",
+    "documentary_clear",
+    "edge_broadcast",
+    "audiobook_clean",
+    "none",
+]
+MusicMode = Literal["default", "lofi", "none"]
+IntroCardTheme = Literal["light", "dark"]
 FactSheetEntityType = Literal["person", "ship", "place", "institution", "event"]
 ToneProfile = Literal["calm_sleep", "investigative_documentary"]
 NarrativeTense = Literal["past", "present"]
@@ -325,6 +334,13 @@ class StoryBibleSceneOutlineItem(StrictModel):
         return sanitize_placeholder_date(value) if value is not None else None
 
 
+class CastEntity(StrictModel):
+    """Fila de la tabla de entidades de `CastBible`: una persona o empresa con un único rol en la historia."""
+
+    name: NonBlankStr
+    role: Literal["protagonista", "antagonista", "empleador", "cliente", "tercero"]
+
+
 class CastBible(StrictModel):
     """Ficha compacta de continuidad de elenco y roles para `confesiones_venganza` (`runs/{job_id}/02a_cast_bible.json`)."""
 
@@ -334,6 +350,7 @@ class CastBible(StrictModel):
     antagonist_relation: NonBlankStr
     supporting_characters: list[NonBlankStr] = Field(default_factory=list, max_length=4)
     core_asset_or_conflict: NonBlankStr
+    entities: list[CastEntity] = Field(default_factory=list, max_length=12)
     scene_beats: list[NonBlankStr] = Field(default_factory=list)
 
 
@@ -375,8 +392,10 @@ class ContemporaryOutlineBlock(StrictModel):
     title: NonBlankStr
     target_words: int = Field(ge=50)
     purpose: BlockPurpose
+    time_anchor: NonBlankStr | None = None
     beats: list[NonBlankStr] = Field(min_length=1)
     exclusive_facts: list[NonBlankStr] = Field(default_factory=list)
+    foreshadowing_clues: list[NonBlankStr] = Field(default_factory=list)
     do_not_reveal_yet: list[NonBlankStr] = Field(default_factory=list)
 
 
@@ -384,11 +403,13 @@ class ContemporaryConfessionOutline(StrictModel):
     """Outline JSON contemporáneo minimalista para `confesiones_venganza` (sin Story Bible histórica ni campos de años/época)."""
 
     working_topic: NonBlankStr
+    premise_archetype: NonBlankStr | None = None
     setting: NonBlankStr
     core_angle: NonBlankStr
     characters: list[NonBlankStr] = Field(min_length=1)
     relationship: NonBlankStr
     conflict: NonBlankStr
+    timeline: list[NonBlankStr] = Field(default_factory=list)
     relative_timeline: list[NonBlankStr] = Field(default_factory=list)
     modern_props: list[NonBlankStr] = Field(default_factory=list)
     visual_anchors: list[NonBlankStr] = Field(min_length=1)
@@ -433,14 +454,19 @@ class ScriptBlueprint(StrictModel):
     blocks: list[BlueprintBlock] = Field(min_length=1)
 
 
-class BlockWriterOutput(StrictModel):
-    """Salida JSON estructurada por bloque generada por `01b_block_writer.md`."""
+class ContemporaryBlockWriterOutput(StrictModel):
+    """Salida JSON por bloque en `confesiones_venganza` (sin tarjetas de evidencia ni estado físico de sueño)."""
 
     narration_text: NonBlankStr
     updated_rolling_summary: NonBlankStr
     updated_active_props_and_setting: NonBlankStr
     new_facts_or_names_introduced: list[str] = Field(default_factory=list)
     used_imagery: list[str] = Field(default_factory=list)
+
+
+class BlockWriterOutput(ContemporaryBlockWriterOutput):
+    """Salida JSON estructurada por bloque generada por `01b_block_writer.md`."""
+
     evidence_bullets: list[NonBlankStr] = Field(default_factory=list)
     world_state: SleepWorldState | None = None
 
@@ -553,6 +579,10 @@ class AudioManifest(StrictModel):
     master_audio_path: NonBlankStr
     duration_sec: float = Field(gt=0)
     lufs_measured: float = Field(le=0.0)
+    selected_music_file: NonBlankStr | None = None
+    title_intro_end_ms: int | None = Field(default=None, ge=0)
+    hook_end_sec: float | None = Field(default=None, ge=0.0)
+    update_timestamps: list[tuple[float, float]] = Field(default_factory=list)
     scene_timings: list[SceneTiming] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -658,6 +688,7 @@ class MetadataDocument(StrictModel):
     tags: list[NonBlankStr] = Field(default_factory=list)
     thumbnail_eyebrow: NonBlankStr | None = None
     thumbnail_hook: NonBlankStr | None = None
+    thumbnail_highlight_span: NonBlankStr | None = None
     thumbnail_hooks: list[NonBlankStr] = Field(default_factory=list)
     thumbnail_anchor_entities: list[NonBlankStr] = Field(default_factory=list)
     thumbnail_bg_prompt: NonBlankStr | None = None
@@ -665,6 +696,7 @@ class MetadataDocument(StrictModel):
     thumbnail_params: ThumbnailParams | None = None
     thumbnail_variants: list[ThumbnailVariantMeta] = Field(default_factory=list)
     selected_thumbnail_index: int = Field(default=0, ge=0)
+    selected_music_file: NonBlankStr | None = None
     youtube_video_id: NonBlankStr | None = None
 
     @model_validator(mode="after")
@@ -730,6 +762,7 @@ class ScriptConfig(StrictModel):
     forbidden_patterns: list[str] = Field(default_factory=list)
     forbidden_topics: list[str] = Field(default_factory=list)
     max_same_starter_ratio: float = Field(default=0.4, ge=0.0, le=1.0)
+    min_dialogue_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
     narrative_tense: NarrativeTense | None = None
     pov_mode: SleepPOVMode | None = None
     disable_historical_anchors: bool = False
@@ -748,6 +781,32 @@ class ScriptConfig(StrictModel):
         return self
 
 
+class KokoroVoiceConfig(StrictModel):
+    """Voz local (Kokoro ONNX) equivalente a la voz de Edge del canal: una voz simple o un blend ponderado."""
+
+    voice: NonBlankStr | None = None
+    voice_blend: dict[NonBlankStr, Annotated[float, Field(gt=0.0, le=1.0)]] = Field(default_factory=dict)
+    speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    pitch_semitones: float = Field(default=0.0, ge=-3.0, le=3.0)
+    lang_variant: Literal["es", "es-419"] | None = None
+    pronunciation_overrides: dict[NonBlankStr, NonBlankStr] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_voice_source(self) -> KokoroVoiceConfig:
+        if (self.voice is None) == (not self.voice_blend):
+            raise ValueError("Definí exactamente uno: `voice` o `voice_blend`.")
+        if self.voice_blend and len(self.voice_blend) < 2:
+            raise ValueError("`voice_blend` necesita al menos 2 voces; para una sola usá `voice`.")
+        return self
+
+    @property
+    def voice_spec(self) -> str:
+        """ID de voz que entiende `KokoroTTSProvider` (`em_alex` o `blend:em_alex=0.65,im_nicola=0.35`)."""
+        if self.voice is not None:
+            return self.voice
+        return "blend:" + ",".join(f"{name}={weight:g}" for name, weight in self.voice_blend.items())
+
+
 class TTSConfig(StrictModel):
     """Configuración del proveedor TTS de un canal."""
 
@@ -761,6 +820,11 @@ class TTSConfig(StrictModel):
     sentence_pause_ms_range: tuple[int, int] | None = None
     paragraph_pause_ms_range: tuple[int, int] | None = None
     scene_pause_ms_range: tuple[int, int] | None = None
+    emphasis_pause_ms_range: tuple[int, int] | None = None
+    update_pause_ms_range: tuple[int, int] | None = None
+    chunk_words_range: tuple[int, int] | None = None
+    dialogue_speed_factor: float = Field(default=1.0, ge=0.85, le=1.15)
+    kokoro: KokoroVoiceConfig | None = None
     pronunciation_overrides: dict[NonBlankStr, NonBlankStr] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -772,6 +836,8 @@ class TTSConfig(StrictModel):
             "sentence_pause_ms_range",
             "paragraph_pause_ms_range",
             "scene_pause_ms_range",
+            "emphasis_pause_ms_range",
+            "update_pause_ms_range",
         ):
             pause_range = getattr(self, field_name)
             if pause_range is not None:
@@ -780,7 +846,29 @@ class TTSConfig(StrictModel):
                     raise ValueError(
                         f"`{field_name}` debe cumplir 0 <= min_ms <= max_ms <= 10000; recibido: {pause_range}."
                     )
+        if self.chunk_words_range is not None:
+            min_words, max_words = self.chunk_words_range
+            if not 3 <= min_words < max_words <= 60:
+                raise ValueError(
+                    f"`chunk_words_range` debe cumplir 3 <= min < max <= 60; recibido: {self.chunk_words_range}."
+                )
         return self
+
+    @property
+    def uses_local_voice(self) -> bool:
+        """`True` si el motor es Kokoro pero `voice` es de Edge: manda el bloque `kokoro` del canal.
+
+        Una voz de Kokoro elegida a mano (por ejemplo, desde el Studio) tiene prioridad sobre el bloque.
+        """
+        return self.provider == "kokoro" and self.kokoro is not None and self.voice.lower().endswith("neural")
+
+    @property
+    def effective_voice(self) -> str:
+        return self.kokoro.voice_spec if self.uses_local_voice and self.kokoro else self.voice
+
+    @property
+    def effective_speed(self) -> float:
+        return self.kokoro.speed if self.uses_local_voice and self.kokoro else self.speed
 
 
 class AudioConfig(StrictModel):
@@ -796,6 +884,15 @@ class AudioConfig(StrictModel):
     flatten_music_dynamics: bool | None = None
     ambient_bed_track: NonBlankStr | None = None
     ambient_bed_db: float = Field(default=-34.0, le=0.0)
+    music_dir: NonBlankStr | None = None
+    music_mode: MusicMode | None = "default"
+    music_loop_crossfade_sec: float = Field(default=3.0, ge=0.0, le=10.0)
+    enable_title_intro: bool = False
+    enable_intro_cta: bool = False
+    intro_cta_text: NonBlankStr | None = None
+    enable_update_sfx: bool = False
+    dialogue_voice_shift: bool = False
+    secondary_voice: NonBlankStr | None = None
     music_style_hint: NonBlankStr | None = None
 
     @property
@@ -874,6 +971,10 @@ class VisualConfig(StrictModel):
     image_provider: NonBlankStr | None = None
     loop_asset: NonBlankStr | None = None
     fallback_loop_asset: NonBlankStr | None = None
+    gameplay_backgrounds_dir: NonBlankStr | None = None
+    gameplay_crop_margin_pct: float = Field(default=0.0, ge=0.0, le=0.15)
+    intro_card_enabled: bool = False
+    intro_card_theme: IntroCardTheme = "dark"
     rotation_clip_count: int | None = Field(default=None, ge=1, le=20)
     crossfade_sec: float = Field(default=1.5, ge=0.0, le=6.0)
     doc_segment_min_sec: float = Field(default=6.5, ge=3.0, le=18.0)

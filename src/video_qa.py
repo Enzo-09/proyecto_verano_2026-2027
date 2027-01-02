@@ -1024,3 +1024,86 @@ def verify_video_visual_qa(
             log.info("  [PASS] %s: %s", chk.name, chk.summary)
 
     return report
+
+
+_PRE_PUBLISH_DANGLING_TAIL_RE = re.compile(
+    r"(?:\.\.\.|…|\b(?:de|del|en|el|la|los|las|al|por|para|con|of|in|on|at|to|for|with|the|a|an))\s*$",
+    re.IGNORECASE,
+)
+_PRE_PUBLISH_INTERNAL_CHAPTER_RE = re.compile(
+    r"^(?:(?:1\d{3}|20\d{2})\s*[:–—-]\s*)?"
+    r"(?:compound\s+record|archive\s+record|evidence\s+file|case\s+file|scene|section|block|segment)\s*(?:#|no\.?\s*)?\d*\b",
+    re.IGNORECASE,
+)
+
+
+def run_pre_publish_visual_text_qa(
+    *,
+    rendered_texts: Sequence[str] = (),
+    quote_card_texts: Sequence[str] = (),
+    evidence_card_texts: Sequence[str] = (),
+    chapter_titles: Sequence[str] = (),
+    thumbnail_eyebrow: str | None = None,
+    thumbnail_hook: str | None = None,
+) -> dict[str, Any]:
+    """Chequeo automático Pre-Publish QA visual sobre textos renderizados en placas, tarjetas, miniaturas y capítulos.
+
+    Falla rápido (`passed=False`) si detecta:
+    - `truncated_or_dangling_text`: strings truncados (`...`) o terminados en preposición/artículo (`Verano de`).
+    - `duplicate_card_text`: repetición exacta de texto en más de 1 tarjeta de cita o ficha de evidencia.
+    - `internal_chapter_placeholder`: placeholders o nombres internos filtrados en capítulos (`Compound Record`, `Scene `, `Section `).
+    """
+    issues_by_rule: dict[str, list[str]] = {
+        "truncated_or_dangling_text": [],
+        "duplicate_card_text": [],
+        "internal_chapter_placeholder": [],
+    }
+
+    # 1. Textos truncados o terminados en preposición/artículo colgante
+    all_visible_texts: list[tuple[str, str]] = [(f"plate[{i + 1}]", t) for i, t in enumerate(rendered_texts) if t and t.strip()]
+    if thumbnail_eyebrow and thumbnail_eyebrow.strip():
+        all_visible_texts.append(("thumbnail_eyebrow", thumbnail_eyebrow))
+    if thumbnail_hook and thumbnail_hook.strip():
+        all_visible_texts.append(("thumbnail_hook", thumbnail_hook))
+
+    for source_lbl, raw_txt in all_visible_texts:
+        cleaned = " ".join(raw_txt.strip().split())
+        if _PRE_PUBLISH_DANGLING_TAIL_RE.search(cleaned):
+            issues_by_rule["truncated_or_dangling_text"].append(
+                f"{source_lbl}: texto truncado o terminado en preposición/artículo ({cleaned!r})."
+            )
+
+    # 2. Repetición exacta de texto en > 1 quote card o ficha de evidencia
+    def _check_dups(label: str, items: Sequence[str]) -> None:
+        seen: dict[str, int] = {}
+        for raw in items:
+            norm = " ".join((raw or "").strip().split()).casefold()
+            if not norm:
+                continue
+            seen[norm] = seen.get(norm, 0) + 1
+            if seen[norm] == 2:
+                issues_by_rule["duplicate_card_text"].append(
+                    f"{label}: texto repetido exactamente en más de 1 tarjeta ({raw.strip()!r})."
+                )
+
+    _check_dups("quote_card", quote_card_texts)
+    _check_dups("evidence_card", evidence_card_texts)
+
+    # 3. Placeholders o nombres internos filtrados en capítulos
+    for idx, raw_ch in enumerate(chapter_titles, start=1):
+        ch = " ".join((raw_ch or "").strip().split())
+        if not ch:
+            continue
+        if _PRE_PUBLISH_INTERNAL_CHAPTER_RE.match(ch):
+            issues_by_rule["internal_chapter_placeholder"].append(
+                f"chapter[{idx}]: nombre interno/placeholder filtrado ({ch!r})."
+            )
+
+    grouped_non_empty = {rule: msgs for rule, msgs in issues_by_rule.items() if msgs}
+    total_issues = sum(len(msgs) for msgs in grouped_non_empty.values())
+    return {
+        "passed": total_issues == 0,
+        "status": "PASS" if total_issues == 0 else "FAIL",
+        "total_issues": total_issues,
+        "issues_by_rule": grouped_non_empty,
+    }

@@ -27,6 +27,8 @@
     "network_topology": "NETWORK TOPOLOGY",
     "seismic_trace": "SEISMIC TRACE",
     "signal_trace": "SIGNAL TRACE",
+    "chronology_strip": "CHRONOLOGY LOG",
+    "telegram_transcript": "TELEGRAPH DISPATCH",
     "evidence_card_page_title": "Evidence Card",
     "chapters_header": "Chapters:",
     "chapter_intro": "Introduction",

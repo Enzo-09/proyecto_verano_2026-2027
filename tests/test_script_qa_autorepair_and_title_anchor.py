@@ -1040,7 +1040,7 @@ def test_scene1_documentary_golden_hook_rule_in_prompt_and_validator() -> None:
 
     writer_prompt = (REPO_ROOT / "prompts" / "01b_block_writer_archive.md").read_text(encoding="utf-8")
     regen_prompt = (REPO_ROOT / "prompts" / "01h_regenerate_scene_archive.md").read_text(encoding="utf-8")
-    assert "REGLA DE ORO — HOOK DE ESCENA 1" in writer_prompt
+    assert "REGLA DE ORO — HOOK *IN MEDIA RES* DE ESCENA 1" in writer_prompt
     assert "GOLDEN RULE FOR SCENE 1 HOOK" in regen_prompt
 
     # Frase de cierre/conclusión en Escena 1

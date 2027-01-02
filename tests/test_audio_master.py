@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from src.audio_master import (
+    MASTER_SAMPLE_RATE,
     MASTER_AUDIO_FILENAME,
     VOICE_CLEAN_FILENAME,
     SceneAudioClip,
@@ -49,12 +50,12 @@ def _write_tone_wav(
     return path
 
 
-def _assert_standard_wav(path: Path) -> None:
+def _assert_standard_wav(path: Path, *, sample_rate: int = TTS_SAMPLE_RATE) -> None:
     assert path.is_file()
     with wave.open(str(path), "rb") as wf:
         assert wf.getnchannels() == TTS_CHANNELS
         assert wf.getsampwidth() == 2
-        assert wf.getframerate() == TTS_SAMPLE_RATE
+        assert wf.getframerate() == sample_rate
         assert wf.getnframes() > 0
 
 
@@ -168,7 +169,7 @@ def test_master_audio_with_looped_ambient(tmp_path: Path, demo_ambient_dir: Path
         two_pass=two_pass,
     )
 
-    _assert_standard_wav(master_wav)
+    _assert_standard_wav(master_wav, sample_rate=MASTER_SAMPLE_RATE)
     assert result.ambient_used == demo_ambient_dir / "demo_ambient.wav"
     assert result.duration_sec == pytest.approx(1.6, abs=0.05)
     assert result.lufs_measured <= 0.0
@@ -195,7 +196,7 @@ def test_master_audio_without_ambient_warns_and_validates_manifest(
             logger=logger,
         )
 
-    _assert_standard_wav(master_wav)
+    _assert_standard_wav(master_wav, sample_rate=MASTER_SAMPLE_RATE)
     assert result.ambient_used is None
     assert any("no encontrada" in rec.message for rec in caplog.records)
 
@@ -250,7 +251,7 @@ def test_master_audio_ducking_and_ebur128_no_clipping(tmp_path: Path, demo_ambie
         ambient_dir=demo_ambient_dir,
         two_pass=False,
     )
-    _assert_standard_wav(master_wav)
+    _assert_standard_wav(master_wav, sample_rate=MASTER_SAMPLE_RATE)
     integrated, true_peak = measure_ebur128(master_wav)
     assert integrated is not None
     assert -18.0 <= integrated <= -12.0
@@ -438,7 +439,7 @@ def test_voice_postprocess_filter_and_sleep_vs_doc_master_mix(tmp_path: Path, de
         ambient_dir=demo_ambient_dir,
         two_pass=False,
     )
-    _assert_standard_wav(sleep_master)
+    _assert_standard_wav(sleep_master, sample_rate=MASTER_SAMPLE_RATE)
     integrated_s, peak_s = measure_ebur128(sleep_master)
     assert integrated_s is not None and -20.0 <= integrated_s <= -12.0
     assert peak_s is not None and peak_s <= -0.5
@@ -459,7 +460,7 @@ def test_voice_postprocess_filter_and_sleep_vs_doc_master_mix(tmp_path: Path, de
         ambient_dir=demo_ambient_dir,
         two_pass=False,
     )
-    _assert_standard_wav(doc_master)
+    _assert_standard_wav(doc_master, sample_rate=MASTER_SAMPLE_RATE)
     integrated_d, peak_d = measure_ebur128(doc_master)
     assert integrated_d is not None and -19.0 <= integrated_d <= -11.0
     assert peak_d is not None and peak_d <= -0.5
@@ -477,7 +478,7 @@ def test_voice_postprocess_filter_and_sleep_vs_doc_master_mix(tmp_path: Path, de
         ambient_dir=demo_ambient_dir,
         two_pass=False,
     )
-    _assert_standard_wav(bed_only_master)
+    _assert_standard_wav(bed_only_master, sample_rate=MASTER_SAMPLE_RATE)
     assert res_bed.ambient_used is None
     assert res_bed.duration_sec == pytest.approx(1.5, abs=0.05)
 
@@ -566,7 +567,7 @@ def test_documentary_ducking_strength_and_sleep_ambient_bed_features(tmp_path: P
         ambient_bed_db=-28.0,
         two_pass=False,
     )
-    _assert_standard_wav(fire_master)
+    _assert_standard_wav(fire_master, sample_rate=MASTER_SAMPLE_RATE)
     integrated, peak = measure_ebur128(fire_master)
     assert integrated is not None and -20.0 <= integrated <= -12.0
     assert peak is not None and peak <= -0.5
@@ -575,7 +576,7 @@ def test_documentary_ducking_strength_and_sleep_ambient_bed_features(tmp_path: P
     # 4. Archivo de cama ambiental loopeado con crossfade (tile de duración D - xfade)
     short_bed = _write_tone_wav(tmp_path / "short_bed.wav", duration_sec=0.9, freq_hz=180.0, amplitude=0.15)
     tile = build_crossfaded_loop_tile(short_bed, tmp_path / "tile.wav", crossfade_sec=0.25)
-    _assert_standard_wav(tile)
+    _assert_standard_wav(tile, sample_rate=MASTER_SAMPLE_RATE)
     tile_dur = get_audio_duration_sec(tile)
     assert tile_dur == pytest.approx(0.65, abs=0.05)
 
@@ -590,5 +591,5 @@ def test_documentary_ducking_strength_and_sleep_ambient_bed_features(tmp_path: P
         ambient_bed_crossfade_sec=0.25,
         two_pass=False,
     )
-    _assert_standard_wav(file_bed_master)
+    _assert_standard_wav(file_bed_master, sample_rate=MASTER_SAMPLE_RATE)
     assert res_file_bed.duration_sec == pytest.approx(2.0, abs=0.05)

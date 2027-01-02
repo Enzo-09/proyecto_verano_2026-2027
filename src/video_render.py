@@ -12,12 +12,15 @@ Todas las invocaciones a `ffmpeg` y `ffprobe` pasan por `run_cmd()` de `src/util
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import random
 import re
+import subprocess
 import tempfile
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -44,10 +47,12 @@ from src.visual_scenes import (
     classify_documentary_shot,
     classify_sleep_scene_visual_type,
     collect_future_only_spoiler_terms,
+    evidence_card_content_signature,
     extract_distinct_timeline_entries,
     extract_documentary_overlay,
     extract_map_place_labels,
     extract_primary_quote,
+    extract_quote_highlight_phrase,
     filter_timeline_entries_without_spoilers,
     get_compatible_shot_types,
     has_real_numeric_data,
@@ -57,6 +62,7 @@ from src.visual_scenes import (
     normalize_environment,
     render_confesiones_intro_card,
     render_confesiones_scene_plate,
+    render_confesiones_update_separator_png,
     render_documentary_overlay_png,
     render_documentary_plate,
     render_relatos_atmosphere_plate,
@@ -82,6 +88,8 @@ _HEADERED_DOC_PLATES: frozenset[str] = frozenset(
         "atmospheric_chart",
         "radar_sonar_grid",
         "quote_highlight",
+        "chronology_strip",
+        "telegram_transcript",
     }
 )
 
@@ -114,6 +122,7 @@ MAX_XFADE_CHUNK_SIZE = 8
 DEFAULT_ZOOM_MAX = 1.08
 DEFAULT_UPSCALE_FACTOR = 2
 DEFAULT_AUDIO_BITRATE = "192k"
+DEFAULT_AUDIO_SAMPLE_RATE = "48000"
 
 _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 
@@ -605,6 +614,8 @@ def concat_video_clips(
                 "aac",
                 "-b:a",
                 DEFAULT_AUDIO_BITRATE,
+                "-ar",
+                DEFAULT_AUDIO_SAMPLE_RATE,
                 "-shortest",
             ]
         )
@@ -1614,7 +1625,7 @@ def _xfade_segment_group(
         ]
     )
     if include_audio and audio_idx is not None:
-        cmd.extend(["-c:a", "aac", "-b:a", DEFAULT_AUDIO_BITRATE, "-shortest"])
+        cmd.extend(["-c:a", "aac", "-b:a", DEFAULT_AUDIO_BITRATE, "-ar", DEFAULT_AUDIO_SAMPLE_RATE, "-shortest"])
     else:
         cmd.append("-an")
     cmd.extend(["-movflags", "+faststart", str(tmp_dst)])
@@ -1726,6 +1737,676 @@ def _compose_crossfaded_segments(
         return out_path
 
 
+GAMEPLAY_BACKGROUND_EXTENSIONS: tuple[str, ...] = (".mp4", ".mov", ".mkv", ".webm")
+CONFESIONES_GAMEPLAY_EQ_VIGNETTE_FILTER = "eq=brightness=-0.04:contrast=1.05,vignette"
+CONFESIONES_UPDATE_SEPARATOR_DURATION_SEC = 1.6
+CONFESIONES_GAMEPLAY_XFADE_SEC = 0.35
+# Cambio de plano dentro de un clip (cueva -> mapa de día): los cortes reales puntúan >= 17 y el movimiento normal < 15
+CONFESIONES_GAMEPLAY_HARD_CUT_THRESHOLD = 15.0
+CONFESIONES_GAMEPLAY_CUT_SCAN_WORKERS = 4
+CONFESIONES_INTRO_FADE_IN_SEC = 0.25
+CONFESIONES_INTRO_SCALE_IN_START = 0.94
+CONFESIONES_GAMEPLAY_SEGMENT_MIN_SEC = 35.0
+CONFESIONES_GAMEPLAY_SEGMENT_MAX_SEC = 45.0
+# Inicio y final de cada clip que nunca se usan (menús, fundidos, diferencia entre contenedor y pista de video)
+CONFESIONES_GAMEPLAY_CLIP_EDGE_SEC = 3.0
+CONFESIONES_GAMEPLAY_CLIP_EDGE_RATIO = 0.05
+# Material extra leído tras cada crossfade: absorbe el redondeo a cuadros sin dejar huecos
+CONFESIONES_GAMEPLAY_READ_GUARD_SEC = 0.1
+CONFESIONES_GAMEPLAY_MIN_SPAN_SEC = 1.0
+# Tramos por comando FFmpeg (33 tramos = 22 min usan ~2 GB de RAM); los grupos extra se unen sin recodificar
+CONFESIONES_GAMEPLAY_MAX_SEGMENTS_PER_CMD = 40
+CONFESIONES_UPDATE_FADE_IN_SEC = 0.20
+CONFESIONES_UPDATE_FADE_OUT_SEC = 0.25
+CONFESIONES_UPDATE_SLIDE_PX = 28
+CONFESIONES_UPDATE_MIN_VISIBLE_SEC = 0.8
+
+CONFESIONES_GAMEPLAY_GUIDELINES: str = (
+    "Requisitos para fondos de gameplay en `assets/backgrounds/confesiones/`: "
+    "clips de Minecraft parkour 1080p60 (1920x1080, >= 50-60 fps) SIN HUD, SIN barra de inventario, "
+    "SIN carteles de servidor ni textos flotantes ('Double Jump', 'Speed Boost', etc.). "
+    "Si un clip tiene texto residual en bordes, activar `visual.gameplay_crop_margin_pct` (ej. 0.06)."
+)
+
+_HUD_BANNER_FILENAME_RE = re.compile(
+    r"(?:hud|double[_ -]?jump|speed[_ -]?boost|server[_ -]?text|watermark|overlay)",
+    re.IGNORECASE,
+)
+
+
+def validate_gameplay_background_clip(
+    clip_path: str | Path,
+    *,
+    logger: Any = None,
+) -> list[str]:
+    """Valida calidad de un clip de gameplay (1080p60 sin HUD ni carteles de servidor) vía `ffprobe`."""
+    path = Path(clip_path)
+    warnings_list: list[str] = []
+    if not path.is_file():
+        return [f"Clip de gameplay no encontrado: {path}"]
+    if _HUD_BANNER_FILENAME_RE.search(path.stem):
+        warnings_list.append(
+            f"Nombre de archivo sugiere HUD/texto flotante prohibido ({path.name}). "
+            "Usa clips limpios sin HUD ni carteles de servidor."
+        )
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height,r_frame_rate",
+        "-of",
+        "json",
+        str(path),
+    ]
+    try:
+        res = run_cmd(cmd, logger=logger)
+        payload = json.loads(res.stdout or "{}")
+        streams = payload.get("streams") or []
+        if streams:
+            st = streams[0]
+            w = int(st.get("width") or 0)
+            h = int(st.get("height") or 0)
+            if w < 1920 or h < 1080:
+                warnings_list.append(
+                    f"Resolución inferior a 1080p en {path.name} ({w}x{h}; se recomienda 1920x1080)."
+                )
+            rate_str = str(st.get("r_frame_rate") or "0/1")
+            if "/" in rate_str:
+                num, den = rate_str.split("/", 1)
+                fps_val = float(num) / max(1.0, float(den))
+            else:
+                fps_val = float(rate_str)
+            if fps_val < 50.0:
+                warnings_list.append(
+                    f"Framerate inferior a 60fps en {path.name} ({fps_val:.1f} fps; se recomienda 1080p60)."
+                )
+    except Exception as exc:
+        warnings_list.append(f"No se pudo inspeccionar metadata de {path.name} con ffprobe: {exc}")
+    return warnings_list
+
+
+def list_gameplay_background_clips(backgrounds_dir: str | Path | None) -> list[Path]:
+    """Lista clips de gameplay válidos dentro de la carpeta configurada del canal (ver `CONFESIONES_GAMEPLAY_GUIDELINES`)."""
+    if not backgrounds_dir:
+        return []
+    folder = Path(backgrounds_dir)
+    if not folder.is_dir():
+        return []
+    return [
+        p
+        for p in sorted(folder.iterdir(), key=lambda x: x.name.lower())
+        if p.is_file() and p.suffix.lower() in GAMEPLAY_BACKGROUND_EXTENSIONS
+    ]
+
+
+def select_validated_gameplay_background_clips(
+    backgrounds_dir: str | Path | None,
+    *,
+    logger: Any = None,
+) -> list[Path]:
+    """Lista y valida los clips de gameplay (1080p60 sin HUD ni carteles de servidor).
+
+    Prioriza clips que pasan `validate_gameplay_background_clip` sin advertencias; si existen
+    clips limpios, descarta aquellos con HUD/texto flotante en el nombre. Si todos presentan
+    advertencias, emite los avisos junto a `CONFESIONES_GAMEPLAY_GUIDELINES` y devuelve la lista
+    disponible como fallback seguro.
+    """
+    log = logger or get_logger(__name__)
+    candidates = list_gameplay_background_clips(backgrounds_dir)
+    if not candidates:
+        return []
+
+    clean_clips: list[Path] = []
+    non_hud_clips: list[Path] = []
+    for clip in candidates:
+        issues = validate_gameplay_background_clip(clip, logger=log)
+        if not issues:
+            clean_clips.append(clip)
+            non_hud_clips.append(clip)
+            continue
+        for issue in issues:
+            log.warning("Gameplay QA (%s): %s", clip.name, issue)
+        if not _HUD_BANNER_FILENAME_RE.search(clip.stem):
+            non_hud_clips.append(clip)
+
+    if clean_clips:
+        return clean_clips
+    log.warning("%s", CONFESIONES_GAMEPLAY_GUIDELINES)
+    return non_hud_clips or candidates
+
+
+def extract_confesiones_update_timestamps(
+    script: ScriptDocument | None,
+    audio_manifest: AudioManifest | None,
+) -> list[tuple[float, str]]:
+    """Devuelve `[(start_sec, label)]` para cada escena donde comienza una ACTUALIZACIÓN del guion."""
+    if script is None or audio_manifest is None:
+        return []
+    timing_by_scene = {t.scene_id: t for t in audio_manifest.scene_timings}
+    updates: list[tuple[float, str]] = []
+    update_num = 1
+    for scene in script.scenes:
+        title = (scene.chapter_title or "").strip()
+        text_head = (scene.narration_text or "").strip()[:120]
+        if re.search(r"\bactualizaci[oó]n\b", f"{title} {text_head}", re.IGNORECASE):
+            timing = timing_by_scene.get(scene.scene_id)
+            if timing is None:
+                continue
+            start_sec = timing.start_ms / 1000.0
+            if start_sec < 6.0:
+                continue
+            label = (
+                "ACTUALIZACIÓN FINAL"
+                if re.search(r"\bactualizaci[oó]n\s+final\b", f"{title} {text_head}", re.IGNORECASE)
+                else f"ACTUALIZACIÓN {update_num}"
+            )
+            updates.append((start_sec, label))
+            update_num += 1
+    return updates
+
+
+@dataclass(frozen=True, slots=True)
+class GameplaySegment:
+    """Tramo de un clip de gameplay: se lee `[start_sec, start_sec + read_sec]` y se ve durante `span_sec`."""
+
+    clip: Path
+    start_sec: float
+    span_sec: float
+    read_sec: float
+
+
+def _confesiones_gameplay_read_sec(span_sec: float) -> float:
+    return span_sec + CONFESIONES_GAMEPLAY_XFADE_SEC + CONFESIONES_GAMEPLAY_READ_GUARD_SEC
+
+
+def _confesiones_gameplay_edge_sec(clip_duration: float) -> float:
+    return min(CONFESIONES_GAMEPLAY_CLIP_EDGE_SEC, clip_duration * CONFESIONES_GAMEPLAY_CLIP_EDGE_RATIO)
+
+
+def _pick_gameplay_start(
+    rng: random.Random,
+    *,
+    clip_duration: float,
+    read_sec: float,
+    used: list[tuple[float, float]],
+) -> float:
+    """Elige un inicio válido que no pise los tramos ya usados del clip; si no queda lugar, solo evita el último."""
+    edge = _confesiones_gameplay_edge_sec(clip_duration)
+    first, last = edge, max(edge, clip_duration - edge - read_sec)
+    for avoid in (used, used[-1:]):
+        gaps: list[tuple[float, float]] = []
+        cursor = first
+        for used_start, used_end in sorted(avoid):
+            if used_start - read_sec >= cursor:
+                gaps.append((cursor, min(last, used_start - read_sec)))
+            cursor = max(cursor, used_end)
+        if cursor <= last:
+            gaps.append((cursor, last))
+        if gaps:
+            low, high = rng.choices(gaps, weights=[high - low + 0.001 for low, high in gaps])[0]
+            return rng.uniform(low, high)
+    # Clip demasiado corto para dos tramos separados: el extremo más lejano al último inicio.
+    return max((first, last), key=lambda start: abs(start - used[-1][0]))
+
+
+def plan_confesiones_gameplay_segments(
+    clip_durations: dict[Path, float],
+    total_sec: float,
+    *,
+    seed_key: str | int,
+    fps: int = DEFAULT_FPS,
+) -> list[GameplaySegment]:
+    """Planifica los tramos de fondo de un video de `confesiones`; el mismo `seed_key` da siempre el mismo plan.
+
+    - Cada vuelta mezcla el orden de los clips y nunca repite el mismo clip en dos tramos seguidos (si hay más de uno).
+    - Los tramos duran 35–45 s, salvo que el clip o el video sean más cortos.
+    - Ningún tramo empieza en 0 ni termina fuera de la duración real del clip.
+    """
+    capacity = {
+        clip: duration
+        - 2 * _confesiones_gameplay_edge_sec(duration)
+        - _confesiones_gameplay_read_sec(0.0)
+        for clip, duration in clip_durations.items()
+    }
+    usable = [clip for clip in clip_durations if capacity[clip] >= CONFESIONES_GAMEPLAY_MIN_SPAN_SEC]
+    if not usable:
+        raise ValueError("Ningún clip de gameplay tiene duración suficiente para usarse como fondo.")
+    # `random.Random(str)` no depende de PYTHONHASHSEED, a diferencia de `hash(str)`.
+    rng = random.Random(f"confesiones-gameplay:{seed_key}")
+    if len(usable) == 1 and min(capacity[usable[0]], CONFESIONES_GAMEPLAY_SEGMENT_MAX_SEC) < total_sec:
+        # Con un solo clip, leer hasta un tercio por vez garantiza que el tramo siguiente entre antes o después del último.
+        read_gap = _confesiones_gameplay_read_sec(0.0)
+        capacity[usable[0]] = max(CONFESIONES_GAMEPLAY_MIN_SPAN_SEC, (capacity[usable[0]] + read_gap) / 3.0 - read_gap)
+
+    segments: list[GameplaySegment] = []
+    used: dict[Path, list[tuple[float, float]]] = {clip: [] for clip in usable}
+    queue: list[Path] = []
+    remaining_frames = max(1, math.ceil(round(total_sec * fps, 3)))
+    min_sec, max_sec = CONFESIONES_GAMEPLAY_SEGMENT_MIN_SEC, CONFESIONES_GAMEPLAY_SEGMENT_MAX_SEC
+    while remaining_frames > 0:
+        if not queue:
+            queue = list(usable)
+            rng.shuffle(queue)
+            if segments and len(queue) > 1 and queue[0] == segments[-1].clip:
+                queue.append(queue.pop(0))
+        clip = queue.pop(0)
+
+        remaining = remaining_frames / fps
+        count = max(math.ceil(remaining / max_sec), round(remaining / ((min_sec + max_sec) / 2.0)))
+        if count <= 1:
+            span = remaining
+        else:
+            # Límites que dejan al resto del video repartirse también en tramos de 35–45 s.
+            low = max(min_sec, remaining - max_sec * (count - 1))
+            high = min(max_sec, remaining - min_sec * (count - 1))
+            span = rng.uniform(low, high) if low <= high else remaining / count
+        span_frames = min(remaining_frames, max(1, math.floor(min(span, capacity[clip]) * fps + 1e-6)))
+        remaining_frames -= span_frames
+
+        read_sec = _confesiones_gameplay_read_sec(span_frames / fps)
+        start = _pick_gameplay_start(
+            rng, clip_duration=clip_durations[clip], read_sec=read_sec, used=used[clip]
+        )
+        used[clip].append((start, start + read_sec))
+        segments.append(
+            GameplaySegment(clip=clip, start_sec=round(start, 3), span_sec=span_frames / fps, read_sec=read_sec)
+        )
+    return segments
+
+
+def detect_gameplay_hard_cuts(segment: GameplaySegment, *, logger: Any = None) -> list[float]:
+    """Devuelve los segundos del clip donde el propio material de `segment` cambia de plano de golpe."""
+    log = logger or get_logger(__name__)
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-threads",
+        "4",
+        *_gameplay_segment_input_args(segment),
+        "-an",
+        "-vf",
+        (
+            f"scale=160:-2:flags=fast_bilinear,scdet=threshold={CONFESIONES_GAMEPLAY_HARD_CUT_THRESHOLD:g},"
+            "metadata=mode=print:key=lavfi.scd.time:file=-"
+        ),
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        stdout = run_cmd(cmd, logger=log).stdout
+    except (subprocess.SubprocessError, OSError) as exc:
+        log.warning("No se pudieron buscar cortes internos en %s: %s", segment.clip.name, exc)
+        return []
+    return [segment.start_sec + float(value) for value in re.findall(r"lavfi\.scd\.time=([\d.]+)", stdout)]
+
+
+def split_segment_at_hard_cuts(
+    segment: GameplaySegment, cuts: list[float], *, clip_duration: float, fps: int = DEFAULT_FPS
+) -> list[GameplaySegment]:
+    """Divide un tramo en cada corte interno para que también ahí haya crossfade, sin cambiar la duración total.
+
+    El tramo previo termina de leerse justo antes del corte y el siguiente empieza en él, así que lo que dura el
+    crossfade se compensa leyendo un poco más allá del final original.
+    """
+    overlap = _confesiones_gameplay_read_sec(0.0)
+    pieces: list[GameplaySegment] = []
+    start = segment.start_sec
+    remaining_frames = round(segment.span_sec * fps)
+    for cut in sorted(cuts):
+        next_start = round(cut + 0.5 / fps, 3)
+        span_frames = math.floor((cut - start - overlap) * fps + 1e-6)
+        if next_start <= start:
+            continue
+        if span_frames >= remaining_frames:
+            break
+        too_short = span_frames < CONFESIONES_GAMEPLAY_MIN_SPAN_SEC * fps
+        left_frames = remaining_frames if too_short else remaining_frames - span_frames
+        if next_start + _confesiones_gameplay_read_sec(left_frames / fps) > clip_duration:
+            break
+        if not too_short:
+            span = span_frames / fps
+            pieces.append(GameplaySegment(segment.clip, start, span, _confesiones_gameplay_read_sec(span)))
+            remaining_frames = left_frames
+        # Con un resto demasiado corto antes del corte, el tramo arranca directamente después.
+        start = next_start
+    span = remaining_frames / fps
+    pieces.append(GameplaySegment(segment.clip, start, span, _confesiones_gameplay_read_sec(span)))
+    return pieces
+
+
+def smooth_gameplay_hard_cuts(
+    segments: list[GameplaySegment],
+    clip_durations: dict[Path, float],
+    *,
+    fps: int = DEFAULT_FPS,
+    logger: Any = None,
+) -> list[GameplaySegment]:
+    """Reemplaza por crossfades los cortes que los clips de gameplay ya traen grabados."""
+    with ThreadPoolExecutor(max_workers=CONFESIONES_GAMEPLAY_CUT_SCAN_WORKERS) as pool:
+        cuts = list(pool.map(lambda seg: detect_gameplay_hard_cuts(seg, logger=logger), segments))
+    return [
+        piece
+        for segment, segment_cuts in zip(segments, cuts, strict=True)
+        for piece in split_segment_at_hard_cuts(
+            segment, segment_cuts, clip_duration=clip_durations[segment.clip], fps=fps
+        )
+    ]
+
+
+def group_gameplay_segments(segments: list[GameplaySegment], *, fps: int = DEFAULT_FPS) -> list[list[GameplaySegment]]:
+    """Reparte los tramos en comandos FFmpeg de tamaño acotado.
+
+    Los grupos se unen sin recodificar, es decir, sin crossfade: por eso el límite cae a mitad de un tramo, donde el
+    video sigue de corrido, y nunca entre dos clips distintos.
+    """
+    groups: list[list[GameplaySegment]] = []
+    pending = list(segments)
+    while len(pending) > CONFESIONES_GAMEPLAY_MAX_SEGMENTS_PER_CMD:
+        group = pending[:CONFESIONES_GAMEPLAY_MAX_SEGMENTS_PER_CMD]
+        shared = group[-1]
+        head = round(shared.span_sec * fps) // 2 / fps
+        tail = shared.span_sec - head
+        group[-1] = GameplaySegment(shared.clip, shared.start_sec, head, _confesiones_gameplay_read_sec(head))
+        pending = [
+            GameplaySegment(
+                shared.clip, round(shared.start_sec + head, 3), tail, _confesiones_gameplay_read_sec(tail)
+            ),
+            *pending[CONFESIONES_GAMEPLAY_MAX_SEGMENTS_PER_CMD:],
+        ]
+        groups.append(group)
+    groups.append(pending)
+    return groups
+
+
+def _gameplay_segment_input_args(segment: GameplaySegment) -> list[str]:
+    return ["-ss", f"{segment.start_sec:.3f}", "-t", f"{segment.read_sec:.3f}", "-i", str(segment.clip)]
+
+
+def build_confesiones_background_cmd(
+    segments: list[GameplaySegment],
+    output_path: Path,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    encoder: str,
+) -> list[str]:
+    """Arma el comando FFmpeg que une los tramos con crossfade; la salida dura la suma exacta de los `span_sec`."""
+    cmd: list[str] = ["ffmpeg", "-y"]
+    filter_parts: list[str] = []
+    for idx, segment in enumerate(segments):
+        cmd.extend(_gameplay_segment_input_args(segment))
+        filter_parts.append(
+            f"[{idx}:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},fps={fps},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[gv{idx}]"
+        )
+    prev_label = "gv0"
+    offset_sec = 0.0
+    for idx in range(1, len(segments)):
+        offset_sec += segments[idx - 1].span_sec
+        filter_parts.append(
+            f"[{prev_label}][gv{idx}]xfade=transition=fade:duration={CONFESIONES_GAMEPLAY_XFADE_SEC:.2f}:"
+            f"offset={offset_sec:.3f}[gxf{idx}]"
+        )
+        prev_label = f"gxf{idx}"
+    cmd.extend(
+        [
+            "-filter_complex",
+            ";".join(filter_parts),
+            "-map",
+            f"[{prev_label}]",
+            "-t",
+            f"{sum(segment.span_sec for segment in segments):.3f}",
+            "-an",
+            *get_encoder_args(encoder),
+            str(output_path),
+        ]
+    )
+    return cmd
+
+
+def resolve_confesiones_update_windows(
+    script: ScriptDocument | None,
+    audio_manifest: AudioManifest | None,
+    *,
+    audio_duration: float,
+    intro_end_sec: float,
+) -> list[tuple[float, float, str]]:
+    """Devuelve `[(inicio, fin, etiqueta)]` de cada separador, con los tiempos que midió la etapa de audio.
+
+    Un separador nunca se superpone con la tarjeta inicial, con el siguiente separador ni con el final del video.
+    """
+    manifest_updates = list(getattr(audio_manifest, "update_timestamps", []) or []) if audio_manifest is not None else []
+    if manifest_updates:
+        windows = [
+            (float(start), float(end), "ACTUALIZACIÓN" if idx == 0 else f"ACTUALIZACIÓN {idx + 1}")
+            for idx, (start, end) in enumerate(manifest_updates)
+        ]
+    else:
+        windows = [
+            (start, start + CONFESIONES_UPDATE_SEPARATOR_DURATION_SEC, label)
+            for start, label in extract_confesiones_update_timestamps(script, audio_manifest)
+        ]
+    resolved: list[tuple[float, float, str]] = []
+    for idx, (start, end, label) in enumerate(windows):
+        limit = windows[idx + 1][0] if idx + 1 < len(windows) else audio_duration
+        start = max(start, intro_end_sec)
+        end = min(end, limit, audio_duration)
+        if end - start >= CONFESIONES_UPDATE_MIN_VISIBLE_SEC:
+            resolved.append((start, end, label))
+    return resolved
+
+
+def render_confesiones_gameplay_video(
+    audio_path: Path,
+    output_video: Path,
+    *,
+    gameplay_clips: list[Path],
+    episode_title: str,
+    script: ScriptDocument | None,
+    audio_manifest: AudioManifest | None,
+    audio_duration: float,
+    width: int,
+    height: int,
+    fps: int,
+    encoder: str,
+    intro_card_enabled: bool = True,
+    intro_card_theme: str = "light",
+    gameplay_crop_margin_pct: float = 0.0,
+    include_audio: bool = True,
+    seed: int | None = None,
+    logger: Any = None,
+) -> RenderResult:
+    """Renderiza fondo dinámico de gameplay (estilo Dastories/TK) con tarjeta inicial sincronizada a `hook_end_sec`.
+
+    El orden y los tramos de gameplay se derivan de `seed` o, si no se indica, del `job_id` del guion.
+    """
+    log = logger or get_logger(__name__)
+    seed_key: str | int = seed if seed is not None else ((script.job_id if script is not None else "") or episode_title)
+
+    # Usar la duración exacta entregada por el stage de audio (`hook_end_sec` o `title_intro_end_ms`) si existe
+    hook_end_sec = getattr(audio_manifest, "hook_end_sec", None) if audio_manifest is not None else None
+    title_intro_end_ms = getattr(audio_manifest, "title_intro_end_ms", None) if audio_manifest is not None else None
+    if isinstance(hook_end_sec, (int, float)) and hook_end_sec > 0:
+        intro_dur = min(audio_duration, max(0.8, float(hook_end_sec)))
+    elif isinstance(title_intro_end_ms, int) and title_intro_end_ms > 0:
+        intro_dur = min(audio_duration, max(0.8, title_intro_end_ms / 1000.0))
+    else:
+        intro_dur = min(5.2, max(4.0, audio_duration * 0.35))
+    intro_fade_in_dur = min(CONFESIONES_INTRO_FADE_IN_SEC, intro_dur * 0.20)
+    intro_fade_dur = min(0.45, max(0.20, intro_dur * 0.15))
+    intro_fade_start = max(intro_fade_in_dur + 0.1, intro_dur - intro_fade_dur)
+
+    update_windows = resolve_confesiones_update_windows(
+        script,
+        audio_manifest,
+        audio_duration=audio_duration,
+        intro_end_sec=intro_dur if intro_card_enabled else 0.0,
+    )
+
+    clip_durations: dict[Path, float] = {}
+    for clip in gameplay_clips:
+        try:
+            clip_durations[clip] = get_media_duration_sec(clip, logger=log)
+        except Exception as exc:
+            log.warning("Clip de gameplay descartado, no se pudo leer su duración (%s): %s", clip.name, exc)
+    planned = plan_confesiones_gameplay_segments(clip_durations, audio_duration, seed_key=seed_key, fps=fps)
+    segments = smooth_gameplay_hard_cuts(planned, clip_durations, fps=fps, logger=log)
+
+    log.info(
+        "Modo confesiones_venganza (gameplay dinámico): %d clip(s) de fondo, %d tramo(s), semilla=%s, intro=%.1fs "
+        "sobre movimiento, %d separador(es) de ACTUALIZACIÓN, encoder=%s.",
+        len(clip_durations),
+        len(segments),
+        seed_key,
+        intro_dur,
+        len(update_windows),
+        encoder,
+    )
+    log.info(
+        "Tramos de gameplay: %s",
+        ", ".join(f"{seg.clip.name}@{seg.start_sec:.1f}s+{seg.span_sec:.1f}s" for seg in segments),
+    )
+
+    with tempfile.TemporaryDirectory(prefix="confesiones_gameplay_") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        # 1) Fondo continuo: un solo tramo se lee directo; varios se unen antes con crossfade de 0.35 s
+        if len(segments) == 1:
+            background_input = _gameplay_segment_input_args(segments[0])
+        else:
+            group_paths: list[Path] = []
+            for group in group_gameplay_segments(segments, fps=fps):
+                group_path = tmp_dir / f"gameplay_xfade_{len(group_paths):02d}.mp4"
+                run_cmd(
+                    build_confesiones_background_cmd(
+                        group,
+                        group_path,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                        encoder=encoder,
+                    ),
+                    logger=log,
+                )
+                group_paths.append(group_path)
+            if len(group_paths) == 1:
+                background_input = ["-i", str(group_paths[0])]
+            else:
+                background_input = [
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(_write_concat_list(group_paths, tmp_dir / "gameplay_concat.txt")),
+                ]
+
+        # 2) Renderizar tarjeta viral transparente (solo si intro_card_enabled=True) + separadores ACTUALIZACIÓN
+        intro_png: Path | None = None
+        if intro_card_enabled:
+            intro_png = render_confesiones_intro_card(
+                tmp_dir / "reddit_intro_overlay.png",
+                episode_title=episode_title,
+                theme=intro_card_theme,
+                width=width,
+                height=height,
+                transparent_background=True,
+            )
+        sep_pngs: list[tuple[float, float, Path]] = []
+        for u_idx, (u_start, u_end, u_label) in enumerate(update_windows):
+            sep_path = render_confesiones_update_separator_png(
+                tmp_dir / f"update_sep_{u_idx:02d}.png",
+                label=u_label,
+                theme=intro_card_theme,
+                width=width,
+                height=height,
+            )
+            sep_pngs.append((u_start, u_end, sep_path))
+
+        # 3) Composición final con crop opcional anti-HUD, eq+vignette, tarjeta inicial opcional y separadores
+        cmd: list[str] = ["ffmpeg", "-y", *background_input]
+        next_in_idx = 1
+        intro_in_idx: int | None = None
+        if intro_png is not None:
+            cmd.extend(["-loop", "1", "-framerate", str(fps), "-t", f"{intro_dur:.3f}", "-i", str(intro_png)])
+            intro_in_idx = next_in_idx
+            next_in_idx += 1
+        sep_in_start = next_in_idx
+        for u_start, u_end, sep_path in sep_pngs:
+            cmd.extend(["-loop", "1", "-framerate", str(fps), "-t", f"{u_end - u_start:.3f}", "-i", str(sep_path)])
+            next_in_idx += 1
+        audio_input_idx = next_in_idx
+        if include_audio:
+            cmd.extend(["-i", str(audio_path)])
+
+        crop_prefix = ""
+        if gameplay_crop_margin_pct > 0.0:
+            keep_ratio = max(0.70, 1.0 - 2.0 * float(gameplay_crop_margin_pct))
+            crop_prefix = f"crop=iw*{keep_ratio:.4f}:ih*{keep_ratio:.4f},"
+
+        filter_parts: list[str] = [
+            (
+                f"[0:v]{crop_prefix}scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height},fps={fps},{CONFESIONES_GAMEPLAY_EQ_VIGNETTE_FILTER},format=yuv420p[bg]"
+            ),
+        ]
+        prev_label = "bg"
+        if intro_in_idx is not None:
+            scale_span = round(1.0 - CONFESIONES_INTRO_SCALE_IN_START, 4)
+            filter_parts.append(
+                f"[{intro_in_idx}:v]format=rgba,fade=t=in:st=0:d={intro_fade_in_dur:.3f}:alpha=1,"
+                f"fade=t=out:st={intro_fade_start:.3f}:d={intro_fade_dur:.3f}:alpha=1,"
+                f"scale=w='iw*({CONFESIONES_INTRO_SCALE_IN_START:.2f}+{scale_span:.4f}*min(t/{intro_fade_in_dur:.3f},1))':"
+                f"h='ih*({CONFESIONES_INTRO_SCALE_IN_START:.2f}+{scale_span:.4f}*min(t/{intro_fade_in_dur:.3f},1))':eval=frame[intro]"
+            )
+            filter_parts.append(
+                f"[{prev_label}][intro]overlay=(W-w)/2:(H-h)/2:eof_action=pass:enable='between(t,0,{intro_dur:.3f})'[v0]"
+            )
+            prev_label = "v0"
+        slide_px = round(CONFESIONES_UPDATE_SLIDE_PX * height / 1080.0)
+        for s_idx, (u_start, u_end, _sep_path) in enumerate(sep_pngs):
+            in_idx = sep_in_start + s_idx
+            next_label = f"v{s_idx + 1}"
+            # La placa solo existe durante su ventana: entra junto al SFX, baja unos píxeles y se desvanece al final.
+            filter_parts.append(
+                f"[{in_idx}:v]format=rgba,fade=t=in:st=0:d={CONFESIONES_UPDATE_FADE_IN_SEC:.3f}:alpha=1,"
+                f"fade=t=out:st={u_end - u_start - CONFESIONES_UPDATE_FADE_OUT_SEC:.3f}:"
+                f"d={CONFESIONES_UPDATE_FADE_OUT_SEC:.3f}:alpha=1,setpts=PTS+{u_start:.3f}/TB[sep{s_idx}]"
+            )
+            filter_parts.append(
+                f"[{prev_label}][sep{s_idx}]overlay=x=0:"
+                f"y='-{slide_px}*max(0,1-(t-{u_start:.3f})/{CONFESIONES_UPDATE_FADE_IN_SEC:.3f})':"
+                f"eof_action=pass:enable='between(t,{u_start:.3f},{u_end:.3f})'[{next_label}]"
+            )
+            prev_label = next_label
+        filter_parts.append(f"[{prev_label}]format=yuv420p[vout]")
+
+        output_video.parent.mkdir(parents=True, exist_ok=True)
+        cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[vout]"])
+        if include_audio:
+            cmd.extend(["-map", f"{audio_input_idx}:a", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"])
+        else:
+            cmd.append("-an")
+        cmd.extend(["-t", f"{audio_duration:.3f}", *get_encoder_args(encoder), "-movflags", "+faststart", str(output_video)])
+        run_cmd(cmd, logger=log)
+
+    return RenderResult(
+        output_path=output_video,
+        resolution=f"{width}x{height}",
+        fps=fps,
+        duration_sec=audio_duration,
+        encoder_used=encoder,
+        visual_mode="atmosphere",
+        clips_rendered=len(segments),
+        clips_skipped=0,
+    )
+
+
 def render_atmosphere_video(
     audio_path: str | Path,
     output_video: str | Path,
@@ -1733,6 +2414,10 @@ def render_atmosphere_video(
     loops_dir: str | Path = DEFAULT_LOOPS_DIR,
     loop_asset: str | None = None,
     fallback_loop_asset: str | None = None,
+    gameplay_backgrounds_dir: str | Path | None = None,
+    gameplay_crop_margin_pct: float = 0.0,
+    intro_card_enabled: bool = True,
+    intro_card_theme: str = "light",
     blueprint: ScriptBlueprint | None = None,
     historical_card: HistoricalCard | None = None,
     fact_sheet: FactSheet | None = None,
@@ -1898,6 +2583,7 @@ def render_atmosphere_video(
             used_evidence_bullets: set[str] = set()
             used_evidence_signatures: set[str] = set()
             used_evidence_scene_ids: set[int] = set()
+            used_quote_highlights: set[str] = set()
             used_map_signatures: set[str] = set()
             used_timeline_signatures: set[str] = set()
             last_evidence_card: Any = None
@@ -2144,11 +2830,10 @@ def render_atmosphere_video(
                             preview_card,
                             video_title=script.title if script else None,
                             prev_card=last_evidence_card,
+                            seen_signatures=used_evidence_signatures,
+                            scene_text=scene.narration_text if scene else None,
                         )
-                        ev_sig = (
-                            f"{preview_card.title.casefold()}|{preview_card.date.casefold()}|"
-                            + "||".join(b.casefold() for b in preview_card.key_evidence)
-                        )
+                        ev_sig = evidence_card_content_signature(preview_card)
                         if (
                             scene_already_carded
                             or not card_ok
@@ -2178,6 +2863,35 @@ def render_atmosphere_video(
                             if scene is not None:
                                 used_evidence_scene_ids.add(scene.scene_id)
                             planned_evidence_card = preview_card
+
+                    # Bloquear duplicados de texto en `quote_highlight` entre tarjetas del mismo video
+                    if shot_type == "quote_highlight":
+                        candidate_quote = extract_quote_highlight_phrase(
+                            scene.narration_text if scene else None,
+                            evidence_bullets=scene.evidence_bullets if scene else None,
+                            chapter_title=chapter_title or None,
+                            max_words=12,
+                            language=effective_language,
+                            segment_index=idx,
+                            exclude_phrases=used_quote_highlights,
+                            strict_unique=True,
+                        )
+                        if not candidate_quote:
+                            compat = get_compatible_shot_types(
+                                episode_theme_category,
+                                has_primary_quote=bool(primary_quote),
+                                distinct_date_count=seg_tl_count if can_advance_timeline else 0,
+                                has_numeric_data=has_numeric,
+                            )
+                            eligible_alt = [
+                                s
+                                for s in compat
+                                if s != "quote_highlight" and s != prev_shot and s != "evidence_dossier"
+                            ]
+                            shot_type = next(
+                                (s for s in eligible_alt if s not in recent_shots[-3:]),
+                                eligible_alt[0] if eligible_alt else "chronology_strip",
+                            )
 
                     # Garantía estricta anti-repetición en dos beats gráficos seguidos
                     if prev_shot is not None and shot_type == prev_shot:
@@ -2247,6 +2961,7 @@ def render_atmosphere_video(
                         primary_quote=primary_quote if shot_type == "transmission_excerpt" else None,
                         used_excerpts=used_excerpts,
                         used_evidence_bullets=used_evidence_bullets,
+                        used_quote_highlights=used_quote_highlights,
                         future_spoiler_terms=seg_future_spoilers,
                         timeline_entries_override=seg_timeline_entries[:seg_max_tl_nodes] if shot_type == "timeline_card" else None,
                         video_title=script.title if script else None,
@@ -2520,6 +3235,7 @@ def render_atmosphere_video(
                     sleep_scene_bible=blueprint.sleep_scene_bible if blueprint is not None else None,
                     scene_visual_type=scene_visual_type,
                     thematic_mode=thematic_mode,
+                    scene_text=active_scene.narration_text if active_scene is not None else None,
                 )
                 seg_out = tmp_dir / f"sleep_seg_{idx:03d}.mp4"
                 segment_paths.append(
@@ -2717,6 +3433,46 @@ def render_atmosphere_video(
         )
 
     # ------------------------------------------------------------------
+    # Rama 2c-gameplay: `confesiones_venganza` con fondos dinámicos de gameplay (estilo Dastories)
+    # ------------------------------------------------------------------
+    if channel_mode == "confesiones_venganza":
+        gameplay_clips = select_validated_gameplay_background_clips(
+            gameplay_backgrounds_dir,
+            logger=log,
+        )
+        if gameplay_clips:
+            intro_title = (
+                (script.title.strip() if script is not None and script.title.strip() else "")
+                or (blueprint.working_topic.strip() if blueprint is not None and blueprint.working_topic.strip() else "")
+                or "Confesión de Venganza"
+            )
+            return render_confesiones_gameplay_video(
+                audio,
+                dst,
+                gameplay_clips=gameplay_clips,
+                episode_title=intro_title,
+                script=script,
+                audio_manifest=audio_manifest,
+                audio_duration=audio_duration,
+                width=width,
+                height=height,
+                fps=fps,
+                encoder=selected_encoder,
+                intro_card_enabled=intro_card_enabled,
+                intro_card_theme=intro_card_theme,
+                gameplay_crop_margin_pct=gameplay_crop_margin_pct,
+                include_audio=include_audio,
+                seed=seed,
+                logger=log,
+            )
+        if gameplay_backgrounds_dir:
+            log.warning(
+                "Modo confesiones_venganza: carpeta de gameplay '%s' vacía o inexistente; "
+                "usando fallback seguro de placas oscuras.",
+                gameplay_backgrounds_dir,
+            )
+
+    # ------------------------------------------------------------------
     # Rama 2c: `confesiones_venganza` — Tarjeta post 00:00–00:06 + fondo dark minimalista + cards de contexto/chat
     # ------------------------------------------------------------------
     use_confesiones_scenes = (
@@ -2730,7 +3486,14 @@ def render_atmosphere_video(
             or (blueprint.working_topic.strip() if blueprint is not None and blueprint.working_topic.strip() else "")
             or "Confesión de Venganza"
         )
-        intro_dur = min(CONFESIONES_INTRO_CARD_DURATION_SEC, max(3.5, audio_duration * 0.38))
+        hook_end_sec = getattr(audio_manifest, "hook_end_sec", None) if audio_manifest is not None else None
+        title_intro_end_ms = getattr(audio_manifest, "title_intro_end_ms", None) if audio_manifest is not None else None
+        if isinstance(hook_end_sec, (int, float)) and hook_end_sec > 0:
+            intro_dur = min(audio_duration, max(0.8, float(hook_end_sec)))
+        elif isinstance(title_intro_end_ms, int) and title_intro_end_ms > 0:
+            intro_dur = min(audio_duration, max(0.8, title_intro_end_ms / 1000.0))
+        else:
+            intro_dur = min(CONFESIONES_INTRO_CARD_DURATION_SEC, max(3.5, audio_duration * 0.38))
         intro_fade = min(CONFESIONES_INTRO_CROSSFADE_SEC, intro_dur * 0.30)
         body_target_duration = max(4.0, audio_duration - (intro_dur - intro_fade))
 
@@ -2963,7 +3726,7 @@ def render_atmosphere_video(
             ]
         )
         if include_audio:
-            cmd.extend(["-c:a", "aac", "-b:a", DEFAULT_AUDIO_BITRATE, "-shortest"])
+            cmd.extend(["-c:a", "aac", "-b:a", DEFAULT_AUDIO_BITRATE, "-ar", DEFAULT_AUDIO_SAMPLE_RATE, "-shortest"])
         else:
             cmd.append("-an")
         cmd.extend(["-movflags", "+faststart", str(tmp_dst)])

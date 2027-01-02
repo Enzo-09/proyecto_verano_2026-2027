@@ -17,9 +17,10 @@ ESTADO Y CONTINUIDAD (respetar al 100%):
 - Ya cubierto (NO repetir): {{covered_facts}}
 - Objetos ya descritos (`used_imagery` — prohibido volver a describir los mismos objetos): {{used_imagery}}
 - Motivos sensoriales ya usados (NO repetir): {{used_sensory_motifs}}
+- Frases/motivos de la escena anterior a EVITAR (`avoid_phrases` — NO repetir ni parafrasear): {{avoid_phrases}}
 
 REGLAS COMPACTAS (`sleep_history`):
-1. NINGUNA sección puede re-introducir la premisa principal ni teletransportarse: si `block_index > 1` y cambia lugar/postura, abrí con 2 o 3 oraciones de transición física y sensorial desde `world_state`.
+1. NINGUNA sección puede re-introducir la premisa principal ni teletransportarse: si `block_index > 1` y cambia lugar/postura (por ejemplo, de la orilla/muelle a estar dentro de un bote, o de una habitación a otra), abrí OBLIGATORIAMENTE con 2 o 3 oraciones de transición física explícita narrando el desplazamiento, embarque o cruce de umbral desde `world_state`.
 2. **POV ESTRICTO (`{{pov_mode}}` / `{{narrative_perspective}}`) — CERO MEZCLA:**
    - `second_person_pure`: SEGUNDA PERSONA PRESENTE pura (`"You step..."`) de principio a fin; PROHIBIDO nombrar un protagonista paralelo en 3.ª persona (nunca mezcles `"you"` con `"Abraham Brooks"`).
    - `third_person_intimate`: PROHIBIDO `you`/`your`/`yourself`, y el nombre completo del protagonista máx. 1 vez cada 3 escenas (usá nombre de pila o pronombres).
@@ -28,8 +29,8 @@ REGLAS COMPACTAS (`sleep_history`):
    - Respetá `world_state` (gravedad/atmósfera, indumentaria/traje/casco, locomoción coherente — si camina a pie no pasar a ruedas de carruaje sin transición — y clima nocturno sin amanecer, pájaros diurnos ni estrellas si `sky_visible=false`).
    - **Progresión espacial explícita sin re-descubrimientos:** si un objeto, cabaña, muelle o estructura ya fue visto o introducido en la escena N, en N+1 el oyente se acerca, cruza el umbral o interactúa con él — NUNCA lo "descubras de nuevo" como si apareciera por primera vez.
    - **Textura histórica sutil fiel al período:** si el título/escenario fija época y lugar (ej. *Mid-19th Century: Port Royal, Nova Scotia*), entretejé 2–3 detalles táctiles y materiales propios de esa época sin tono documental (ej. abrigo pesado de lana/gabán en lugar de un `"cloak"` medieval genérico, faroles de aceite, cascos de madera de goletas, olor a brea de pino y abeto). PROHIBIDOS anacronismos modernos (`"paperbacks"` en 1850, `"plastic"`, `"fluorescent"`, `"zipper"`, `"flashlight"`, `"neon"`).
-4. **Anti-repetición de motivos sensoriales y conectores de 2.ª persona:**
-   - Registrá en `world_state.used_sensory_motifs` las últimas 3 imágenes/metáforas/verbos usados y PROHIBIDO repetir motivos sensoriales, sustantivos focales (`cloak`, `shack`, `lantern`) o frases similares (`"clinging to your cloak"` / `"clings to your cloak"`, `"thick undergrowth"`) en una ventana de **2 escenas adyacentes** ni en 150 palabras.
+4. **Anti-repetición de motivos sensoriales (ventana de 3 escenas) y conectores de 2.ª persona:**
+   - Registrá en `world_state.used_sensory_motifs` las últimas 3 imágenes/metáforas/verbos usados y PROHIBIDO repetir motivos sensoriales, sustantivos focales (`cloak`, `shack`, `lantern`) o frases sensoriales (`"exposed skin"`, `"leather shoes"`, `"peat smoke"`, `"clinging to your cloak"`, `"thick undergrowth"`) en una ventana de **3 escenas** ni en 200 palabras.
    - **Límite estricto de conectores de 2.ª persona:** usá `"You notice"`, `"You pause"`, `"You see"` **como máximo 1 vez cada 3–4 escenas** (variá con sujetos sensoriales directos: `"Warm air drifts..."`, `"A wooden plank creaks..."`, `"Beside the doorway..."`).
    - Máx. 35% oraciones con `"You..."`, máx. 2 con `"The [sustantivo]..."` por párrafo; sin `"Next,"`/`"Then,"`; evitá encadenar gerundios.
 5. **Cadencia para sueño:**

@@ -21,6 +21,7 @@ import re
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -75,6 +76,8 @@ DocumentaryShotType = Literal[
     "network_nodes",
     "seismic_wave",
     "quote_highlight",
+    "chronology_strip",
+    "telegram_transcript",
 ]
 
 ThemeCategory = Literal[
@@ -87,6 +90,8 @@ ThemeCategory = Literal[
 SHOT_CYCLE: tuple[DocumentaryShotType, ...] = (
     "network_nodes",
     "evidence_dossier",
+    "chronology_strip",
+    "telegram_transcript",
     "seismic_wave",
     "archival_ledger",
     "quote_highlight",
@@ -105,6 +110,7 @@ DATA_CARD_SHOT_TYPES: frozenset[DocumentaryShotType] = frozenset(
         "evidence_dossier",
         "timeline_card",
         "archival_ledger",
+        "chronology_strip",
     }
 )
 
@@ -113,6 +119,7 @@ BROLL_PROCEDURAL_SHOT_TYPES: frozenset[DocumentaryShotType] = frozenset(
         "network_nodes",
         "seismic_wave",
         "quote_highlight",
+        "telegram_transcript",
         "map_route",
         "period_artifact",
         "archival_landscape",
@@ -130,6 +137,8 @@ SHOT_TYPE_CATEGORIES: dict[DocumentaryShotType, frozenset[ThemeCategory]] = {
     "map_route": frozenset({"maritime", "geological_climate", "urban_historical", "aerial"}),
     "evidence_dossier": frozenset({"maritime", "geological_climate", "urban_historical", "aerial"}),
     "timeline_card": frozenset({"maritime", "geological_climate", "urban_historical", "aerial"}),
+    "chronology_strip": frozenset({"maritime", "geological_climate", "urban_historical", "aerial"}),
+    "telegram_transcript": frozenset({"maritime", "geological_climate", "urban_historical", "aerial"}),
     "period_artifact": frozenset({"maritime", "geological_climate", "urban_historical", "aerial"}),
     "transmission_excerpt": frozenset({"maritime", "geological_climate", "urban_historical", "aerial"}),
     "network_nodes": frozenset({"maritime", "geological_climate", "urban_historical", "aerial"}),
@@ -778,6 +787,17 @@ _SHOT_KEYWORDS: dict[DocumentaryShotType, tuple[str, ...]] = {
         "written", "percent", "hundred", "thousand", "million", "ships", "cities", "men",
         "soldiers", "destroyed", "vanished", "lost", "claimed", "reported", "number",
         "tablilla", "carta", "cifra", "número",
+    ),
+    "chronology_strip": (
+        "chronology", "sequence", "timeline", "december", "january", "february", "march",
+        "april", "may", "june", "july", "august", "september", "october", "november",
+        "days later", "weeks later", "next day", "morning", "midnight", "before", "after",
+        "cronología", "secuencia", "días después",
+    ),
+    "telegram_transcript": (
+        "telegram", "telegraph", "dispatch", "cable", "message", "logbook", "log",
+        "superintendent", "captain", "steamer", "lighthouse", "station", "entry",
+        "report", "commissioner", "board", "telegrama", "despacho", "bitácora",
     ),
 }
 
@@ -2970,6 +2990,51 @@ def _upgrade_year_to_full_date_from_text(year: int, text: str, *, language: str 
     return None
 
 
+def validate_archival_date_range(
+    date_str: str | None,
+    *,
+    reference_years: Sequence[int] = (),
+    max_span_years: int = 40,
+    current_year: int | None = None,
+) -> str | None:
+    """Valida que una fecha o rango de fechas de encabezado sea históricamente coherente.
+
+    Rechaza años futuros (`> current_year`) y rangos alucinados que mezclan un evento histórico
+    con el año actual/moderno (ej. `1895–2025` en un caso de 1900).
+    Devuelve una razón textual si es inválido, o `None` si es válido.
+    """
+    if not date_str or not str(date_str).strip():
+        return None
+    eff_current = current_year if current_year is not None else datetime.now(timezone.utc).year
+    raw_years = [int(y) for y in re.findall(r"\b(1\d{3}|2\d{3})\b", str(date_str))]
+    for ry in raw_years:
+        if ry > eff_current:
+            return f"archival date contains future year ({ry} > {eff_current}): {date_str!r}"
+    bounds = _extract_year_bounds(str(date_str))
+    if bounds is None:
+        if len(raw_years) >= 2:
+            bounds = (min(raw_years), max(raw_years))
+        else:
+            return None
+    start_y, end_y = bounds
+    ref_set = {int(y) for y in reference_years if isinstance(y, int)}
+
+    if end_y > eff_current:
+        return f"archival date contains future year ({end_y} > {eff_current}): {date_str!r}"
+    if start_y != end_y:
+        span = end_y - start_y
+        # Caso típico de alucinación: evento histórico (< 1980) unido con año moderno (>= 2020), ej. 1895–2025
+        if 0 < start_y < 1980 and end_y >= 2020 and end_y not in ref_set:
+            return (
+                f"hallucinated modern-end date range ({start_y}–{end_y}) in historical header: {date_str!r}"
+            )
+        if span > max_span_years and (not ref_set or (end_y not in ref_set)):
+            return (
+                f"implausibly wide date range ({start_y}–{end_y}, span={span}y > {max_span_years}y): {date_str!r}"
+            )
+    return None
+
+
 def resolve_scene_date_truth(
     scene: Scene | None = None,
     *,
@@ -2999,6 +3064,10 @@ def resolve_scene_date_truth(
     if scene is not None:
         explicit_label = sanitize_archival_date(scene.date_label, language=language) if scene.date_label else ""
         explicit_year = sanitize_archival_date(scene.primary_year, language=language) if scene.primary_year else ""
+        if explicit_label and validate_archival_date_range(explicit_label) is not None:
+            explicit_label = ""
+        if explicit_year and validate_archival_date_range(explicit_year) is not None:
+            explicit_year = ""
         if explicit_label or explicit_year:
             date_label = explicit_label or explicit_year
             if explicit_year:
@@ -3062,7 +3131,8 @@ def resolve_scene_date_truth(
         explicit_rng = _extract_explicit_event_range(text_source)
         if explicit_rng is not None:
             rng_label = f"{explicit_rng[0]}–{explicit_rng[1]}"
-            return rng_label, rng_label
+            if validate_archival_date_range(rng_label) is None:
+                return rng_label, rng_label
 
         # 3b) Años cronológicos reales (sin códigos 1171/7 ni citas editoriales/bibliográficas 1859/1941)
         bc_years = [-int(m.group(1)) for m in _BC_ERA_RE.finditer(text_source)]
@@ -3213,7 +3283,18 @@ _MULTIWORD_ENTITY_RE = re.compile(
 
 _QUOTE_FRAMING_OPENING_RE = re.compile(
     r"^(?:the\s+story\s+begins|our\s+story\s+begins|it\s+all\s+began|this\s+story\s+begins|"
-    r"la\s+historia\s+comienza|todo\s+comenz[oó])\b",
+    r"the\s+year\s+(?:is|was)\b|it\s+(?:is|was)\s+(?:the\s+year\s+)?(?:1\d{3}|20\d{2}|(?:january|february|march|april|may|june|july|august|september|october|november|december))|"
+    r"in\s+the\s+year\s+(?:1\d{3}|20\d{2})\b|imagine\b|picture\s+(?:a|an|this|the)\b|"
+    r"welcome\s+to\b|in\s+this\s+(?:episode|video|story)\b|"
+    r"la\s+historia\s+comienza|todo\s+comenz[oó]|el\s+a[ñn]o\s+es\b|corre\s+el\s+a[ñn]o\b)",
+    re.IGNORECASE,
+)
+
+_INTRO_NARRATIVE_BULLET_RE = re.compile(
+    r"^(?:the\s+year\s+(?:is|was)\b|the\s+story\s+begins|our\s+story\s+begins|it\s+all\s+began|"
+    r"this\s+story\s+begins|it\s+(?:is|was)\s+(?:a\s+)?(?:cold|dark|winter|stormy|quiet|bleak)\b|"
+    r"imagine\b|picture\s+(?:a|an|this|the)\b|welcome\s+to\b|today\s+we\b|in\s+this\s+(?:episode|video|story)\b|"
+    r"la\s+historia\s+comienza|todo\s+comenz[oó]|el\s+a[ñn]o\s+es\b|imagina\b|bienvenidos\b)",
     re.IGNORECASE,
 )
 
@@ -3265,7 +3346,7 @@ def extract_network_topology_node_labels(
 
     def _is_valid_entity_label(raw: str) -> bool:
         cleaned = " ".join(raw.strip().strip(",.;:!?\"'()").split())
-        if len(cleaned) < 3 or len(cleaned) > 36:
+        if len(cleaned) < 3 or len(cleaned) > 48:
             return False
         words = cleaned.split()
         if len(words) == 1:
@@ -3318,6 +3399,31 @@ def extract_network_topology_node_labels(
     return selected[:max_nodes]
 
 
+def validate_unique_quote_highlight(
+    phrase: str,
+    used_phrases: Sequence[str] | set[str] | None,
+    *,
+    max_overlap: float = 0.75,
+) -> bool:
+    """Validación determinística que bloquea duplicados exactos o cuasi-duplicados entre quote cards."""
+    cleaned = " ".join((phrase or "").strip().split())
+    if not cleaned:
+        return False
+    if not used_phrases:
+        return True
+    norm = cleaned.casefold().rstrip(".!?")
+    for prev in used_phrases:
+        prev_clean = " ".join((prev or "").strip().split())
+        if not prev_clean:
+            continue
+        prev_norm = prev_clean.casefold().rstrip(".!?")
+        if norm == prev_norm or norm in prev_norm or prev_norm in norm:
+            return False
+        if _bullet_token_overlap(cleaned, prev_clean) >= max_overlap:
+            return False
+    return True
+
+
 def extract_quote_highlight_phrase(
     scene_text: str | None,
     *,
@@ -3326,14 +3432,16 @@ def extract_quote_highlight_phrase(
     max_words: int = 12,
     language: str = "en",
     segment_index: int = 0,
-    exclude_phrases: Sequence[str] | None = None,
+    exclude_phrases: Sequence[str] | set[str] | None = None,
+    strict_unique: bool = False,
 ) -> str:
     """Extrae 1 frase corta o dato numérico clave de la escena activa (máx. 10–12 palabras) para `quote_highlight`.
 
-    Evita frases genéricas de apertura ("The story begins in late 1860...") y, en segmentos posteriores
-    (`segment_index > 0`), prioriza bullets o frases activas sin repetir la apertura inicial.
+    Evita frases genéricas de apertura ("The year is 1900", "The story begins in late 1860...") y, en segmentos
+    posteriores (`segment_index > 0`), prioriza bullets o frases activas sin repetir tarjetas previas.
+    Si `strict_unique=True` y ningún candidato es único frente a `exclude_phrases`, devuelve `""`.
     """
-    excluded_norm = {" ".join(p.strip().split()).casefold() for p in (exclude_phrases or ()) if p and p.strip()}
+    excluded_list = [p for p in (exclude_phrases or ()) if p and p.strip()]
     scene_sentences: list[str] = []
     if scene_text and scene_text.strip():
         cleaned_text = sanitize_display_text(
@@ -3385,8 +3493,7 @@ def extract_quote_highlight_phrase(
     def _is_acceptable(phrase: str, *, allow_framing: bool = False) -> bool:
         if not phrase:
             return False
-        norm = " ".join(phrase.strip().split()).casefold()
-        if norm in excluded_norm:
+        if not validate_unique_quote_highlight(phrase, excluded_list):
             return False
         if not allow_framing and _QUOTE_FRAMING_OPENING_RE.search(phrase):
             return False
@@ -3405,16 +3512,19 @@ def extract_quote_highlight_phrase(
         if _is_acceptable(fitted, allow_framing=False):
             return fitted
 
-    # 3) Fallback permitiendo apertura si era la única frase disponible
-    for cand in candidates:
-        fitted = _fit_clause(cand)
-        if _is_acceptable(fitted, allow_framing=True):
-            return fitted
+    # 3) Fallback permitiendo apertura si era la única frase disponible y NO es duplicada
+    if not strict_unique:
+        for cand in candidates:
+            fitted = _fit_clause(cand)
+            if _is_acceptable(fitted, allow_framing=True):
+                return fitted
 
-    # 4) Fallback al título diegético de la escena
+    # 4) Fallback al título diegético de la escena (solo si no está repetido)
     clean_ch = clean_diegetic_chapter_title(chapter_title)
-    if clean_ch:
+    if clean_ch and _is_acceptable(clean_ch, allow_framing=False):
         return clean_ch
+    if strict_unique:
+        return ""
     return t("labels.archival_record", language)
 
 
@@ -5039,6 +5149,8 @@ def sanitize_evidence_bullet(
     cleaned = " ".join(display_raw.strip().lstrip("-•* ").split())
     if not cleaned:
         return None
+    if _INTRO_NARRATIVE_BULLET_RE.search(cleaned):
+        return None
     # Rechazar de entrada prefijos basura, listas incompletas, fragmentos sin verbo y puntuación rota
     if is_broken_or_incomplete_bullet(cleaned) is not None:
         return None
@@ -5610,11 +5722,23 @@ def validate_scenes_visual_payload(
     return errors
 
 
+def evidence_card_content_signature(card: EvidenceCardData) -> str:
+    """Firma determinística del contenido real de una Evidence Card (título + bullets normalizados)."""
+    norm_title = re.sub(r"[^a-z0-9]+", " ", (card.title or "").casefold()).strip()
+    norm_bullets = sorted(
+        re.sub(r"[^a-z0-9]+", " ", (b or "").casefold()).strip()
+        for b in (card.key_evidence or ())
+        if b and b.strip()
+    )
+    return f"{norm_title}||{'|'.join(norm_bullets)}"
+
+
 def validate_evidence_card(
     card: EvidenceCardData,
     *,
     video_title: str | None = None,
     prev_card: EvidenceCardData | None = None,
+    seen_signatures: set[str] | None = None,
     hud_overlay: DocumentaryOverlay | None = None,
     scene_text: str | None = None,
     brief_corpus: str = "",
@@ -5668,15 +5792,28 @@ def validate_evidence_card(
         if curr_dt and curr_dt == prev_dt:
             reasons.append(f"consecutive evidence_card repeats the same date: {card.date!r}")
 
-    # 3) Rechazar lista vacía o bullets que terminen en listas incompletas, fragmentos sin verbo o puntuación rota
+    # 3) Rechazar lista vacía, bullets de intro narrativa o bullets incompletos/rotos
     if not card.key_evidence:
         reasons.append("evidence_card has no valid key_evidence bullets")
     for bullet in card.key_evidence:
+        if _INTRO_NARRATIVE_BULLET_RE.search(bullet or ""):
+            reasons.append(f"evidence_card key_evidence uses forbidden narrative intro sentence: {bullet!r}")
         err = is_broken_or_incomplete_bullet(bullet)
         if err is not None:
             reasons.append(err)
 
-    # 4) Bloquear discrepancias de año dentro de la misma ficha (y opcionalmente contra HUD/narración)
+    # 3b) Impedir renderizar la misma ficha con contenido idéntico más de una vez en el mismo video
+    if seen_signatures is not None:
+        content_sig = evidence_card_content_signature(card)
+        if content_sig in seen_signatures:
+            reasons.append(f"duplicate evidence_card content already rendered in video: {card.title!r}")
+
+    # 4) Validar rango de fechas en encabezado (bloquear años futuros o rangos alucinados tipo 1895–2025)
+    date_range_err = validate_archival_date_range(card.date, reference_years=timeline_years)
+    if date_range_err is not None:
+        reasons.append(f"evidence_card invalid header date: {date_range_err}")
+
+    # 4b) Bloquear discrepancias de año dentro de la misma ficha (y opcionalmente contra HUD/narración)
     reasons.extend(
         validate_card_year_consistency(
             card,
@@ -6372,6 +6509,7 @@ def build_evidence_card_data(
     story_bible: StoryBible | None = None,
     used_excerpts: set[str] | None = None,
     used_evidence_bullets: set[str] | None = None,
+    used_quote_highlights: set[str] | None = None,
     future_spoiler_terms: set[str] | None = None,
     video_title: str | None = None,
     theme: str = "generic_archive",
@@ -6704,6 +6842,7 @@ def render_documentary_plate(
     primary_quote: str | None = None,
     used_excerpts: set[str] | None = None,
     used_evidence_bullets: set[str] | None = None,
+    used_quote_highlights: set[str] | None = None,
     future_spoiler_terms: set[str] | None = None,
     timeline_entries_override: Sequence[tuple[str, str]] | None = None,
     video_title: str | None = None,
@@ -7529,6 +7668,8 @@ def render_documentary_plate(
             max_nodes=5,
         )
         mono_f = _load_ttf(_FONT_CANDIDATES_MONO, max(11, int(round(15 * scale))))
+        canvas_safe_right = int(width * 0.94)
+        canvas_safe_left = int(width * 0.06)
         for idx_n, (nx, ny) in enumerate(nodes_px):
             is_lit = (idx_n + segment_index) % 2 == 0
             outer_r = int((18 if is_lit else 12) * scale)
@@ -7538,12 +7679,36 @@ def render_documentary_plate(
             draw.ellipse([nx - outer_r, ny - outer_r, nx + outer_r, ny + outer_r], outline=halo_col, width=max(2, int(2 * scale)))
             draw.ellipse([nx - inner_r, ny - inner_r, nx + inner_r, ny + inner_r], fill=core_col)
             if idx_n < len(node_labels):
-                draw.text(
-                    (nx + outer_r + int(8 * scale), ny - int(8 * scale)),
-                    node_labels[idx_n].upper()[:24],
-                    fill=(232, 224, 206, 225),
-                    font=mono_f,
+                full_lbl = node_labels[idx_n].upper()
+                gap_px = int(10 * scale)
+                avail_right = canvas_safe_right - (nx + outer_r + gap_px)
+                avail_left = (nx - outer_r - gap_px) - canvas_safe_left
+                place_right = avail_right >= int(220 * scale) or avail_right >= avail_left
+                max_lbl_w = max(int(160 * scale), min(int(360 * scale), avail_right if place_right else avail_left))
+                lbl_lines, lbl_font, lbl_step = _fit_wrapped_text(
+                    draw,
+                    full_lbl,
+                    _FONT_CANDIDATES_MONO,
+                    start_size=max(11, int(round(15 * scale))),
+                    min_size=max(9, int(round(10 * scale))),
+                    max_width_px=max_lbl_w,
+                    max_height_px=int(48 * scale),
                 )
+                total_h = max(lbl_step, len(lbl_lines) * lbl_step)
+                start_y = int(ny - total_h / 2)
+                for l_idx, l_text in enumerate(lbl_lines[:2]):
+                    if place_right:
+                        lx = nx + outer_r + gap_px
+                    else:
+                        bbox = draw.textbbox((0, 0), l_text, font=lbl_font)
+                        lw = max(0, bbox[2] - bbox[0])
+                        lx = max(canvas_safe_left, nx - outer_r - gap_px - lw)
+                    draw.text(
+                        (lx, start_y + l_idx * lbl_step),
+                        l_text,
+                        fill=(232, 224, 206, 225),
+                        font=lbl_font,
+                    )
 
         # Etiqueta discreta en esquina inferior derecha (sin colisionar con ARCHIVE LOG arriba-izquierda)
         net_date = (
@@ -7699,7 +7864,10 @@ def render_documentary_plate(
             max_words=12,
             language=language,
             segment_index=segment_index,
+            exclude_phrases=used_quote_highlights,
         )
+        if used_quote_highlights is not None and highlight_phrase:
+            used_quote_highlights.add(highlight_phrase)
         q_lines, q_font, q_step = _fit_wrapped_text(
             draw,
             highlight_phrase,
@@ -7804,6 +7972,180 @@ def render_documentary_plate(
                 draw.text((col_val_x, ty - int(2 * scale)), w_ln, fill=(222, 226, 234, 232), font=val_font)
                 ty += val_step
             ty += int(10 * scale)
+
+        canvas.alpha_composite(overlay)
+
+    elif shot_type == "chronology_strip":
+        # Tarjeta vertical de línea temporal con hitos fechados del caso (distinta del timeline horizontal)
+        canvas = _vertical_gradient(width, height, (10, 15, 24), (18, 25, 38))
+        _draw_radial_glow(canvas, width * 0.28, height * 0.45, width * 0.36, (214, 156, 70), 54)
+        overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        cx0, cy0 = int(width * 0.13), int(height * 0.16)
+        cx1, cy1 = int(width * 0.87), int(height * 0.78)
+        draw.rectangle([cx0, cy0, cx1, cy1], fill=(15, 21, 32, 230), outline=(214, 166, 94, 120), width=2)
+
+        mono_hdr = _load_ttf(_FONT_CANDIDATES_MONO, max(12, int(round(18 * scale))))
+        hdr_label = t("labels.chronology_strip", language)
+        subj_short = sanitize_card_subject(
+            (effective_bible.canonical_subject if effective_bible is not None else "")
+            or (fact_sheet.canonical_subject if fact_sheet is not None and fact_sheet.canonical_subject else "")
+            or (historical_card.canonical_subject if historical_card is not None and historical_card.canonical_subject else "")
+            or (blueprint.working_topic if blueprint is not None else ""),
+            max_words=5,
+        )
+        hdr_text = f"{hdr_label}  ·  {subj_short}" if subj_short else hdr_label
+        draw.text((cx0 + int(32 * scale), cy0 + int(24 * scale)), hdr_text[:68], fill=(236, 184, 98, 240), font=mono_hdr)
+        draw.line([(cx0 + int(28 * scale), cy0 + int(58 * scale)), (cx1 - int(28 * scale), cy0 + int(58 * scale))], fill=(214, 166, 94, 85), width=1)
+
+        strip_entries: list[tuple[str, str]] = list(distinct_timeline_entries[:4])
+        if len(strip_entries) < 2:
+            ev_date = (
+                sanitize_archival_date(canonical_date_override, language=language)
+                if canonical_date_override and canonical_date_override.strip()
+                else resolve_scene_date_truth(
+                    scene=scene,
+                    scene_text=scene_text,
+                    chapter_title=chapter_title,
+                    historical_card=historical_card,
+                    blueprint=blueprint,
+                    story_bible=effective_bible,
+                    segment_index=segment_index,
+                    language=language,
+                )[1]
+            )
+            scene_pts = [
+                b for b in validate_evidence_bullets(evidence_bullets or (), min_words=6, max_words=18)
+                if not _INTRO_NARRATIVE_BULLET_RE.search(b)
+            ]
+            if not scene_pts and scene_text:
+                scene_pts = _best_matching_sentence_or_fact(scene_text, [], segment_index, canonical_date=ev_date)
+            for pt in scene_pts[:3]:
+                strip_entries.append((ev_date or t("labels.archival_record", language), pt))
+        if not strip_entries:
+            strip_entries = [(t("labels.archival_record", language), clean_diegetic_chapter_title(chapter_title) or t("labels.archival_record", language))]
+
+        rail_x = cx0 + int(230 * scale)
+        row_top = cy0 + int(82 * scale)
+        row_avail_h = max(int(120 * scale), (cy1 - int(32 * scale)) - row_top)
+        row_step = row_avail_h // max(1, len(strip_entries))
+        draw.line([(rail_x, row_top + int(16 * scale)), (rail_x, row_top + row_step * max(0, len(strip_entries) - 1) + int(16 * scale))], fill=(214, 166, 94, 130), width=max(2, int(2 * scale)))
+
+        active_row = segment_index % len(strip_entries)
+        for r_idx, (dt_val, ev_val) in enumerate(strip_entries):
+            ry = row_top + r_idx * row_step
+            is_active = r_idx == active_row
+            dot_r = int((9 if is_active else 6) * scale)
+            dot_col = (248, 200, 104, 245) if is_active else (186, 152, 94, 210)
+            draw.ellipse([rail_x - dot_r, ry + int(16 * scale) - dot_r, rail_x + dot_r, ry + int(16 * scale) + dot_r], fill=dot_col)
+
+            dt_lines, dt_font, _ = _fit_wrapped_text(
+                draw,
+                str(dt_val).upper(),
+                _FONT_CANDIDATES_MONO,
+                start_size=max(11, int(round(16 * scale))),
+                min_size=max(9, int(round(11 * scale))),
+                max_width_px=int(180 * scale),
+                max_height_px=int(36 * scale),
+            )
+            if dt_lines:
+                draw.text((cx0 + int(32 * scale), ry + int(6 * scale)), dt_lines[0], fill=(244, 194, 102, 240) if is_active else (196, 176, 140, 215), font=dt_font)
+
+            ev_lines, ev_font, ev_step = _fit_wrapped_text(
+                draw,
+                str(ev_val),
+                _FONT_CANDIDATES_SERIF,
+                start_size=max(13, int(round(21 * scale))),
+                min_size=max(10, int(round(14 * scale))),
+                max_width_px=(cx1 - int(32 * scale)) - (rail_x + int(28 * scale)),
+                max_height_px=max(int(44 * scale), row_step - int(14 * scale)),
+            )
+            ey = ry + int(2 * scale)
+            for eln in ev_lines[:2]:
+                draw.text((rail_x + int(28 * scale), ey), eln, fill=(244, 246, 250, 245) if is_active else (206, 214, 226, 220), font=ev_font)
+                ey += ev_step
+
+        canvas.alpha_composite(overlay)
+
+    elif shot_type == "telegram_transcript":
+        # Tarjeta de telegrama / despacho tipeado estilo archivo telegráfico (monospace, líneas de folio, sello)
+        canvas = _vertical_gradient(width, height, (16, 15, 13), (26, 23, 19))
+        _draw_radial_glow(canvas, width * 0.50, height * 0.44, width * 0.40, (214, 166, 92), 55)
+        overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        tx0, ty0 = int(width * 0.14), int(height * 0.16)
+        tx1, ty1 = int(width * 0.86), int(height * 0.78)
+        draw.rectangle([tx0, ty0, tx1, ty1], fill=(24, 22, 18, 238), outline=(218, 174, 102, 145), width=2)
+        draw.rectangle([tx0 + int(8 * scale), ty0 + int(8 * scale), tx1 - int(8 * scale), ty1 - int(8 * scale)], outline=(218, 174, 102, 60), width=1)
+
+        tg_date = (
+            sanitize_archival_date(canonical_date_override, language=language)
+            if canonical_date_override and canonical_date_override.strip()
+            else resolve_scene_date_truth(
+                scene=scene,
+                scene_text=scene_text,
+                chapter_title=chapter_title,
+                historical_card=historical_card,
+                blueprint=blueprint,
+                story_bible=effective_bible,
+                segment_index=segment_index,
+                language=language,
+            )[1]
+        )
+        tg_loc = resolve_scene_location(
+            scene=scene,
+            scene_text=scene_text,
+            chapter_title=chapter_title,
+            evidence_bullets=evidence_bullets,
+            story_bible=effective_bible,
+            historical_card=historical_card,
+            fact_sheet=fact_sheet,
+            blueprint=blueprint,
+            theme=theme,
+            language=language,
+            max_chars=MAX_CARD_LOCATION_CHARS,
+        ).upper()
+
+        mono_hdr = _load_ttf(_FONT_CANDIDATES_MONO, max(12, int(round(18 * scale))))
+        tg_hdr = t("labels.telegram_transcript", language)
+        draw.text((tx0 + int(34 * scale), ty0 + int(28 * scale)), f"{tg_hdr}  //  NO. {segment_index + 1:02d}", fill=(238, 186, 98, 240), font=mono_hdr)
+        meta_line = f"{tg_date}  ·  {tg_loc}" if (tg_date and tg_loc) else (tg_date or tg_loc or t("labels.archival_record", language))
+        draw.text((tx0 + int(34 * scale), ty0 + int(58 * scale)), meta_line[:66], fill=(198, 186, 160, 220), font=_load_ttf(_FONT_CANDIDATES_MONO, max(10, int(round(14 * scale)))))
+        draw.line([(tx0 + int(30 * scale), ty0 + int(88 * scale)), (tx1 - int(30 * scale), ty0 + int(88 * scale))], fill=(218, 174, 102, 105), width=2)
+
+        dispatch_text = extract_quote_highlight_phrase(
+            scene_text,
+            evidence_bullets=evidence_bullets,
+            chapter_title=chapter_title,
+            max_words=18,
+            language=language,
+            segment_index=segment_index + 1,
+            exclude_phrases=used_quote_highlights,
+        )
+        if used_quote_highlights is not None and dispatch_text:
+            used_quote_highlights.add(dispatch_text)
+
+        # Líneas guía de hoja telegráfica
+        for line_i in range(5):
+            ly = ty0 + int((145 + line_i * 76) * scale)
+            if ly < ty1 - int(40 * scale):
+                draw.line([(tx0 + int(34 * scale), ly), (tx1 - int(34 * scale), ly)], fill=(218, 174, 102, 32), width=1)
+
+        body_lines, body_font, body_step = _fit_wrapped_text(
+            draw,
+            f"> {dispatch_text.upper()} — STOP.",
+            _FONT_CANDIDATES_MONO,
+            start_size=max(16, int(round(28 * scale))),
+            min_size=max(12, int(round(17 * scale))),
+            max_width_px=(tx1 - tx0) - int(76 * scale),
+            max_height_px=(ty1 - ty0) - int(150 * scale),
+        )
+        by = ty0 + int(124 * scale)
+        for bln in body_lines[:5]:
+            draw.text((tx0 + int(38 * scale), by), bln, fill=(242, 236, 218, 245), font=body_font)
+            by += body_step
 
         canvas.alpha_composite(overlay)
 
@@ -8822,7 +9164,7 @@ def render_relatos_intro_title_plate(
     draw = ImageDraw.Draw(text_layer)
 
     display_title = sanitize_display_text(episode_title, language="es", drop_heading_lines=False).strip() or "Relato Nocturno"
-    display_sub = sanitize_display_text(location_subtitle or "", language="es", drop_heading_lines=False).strip()[:58]
+    display_sub = sanitize_display_text(location_subtitle or "", language="es", drop_heading_lines=False).strip()
 
     cx = width // 2
     rule_half_w = int(width * 0.16)
@@ -8857,10 +9199,21 @@ def render_relatos_intro_title_plate(
     draw.line([(cx - rule_half_w, bottom_rule_y), (cx + rule_half_w, bottom_rule_y)], fill=(104, 152, 192, 115), width=max(1, int(scale)))
 
     if display_sub and display_sub.casefold() != display_title.casefold():
-        sub_font = _load_ttf(_FONT_CANDIDATES_SERIF, max(14, int(round(22 * scale))))
-        sbbox = draw.textbbox((0, 0), display_sub, font=sub_font)
-        sw = sbbox[2] - sbbox[0]
-        draw.text((cx - sw // 2, bottom_rule_y + int(20 * scale)), display_sub, fill=(154, 184, 212, 190), font=sub_font)
+        sub_lines, sub_font, sub_step = _fit_wrapped_text(
+            draw,
+            display_sub,
+            _FONT_CANDIDATES_SERIF,
+            start_size=max(14, int(round(22 * scale))),
+            min_size=max(11, int(round(14 * scale))),
+            max_width_px=int(width * 0.78),
+            max_height_px=int(height * 0.12),
+        )
+        sy = bottom_rule_y + int(18 * scale)
+        for s_line in sub_lines[:2]:
+            sbbox = draw.textbbox((0, 0), s_line, font=sub_font)
+            sw = sbbox[2] - sbbox[0]
+            draw.text((cx - sw // 2, sy), s_line, fill=(154, 184, 212, 195), font=sub_font)
+            sy += sub_step
 
     canvas.alpha_composite(text_layer)
     out_path = Path(output_path)
@@ -8941,20 +9294,42 @@ def render_relatos_atmosphere_plate(
                 post_h = int((34 + 90 * frac) * scale)
                 sil_draw.rectangle([px - int(3 * scale), py_bot - post_h, px + int(3 * scale), py_bot], fill=(16, 24, 36, 78))
     elif any(k in txt_low for k in ("casa", "cabaña", "ventana", "puerta", "techo", "habitación", "pasillo", "pueblo")):
-        # Silueta de cabaña / casa aislada con una única ventana encendida tenue
-        sil_draw.rectangle([0, horizon_y, width, height], fill=(10, 15, 24, 80))
+        # Compositor por capas con fade sincronizado de grupo (casa + tejado + chimenea + ventana como 1 solo layer)
+        sil_draw.rectangle([0, horizon_y, width, height], fill=(8, 13, 22, 140))
+        house_group = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        hdraw = ImageDraw.Draw(house_group)
         cx = int(width * (0.58 if scene_index % 2 == 0 else 0.36))
-        cw = int(260 * scale)
-        ch = int(150 * scale)
-        sil_draw.rectangle([cx - cw // 2, horizon_y - ch, cx + cw // 2, horizon_y], fill=(12, 18, 28, 92))
-        sil_draw.polygon(
-            [(cx - cw // 2 - int(24 * scale), horizon_y - ch), (cx, horizon_y - ch - int(82 * scale)),
-             (cx + cw // 2 + int(24 * scale), horizon_y - ch)],
-            fill=(10, 15, 24, 94),
+        cw = int(280 * scale)
+        ch = int(156 * scale)
+        # Cuerpo principal, chimenea y techo a dos aguas con alero
+        hdraw.rectangle([cx - cw // 2, horizon_y - ch, cx + cw // 2, horizon_y], fill=(10, 15, 24, 235))
+        chim_x = cx - int(cw * 0.28)
+        hdraw.rectangle([chim_x, horizon_y - ch - int(94 * scale), chim_x + int(28 * scale), horizon_y - ch - int(18 * scale)], fill=(9, 14, 22, 235))
+        hdraw.polygon(
+            [
+                (cx - cw // 2 - int(32 * scale), horizon_y - ch + int(6 * scale)),
+                (cx, horizon_y - ch - int(86 * scale)),
+                (cx + cw // 2 + int(32 * scale), horizon_y - ch + int(6 * scale)),
+            ],
+            fill=(8, 12, 20, 242),
         )
-        wx = cx + int(32 * scale)
-        wy = horizon_y - int(88 * scale)
-        sil_draw.rectangle([wx, wy, wx + int(34 * scale), wy + int(44 * scale)], fill=(214, 174, 102, 118))
+        # Ventana integrada al mismo layer con marco y parteluces (nunca flota sola en el fade-out)
+        wx = cx + int(34 * scale)
+        wy = horizon_y - int(94 * scale)
+        ww, wh = int(38 * scale), int(48 * scale)
+        hdraw.rectangle([wx - int(3 * scale), wy - int(3 * scale), wx + ww + int(3 * scale), wy + wh + int(3 * scale)], fill=(6, 9, 16, 240))
+        hdraw.rectangle([wx, wy, wx + ww, wy + wh], fill=(196, 152, 86, 215))
+        hdraw.line([(wx + ww // 2, wy), (wx + ww // 2, wy + wh)], fill=(10, 15, 24, 235), width=max(1, int(2 * scale)))
+        hdraw.line([(wx, wy + wh // 2), (wx + ww, wy + wh // 2)], fill=(10, 15, 24, 235), width=max(1, int(2 * scale)))
+        # Árboles oscuros flanqueando la casa en el mismo grupo
+        for side_dx, th in ((-cw // 2 - int(68 * scale), int(180 * scale)), (cw // 2 + int(64 * scale), int(155 * scale))):
+            tx = cx + side_dx
+            hdraw.polygon([(tx, horizon_y - th), (tx - int(42 * scale), horizon_y + int(6 * scale)), (tx + int(42 * scale), horizon_y + int(6 * scale))], fill=(7, 11, 19, 228))
+        # Aplicar opacidad uniforme a todo el grupo sincronizado
+        r_g, g_g, b_g, a_g = house_group.split()
+        a_g = a_g.point(lambda p: int(p * 0.52))
+        house_group = Image.merge("RGBA", (r_g, g_g, b_g, a_g))
+        sil_layer.alpha_composite(house_group)
     else:
         # Monte / bosque / colinas nocturnas con densidad y perfil variables por escena
         hill_pts = [(0, height), (0, horizon_y)]
@@ -8997,95 +9372,263 @@ def render_relatos_atmosphere_plate(
     return out_path
 
 
+def _select_confesiones_highlight_word_indices(words: list[str]) -> set[int]:
+    """Selecciona entre 4 y 7 palabras de mayor impacto emocional para resaltar en la tarjeta inicial."""
+    if not words:
+        return set()
+    # Priorizar la segunda mitad tras `…` / `,` / `.` (donde vive la traición o el golpe de karma)
+    split_idx = None
+    for idx, w in enumerate(words):
+        if "…" in w or "..." in w or w.endswith((":", ".", "—")):
+            if idx + 1 < len(words):
+                split_idx = idx + 1
+                break
+    if split_idx is not None:
+        tail_indices = list(range(split_idx, min(len(words), split_idx + 7)))
+        if len(tail_indices) >= 4:
+            return set(tail_indices[:7])
+    # Fallback: últimas 4–6 palabras del título
+    count = min(6, max(4, len(words) // 2))
+    return set(range(max(0, len(words) - count), len(words)))
+
+
+# Paleta común de la tarjeta inicial y el separador (`light` = blanco + rojo #D90429; `dark` = oscuro + amarillo #FFD60A)
+_CONFESIONES_CARD_PALETTES: dict[str, dict[str, tuple[int, int, int, int]]] = {
+    "light": {
+        "fill": (255, 255, 255, 250),
+        "outline": (229, 231, 235, 255),
+        "text": (17, 17, 17, 255),
+        "accent": (217, 4, 41, 255),
+        "muted": (87, 94, 108, 255),
+        "divider": (222, 225, 230, 255),
+    },
+    "dark": {
+        "fill": (18, 16, 22, 246),
+        "outline": (255, 214, 10, 150),
+        "text": (246, 242, 238, 255),
+        "accent": (255, 214, 10, 255),
+        "muted": (198, 190, 178, 255),
+        "divider": (70, 64, 76, 255),
+    },
+}
+# Los subtítulos ocupan desde ~80% de la altura: la tarjeta termina antes
+CONFESIONES_CARD_SAFE_BOTTOM_RATIO = 0.77
+
+
+def _draw_confesiones_card_panel(
+    draw: ImageDraw.ImageDraw,
+    box: tuple[int, int, int, int],
+    *,
+    palette: dict[str, tuple[int, int, int, int]],
+    scale: float,
+) -> None:
+    """Panel redondeado con sombra compartido por la tarjeta inicial y el separador de ACTUALIZACIÓN."""
+    x0, y0, x1, y1 = box
+    radius = max(12, int(28 * scale))
+    shadow = max(4, int(12 * scale))
+    draw.rounded_rectangle([x0 + shadow, y0 + shadow, x1 + shadow, y1 + shadow], radius=radius, fill=(0, 0, 0, 115))
+    draw.rounded_rectangle(
+        [x0, y0, x1, y1], radius=radius, fill=palette["fill"], outline=palette["outline"], width=max(2, int(3 * scale))
+    )
+
+
 def render_confesiones_intro_card(
     output_path: str | Path,
     *,
     episode_title: str,
-    category_badge: str = "CONFESIÓN REAL · KARMA",
+    category_badge: str = "HISTORIA DE REDDIT · KARMA",
+    channel_handle: str = "@ConfesionesDeVenganza",
+    theme: str = "light",
     width: int = 1920,
     height: int = 1080,
+    transparent_background: bool = False,
 ) -> Path:
-    """Renderiza tarjeta visual inicial estilo post/confesión (00:00–00:06) para Confesiones de Venganza (ES)."""
+    """Renderiza tarjeta visual inicial estilo post viral de alto contraste (modo claro TK o modo oscuro limpio)."""
     scale = height / 1080.0
-    canvas = _vertical_gradient(width, height, (13, 8, 12), (24, 13, 19))
-    _draw_radial_glow(canvas, width * 0.24, height * 0.28, width * 0.40, (186, 36, 52), 46)
-    _draw_radial_glow(canvas, width * 0.78, height * 0.72, width * 0.36, (198, 156, 56), 34)
+    is_light = (theme or "light").strip().lower() == "light"
+    if transparent_background:
+        canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    else:
+        canvas = _vertical_gradient(width, height, (13, 8, 12), (24, 13, 19))
+        _draw_radial_glow(canvas, width * 0.24, height * 0.28, width * 0.40, (186, 36, 52), 46)
+        _draw_radial_glow(canvas, width * 0.78, height * 0.72, width * 0.36, (198, 156, 56), 34)
 
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    # Tarjeta estilo post/confesión centrada
-    card_w = int(width * 0.72)
-    card_h = int(height * 0.50)
+    palette = _CONFESIONES_CARD_PALETTES["light" if is_light else "dark"]
+    text_primary = palette["text"]
+    text_highlight = palette["accent"]
+    muted_color = palette["muted"]
+
+    # Tarjeta estilo post viral: la altura sigue al título y nunca invade la franja de subtítulos
+    card_w = int(width * 0.76)
     card_x0 = (width - card_w) // 2
-    card_y0 = int(height * 0.23)
     card_x1 = card_x0 + card_w
-    card_y1 = card_y0 + card_h
-    radius = max(12, int(20 * scale))
+    pad_x = int(56 * scale)
+    pad_y = int(44 * scale)
+    avatar_d = int(84 * scale)
+    title_gap = int(34 * scale)
+    footer_h = int(78 * scale)
+    safe_top = int(height * 0.08)
+    safe_bottom = int(height * CONFESIONES_CARD_SAFE_BOTTOM_RATIO)
 
-    draw.rounded_rectangle(
-        [card_x0, card_y0, card_x1, card_y1],
-        radius=radius,
-        fill=(18, 13, 18, 232),
-        outline=(212, 175, 55, 110),
-        width=max(2, int(2.5 * scale)),
+    display_title = (
+        sanitize_display_text(episode_title, language="es", drop_heading_lines=False).strip()
+        or "Confesión de Venganza"
     )
-    # Barra superior acento carmesí
-    draw.rectangle(
-        [card_x0 + radius, card_y0, card_x1 - radius, card_y0 + max(4, int(5 * scale))],
-        fill=(220, 38, 38, 220),
-    )
-
-    pad_x = int(52 * scale)
-    cursor_y = card_y0 + int(46 * scale)
-
-    # Badge de categoría
-    badge_font = _load_ttf(_FONT_CANDIDATES_BOLD, max(13, int(round(19 * scale))))
-    badge_txt = sanitize_display_text(category_badge, language="es", drop_heading_lines=False).strip().upper()
-    bb = draw.textbbox((0, 0), badge_txt, font=badge_font)
-    bw = (bb[2] - bb[0]) + int(34 * scale)
-    bh = (bb[3] - bb[1]) + int(18 * scale)
-    draw.rounded_rectangle(
-        [card_x0 + pad_x, cursor_y, card_x0 + pad_x + bw, cursor_y + bh],
-        radius=max(6, int(8 * scale)),
-        fill=(185, 28, 28, 220),
-    )
-    draw.text(
-        (card_x0 + pad_x + int(17 * scale), cursor_y + int(7 * scale)),
-        badge_txt,
-        fill=(252, 244, 244, 245),
-        font=badge_font,
-    )
-
-    cursor_y += bh + int(34 * scale)
-    display_title = sanitize_display_text(episode_title, language="es", drop_heading_lines=False).strip() or "Confesión de Venganza"
+    fixed_h = pad_y + avatar_d + title_gap * 2 + footer_h
     title_lines, title_font, title_step = _fit_wrapped_text(
         draw,
         display_title,
         _FONT_CANDIDATES_BOLD,
-        start_size=max(24, int(round(46 * scale))),
-        min_size=max(18, int(round(26 * scale))),
+        start_size=max(28, int(round(66 * scale))),
+        min_size=max(18, int(round(36 * scale))),
         max_width_px=card_w - pad_x * 2,
-        max_height_px=int(card_h * 0.54),
+        max_height_px=safe_bottom - safe_top - fixed_h,
     )
+    card_h = min(safe_bottom - safe_top, fixed_h + title_step * len(title_lines))
+    card_y0 = safe_top + (safe_bottom - safe_top - card_h) // 2
+    card_y1 = card_y0 + card_h
+
+    _draw_confesiones_card_panel(draw, (card_x0, card_y0, card_x1, card_y1), palette=palette, scale=scale)
+
+    # Encabezado: avatar circular + handle verificado + categoría
+    ax0, ay0 = card_x0 + pad_x, card_y0 + pad_y
+    draw.ellipse([ax0, ay0, ax0 + avatar_d, ay0 + avatar_d], fill=(217, 4, 41, 255))
+    av_font = _load_ttf(_FONT_CANDIDATES_BOLD, max(14, int(round(34 * scale))))
+    draw.text((ax0 + avatar_d / 2, ay0 + avatar_d / 2), "CV", fill=(255, 255, 255, 255), font=av_font, anchor="mm")
+
+    handle_x = ax0 + avatar_d + int(24 * scale)
+    handle_font = _load_ttf(_FONT_CANDIDATES_BOLD, max(14, int(round(34 * scale))))
+    handle_txt = channel_handle.strip() or "@ConfesionesDeVenganza"
+    handle_cy = ay0 + int(24 * scale)
+    draw.text((handle_x, handle_cy), handle_txt, fill=text_primary, font=handle_font, anchor="lm")
+
+    # Ícono de verificado: el tilde se dibuja, no depende de los glifos de la fuente
+    vr = 15 * scale
+    vcx = handle_x + draw.textlength(handle_txt, font=handle_font) + 30 * scale
+    draw.ellipse([vcx - vr, handle_cy - vr, vcx + vr, handle_cy + vr], fill=(29, 155, 240, 255))
+    draw.line(
+        [
+            (vcx - 7 * scale, handle_cy + 0.5 * scale),
+            (vcx - 2 * scale, handle_cy + 5.5 * scale),
+            (vcx + 7 * scale, handle_cy - 5 * scale),
+        ],
+        fill=(255, 255, 255, 255),
+        width=max(1, int(round(4 * scale))),
+        joint="curve",
+    )
+
+    meta_font = _load_ttf(_FONT_CANDIDATES_BOLD, max(11, int(round(24 * scale))))
+    badge_clean = sanitize_display_text(category_badge, language="es", drop_heading_lines=False).strip().upper()
+    draw.text((handle_x, ay0 + int(66 * scale)), badge_clean, fill=muted_color, font=meta_font, anchor="lm")
+
+    # Título grande con 4–7 palabras de mayor impacto resaltadas en rojo (#D90429) o amarillo (#FFD60A)
+    cursor_y = ay0 + avatar_d + title_gap
+    all_words = display_title.split()
+    highlight_indices = _select_confesiones_highlight_word_indices(all_words)
+    space_w = int(draw.textlength(" ", font=title_font))
+
+    word_cursor = 0
     for line in title_lines:
-        draw.text((card_x0 + pad_x, cursor_y), line, fill=(246, 242, 238, 242), font=title_font)
+        line_words = line.split()
+        tx = card_x0 + pad_x
+        for lw in line_words:
+            color = text_highlight if word_cursor in highlight_indices else text_primary
+            draw.text((tx, cursor_y), lw, fill=color, font=title_font)
+            tx += int(draw.textlength(lw, font=title_font)) + space_w
+            word_cursor += 1
         cursor_y += title_step
 
-    footer_font = _load_ttf(_FONT_CANDIDATES_MONO, max(12, int(round(17 * scale))))
-    footer_txt = "r/ConfesionesDeVenganza  ·  Historia real en primera persona"
+    # Pie: divisor + comentarios y compartir
+    footer_y0 = card_y1 - footer_h
+    footer_cy = footer_y0 + footer_h // 2
+    draw.line([(card_x0 + pad_x, footer_y0), (card_x1 - pad_x, footer_y0)], fill=palette["divider"], width=max(1, int(2 * scale)))
+    bubble_x = card_x0 + pad_x
+    bubble_w, bubble_h = 32 * scale, 23 * scale
+    bubble_top = footer_cy - 15 * scale
+    draw.rounded_rectangle(
+        [bubble_x, bubble_top, bubble_x + bubble_w, bubble_top + bubble_h], radius=7 * scale, fill=muted_color
+    )
+    draw.polygon(
+        [
+            (bubble_x + 7 * scale, bubble_top + bubble_h - 1),
+            (bubble_x + 17 * scale, bubble_top + bubble_h - 1),
+            (bubble_x + 7 * scale, bubble_top + bubble_h + 8 * scale),
+        ],
+        fill=muted_color,
+    )
     draw.text(
-        (card_x0 + pad_x, card_y1 - int(52 * scale)),
-        footer_txt,
-        fill=(196, 178, 148, 185),
-        font=footer_font,
+        (bubble_x + 46 * scale, footer_cy),
+        "99+ comentarios  ·  Compartir",
+        fill=muted_color,
+        font=meta_font,
+        anchor="lm",
     )
 
     canvas.alpha_composite(overlay)
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.convert("RGB").save(out_path, format="PNG")
+    if transparent_background:
+        canvas.save(out_path, format="PNG")
+    else:
+        canvas.convert("RGB").save(out_path, format="PNG")
     return out_path
+
+
+def render_confesiones_update_separator_png(
+    output_path: str | Path,
+    *,
+    label: str = "ACTUALIZACIÓN",
+    theme: str = "light",
+    width: int = 1920,
+    height: int = 1080,
+) -> Path:
+    """Renderiza el separador RGBA de una ACTUALIZACIÓN con la misma paleta y panel que la tarjeta inicial."""
+    scale = height / 1080.0
+    palette = _CONFESIONES_CARD_PALETTES["light" if (theme or "light").strip().lower() == "light" else "dark"]
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    text = sanitize_display_text(label, language="es", drop_heading_lines=False).strip().upper() or "ACTUALIZACIÓN"
+    pad_x = int(54 * scale)
+    bar_w = int(16 * scale)
+    bar_gap = int(28 * scale)
+    lines, font, _step = _fit_wrapped_text(
+        draw,
+        text,
+        _FONT_CANDIDATES_BOLD,
+        start_size=max(24, int(round(76 * scale))),
+        min_size=max(16, int(round(40 * scale))),
+        max_width_px=int(width * 0.76) - pad_x * 2 - bar_w - bar_gap,
+        max_height_px=int(100 * scale),
+    )
+    text = " ".join(lines)
+    box_w = int(draw.textlength(text, font=font)) + pad_x * 2 + bar_w + bar_gap
+    box_h = int(148 * scale)
+    x0 = (width - box_w) // 2
+    y0 = int(height * 0.14)
+    _draw_confesiones_card_panel(draw, (x0, y0, x0 + box_w, y0 + box_h), palette=palette, scale=scale)
+
+    # Barra de acento + etiqueta; el número o "FINAL" va en el color de acento
+    center_y = y0 + box_h / 2
+    draw.rounded_rectangle(
+        [x0 + pad_x, center_y - 38 * scale, x0 + pad_x + bar_w, center_y + 38 * scale],
+        radius=bar_w / 2,
+        fill=palette["accent"],
+    )
+    text_x = x0 + pad_x + bar_w + bar_gap
+    head, sep, tail = text.partition(" ")
+    draw.text((text_x, center_y), head + sep, font=font, fill=palette["text"], anchor="lm")
+    if tail:
+        tail_x = text_x + draw.textlength(head + sep, font=font)
+        draw.text((tail_x, center_y), tail, font=font, fill=palette["accent"], anchor="lm")
+
+    dst = Path(output_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    overlay.save(dst, format="PNG")
+    return dst
 
 
 _CONFESSION_OUTGOING_CHAT_CUE_RE = re.compile(
@@ -9279,6 +9822,63 @@ def render_confesiones_scene_plate(
     return out_path
 
 
+_SLEEP_OVERCAST_SKY_RE = re.compile(
+    r"\b(?:overcast|cloud[- ]?covered|thick\s+clouds?|heavy\s+clouds?|no\s+stars|starless|"
+    r"without\s+stars|hidden\s+(?:behind|by)\s+clouds|moonless|blanket\s+of\s+clouds|"
+    r"cielo\s+cubierto|nublado|sin\s+estrellas|nubes\s+espesas)\b",
+    re.IGNORECASE,
+)
+_SLEEP_STARRY_SKY_RE = re.compile(
+    r"\b(?:starry|stars\s+overhead|clear\s+(?:night\s+)?sky|constellations|moonlight|crescent\s+moon|"
+    r"cielo\s+estrellado|estrellas|luz\s+de\s+la\s+luna)\b",
+    re.IGNORECASE,
+)
+_SLEEP_WATER_CUE_RE = re.compile(
+    r"\b(?:river|lake|harbor|harbour|shore|boat|skiff|canal|dock|pier|bay|sea|ocean|water|waves|tide|creek|estuary|reflection)\b",
+    re.IGNORECASE,
+)
+_SLEEP_MIST_CUE_RE = re.compile(
+    r"\b(?:mist|fog|haze|vapor|vapour|dew|damp\s+air|niebla|bruma)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_sleep_scene_visual_tags(
+    scene_text: str | None,
+    *,
+    environment_lock: EnvironmentLock | None = None,
+) -> dict[str, Any]:
+    """Deriva tags visuales determinísticos desde el guion de la escena para `sleep_history`.
+
+    Prohíbe estrellas o luna cuando el texto describe cielo cubierto/nublado sin estrellas.
+    """
+    txt = str(scene_text or "")
+    lock_obscured = is_sleep_sky_obscured(environment_lock)
+    text_overcast = bool(_SLEEP_OVERCAST_SKY_RE.search(txt))
+    text_starry = bool(_SLEEP_STARRY_SKY_RE.search(txt)) and not text_overcast
+
+    if lock_obscured or text_overcast:
+        sky_state = "overcast"
+        allow_stars = False
+        allow_moon = False
+    elif text_starry:
+        sky_state = "starry"
+        allow_stars = True
+        allow_moon = True
+    else:
+        sky_state = "clear"
+        allow_stars = True
+        allow_moon = True
+
+    return {
+        "sky_state": sky_state,
+        "allow_stars": allow_stars,
+        "allow_moon": allow_moon,
+        "has_water": bool(_SLEEP_WATER_CUE_RE.search(txt)),
+        "has_mist": bool(_SLEEP_MIST_CUE_RE.search(txt)) or text_overcast,
+    }
+
+
 def render_sleep_atmosphere_plate(
     output_path: str | Path,
     *,
@@ -9291,12 +9891,13 @@ def render_sleep_atmosphere_plate(
     sleep_scene_bible: SleepSceneBible | None = None,
     scene_visual_type: Literal["exterior_moon", "warm_hearth_interior", "dim_bedroom"] | None = None,
     thematic_mode: SleepThematicMode | None = None,
+    scene_text: str | None = None,
 ) -> Path:
     """Genera una de 6 capas atmosféricas nocturnas minimalistas y homogéneas (20%–30% luminancia).
 
     Vincula la paleta y capas oscuras tanto al modo temático (`space_station`, `rain_cabin`,
-    `ocean_night`, `night_window`, `nocturnal_landscape`) como al tipo de escena
-    (`exterior_moon`, `warm_hearth_interior`, `dim_bedroom`), manteniendo paleta baja y cero flashes.
+    `ocean_night`, `night_window`, `nocturnal_landscape`) como al tipo de escena y tags del guion
+    (`sky_state`, `allow_stars`, `allow_moon`, `has_water`, `has_mist`), manteniendo paleta baja y cero flashes.
     """
     _ = modern_era
     variant_idx = scene_index % SLEEP_VARIANT_COUNT
@@ -9310,7 +9911,8 @@ def render_sleep_atmosphere_plate(
         environment_lock=environment_lock,
         sleep_scene_bible=sleep_scene_bible,
     )
-    sky_obscured = is_sleep_sky_obscured(environment_lock)
+    scene_tags = extract_sleep_scene_visual_tags(scene_text, environment_lock=environment_lock)
+    sky_obscured = (not scene_tags["allow_stars"]) or is_sleep_sky_obscured(environment_lock)
     rainy = is_sleep_rainy_weather(environment_lock) or resolved_mode == "rain_cabin"
     if resolved_mode == "rain_cabin":
         sky_obscured = True
@@ -9537,7 +10139,11 @@ def render_sleep_atmosphere_plate(
             width=width,
             height=height,
         )
-    elif not is_interior and (scene_visual_type == "exterior_moon" or (scene_visual_type is None and bool(spec["draw_moon"]))):
+    elif (
+        not is_interior
+        and scene_tags["allow_moon"]
+        and (scene_visual_type == "exterior_moon" or (scene_visual_type is None and bool(spec["draw_moon"])))
+    ):
         # Mantener constantes los parámetros globales de la luna (posición, radio, fase y opacidad)
         # durante todo el video para que el cielo nocturno sea 100% continuo en las transiciones.
         _draw_single_crescent_moon(
@@ -9549,7 +10155,7 @@ def render_sleep_atmosphere_plate(
             alpha=SLEEP_GLOBAL_MOON_ALPHA,
         )
 
-    if resolved_mode == "ocean_night" and composition not in {"wide_landscape", "mist_reflection", "distant_silhouette"}:
+    if (resolved_mode == "ocean_night" or scene_tags["has_water"]) and composition not in {"wide_landscape", "mist_reflection", "distant_silhouette"}:
         _draw_soft_water_reflections(
             canvas,
             rng=rng,
@@ -9558,6 +10164,8 @@ def render_sleep_atmosphere_plate(
             cx_ratio=0.50,
             strength=82,
         )
+    if scene_tags["has_mist"]:
+        _draw_mist_bands(canvas, y_ratios=(0.60, 0.72, 0.84), color=mist_rgb, alpha=38)
 
     _draw_vignette(canvas, strength=124 if scene_visual_type == "dim_bedroom" else 115)
 

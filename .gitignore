@@ -5,6 +5,9 @@
 runs/*
 !runs/.gitkeep
 
+# Reportes y corridas aisladas de benchmarks (scripts/benchmark_*.py)
+output/
+
 # Pesos de modelos TTS descargados localmente
 assets/tts/
 
@@ -18,6 +21,8 @@ credentials/*
 # Bases de datos locales
 *.sqlite
 *.db
+*.db-wal
+*.db-shm
 
 # Cachés de Python y herramientas
 __pycache__/
@@ -28,3 +33,5 @@ __pycache__/
 # Frontend web (Vite + React)
 web/node_modules/
 web/dist/
+assets/backgrounds/confesiones/
+assets/music/confesiones/

@@ -7,11 +7,13 @@ perspectiva prohibidos lleguen al pipeline de audio).
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from typing import Any, Literal
 
@@ -21,6 +23,9 @@ from src.tts_text_normalizer import (
     detect_markdown_syntax,
     detect_suspicious_glued_tokens,
     normalize_typographic_quotes,
+    split_sentences_safe,
+    strip_dialogue_voice_tags,
+    strip_script_dialogue_voice_tags,
 )
 
 
@@ -568,8 +573,14 @@ _SCRIPT_META_COMMENTARY_PATTERNS: tuple[re.Pattern[str], ...] = (
     *(
         re.compile(pattern, re.IGNORECASE)
         for pattern in (
-            r"\bthis\s+scene\b",
+            # Construcciones meta-narrativas reales con `this scene` (evita falsos positivos
+            # literarios como "across this scene", "surveyed this scene", "amidst this scene", "before this scene")
             r"\bin\s+this\s+scene\b",
+            r"\b(?:at\s+the\s+(?:start|beginning|end)\s+of|as\s+(?:seen|shown|noted)\s+in)\s+this\s+scene\b",
+            r"\bthis\s+scene\b(?=\s+(?:shows|depicts|introduces|begins|starts|opens|ends|closes|concludes|focuses|sets|establishes|presents|explores|examines|narrates|describes|highlights|illustrates|serves|shifts|transitions|moves|takes\s+place|is\s+(?:about|where|meant|designed|intended)|will\s+(?:show|depict|introduce|focus|explore|examine|set|establish))\b)",
+            r"[\[(][^\]\)\n]{0,40}\bthis\s+scene\b[^\]\)\n]{0,40}[\])]",
+            r"\b(?:camera|narrator|script|voiceover)\b[^.\n]{0,30}\bthis\s+scene\b",
+            r"\bthis\s+scene\b[^.\n]{0,30}\b(?:camera|narrator|script|voiceover)\b",
             r"\bthis\s+chapter\b",
             r"\bin\s+this\s+chapter\b",
             r"\bsetting\s+the\s+stage\b",
@@ -577,10 +588,19 @@ _SCRIPT_META_COMMENTARY_PATTERNS: tuple[re.Pattern[str], ...] = (
             r"\bin\s+this\s+section\b",
             r"\bthis\s+section\b",
             r"\bintroduces\s+the\b",
-            r"\besta\s+escena\b",
-            r"\ben\s+esta\s+escena\b",
-            r"\ben\s+este\s+cap[ií]tulo\b",
-            r"\beste\s+cap[ií]tulo\b",
+            # Construcciones meta-narrativas reales con `esta escena` (evita falsos positivos
+            # en prosa narrativa como "nunca olvidaré esta escena")
+            r"\ben\s+esta\s+escena\b(?=\s*,?\s*(?:veremos|vamos\s+a|te\s+contar[eé]|les\s+contar[eé]|contaremos|exploraremos|analizaremos|descubriremos|conoceremos|revisaremos|examinaremos|hablaremos|revelaremos|repasaremos|vemos|analizamos|exploramos|se\s+presenta|se\s+muestra|se\s+narra|se\s+introduce|se\s+establece)\b)",
+            r"\b(?:al\s+(?:final|inicio|comienzo)\s+de|como\s+(?:vimos|veremos)\s+en)\s+esta\s+escena\b",
+            r"\besta\s+escena\b(?=\s+(?:introduce|presenta|establece|prepara|sirve\s+para|resume|explora|analiza|narra|describe|da\s+inicio)\b)",
+            r"[\[(][^\]\)\n]{0,40}\besta\s+escena\b[^\]\)\n]{0,40}[\])]",
+            # Construcciones meta-narrativas reales con `este capítulo` (evita expresiones
+            # idiomáticas/metafóricas como "cerrar este capítulo", "este capítulo de mi vida",
+            # "este capítulo de nuestra historia", "este capítulo oscuro")
+            r"\ben\s+este\s+cap[ií]tulo\b(?=\s*,?\s*(?:veremos|vamos\s+a|te\s+contar[eé]|les\s+contar[eé]|contaremos|exploraremos|analizaremos|descubriremos|conoceremos|revisaremos|examinaremos|hablaremos|nos\s+adentraremos|revelaremos|repasaremos|vemos|analizamos|exploramos|se\s+presenta|se\s+muestra|se\s+narra|se\s+introduce|se\s+establece)\b)",
+            r"\b(?:al\s+(?:final|inicio|comienzo)\s+de|como\s+(?:vimos|veremos)\s+en)\s+este\s+cap[ií]tulo\b",
+            r"\beste\s+cap[ií]tulo\b(?=\s+(?:introduce|presenta|establece|prepara|sirve\s+para|resume|explora|analiza|narra|describe|marca\s+el\s+inicio\s+del\s+relato)\b)",
+            r"[\[(][^\]\)\n]{0,40}\beste\s+cap[ií]tulo\b[^\]\)\n]{0,40}[\])]",
             r"\ben\s+esta\s+secci[oó]n\b",
             r"\bpreparando\s+el\s+terreno\b",
             r"\bintroduce\s+el\s+contexto\b",
@@ -1854,22 +1874,87 @@ _FULL_PROPER_NAME_RE = re.compile(r"\b([A-Z][a-z]{2,}\s+[A-Z][a-z]{2,})\b")
 _NON_PERSON_BIGRAM_PREFIXES: frozenset[str] = frozenset(
     {
         "New", "Old", "North", "South", "East", "West", "Upper", "Lower", "Great", "Little",
-        "Saint", "Mount", "Lake", "River", "Cape", "Port", "Fort", "King", "Queen", "Lord",
-        "Lady", "Sir", "Captain", "Doctor", "Professor", "Father", "Brother", "Sister",
-        "January", "February", "March", "April", "May", "June", "July", "August",
-        "September", "October", "November", "December", "Monday", "Tuesday", "Wednesday",
-        "Thursday", "Friday", "Saturday", "Sunday", "United", "British", "Roman", "Greek",
-        "Victorian", "Medieval", "Ancient", "Appalachian", "Atlantic", "Pacific", "London",
-        "Paris", "Vienna", "Florence", "Venice", "Rome", "Athens", "Boston", "York", "Street",
+        "Royal", "Saint", "St", "St.", "Mount", "Mt", "Mt.", "Loch", "Lake", "River", "Sea",
+        "Bay", "Gulf", "Strait", "Firth", "Glen", "Valley", "Isle", "Island", "Cape", "Port",
+        "Harbor", "Harbour", "Canal", "Bridge", "Castle", "Abbey", "Cathedral", "Church",
+        "Tower", "Palace", "Fort", "Street", "Road", "Square", "Gate", "Wall", "Pass",
+        "Forest", "Wood", "Woods", "Hill", "Hills", "Moor", "Fens", "Highlands", "Lowlands",
+        "Ben", "Strath", "Craig", "Cairn", "Kirk",
+        "King", "Queen", "Lord", "Lady", "Sir", "Captain", "Doctor", "Professor", "Father",
+        "Brother", "Sister", "January", "February", "March", "April", "May", "June", "July",
+        "August", "September", "October", "November", "December", "Monday", "Tuesday",
+        "Wednesday", "Thursday", "Friday", "Saturday", "Sunday", "United", "British", "Roman",
+        "Greek", "Scottish", "English", "Irish", "Welsh", "French", "Italian", "Spanish",
+        "German", "Nordic", "Highland", "Lowland", "Victorian", "Medieval", "Ancient",
+        "Appalachian", "Atlantic", "Pacific", "London", "Edinburgh", "Glasgow", "Paris",
+        "Vienna", "Florence", "Venice", "Rome", "Athens", "Boston", "York",
     }
 )
 _NON_PERSON_BIGRAM_SUFFIXES: frozenset[str] = frozenset(
     {
         "Street", "Road", "Lane", "Avenue", "Square", "Bridge", "Harbor", "Harbour", "Bay",
-        "Sea", "Ocean", "River", "Valley", "Mountains", "Mountain", "Forest", "Woods",
-        "Hill", "Island", "Church", "Abbey", "Cathedral", "Station", "Hall", "House",
-        "Inn", "Tavern", "Library", "Museum", "Palace", "Castle", "Tower", "Market",
-        "Gate", "Wall", "Park", "Garden", "Century", "Empire", "Kingdom",
+        "Gulf", "Strait", "Firth", "Glen", "Canal", "Pass", "Sea", "Ocean", "River", "Loch",
+        "Lake", "Valley", "Mountains", "Mountain", "Forest", "Wood", "Woods", "Hill", "Hills",
+        "Moor", "Fens", "Highlands", "Lowlands", "Isle", "Island", "Cape", "Port", "Fort",
+        "Church", "Abbey", "Cathedral", "Chapel", "Priory", "Monastery", "Station", "Hall",
+        "House", "Manor", "Lodge", "Inn", "Tavern", "Library", "Museum", "Palace", "Castle",
+        "Tower", "Market", "Gate", "Wall", "Park", "Garden", "Wharf", "Pier", "Dock", "Quay",
+        "Point", "Head", "Peak", "Ridge", "Creek", "Brook", "Marsh", "Heath", "Vale", "Dale",
+        "Shire", "County", "Parish", "Century", "Empire", "Kingdom", "Era", "Age", "Period",
+    }
+)
+
+_GEOGRAPHIC_AND_PLACE_TOKENS_CF: frozenset[str] = frozenset(
+    {tok.rstrip(".").casefold() for tok in (_NON_PERSON_BIGRAM_PREFIXES | _NON_PERSON_BIGRAM_SUFFIXES)}
+)
+
+_HUMAN_AGENCY_VERB_RE = re.compile(
+    r"^(?:"
+    r"walk(?:s|ed)?|step(?:s|ped)?|look(?:s|ed)?|turn(?:s|ed)?|trim(?:s|med)?|"
+    r"light(?:s)?|lit|fold(?:s|ed)?|listen(?:s|ed)?|settle(?:s|d)?|sat|sit(?:s)?|"
+    r"stood|stand(?:s)?|reach(?:es|ed)?|held|hold(?:s)?|pick(?:s|ed)?|open(?:s|ed)?|"
+    r"close(?:s|d)?|wrote|write(?:s)?|read(?:s)?|spoke|speak(?:s)?|whisper(?:s|ed)?|"
+    r"nod(?:s|ded)?|pause(?:s|d)?|stop(?:s|ped)?|move(?:s|d)?|enter(?:s|ed)?|"
+    r"cross(?:es|ed)?|climb(?:s|ed)?|carr(?:ies|ied)|lift(?:s|ed)?|place(?:s|d)?|"
+    r"pour(?:s|ed)?|drank|drink(?:s)?|ate|eat(?:s)?|slept|sleep(?:s)?|rest(?:s|ed)?|"
+    r"breathe(?:s|d)?|sigh(?:s|ed)?|smile(?:s|d)?|watch(?:es|ed)?|gaze(?:s|d)?|"
+    r"stare(?:s|d)?|remember(?:s|ed)?|thought|think(?:s)?|felt|feel(?:s)?|knew|know(?:s)?|"
+    r"wonder(?:s|ed)?|decide(?:s|d)?|pull(?:s|ed)?|push(?:es|ed)?|adjust(?:s|ed)?|"
+    r"tuck(?:s|ed)?|wrap(?:s|ped)?|took|take(?:s)?|gave|give(?:s)?|made|make(?:s)?|"
+    r"found|find(?:s)?|left|leave(?:s)?|return(?:s|ed)?|arrive(?:s|d)?|wait(?:s|ed)?|"
+    r"stay(?:s|ed)?|work(?:s|ed)?|tend(?:s|ed)?|stoke(?:s|d)?|stir(?:s|red)?|"
+    r"check(?:s|ed)?|examine(?:s|d)?|stud(?:ies|ied)|count(?:s|ed)?|mark(?:s|ed)?|"
+    r"sign(?:s|ed)?|laid|lay(?:s)?|hung|hang(?:s)?|wore|wear(?:s)?|fasten(?:s|ed)?|"
+    r"lean(?:s|ed)?|knelt|kneel(?:s)?|bow(?:s|ed)?|shook|shake(?:s)?|rub(?:s|bed)?|"
+    r"wipe(?:s|d)?|brush(?:es|ed)?|touch(?:es|ed)?|trace(?:s|d)?|heard|hear(?:s)?|"
+    r"saw|see(?:s)?|notice(?:s|d)?"
+    r")$",
+    re.IGNORECASE,
+)
+
+_THIRD_PERSON_HUMAN_PRONOUN_RE = re.compile(
+    r"\b(?:he|she|his|her|him|himself|herself)\b",
+    re.IGNORECASE,
+)
+
+_NON_PERSON_SINGLE_CAP_WORDS_CF: frozenset[str] = frozenset(
+    {
+        "the", "you", "your", "this", "that", "these", "those", "there", "here", "when",
+        "while", "where", "after", "before", "inside", "outside", "beneath", "below",
+        "above", "across", "along", "beside", "beyond", "behind", "near", "far", "still",
+        "quiet", "soft", "warm", "cold", "cool", "dark", "deep", "slow", "gentle", "night",
+        "dusk", "dawn", "midnight", "evening", "morning", "rain", "wind", "mist", "fog",
+        "snow", "water", "waters", "tide", "waves", "light", "candlelight", "lamplight",
+        "moonlight", "starlight", "shadow", "shadows", "fire", "embers", "hearth", "smoke",
+        "air", "time", "silence", "sound", "sounds", "every", "each", "some", "many",
+        "most", "once", "then", "soon", "later", "now", "yet", "only", "even", "just",
+        "perhaps", "maybe", "nothing", "everything", "something", "someone", "anyone",
+        "everyone", "nobody", "winter", "autumn", "summer", "spring", "he", "she", "they",
+        "it", "we", "one", "two", "three", "around", "through", "between", "against",
+        "under", "over", "into", "onto", "upon", "from", "with", "without", "within",
+        "another", "other", "both", "such", "neither", "either", "distant", "faint",
+        "steady", "heavy", "thick", "thin", "pale", "dim", "amber", "golden", "silver",
+        "wooden", "stone", "iron", "brass", "copper", "wool", "woolen", "linen",
     }
 )
 
@@ -1957,6 +2042,1562 @@ def detect_confession_spatial_transition_jump(text: str) -> list[str]:
         m = _CONFESSION_FACE_TO_FACE_JUMP_RE.search(text)
         return [m.group(0).strip()] if m else ["salto presencial sin transición"]
     return []
+
+
+_CONFESSION_LITERARY_PROSE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b[áa]cido\s+corrosivo(?:\s+en\s+(?:mi|el|su)\s+est[oó]mago)?\b", re.IGNORECASE),
+    re.compile(r"\btestig[oa]s?\s+mud[oa]s?\b", re.IGNORECASE),
+    re.compile(r"\b(?:plan\s+)?meticulosamente\s+orquestad[oa]\b", re.IGNORECASE),
+    re.compile(r"\bsuspiro\s+amargo\b", re.IGNORECASE),
+    re.compile(r"\besta\s+maldici[oó]n\b", re.IGNORECASE),
+    re.compile(r"\bveneno\s+silencioso\b", re.IGNORECASE),
+    re.compile(r"\bsonrisa\s+maquiav[eé]lica\b", re.IGNORECASE),
+    re.compile(r"\bmirada\s+g[eé]lida\b", re.IGNORECASE),
+    re.compile(r"\bel\s+silencio\s+cortaba\s+el\s+aire\b", re.IGNORECASE),
+    re.compile(r"\barquitect[oa]\s+de\s+(?:mi|su)\s+(?:propia\s+)?venganza\b", re.IGNORECASE),
+    re.compile(r"\bcoraz[oó]n\s+(?:destrozado|roto|hecho)\s+(?:en\s+)?mil\s+pedazos\b", re.IGNORECASE),
+    re.compile(r"\bpu[ñn]al\s+(?:clavado\s+)?en\s+la\s+espalda\b", re.IGNORECASE),
+    re.compile(r"\bel\s+peso\s+del\s+mundo\s+sobre\s+(?:mis|sus)\s+hombros\b", re.IGNORECASE),
+    re.compile(r"\bl[áa]grimas\s+de\s+fuego\b", re.IGNORECASE),
+    re.compile(r"\bnudo\s+de\s+acero\b", re.IGNORECASE),
+    re.compile(r"\buna\s+tormenta\s+se\s+gestaba\b", re.IGNORECASE),
+    re.compile(r"\beco\s+ensordecedor\b", re.IGNORECASE),
+    re.compile(r"\bdaga\s+invisible\b", re.IGNORECASE),
+)
+
+_CONFESSION_SPAIN_REGIONALISM_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bordenador(?:es)?\b", re.IGNORECASE),
+    re.compile(r"\bcoche(?:s)?\b", re.IGNORECASE),
+    re.compile(r"\bvosotr[oa]s\b", re.IGNORECASE),
+    re.compile(r"\bvuestr[oa]s?\b", re.IGNORECASE),
+    re.compile(r"\bm[oó]vil(?:es)?\b", re.IGNORECASE),
+    re.compile(r"\bgilipollas\b", re.IGNORECASE),
+    re.compile(r"\bjoder\b", re.IGNORECASE),
+    re.compile(r"\bhostia(?:s)?\b", re.IGNORECASE),
+    re.compile(r"\bchaval(?:es|a|as)?\b", re.IGNORECASE),
+    re.compile(r"\bcurro\b", re.IGNORECASE),
+    re.compile(r"\bpisito\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:sab[eé]is|ten[eé]is|pod[eé]is|quer[eé]is|hac[eé]is|dec[ií]s|est[aá]is|sois|hab[eé]is|ven[ií]s|volv[eé]is)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:Madrid|Barcelona|Sevilla|Bilbao|M[aá]laga|Zaragoza)\b"),
+)
+
+# Salto temporal que abre una Actualización: "dos semanas después", "tres meses más tarde", "al mes siguiente".
+_CONFESSION_TIME_JUMP = (
+    r"(?:(?:apenas|casi|solo|como|unos|unas)\s+)?(?:"
+    r"(?:(?:un\s+par\s+de|un|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|varios|varias|algunos|algunas|pocos|pocas|\d+)"
+    r"\s+)?(?:d[ií]as?|semanas?|mes(?:es)?|años?)\s+(?:despu[eé]s|m[aá]s\s+tarde|luego)"
+    r"|(?:despu[eé]s\s+de|al\s+cabo\s+de|pasad[oa]s|pasaron|tras)\s+(?:casi\s+)?\w+\s+(?:d[ií]as?|semanas?|mes(?:es)?|años?)"
+    r"|(?:al|a\s+la)\s+(?:mes|semana|año)\s+siguiente)\b"
+)
+_CONFESSION_UPDATE_NOUN = r"actualizaci[oó]n"
+# Encabezado de Actualización al inicio de un párrafo u oración, con o sin numeración, tilde o Markdown.
+_CONFESSION_EXPLICIT_UPDATE_RE = re.compile(
+    r"(?:(?<=^)|(?<=\n)|(?<=\r)|(?<=[.!?…]\s)|(?<=[.!?…]\"\s)|(?<=[.!?…]”\s)|(?<=[.!?…]»\s)|(?<=\"[.!?…]\s))"
+    r"[ \t]*(?:[*_#>•-]+[ \t]*)?"
+    r"(?:"
+    rf"(?P<ordinal>primera|segunda|tercera|[uú]ltima|nueva)\s+{_CONFESSION_UPDATE_NOUN}\b(?:\s+(?:final\b|\d+))?"
+    r"(?!\s+(?:de|del|que|en|a|al|para|con|sobre)\b)"
+    rf"|{_CONFESSION_UPDATE_NOUN}\s*(?P<suffix>final\b|\d+)"
+    rf"|{_CONFESSION_UPDATE_NOUN}(?=\s*[*_]*\s*[:.,(—–-]|\s+{_CONFESSION_TIME_JUMP})"
+    r")"
+    r"(?:[ \t]*[*_]*[ \t]*[:.,—–-])?",
+    re.IGNORECASE | re.MULTILINE,
+)
+_CONFESSION_PARAGRAPH_TIME_JUMP_RE = re.compile(rf"\s*[¿¡]?{_CONFESSION_TIME_JUMP}", re.IGNORECASE)
+
+
+def find_confession_update_markers(text: str) -> list[re.Match[str]]:
+    """Encuentra marcadores explícitos de Actualización sin doble conteo de marcadores adyacentes."""
+    if not text:
+        return []
+    raw_matches = list(_CONFESSION_EXPLICIT_UPDATE_RE.finditer(text))
+    deduped: list[re.Match[str]] = []
+    for m in raw_matches:
+        if deduped:
+            between = text[deduped[-1].end() : m.start()]
+            # Si dos marcadores están pegados o separados solo por puntuación/espacios, cuentan como 1 transición
+            if not re.search(r"\w", between, re.UNICODE):
+                continue
+        deduped.append(m)
+    return deduped
+
+
+def detect_confession_literary_prose(text: str) -> list[str]:
+    """Detecta prosa literaria o metáforas melodramáticas de IA prohibidas en `confesiones_venganza`."""
+    if not text:
+        return []
+    hits: list[str] = []
+    seen: set[str] = set()
+    for pat in _CONFESSION_LITERARY_PROSE_PATTERNS:
+        for m in pat.finditer(text):
+            val = m.group(0).strip()
+            key = val.casefold()
+            if key and key not in seen:
+                seen.add(key)
+                hits.append(val)
+    return hits
+
+
+# Relleno ambiental: no avanza el conflicto, la evidencia ni la consecuencia (caso real `20270101_003`).
+_FILLER_WEATHER_CLAUSE_RE = re.compile(
+    r"(?:hac[ií]a|hace)\s+(?:mucho\s+|un\s+|algo\s+de\s+)?(?:sol|fr[ií]o|calor|viento|fresco|buen\s+tiempo|d[ií]a\s+\w+)\b"
+    r"|(?:el|un|una|la)\s+(?:aire|cielo|sol|viento|brisa|clima|luna|lluvia|neblina)\s+(?:\w+\s+)?"
+    r"(?:estaba|era|brillaba|soplaba|entraba|ca[ií]a|golpeaba|se\s+sent[ií]a|luc[ií]a|acariciaba)\b"
+    r"|(?:llov[ií]a|lloviznaba|nevaba)\b|(?:la|una)\s+(?:ma[ñn]ana|tarde|noche)\s+(?:estaba|era)\s+"
+    r"(?:fresca|fr[ií]a|c[áa]lida|soleada|gris|lluviosa|hermosa|tranquila)\b",
+    re.IGNORECASE,
+)
+_FILLER_SCENERY_RE = re.compile(
+    r"\b(?:huel[ea]n?|ol[ií]an?|olor|aroma)\s+(?:\w+\s+)?a\s+(?:\w+\s+)?(?:canela|madera|caf[eé]|pan|jazm[ií]n|lavanda|vainilla|"
+    r"flores|naftalina|tierra\s+mojada|libros?|lluvia|hogar|infancia)(?:\s+(?:y|e)\s+\w+(?:\s+\w+)?)?"
+    r"|\b(?:como\s+)?(?:sacad[oa]s?\s+)?de\s+(?:una\s+)?postal\b|\bcalles\s+empedradas\b|\bcasas\s+antiguas\b"
+    r"|\bluz\s+del\s+(?:atardecer|amanecer)\b",
+    re.IGNORECASE,
+)
+_FILLER_FAMILY_HOUSE_RE = re.compile(
+    r"\bmis?\s+(?:bis)?abuel[oa]s?\s+l[oa]s?\s+(?:construy|levant|plant|hered|compr)\w+(?:\s+despu[eé]s\s+de\s+[^,;.]+?(?=\s+y\s|[,;.]|$))?"
+    r"|\bvolver\s+del\s+frente\b|\bmi\s+casa\s+(?:\w+\s+){0,2}?es\s+(?:\w+\s+){0,2}?antigua\b"
+    r"(?:,?\s+(?:que\s+)?hered\w+\s+de\s+mis?\s+\w+)?",
+    re.IGNORECASE,
+)
+# Si la casa o la herencia son el conflicto, la historia de la casa sí es trama.
+_FAMILY_HOUSE_PLOT_RE = re.compile(
+    r"\b(?:casas?|herencias?|hered\w+|abuel[oa]s?|propiedad(?:es)?|terrenos?|escrituras?|inmuebles?)\b", re.IGNORECASE
+)
+_FILLER_TIME_ANCHOR_RE = re.compile(
+    r"(?:era|fue)\s+(?:(?:un|una|el|la|ese|esa|de)\s+)?(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[áa]bado|domingo|ma[ñn]ana|tarde|noche)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class ConfessionFiller:
+    """Oración con relleno ambiental. `trimmed` es lo que queda sin él, o `None` si está mezclado con un hecho."""
+
+    sentence: str
+    samples: tuple[str, ...]
+    trimmed: str | None
+
+
+def confession_plot_text(title: str, cast_bible: Any | None) -> str:
+    """Título y bien en disputa: lo que decide si la historia de una casa es trama o relleno."""
+    return f"{title} {getattr(cast_bible, 'core_asset_or_conflict', '') or ''}"
+
+
+def find_confession_filler(text: str, *, plot_text: str = "") -> list[ConfessionFiller]:
+    """Oraciones narradas con clima, olores, paisaje o historia familiar que no afectan la trama.
+
+    El clima solo cuenta si la oración no dice otra cosa: "Llovía cuando me echó" se conserva. El diálogo no se mira.
+    """
+    scenery = [_FILLER_SCENERY_RE]
+    if not _FAMILY_HOUSE_PLOT_RE.search(plot_text):
+        scenery.append(_FILLER_FAMILY_HOUSE_RE)
+    found: list[ConfessionFiller] = []
+    for sentence in split_sentences_safe(text or ""):
+        if re.search(r"[\"“«]", sentence):
+            continue
+        clauses = [c.strip(" .!?…") for c in re.split(r"[,;]\s*|\s+y\s+(?=\S)", sentence) if c.strip(" .!?…")]
+        # "La noche estaba tranquila hasta que llegó" ya cuenta un hecho.
+        weather = [
+            c
+            for c in clauses
+            if _FILLER_WEATHER_CLAUSE_RE.match(c)
+            and len(c.split()) <= 8
+            and not re.search(r"\b(?:que|cuando|mientras|porque|pero|aunque|para)\b", c, re.IGNORECASE)
+        ]
+        hits = [m.group(0).strip() for pattern in scenery for m in pattern.finditer(sentence)]
+        anchors = [c for c in clauses if _FILLER_TIME_ANCHOR_RE.match(c) and len(c.split()) <= 7]
+        # "Entré con Laura por las calles empedradas" trae un hecho: la descripción tiene que ocupar casi toda la cláusula.
+        hit_words = set(" ".join(hits).split())
+        filler = [
+            c for c in clauses if c in weather or sum(w in hit_words for w in c.split()) >= 0.6 * len(c.split())
+        ]
+        facts = [c for c in clauses if c not in filler and c not in anchors]
+        if not hits and (not weather or facts):
+            continue
+        found.append(
+            ConfessionFiller(
+                sentence=sentence,
+                samples=tuple(dict.fromkeys(hits or weather)),
+                trimmed=None if facts else (f"{anchors[0]}." if anchors else ""),
+            )
+        )
+    return found
+
+
+def trim_confession_filler(text: str, *, plot_text: str = "", drop_mixed: bool = False) -> str:
+    """Quita las oraciones que son solo relleno ambiental. Las que lo mezclan con un hecho quedan para la reparación.
+
+    Con `drop_mixed` (último recurso) también quita las mezcladas, salvo que lleven un nombre propio o una cifra.
+    """
+    result = text
+    for item in find_confession_filler(text, plot_text=plot_text):
+        replacement = item.trimmed
+        if replacement is None:
+            if not drop_mixed or re.search(r"\d|(?<=\s)[A-ZÁÉÍÓÚÑ]", item.sentence):
+                continue
+            replacement = ""
+        pattern = re.escape(item.sentence) + ("" if replacement else r"[ \t]*")
+        result = re.sub(pattern, lambda _m, new=replacement: new, result, count=1)
+    if result == text:
+        return text
+    return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+\n", "\n", result)).strip()
+
+
+def detect_spain_regionalisms(text: str) -> list[str]:
+    """Detecta modismos, pronombres, verbos o ciudades de España incompatibles con español latino neutro."""
+    if not text:
+        return []
+    hits: list[str] = []
+    seen: set[str] = set()
+    for pat in _CONFESSION_SPAIN_REGIONALISM_PATTERNS:
+        for m in pat.finditer(text):
+            val = m.group(0).strip()
+            key = val.casefold()
+            if key and key not in seen:
+                seen.add(key)
+                hits.append(val)
+    return hits
+
+
+def detect_confession_missing_opening_question(
+    scenes: Sequence[Any],
+    *,
+    test_mode: bool = False,
+) -> tuple[int, str] | None:
+    """Verifica que la primera oración de la Escena 1 sea una pregunta directa de apertura (estilo AITA)."""
+    if test_mode or not scenes:
+        return None
+    first_scene = scenes[0]
+    sid = int(getattr(first_scene, "scene_id", 1))
+    text = str(getattr(first_scene, "narration_text", "") or "").strip()
+    if not text:
+        return None
+    first_sent = re.split(r"(?<=[.!?])\s+", text, maxsplit=1)[0].strip()
+    if "?" in first_sent:
+        return None
+    return (
+        sid,
+        (
+            f"Escena {sid}: la primera oración debe ser una pregunta directa de apertura estilo AITA "
+            "(ej. '¿Soy el malo por lo que hice cuando descubrí que [traición concreta]?')."
+        ),
+    )
+
+
+_OPENING_SENTENCE_RE = re.compile(r"\S.*?(?:[.!?…]+[\"”»']*(?=\s|$)|$)", re.DOTALL)
+_AITA_QUESTION_RE = re.compile(r"\bsoy\s+(?:yo\s+)?(?:el|la)\s+mal[oa]\b")
+_OPENING_OVERLAP_STOPWORDS = frozenset({"para", "como", "cuando", "donde", "desde", "hasta", "despues", "antes", "porque"})
+_OPENING_OVERLAP_MIN_SHARED = 3
+_OPENING_OVERLAP_MIN_RATIO = 0.6
+
+
+def confession_openings_restate(first: str, second: str) -> bool:
+    """Indica si dos frases de apertura plantean la misma pregunta o premisa (ambas AITA, o casi el mismo contenido)."""
+    norm_a, norm_b = _strip_accents_lower_guard(first), _strip_accents_lower_guard(second)
+    if _AITA_QUESTION_RE.search(norm_a) and _AITA_QUESTION_RE.search(norm_b):
+        return True
+    words_a, words_b = (
+        {w for w in re.findall(r"\w+", t) if len(w) >= 4} - _OPENING_OVERLAP_STOPWORDS for t in (norm_a, norm_b)
+    )
+    shared = len(words_a & words_b)
+    return shared >= _OPENING_OVERLAP_MIN_SHARED and shared / min(len(words_a), len(words_b)) >= (
+        _OPENING_OVERLAP_MIN_RATIO
+    )
+
+
+def dedupe_confession_opening_hook(text: str, *, title: str = "") -> str:
+    """Deja un único gancho al inicio de la Escena 1 de `confesiones_venganza`.
+
+    El gancho es la primera pregunta dentro de las 3 primeras oraciones. Se quitan las preguntas siguientes que la
+    reformulan y, antes de ella, el título leído o la premisa repetida. El resto de la narración no se toca.
+    """
+    spans = [m.span() for _, m in zip(range(4), _OPENING_SENTENCE_RE.finditer(text or ""))]
+    sentences = [text[start:end] for start, end in spans]
+    hook_idx = next((i for i, sent in enumerate(sentences[:3]) if "?" in sent), None)
+    if hook_idx is None:
+        return text
+    hook = sentences[hook_idx]
+    drop = [
+        i
+        for i, sent in enumerate(sentences)
+        if i != hook_idx
+        and (i < hook_idx or "?" in sent)
+        and (
+            confession_openings_restate(sent, hook)
+            or (i < hook_idx and bool(title) and confession_openings_restate(sent, title))
+        )
+    ]
+    result = text
+    for i in reversed(drop):
+        start, end = spans[i]
+        if i == 0:
+            result = result[end:].lstrip()
+        else:
+            result = result[:start].rstrip(" ") + (" " if result[start - 1] == " " else "") + result[end:].lstrip(" ")
+    return re.sub(r"\n{3,}", "\n\n", result) if drop else text
+
+
+# Cita que cierra la pregunta (`¿... me dijo: "Eres reemplazable"?`): el TTS la lee con entonación interrogativa.
+_HOOK_QUOTE_IN_QUESTION_RE = re.compile(
+    r'¿(?P<head>[^¿?"]{8,}?)(?P<tag>\[VOZ_\w+\]\s*)?"(?P<quote>[^"¿?\n]{2,})"\s*[.,]?\s*\?'
+)
+_HOOK_SPEECH_RE = re.compile(
+    r"\b(?:me|nos|le|les)?\s*(?:dijo|dijeron|grit[oó]|gritaron|solt[oó]|respondi[oó]|contest[oó]|escribi[oó]|repiti[oó]|"
+    r"dijeran?|gritaran?|soltara|respondiera|contestara|escribiera|llamaran?|"
+    r"asegur[oó]|anunci[oó]|llam[oó]|mand[oó]|confes[oó]|susurr[oó]|lanz[oó])\b[^\"]{0,60}$",
+    re.IGNORECASE,
+)
+_HOOK_CONNECTOR_RE = re.compile(
+    r",?\s+(?:(?P<after>despu[eé]s\s+de\s+que)|cuando|porque|donde|mientras|ya\s+que|y(?=,|\s+(?:me|nos|le|les|luego|despu[eé]s|entonces|en|"
+    r"delante|frente|encima|al|ese|esa|esta|este)\b))\s*,?\s+|,?\s+y,\s+",
+    re.IGNORECASE,
+)
+
+
+def find_hook_quote_in_question(text: str) -> re.Match[str] | None:
+    """Pregunta del gancho (3 primeras oraciones) que termina en una cita declarativa. Espera comillas `"..."`."""
+    match = _HOOK_QUOTE_IN_QUESTION_RE.search(text or "")
+    if match is None or len(re.findall(r"[.!?…]+[\"”»]*\s", text[: match.start()])) >= 3:
+        return None
+    # `¿Soy el malo por llamarlo "ladrón"?` no cita a nadie: es una palabra entre comillas dentro de la pregunta.
+    is_speech = match["head"].rstrip().endswith(":") or _HOOK_SPEECH_RE.search(match["head"])
+    return match if is_speech or len(match["quote"].split()) >= 3 else None
+
+
+def move_hook_quote_out_of_question(text: str) -> str:
+    """Cierra la pregunta del gancho antes de la cita: `¿...? Me dijo: "Eres reemplazable".`
+
+    Si la oración no se puede partir sin reescribirla (ej. "por renunciar al oírlo decir"), devuelve el texto igual y el
+    gate pide la reparación.
+    """
+    unified = normalize_spanish_dialogue_quotes(text or "")
+    match = find_hook_quote_in_question(unified)
+    if match is None:
+        return text
+    head = match["head"]
+    speech = _HOOK_SPEECH_RE.search(head)
+    if speech is None:
+        return text
+    for connector in reversed(list(_HOOK_CONNECTOR_RE.finditer(head, 0, speech.start() + 1))):
+        question = head[: connector.start()].rstrip(" ,;:")
+        clause = head[connector.end() :].strip().rstrip(" ,;:")
+        if len(question.split()) < 5 or not clause or re.match(r"(?:que|a|de)\b", clause, re.IGNORECASE):
+            continue
+        if connector["after"]:
+            clause = f"Fue después de que {clause}"
+        quote = match["quote"].strip()
+        ending = "" if quote[-1] in ".!…" else "."
+        opening = f'{clause[0].upper()}{clause[1:]}: {match["tag"] or ""}"{quote}"{ending}'
+        return f"{unified[: match.start()]}¿{question}? {opening}{unified[match.end() :]}"
+    return text
+
+
+def resolve_confession_act4_index(total_scenes: int) -> int:
+    """Índice 0-based de la escena del Acto 4: la penúltima si hay `narrator_outro` (>= 6 escenas) o la última."""
+    return total_scenes - 2 if total_scenes >= 6 else total_scenes - 1
+
+
+ConfessionSceneRole = Literal["apertura", "acto_1", "acto_2", "acto_3", "acto_4", "narrator_outro"]
+
+
+def resolve_confession_scene_role(pos: int, total_scenes: int) -> ConfessionSceneRole:
+    """Función narrativa de la escena en posición 0-based `pos`.
+
+    Única fuente de verdad para el redactor, la expansión, el QA gate y la auto-reparación. Con menos de
+    5 escenas (`--test-mode`) no hay Acto 4: los bloques siguen el orden Apertura, Acto 1, Acto 2, Acto 3.
+    """
+    if pos <= 0:
+        return "apertura"
+    if pos == 1:
+        return "acto_1"
+    if total_scenes >= 5:
+        act4_pos = resolve_confession_act4_index(total_scenes)
+        if pos == act4_pos:
+            return "acto_4"
+        if pos > act4_pos:
+            return "narrator_outro"
+        return "acto_3" if pos == act4_pos - 1 else "acto_2"
+    return "acto_2" if pos == 2 else "acto_3"
+
+
+def get_confession_act4_scene_indices(scenes: Sequence[Any]) -> list[int]:
+    """Índices 0-based de las escenas (o bloques) del Acto 4; nunca incluye `narrator_outro`.
+
+    Única fuente de verdad para el redactor, el QA gate y las reparaciones: las actualizaciones se piden, se auditan y
+    se reparan en la misma escena. El Acto 4 ocupa siempre una sola. Lista vacía con menos de 5 escenas (`--test-mode`).
+    """
+    total = len(scenes)
+    return [pos for pos in range(total) if resolve_confession_scene_role(pos, total) == "acto_4"]
+
+
+# Presupuesto de palabras por función (suma 3.200, el `target_words` del canal) y peso del diálogo directo en cada
+# una respecto de `min_dialogue_ratio`. Con los pesos, cumplir cada escena deja el guion ~2 puntos sobre el mínimo:
+# la apertura y el cierre casi no llevan diálogo y lo tienen que compensar los Actos 2 a 4.
+_CONFESSION_ROLE_WORD_WEIGHTS: dict[ConfessionSceneRole, int] = {
+    "apertura": 200,
+    "acto_1": 500,
+    "acto_2": 900,
+    "acto_3": 700,
+    "acto_4": 700,
+    "narrator_outro": 200,
+}
+_CONFESSION_ROLE_DIALOGUE_WEIGHTS: dict[ConfessionSceneRole, float] = {
+    "apertura": 0.0,
+    "acto_1": 0.5,
+    "acto_2": 1.6,
+    "acto_3": 1.4,
+    "acto_4": 1.2,
+    "narrator_outro": 0.0,
+}
+
+
+def resolve_confession_scene_word_budgets(total_scenes: int, target_words: int) -> list[int]:
+    """Reparte `target_words` entre las escenas según su función narrativa (apertura y cierre breves, conflicto largo)."""
+    roles = [resolve_confession_scene_role(pos, total_scenes) for pos in range(total_scenes)]
+    weights = [_CONFESSION_ROLE_WORD_WEIGHTS[role] / roles.count(role) for role in roles]
+    scale = target_words / sum(weights) if weights else 0.0
+    return [max(50, round(weight * scale)) for weight in weights]
+
+
+def resolve_confession_scene_dialogue_target(role: ConfessionSceneRole, min_dialogue_ratio: float) -> float:
+    """Proporción de diálogo que debe buscar una escena para que el guion completo alcance `min_dialogue_ratio`."""
+    return min(0.6, _CONFESSION_ROLE_DIALOGUE_WEIGHTS[role] * min_dialogue_ratio)
+
+
+@dataclass(frozen=True)
+class ConfessionPlotIssue:
+    """Fallo de trama de `confesiones_venganza`: desenlace adelantado o repetido, rol que contradice la Cast Bible o
+    un mismo nombre en dos roles."""
+
+    category: Literal[
+        "confession_premature_resolution",
+        "confession_repeated_outcome",
+        "confession_role_contradiction",
+        "confession_entity_collision",
+    ]
+    scene_id: int
+    message: str
+    samples: tuple[str, ...]
+    severity: Literal["error", "warning"] = "error"
+
+
+# Los patrones de trama se aplican sobre oraciones sin acentos, en minúsculas y sin diálogo citado: una amenaza
+# ("te vas a quedar en la calle") o la pregunta de apertura no son un desenlace narrado.
+_CONFESSION_OUTCOME_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "el antagonista renuncia a la propiedad en disputa",
+        re.compile(
+            r"\b(?:renuncio|renunciaron|ha\s+renunciado|habia\s+renunciado)\b(?:\s+\w+){0,2}?\s+a\s+(?:\w+\s+){0,3}?"
+            r"(?:derechos?|parte|propiedad|departamento|casa|herencia|custodia|acciones|escritura)\b"
+            r"|\b(?:firmo|firmaron|firmamos|formalizo|formalizar|formalizamos)\b(?:\s+\w+){0,4}?\s+renuncia\b"
+            r"|\bcedio\s+(?:\w+\s+){0,2}?(?:derechos|parte)\b"
+            r"|\b(?:casa|departamento|negocio|empresa)\s+(?:ya\s+)?(?:es\s+mi[oa]|quedo\s+a\s+mi\s+nombre)\b"
+        ),
+    ),
+)
+# También son consecuencias, pero aparecen en antecedentes legítimos ("perdió su trabajo y yo pagué todo"): antes del
+# Acto 4 solo cuentan junto a una señal de cierre en la misma oración.
+_CONFESSION_RUIN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "el antagonista pierde su trabajo",
+        re.compile(
+            r"\bperdio\s+(?:\w+\s+){0,2}?(?:trabajo|empleo|puesto)\b|\b(?:la|lo|los)\s+(?:despidieron|echaron\s+del?\s+trabajo)\b"
+        ),
+    ),
+    (
+        "el antagonista pierde su casa o su dinero",
+        re.compile(
+            r"\bperdio\s+(?:\w+\s+){0,2}?(?:casa|departamento|credito|todo|negocio|empresa|licencia)\b"
+            r"|\b(?:la|lo|los)\s+desalojaron\b|\b(?:le|les)\s+embargaron\b|\ben\s+(?:la\s+)?bancarrota\b"
+            r"|\bse\s+quedo\s+(?:sin\s+nada|sol[oa]|en\s+la\s+calle)\b"
+            r"|\btermino\s+(?:sol[oa]|arruinad[oa]|endeudad[oa]|en\s+la\s+calle)\b"
+        ),
+    ),
+    (
+        "se firma el divorcio",
+        re.compile(r"\b(?:firmo|firme|firmamos|salio)\s+(?:\w+\s+){0,3}?divorcio\b"),
+    ),
+)
+_CONFESSION_CLOSING_CUE_RE = re.compile(
+    r"\b\w+\s+(?:semanas|meses|anos)\s+despues\b(?!\s+de\b)|\bal\s+final\b|\bfinalmente\b|\bdesde\s+entonces\b"
+    r"|\bcon\s+el\s+tiempo\b|\bhoy\b"
+)
+_CONFESSION_DEFINITIVE_CLOSURE_RE = re.compile(
+    r"\bno\s+he\s+(?:vuelto\s+a\s+(?:verl|hablar|saber)|tenido\s+(?:mas\s+)?(?:contacto|noticias))"
+    r"|\b(?:no|nunca)\s+(?:mas\s+)?(?:l[aoe]s?\s+)?volvi\s+a\s+(?:verl[ao]s?\b|hablarle|contactarl[ao]|hablar\s+con\b|saber\s+de\b)"
+    r"|\b(?:no|nunca)\s+(?:mas\s+)?l[ao]s?\s+volvi\s+a\s+ver\b"
+    r"|\bcorte\s+todo\s+(?:el\s+)?contacto\b"
+    r"|\bsupere\s+todo\b"
+    r"|\bme\s+alegr[eo]\s+de\s+haber\s+terminado\s+con\b"
+    r"|\brecupere\s+mi\s+(?:paz|vida)\b|\brehice\s+mi\s+vida\b|\bcerre\s+(?:esa|esta|aquella)\s+etapa\b"
+    r"|\b(?:hoy|ahora)\s+(?:vivo|estoy)\s+(?:tranquil[oa]|en\s+paz|feliz)\b"
+    r"|\b(?:el\s+karma|la\s+justicia)\s+(?:\w+\s+){0,3}?(?:llego|hizo|cobro|alcanzo|se\s+encargo)\b"
+    r"|\brecibio\s+(?:su\s+merecido|lo\s+que\s+(?:se\s+)?merecia)\b"
+    r"|\basi\s+(?:fue\s+como\s+)?termino\s+(?:todo|mi\s+matrimonio|nuestra\s+relacion|la\s+historia)\b"
+    r"|\bfue\s+la\s+ultima\s+vez\s+que\s+l[ao]s?\s+vi\b"
+)
+_CONFESSION_STRIKE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "el narrador entrega las pruebas a terceros",
+        re.compile(
+            r"\b(?:envie|mande|reenvie|entregue|mostre|publique)\b(?:\s+\w+){0,4}?\s+"
+            r"(?:pruebas?|capturas?|chats?|carpeta|archivos?|audios?|videos?|fotos?|documentos?|correos|mensajes)\b"
+            r"(?:\s+\w+){0,4}?\s+(?:a|al|en)\s+(?:\w+\s+)?"
+            r"(?:padres|papas|mama|papa|suegros?|familia|jefes?|jefa|trabajo|empresa|esposo|esposa|policia|fiscalia|redes|grupo)\b"
+        ),
+    ),
+    (
+        "el narrador cancela pagos, cuentas o la boda",
+        re.compile(
+            r"\bcancele\s+(?:\w+\s+){0,3}?(?:boda|tarjetas?|cuentas?|fondo|credito|debitos|contrato|transferencias?|hipoteca|pagos?)\b"
+        ),
+    ),
+    (
+        "el narrador denuncia o demanda",
+        re.compile(
+            r"\b(?:l[ao]s?\s+(?:denuncie|demande)|(?:denuncie|demande)\s+a|(?:presente|puse)\s+(?:la|una)\s+(?:denuncia|demanda))\b"
+        ),
+    ),
+    (
+        "el narrador echa al antagonista",
+        re.compile(
+            r"\bl[ao]s?\s+(?:eche|desaloje)\b|\bdesaloje\s+a\b|\bcambie\s+(?:la|las)\s+(?:cerraduras?|chapas?)\b"
+        ),
+    ),
+    (
+        "el narrador vende la propiedad en disputa",
+        re.compile(r"\bvendi\s+(?:la|el|mi|nuestra|nuestro)\s+(?:parte\s+del?\s+(?:la\s+)?)?(?:casa|departamento|negocio|empresa)\b"),
+    ),
+)
+_CONFESSION_NEGATION_TAIL_RE = re.compile(r"\b(?:no|nunca|jamas|sin)\s+(?:\w+\s+){0,2}$")
+# Retomar un hecho en una subordinada ("cuando cancelé las tarjetas...") es continuidad, no volver a contarlo.
+_CONFESSION_BACK_REFERENCE_TAIL_RE = re.compile(
+    r"\b(?:cuando|que|porque|aunque|como|mientras|donde)\s+(?:\w+\s+){0,3}$"
+)
+# Un mensaje citado sin comillas ("No he tenido noticias tuyas") le habla a alguien: no es el cierre del narrador.
+_CONFESSION_ADDRESSED_TO_YOU_RE = re.compile(r"\b(?:tu|tuy[oa]s?|te|ti|contigo)\b")
+_CONFESSION_REPEATED_OUTCOME_ERROR_SCENES = 3
+
+
+def _confession_narrated_sentences(text: str) -> list[tuple[str, str]]:
+    """Oraciones narradas como hechos, en pares `(original, normalizada)`: sin diálogo citado ni preguntas."""
+    unquoted = _CONFESSION_DIRECT_QUOTE_RE.sub(" ", normalize_spanish_dialogue_quotes(text or ""))
+    sentences = (sent.strip() for sent in re.split(r"(?<=[.!?…])\s+|\n+", unquoted))
+    return [(sent, _strip_accents_lower_guard(sent)) for sent in sentences if sent and "?" not in sent]
+
+
+def _confession_narrated_events(text: str) -> dict[str, tuple[str, bool]]:
+    """Golpes y desenlaces que la escena narra como hechos: `{evento: (oración, tiene_señal_de_cierre)}`."""
+    events: dict[str, tuple[str, bool]] = {}
+    for original, norm in _confession_narrated_sentences(text):
+        for label, pattern in (*_CONFESSION_OUTCOME_PATTERNS, *_CONFESSION_RUIN_PATTERNS, *_CONFESSION_STRIKE_PATTERNS):
+            for match in pattern.finditer(norm):
+                head = norm[: match.start()]
+                if _CONFESSION_NEGATION_TAIL_RE.search(head) or _CONFESSION_BACK_REFERENCE_TAIL_RE.search(head):
+                    continue
+                has_cue = bool(_CONFESSION_CLOSING_CUE_RE.search(norm))
+                if label not in events or (has_cue and not events[label][1]):
+                    events[label] = (original, has_cue)
+                break
+    return events
+
+
+def describe_confession_narrated_events(text: str) -> list[str]:
+    """Etiquetas de los golpes y desenlaces ya narrados en `text`, para el resumen de continuidad de los prompts."""
+    return list(_confession_narrated_events(text))
+
+
+def _clip_sample(sentence: str, max_words: int = 14) -> str:
+    return " ".join(sentence.split()[:max_words]).strip(" ,;:")
+
+
+def find_confession_premature_resolution(text: str, role: ConfessionSceneRole) -> list[tuple[str, str]]:
+    """Pares `(qué_adelanta, oración)` que revelan el desenlace en una escena anterior al Acto 4.
+
+    En la apertura también cuenta ejecutar la venganza; desde el Acto 1 solo las consecuencias y cierres definitivos.
+    """
+    if role in ("acto_4", "narrator_outro"):
+        return []
+    needs_cue = {label for label, _pattern in _CONFESSION_RUIN_PATTERNS}
+    strikes = {label for label, _pattern in _CONFESSION_STRIKE_PATTERNS}
+    hits = [
+        (label, sentence)
+        for label, (sentence, has_cue) in _confession_narrated_events(text).items()
+        if (label not in needs_cue or has_cue) and (label not in strikes or role == "apertura")
+    ]
+    hits += [
+        ("cierre definitivo de la historia", original)
+        for original, norm in _confession_narrated_sentences(text)
+        if _CONFESSION_DEFINITIVE_CLOSURE_RE.search(norm) and not _CONFESSION_ADDRESSED_TO_YOU_RE.search(norm)
+    ]
+    return hits
+
+
+def detect_confession_premature_resolution(
+    scenes: Sequence[Any],
+    *,
+    test_mode: bool = False,
+) -> list[ConfessionPlotIssue]:
+    """Detecta escenas anteriores al Acto 4 que ya cuentan la venganza, el karma final o un cierre definitivo.
+
+    Complementa a `detect_confession_misplaced_updates`, que solo ve el marcador explícito "Actualización".
+    """
+    if test_mode or len(scenes) < 5:
+        return []
+    act4_pos = get_confession_act4_scene_indices(scenes)[-1]
+    act4_sid = int(getattr(scenes[act4_pos], "scene_id", act4_pos + 1))
+    issues: list[ConfessionPlotIssue] = []
+    for pos, sc in enumerate(scenes[:act4_pos]):
+        hits = find_confession_premature_resolution(
+            str(getattr(sc, "narration_text", "") or ""), resolve_confession_scene_role(pos, len(scenes))
+        )
+        if not hits:
+            continue
+        sid = int(getattr(sc, "scene_id", pos + 1))
+        details = "; ".join(f"{label}: '{_clip_sample(sentence)}'" for label, sentence in hits[:3])
+        issues.append(
+            ConfessionPlotIssue(
+                category="confession_premature_resolution",
+                scene_id=sid,
+                message=(
+                    f"Escena {sid}: adelanta el desenlace antes del Acto 4 ({details}). Elimina esas oraciones y "
+                    f"cierra con el conflicto abierto; ese desenlace se cuenta recién en la Escena {act4_sid}."
+                ),
+                samples=tuple(dict.fromkeys(_clip_sample(sentence) for _label, sentence in hits))[:5],
+            )
+        )
+    return issues
+
+
+def detect_confession_repeated_outcomes(
+    scenes: Sequence[Any],
+    *,
+    test_mode: bool = False,
+) -> list[ConfessionPlotIssue]:
+    """Detecta el mismo golpe o desenlace vuelto a contar en varias escenas, aunque cambie la redacción.
+
+    Las consecuencias pertenecen siempre al Acto 4; un golpe, al Acto 4 si lo narra o a la primera escena que lo
+    cuenta. Con 3 o más escenas es error en las demás; con 2 es un aviso, salvo el comentario del cierre, que puede
+    mencionarlo una vez. Lo que ya reporta `detect_confession_premature_resolution` no se duplica.
+    """
+    if test_mode or len(scenes) < 5:
+        return []
+    act4_pos = get_confession_act4_scene_indices(scenes)[-1]
+    by_event: dict[str, list[tuple[int, str]]] = {}
+    for pos, sc in enumerate(scenes):
+        for label, (sentence, _cue) in _confession_narrated_events(str(getattr(sc, "narration_text", "") or "")).items():
+            by_event.setdefault(label, []).append((pos, sentence))
+
+    def _sid(pos: int) -> int:
+        return int(getattr(scenes[pos], "scene_id", pos + 1))
+
+    strikes = {label for label, _pattern in _CONFESSION_STRIKE_PATTERNS}
+    premature = {
+        (pos, label)
+        for pos in range(act4_pos)
+        for label, _sentence in find_confession_premature_resolution(
+            str(getattr(scenes[pos], "narration_text", "") or ""), resolve_confession_scene_role(pos, len(scenes))
+        )
+    }
+    issues: list[ConfessionPlotIssue] = []
+    for label, hits in by_event.items():
+        positions = [pos for pos, _sentence in hits]
+        if len(hits) < 2 or (len(hits) == 2 and positions[1] > act4_pos):
+            continue
+        owner = act4_pos if act4_pos in positions or label not in strikes else positions[0]
+        for pos, sentence in hits:
+            if pos == owner or (pos, label) in premature:
+                continue
+            issues.append(
+                ConfessionPlotIssue(
+                    category="confession_repeated_outcome",
+                    scene_id=_sid(pos),
+                    message=(
+                        f"Escena {_sid(pos)}: vuelve a contar un hecho que corresponde a la Escena {_sid(owner)} "
+                        f"({label}; aparece en las escenas {', '.join(str(_sid(p)) for p in positions)}): "
+                        f"'{_clip_sample(sentence)}'. Elimínalo de esta escena."
+                    ),
+                    samples=(_clip_sample(sentence),),
+                    severity="error" if len(hits) >= _CONFESSION_REPEATED_OUTCOME_ERROR_SCENES else "warning",
+                )
+            )
+    return issues
+
+
+def detect_confession_misplaced_updates(
+    scenes: Sequence[Any],
+    *,
+    test_mode: bool = False,
+) -> list[tuple[int, str, tuple[str, ...]]]:
+    """Devuelve `(scene_id, mensaje, marcadores)` por cada escena ajena al Acto 4 que anuncia una Actualización."""
+    if test_mode or len(scenes) < 5:
+        return []
+    act4_pos = get_confession_act4_scene_indices(scenes)[-1]
+    act4_sid = int(getattr(scenes[act4_pos], "scene_id", act4_pos + 1))
+    misplaced: list[tuple[int, str, tuple[str, ...]]] = []
+    for pos, sc in enumerate(scenes):
+        if pos == act4_pos:
+            continue
+        markers = find_confession_update_markers(str(getattr(sc, "narration_text", "") or ""))
+        if not markers:
+            continue
+        sid = int(getattr(sc, "scene_id", pos + 1))
+        samples = tuple(dict.fromkeys(m.group(0).strip() for m in markers))
+        fix_hint = (
+            "elimina esos párrafos y no adelantes el desenlace."
+            if pos < act4_pos
+            else "elimina esos párrafos y deja solo el comentario final."
+        )
+        misplaced.append(
+            (
+                sid,
+                (
+                    f"Escena {sid}: contiene {len(markers)} bloque(s) de Actualización fuera del Acto 4 "
+                    f"({', '.join(repr(x) for x in samples)}). Las actualizaciones solo van en la Escena {act4_sid}: "
+                    f"{fix_hint}"
+                ),
+                samples,
+            )
+        )
+    return misplaced
+
+
+def _confession_update_ordinal(marker: re.Match[str]) -> int:
+    """1 para la primera Actualización, 2 para la segunda o la última y 3 para la tercera."""
+    label = (marker.group("ordinal") or marker.group("suffix") or "").casefold().replace("ú", "u")
+    if label.isdigit():
+        return int(label)
+    return {"segunda": 2, "ultima": 2, "nueva": 2, "final": 2, "tercera": 3}.get(label, 1)
+
+
+def find_confession_updates_problem(text: str) -> tuple[int, str] | None:
+    """`(transiciones_válidas, motivo)` si `text` no tiene 2 Actualizaciones distintas y completas; `None` si las tiene.
+
+    Repetir el mismo encabezado, o el mismo párrafo con otro encabezado, cuenta como una sola transición.
+    """
+    markers = find_confession_update_markers(text)
+    seen_headers: set[tuple[int, str]] = set()
+    seen_bodies: set[str] = set()
+    sections = [section for section in split_confession_update_sections(text) if section[0]]
+    incomplete: int | None = None
+    for idx, (marker, (header, body)) in enumerate(zip(markers, sections, strict=True)):
+        when = _CONFESSION_UPDATE_HEADER_TAIL_RE.search(header)
+        key = (_confession_update_ordinal(marker), when.group("when").casefold() if when else "")
+        norm_body = " ".join(_WORD_TOKEN_RE.findall(body.lower()))
+        if key in seen_headers or (norm_body and norm_body in seen_bodies):
+            continue
+        seen_headers.add(key)
+        seen_bodies.add(norm_body)
+        # El último bloque se evalúa solo hasta el fin de su párrafo
+        closing = body.strip().split("\n", 1)[0].strip() if idx == len(sections) - 1 else body.strip()
+        words = len(re.findall(r"\w+", f"{when.group('when') if when else ''} {closing}"))
+        is_complete = words >= 8 and re.search(r'[.!?…]["”»\']?$', closing)
+        if incomplete is None and not is_complete:
+            incomplete = idx + 1
+    if len(seen_headers) < 2:
+        return len(seen_headers), (
+            f"faltan las 2 transiciones explícitas de Actualización del Acto 4 (detectadas: {len(seen_headers)}/2). "
+            "Usa marcadores explícitos como 'Actualización:' y 'Segunda actualización, tres meses después:' "
+            "mostrando el karma concreto y el rechazo firme."
+        )
+    if incomplete is not None:
+        return len(seen_headers) - 1, (
+            f"el bloque de Actualización {incomplete} está incompleto o truncado "
+            "(debe cerrar con oración completa y consecuencia real, sin cortes a mitad de frase)."
+        )
+    return None
+
+
+def _capitalize_first(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+def normalize_confession_update_headers(text: str) -> str:
+    """Lleva los encabezados del Acto 4 a `Actualización:` y `Segunda actualización[, salto temporal]:`.
+
+    El TTS, el SFX y las placas del video reconocen esas dos formas al inicio de un párrafo. El salto temporal del
+    primer encabezado pasa al cuerpo. Un `Actualización:` repetido solo se renumera si trae su propio salto temporal.
+    """
+    markers = find_confession_update_markers(text)
+    if not markers:
+        return text
+    sections = split_confession_update_sections(text)
+    result = "" if sections[0][0] else sections.pop(0)[1]
+    used: set[int] = set()
+    for idx, (marker, (header, body)) in enumerate(zip(markers, sections, strict=True)):
+        tail = _CONFESSION_UPDATE_HEADER_TAIL_RE.search(header)
+        when = tail.group("when").strip().lower() if tail else ""
+        ordinal = _confession_update_ordinal(marker)
+        if len(markers) >= 2 and idx < 2:
+            repeated = ordinal in used and not (when or _CONFESSION_PARAGRAPH_TIME_JUMP_RE.match(body))
+            ordinal = ordinal if repeated else idx + 1
+        used.add(ordinal)
+        if ordinal == 1:
+            new_header = "Actualización:"
+        elif ordinal == 2:
+            new_header = f"Segunda actualización, {when}:" if when else "Segunda actualización:"
+        else:
+            new_header = _capitalize_first(header.strip(" \t*_#>•-"))
+        if header != new_header:
+            body_text = re.sub(r"^[\s*_,.:—–-]+", "", body)
+            if ordinal == 1 and when:
+                body_text = f"{_capitalize_first(when)}. {_capitalize_first(body_text)}"
+            body = f" {_capitalize_first(body_text)}" if body_text else body
+        if result.strip() and not result.endswith("\n"):
+            result = result.rstrip() + "\n\n"
+        result += new_header + body
+    return result
+
+
+def add_confession_update_headers(text: str) -> str:
+    """Último recurso: antepone los encabezados que falten a los párrafos del Acto 4 que ya abren con un salto temporal.
+
+    Cubre al modelo que escribió los dos saltos ("Semanas después, ...", "Tres meses más tarde, ...") sin anunciarlos.
+    Si no hay un párrafo con salto temporal para cada encabezado faltante, devuelve el texto normalizado sin agregar nada.
+    """
+    text = normalize_confession_update_headers(text)
+    if find_confession_updates_problem(text) is None:
+        return text
+    parts = re.split(r"(\n\s*)", text)  # párrafos en posiciones pares, separadores en impares
+    paragraphs = range(0, len(parts), 2)
+    marked = {pos: find_confession_update_markers(parts[pos]) for pos in paragraphs}
+    headers = [(pos, _confession_update_ordinal(found[0])) for pos, found in marked.items() if found]
+    # El primer párrafo es el desenlace inmediato: nunca es una Actualización.
+    jumps = [pos for pos in paragraphs if pos > 0 and not marked[pos] and _CONFESSION_PARAGRAPH_TIME_JUMP_RE.match(parts[pos])]
+    targets: dict[int, str] = {}
+    if not headers and len(jumps) >= 2:
+        targets = {jumps[-2]: "Actualización: ", jumps[-1]: "Segunda actualización: "}
+    elif len(headers) == 1:
+        pos, ordinal = headers[0]
+        if ordinal == 1 and jumps and jumps[-1] > pos:
+            targets = {jumps[-1]: "Segunda actualización: "}
+        elif ordinal == 2 and (before := [jump for jump in jumps if jump < pos]):
+            targets = {before[-1]: "Actualización: "}
+    for pos, header in targets.items():
+        parts[pos] = header + _capitalize_first(parts[pos].lstrip())
+    return "".join(parts)
+
+
+def detect_confession_missing_updates(
+    scenes: Sequence[Any],
+    *,
+    test_mode: bool = False,
+) -> tuple[int, str] | None:
+    """Verifica que el Acto 4 de `confesiones_venganza` incluya 2 bloques distintos y completos de Actualización.
+
+    Solo cuenta el Acto 4 (`get_confession_act4_scene_indices`), la misma escena que recibe la instrucción en el prompt
+    y la que se repara; los marcadores en otra escena no suman y los reporta `detect_confession_misplaced_updates`.
+    """
+    if test_mode or len(scenes) < 5:
+        return None
+    act4 = get_confession_act4_scene_indices(scenes)
+    problem = find_confession_updates_problem(
+        "\n\n".join(str(getattr(scenes[pos], "narration_text", "") or "") for pos in act4)
+    )
+    if problem is None:
+        return None
+    target_sid = int(getattr(scenes[act4[-1]], "scene_id", act4[-1] + 1))
+    return target_sid, f"Escena {target_sid}: {problem[1]}"
+
+
+_CONFESSION_DIRECT_QUOTE_RE = re.compile(
+    r'(?:"([^"\n]{3,})"|“([^”\n]{3,})”|«([^»\n]{3,})»|(?:^|(?<=[\n\r])|(?<=:\s)|(?<=[.!?]\s))—\s*([^—\n\r]{3,}))'
+)
+
+_CONFESSION_NARRATIVE_EXEMPT_TITLE_RE = re.compile(
+    r"\b(?:gancho|introducci[oó]n|contexto|cierre|reflexi[oó]n|ep[ií]logo|conclusi[oó]n|desenlace\s+final)\b",
+    re.IGNORECASE,
+)
+
+_CONFESSION_RELATIVE_TIME_MARKERS: tuple[tuple[int, str, re.Pattern[str]], ...] = (
+    (
+        1,
+        "past_week_anchor",
+        re.compile(
+            r"\b(?:el\s+(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo)\s+pasado"
+            r"|la\s+semana\s+pasada|hace\s+(?:dos|tres|cuatro|unos)\s+d[ií]as)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        2,
+        "yesterday_daytime",
+        re.compile(
+            r"\bayer\s+(?:por\s+la\s+ma[ñn]ana|al\s+mediod[ií]a|por\s+la\s+tarde|a\s+la\s+tarde)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        3,
+        "last_night",
+        re.compile(
+            r"\b(?:anoche|ayer\s+(?:por|a)\s+la\s+noche)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        4,
+        "forward_next_day",
+        re.compile(
+            r"\b(?:al\s+d[ií]a\s+siguiente|a\s+la\s+ma[ñn]ana\s+siguiente"
+            r"|d[ií]as\s+despu[eé]s|semanas?\s+despu[eé]s|meses?\s+despu[eé]s"
+            r"|a\s+la\s+semana\s+siguiente)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_CONFESSION_FLASHBACK_CUE_RE = re.compile(
+    r"\b(?:record[eé]|recordaba|me\s+acord[eé]|te\s+acord[aá]s|te\s+acuerdas"
+    r"|hac[ií]a\b|desde\s+(?:la\s+semana\s+pasada|ayer|anoche)"
+    r"|lo\s+de\s+(?:la\s+semana\s+pasada|ayer|anoche)"
+    r"|de\s+la\s+semana\s+pasada"
+    r"|d[ií]as\s+antes|semanas\s+antes|antes\s+de\s+eso"
+    r"|hab[ií]a\s+(?:dicho|pasado|ocurrido|enviado|escrito|visto|llamado|firmado|pagado|prometido)"
+    r"|en\s+retrospectiva)\b",
+    re.IGNORECASE,
+)
+
+_CONFESSION_QUOTED_DIALOGUE_STRIP_RE = re.compile(r'["“«][^"”»\n]{1,600}["”»]')
+
+_CONFESSION_UPDATE_JUMP_RE = re.compile(
+    r"\bactualizaci[oó]n(?:\s+(?:final|\d+))?\s*(?:[:—–\-]\s*|\s+)"
+    r"(?:unos?\s+|unas?\s+)?(\d+|un|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|doce)\s+"
+    r"(d[ií]as?|semanas?|mes(?:es)?|a[ñn]os?)\s+despu[eé]s\b",
+    re.IGNORECASE,
+)
+
+_SPANISH_SMALL_NUM_WORDS: dict[str, int] = {
+    "un": 1,
+    "una": 1,
+    "dos": 2,
+    "tres": 3,
+    "cuatro": 4,
+    "cinco": 5,
+    "seis": 6,
+    "siete": 7,
+    "ocho": 8,
+    "nueve": 9,
+    "diez": 10,
+    "doce": 12,
+}
+
+
+def _extract_confession_relative_time_markers(text: str) -> list[tuple[int, int, str, str]]:
+    """Extrae `(pos, rank, kind, matched_text)` de marcadores temporales relativos en orden de aparición.
+
+    Excluye texto dentro de comillas de diálogo (`"..."`, `“...”`, `«...»`) y referencias
+    retrospectivas explícitas (`recordé`, `hacía`, `desde la semana pasada`, `lo de la semana pasada`, etc.).
+    """
+    if not text:
+        return []
+    narration_only = _CONFESSION_QUOTED_DIALOGUE_STRIP_RE.sub(" ", text)
+    found: list[tuple[int, int, str, str]] = []
+    for rank, kind, pattern in _CONFESSION_RELATIVE_TIME_MARKERS:
+        for m in pattern.finditer(narration_only):
+            window_start = max(0, m.start() - 48)
+            window_end = min(len(narration_only), m.end() + 48)
+            context_slice = narration_only[window_start:window_end]
+            if _CONFESSION_FLASHBACK_CUE_RE.search(context_slice):
+                continue
+            found.append((m.start(), rank, kind, m.group(0).strip()))
+    found.sort(key=lambda item: item[0])
+    return found
+
+
+def _opening_sentences_slice(text: str, *, max_sentences: int = 3) -> str:
+    """Devuelve las primeras `max_sentences` oraciones de una escena para anclaje temporal inter-escena."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    sents = [s.strip() for s in re.split(r"(?<=[.!?…])\s+", cleaned) if s.strip()]
+    return " ".join(sents[:max_sentences])
+
+
+def _parse_update_jump_days(num_tok: str, unit_tok: str) -> int:
+    tok = num_tok.strip().lower()
+    qty = int(tok) if tok.isdigit() else _SPANISH_SMALL_NUM_WORDS.get(tok, 1)
+    u = _strip_accents_lower_guard(unit_tok)
+    if u.startswith("ano"):
+        return qty * 365
+    if u.startswith("mes"):
+        return qty * 30
+    if u.startswith("semana"):
+        return qty * 7
+    return qty
+
+
+def detect_confession_temporal_contradictions(
+    scene_texts: Sequence[str],
+) -> list[tuple[int, str, tuple[str, ...]]]:
+    """Detecta marcadores temporales relativos contradictorios dentro de una escena o entre escenas consecutivas."""
+    issues: list[tuple[int, str, tuple[str, ...]]] = []
+    if not scene_texts:
+        return issues
+
+    prev_scene_max_rank = 0
+    prev_scene_max_label = ""
+    prev_update_days = 0
+    prev_update_label = ""
+
+    for idx, raw_text in enumerate(scene_texts):
+        scene_id = idx + 1
+        text = str(raw_text or "")
+        markers = _extract_confession_relative_time_markers(text)
+
+        # 1) Regresión dentro de la misma escena (ej. "anoche" -> "ayer por la tarde", "al día siguiente" -> "anoche")
+        scene_max_rank = 0
+        scene_max_label = ""
+        intra_reported = False
+        for _, rank, _, label in markers:
+            if scene_max_rank > 0 and rank < scene_max_rank and not intra_reported:
+                issues.append(
+                    (
+                        scene_id,
+                        (
+                            f"Escena {scene_id}: marcadores temporales contradictorios en orden roto "
+                            f"('{scene_max_label}' seguido de '{label}'). Mantén una línea temporal estrictamente cronológica."
+                        ),
+                        (scene_max_label, label),
+                    )
+                )
+                intra_reported = True
+            if rank > scene_max_rank:
+                scene_max_rank = rank
+                scene_max_label = label
+
+        # 2) Regresión respecto a la escena inmediatamente anterior evaluada en las primeras 3 oraciones
+        #    de anclaje temporal de la escena actual (sin contar diálogos citados ni retrospectivas).
+        opening_markers = _extract_confession_relative_time_markers(_opening_sentences_slice(text, max_sentences=3))
+        if idx > 0 and prev_scene_max_rank >= 3 and opening_markers:
+            first_rank = opening_markers[0][1]
+            first_label = opening_markers[0][3]
+            if first_rank < prev_scene_max_rank:
+                issues.append(
+                    (
+                        scene_id,
+                        (
+                            f"Escena {scene_id}: contradicción temporal respecto a la Escena {scene_id - 1} "
+                            f"('{prev_scene_max_label}' en Escena {scene_id - 1} seguido de '{first_label}' en Escena {scene_id})."
+                        ),
+                        (prev_scene_max_label, first_label),
+                    )
+                )
+
+        if scene_max_rank > 0:
+            prev_scene_max_rank = scene_max_rank
+            prev_scene_max_label = scene_max_label
+
+        # 3) Regresión en saltos de "Actualización — X semanas/meses después"
+        for um in _CONFESSION_UPDATE_JUMP_RE.finditer(text):
+            jump_days = _parse_update_jump_days(um.group(1), um.group(2))
+            jump_label = um.group(0).strip()
+            if prev_update_days > 0 and jump_days <= prev_update_days:
+                issues.append(
+                    (
+                        scene_id,
+                        (
+                            f"Escena {scene_id}: salto de Actualización incoherente o regresivo "
+                            f"('{prev_update_label}' seguido de '{jump_label}')."
+                        ),
+                        (prev_update_label, jump_label),
+                    )
+                )
+            else:
+                prev_update_days = jump_days
+                prev_update_label = jump_label
+
+    return issues
+
+
+def compute_direct_dialogue_ratio(text: str) -> tuple[float, int, int]:
+    """Calcula `(ratio_palabras_dialogo, palabras_dialogo, cantidad_citas)` de diálogo directo en español.
+
+    Reconoce comillas rectas (`"..."`), tipográficas (`“...”`), angulares (`«...»`), simples (`'...'`, `‘...’`) y
+    rayas de diálogo (`—...`). Los apóstrofes (`don't`, `John's`) no cuentan como comillas.
+    """
+    text = normalize_spanish_dialogue_quotes(strip_dialogue_voice_tags(text or ""))
+    words = re.findall(r"\b\w+\b", text or "")
+    total_words = len(words)
+    if total_words == 0:
+        return 0.0, 0, 0
+    dialogue_words = 0
+    quote_count = 0
+    for m in _CONFESSION_DIRECT_QUOTE_RE.finditer(text or ""):
+        spoken = (m.group(1) or m.group(2) or m.group(3) or m.group(4) or "").strip()
+        spoken_words = re.findall(r"\b\w+\b", spoken)
+        # Excluir comillas irónicas de 1–2 palabras (ej. "amigos", "consultoría")
+        if len(spoken_words) >= 3:
+            dialogue_words += len(spoken_words)
+            quote_count += 1
+    return dialogue_words / total_words, dialogue_words, quote_count
+
+
+def _is_confession_separator_text(text: str) -> bool:
+    """Placa o separador puro ("Actualización:", "Tres meses después."): sin diálogo y con menos de 8 palabras propias."""
+    body = text
+    for marker in reversed(find_confession_update_markers(text)):
+        body = body[: marker.start()] + " " + body[marker.end() :]
+    return '"' not in body and len(re.findall(r"\b\w+\b", body)) < 8
+
+
+def select_confession_dialogue_scenes(scenes: Sequence[Any]) -> list[Any]:
+    """Escenas que entran en la medición global de diálogo directo.
+
+    Quedan fuera `narrator_outro` y los separadores puros: por diseño no llevan diálogo y solo inflan el denominador.
+    """
+    total = len(scenes)
+    return [
+        scene
+        for pos, scene in enumerate(scenes)
+        if resolve_confession_scene_role(pos, total) != "narrator_outro"
+        and not _is_confession_separator_text(
+            normalize_spanish_dialogue_quotes(str(getattr(scene, "narration_text", "") or ""))
+        )
+    ]
+
+
+def compute_dialogue_stats_for_texts(texts: Sequence[str]) -> tuple[float, int, int]:
+    """Calcula `(ratio, textos_con_diálogo, total_citas)` ponderado por palabras, con las citas ya normalizadas."""
+    total_words = 0
+    total_dialogue_words = 0
+    texts_with_dialogue = 0
+    total_quotes = 0
+    for text in texts:
+        total_words += len(re.findall(r"\b\w+\b", strip_dialogue_voice_tags(text or "")))
+        _ratio, dialogue_words, quotes = compute_direct_dialogue_ratio(text)
+        total_dialogue_words += dialogue_words
+        total_quotes += quotes
+        texts_with_dialogue += quotes >= 1
+    return (total_dialogue_words / total_words if total_words else 0.0), texts_with_dialogue, total_quotes
+
+
+def compute_script_global_dialogue_stats(scenes: Sequence[Any]) -> tuple[float, int, int]:
+    """Calcula `(global_ratio, scenes_with_dialogue, total_quotes)` del guion, sin el cierre ni los separadores."""
+    return compute_dialogue_stats_for_texts(
+        [str(getattr(scene, "narration_text", "") or "") for scene in select_confession_dialogue_scenes(scenes)]
+    )
+
+
+# Política global de diálogo de `confesiones_venganza`. La auto-reparación busca `min_dialogue_ratio` (config del
+# canal); el guion solo se rechaza por debajo del piso duro, o con pocas escenas dialogadas. Entre ambos es un aviso.
+CONFESSION_DIALOGUE_TOLERANCE = 0.03
+CONFESSION_DIALOGUE_ABSOLUTE_FLOOR = 0.18
+_CONFESSION_MIN_DIALOGUE_SCENES = 3
+# Proporción que debe alcanzar una escena reescrita por la reparación global de diálogo.
+CONFESSION_DIALOGUE_REPAIR_SCENE_TARGET = 0.35
+
+
+def resolve_confession_dialogue_floor(min_dialogue_ratio: float) -> float:
+    """Piso duro: `max(18%, objetivo - 3 puntos)`, sin superar nunca el objetivo en canales que piden menos de 18%."""
+    floor = max(CONFESSION_DIALOGUE_ABSOLUTE_FLOOR, min_dialogue_ratio - CONFESSION_DIALOGUE_TOLERANCE)
+    return min(min_dialogue_ratio, round(floor, 6))
+
+
+@dataclass(frozen=True)
+class ConfessionDialogueStatus:
+    """Resultado de la regla global de diálogo, con los dos motivos de fallo por separado."""
+
+    ratio: float
+    scenes_with_dialogue: int
+    total_scenes: int
+    channel_target: float
+    hard_floor: float
+    min_scenes: int
+
+    @property
+    def ratio_ok(self) -> bool:
+        return self.ratio >= self.hard_floor
+
+    @property
+    def scenes_ok(self) -> bool:
+        return self.scenes_with_dialogue >= self.min_scenes
+
+    @property
+    def hard_ok(self) -> bool:
+        return self.ratio_ok and self.scenes_ok
+
+    @property
+    def target_ok(self) -> bool:
+        """Cumple el objetivo del canal, no solo el piso duro."""
+        return self.ratio >= self.channel_target and self.scenes_ok
+
+    def describe_failure(self) -> str:
+        """Explica qué condición falla sin comparar nunca un valor que sí cumple."""
+        # Truncar en vez de redondear: 5.97% no debe mostrarse como "6.0% < 6%".
+        ratio_pct = f"{math.floor(self.ratio * 1000) / 10:.1f}%"
+        floor_pct = f"{self.hard_floor * 100:g}%"
+        reasons: list[str] = []
+        if not self.ratio_ok:
+            reasons.append(
+                f"proporción global por debajo del piso ({ratio_pct} < {floor_pct}; "
+                f"objetivo del canal: {self.channel_target * 100:g}%)"
+            )
+        if not self.scenes_ok:
+            reasons.append(
+                f"pocas escenas con diálogo directo ({self.scenes_with_dialogue}/{self.total_scenes}; "
+                f"mínimo {self.min_scenes})"
+            )
+        text = "Diálogo directo global insuficiente: " + " y ".join(reasons)
+        if self.ratio_ok:
+            text += f". La proporción global ({ratio_pct}) sí cumple el piso de {floor_pct}"
+        return text + "."
+
+
+def evaluate_confession_global_dialogue(
+    scenes: Sequence[Any],
+    *,
+    min_dialogue_ratio: float,
+) -> ConfessionDialogueStatus:
+    """Evalúa la regla global de diálogo directo (proporción y cantidad de escenas) contra la config del canal."""
+    measured = len(select_confession_dialogue_scenes(scenes))
+    ratio, scenes_with_dialogue, _quotes = compute_script_global_dialogue_stats(scenes)
+    return ConfessionDialogueStatus(
+        ratio=ratio,
+        scenes_with_dialogue=scenes_with_dialogue,
+        total_scenes=measured,
+        channel_target=min_dialogue_ratio,
+        hard_floor=resolve_confession_dialogue_floor(min_dialogue_ratio),
+        min_scenes=min(_CONFESSION_MIN_DIALOGUE_SCENES, measured),
+    )
+
+
+def select_confession_dialogue_repair_positions(
+    scenes: Sequence[Any],
+    *,
+    min_dialogue_ratio: float,
+    exclude: Collection[int] = (),
+) -> list[int]:
+    """Posiciones 0-based a reescribir para alcanzar `min_dialogue_ratio`, de menor a mayor proporción de diálogo.
+
+    Nunca elige `narrator_outro`, separadores ni la apertura cuando es un gancho puro (menos de 2 réplicas). A igual
+    proporción van primero los Actos 2 y 3. Si el guion ya cumple el objetivo, solo devuelve escenas sin ninguna
+    réplica: las centrales (bloquean por sí solas) o las que falten para el mínimo de escenas con diálogo.
+    """
+    total = len(scenes)
+    if total < 2:
+        return []
+    status = evaluate_confession_global_dialogue(scenes, min_dialogue_ratio=min_dialogue_ratio)
+    measured = {id(scene) for scene in select_confession_dialogue_scenes(scenes)}
+    ranked: list[tuple[float, bool, int]] = []
+    for pos, scene in enumerate(scenes):
+        role = resolve_confession_scene_role(pos, total)
+        ratio, _words, quotes = compute_direct_dialogue_ratio(str(getattr(scene, "narration_text", "") or ""))
+        if pos in exclude or id(scene) not in measured or (role == "apertura" and quotes < 2):
+            continue
+        is_central = role in ("acto_2", "acto_3")
+        if status.target_ok:
+            needs_repair = is_central and quotes == 0
+        elif status.ratio >= status.channel_target:
+            needs_repair = quotes == 0
+        else:
+            needs_repair = ratio < CONFESSION_DIALOGUE_REPAIR_SCENE_TARGET
+        if needs_repair:
+            ranked.append((ratio, not is_central, pos))
+    return [pos for _ratio, _not_central, pos in sorted(ranked)]
+
+
+_CONFESSION_UPDATE_HEADER_TAIL_RE = re.compile(
+    rf"[ \t]*[,(—–-]?[ \t]*(?P<when>{_CONFESSION_TIME_JUMP}[^:.!?\n\"()]{{0,25}}?)[ \t]*\)?[ \t]*[*_]*[ \t]*:", re.IGNORECASE
+)
+
+
+def split_confession_update_sections(text: str) -> list[tuple[str, str]]:
+    """Divide el Acto 4 en pares `(encabezado_exacto, cuerpo)`; concatenarlos devuelve `text` sin cambios.
+
+    El primer par lleva encabezado vacío si hay narración antes de `Actualización:`. El encabezado incluye el salto
+    temporal (`Segunda actualización, tres meses después:`), para que una reescritura del cuerpo nunca lo toque.
+    """
+    bounds: list[tuple[int, int]] = []
+    for marker in find_confession_update_markers(text):
+        end = marker.end()
+        if not marker.group(0).rstrip("*_ \t").endswith(":"):
+            tail = _CONFESSION_UPDATE_HEADER_TAIL_RE.match(text, end)
+            end = tail.end() if tail else end
+        bounds.append((marker.start(), end))
+    sections: list[tuple[str, str]] = []
+    first_start = bounds[0][0] if bounds else len(text)
+    if first_start > 0:
+        sections.append(("", text[:first_start]))
+    for idx, (start, end) in enumerate(bounds):
+        next_start = bounds[idx + 1][0] if idx + 1 < len(bounds) else len(text)
+        sections.append((text[start:end], text[end:next_start]))
+    return sections
+
+
+_CONFESSION_FIRST_PERSON_RE = re.compile(r"\b(?:yo|me|mi|mis|mí|mío|mía|conmigo|nos|nuestr[oa]s?)\b", re.IGNORECASE)
+_MID_SENTENCE_PROPER_NOUN_RE = re.compile(
+    r"(?<=[a-záéíóúüñ,;]\s)[A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]{2,}\b(?:\s+(?:(?:de|del|la|los|las|y)\s+)*[A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]{2,}\b)*"
+)
+_CONFESSION_COMMON_CAPITALIZED = frozenset({"dios", "navidad", "internet", "facebook", "instagram", "linkedin", "whatsapp"})
+# Un cargo u organismo genérico ("Consejo Directivo", "Recursos Humanos") no es un personaje inventado.
+_CONFESSION_INSTITUTION_WORDS = frozenset(
+    "administración asamblea auditoría banco cámara colegio comisión comité consejo consorcio departamento dirección "
+    "división facultad fiscalía gerencia hospital inspección junta juzgado ministerio notaría policía recursos registro "
+    "secretaría sindicato tribunal universidad".split()
+)
+
+
+def _shared_content_ngrams(
+    spans_a: Sequence[str], spans_b: Sequence[str], size: int, *, ignored: Collection[str] = ()
+) -> set[str]:
+    """N-gramas comunes a ambos textos, sin cruzar de un tramo a otro, con al menos 2 palabras de contenido, sin contar las de `ignored`."""
+
+    def _ngrams(spans: Sequence[str]) -> set[str]:
+        token_spans = [_WORD_TOKEN_RE.findall(strip_dialogue_voice_tags(span).lower()) for span in spans]
+        return {
+            " ".join(window)
+            for tokens in token_spans
+            for window in (tokens[i : i + size] for i in range(len(tokens) - size + 1))
+            if sum(len(w) >= 3 and w not in _LEXICAL_FATIGUE_STOPWORDS and w not in ignored for w in window) >= 2
+        }
+
+    return _ngrams(spans_a) & _ngrams(spans_b)
+
+
+def detect_confession_new_repetitions(
+    old_text: str, new_text: str, neighbor_texts: Sequence[str], *, ignored_words: Collection[str] = ()
+) -> list[str]:
+    """Frases que `new_text` repite de las escenas vecinas y `old_text` no repetía.
+
+    En la narración alcanza con 4 palabras. En las réplicas hacen falta 6: una frase hecha corta ("¿a qué te
+    refieres?") puede decirse en dos escenas sin que suene copiada.
+    """
+
+    def _narrated(text: str) -> list[str]:
+        # Por tramos: quitar las réplicas no debe unir palabras que no estaban juntas ("le dije" + "me contestó").
+        return re.split(r'"[^"]*"', normalize_spanish_dialogue_quotes(text))
+
+    def _whole(text: str) -> list[str]:
+        return [text]
+
+    repeated: set[str] = set()
+    for neighbor in neighbor_texts:
+        for size, view in ((4, _narrated), (6, _whole)):
+            after = _shared_content_ngrams(view(neighbor), view(new_text), size, ignored=ignored_words)
+            repeated |= after - _shared_content_ngrams(view(neighbor), view(old_text), size, ignored=ignored_words)
+    return sorted(repeated)
+
+
+def detect_confession_dialogue_rewrite_issues(old_text: str, new_text: str, *, known_text: str | None) -> list[str]:
+    """Nombres nuevos o cambio de punto de vista introducidos al reescribir una escena.
+
+    `known_text` reúne el guion y la Cast Bible: un nombre propio que no está ahí lo inventó la reescritura. Cubre los
+    nombres sueltos (`..., dijo Fernanda`), que `detect_cast_bible_violations` no puede distinguir en un guion completo.
+    Sin Cast Bible (`known_text=None`) no hay contra qué comparar los nombres.
+    """
+    issues: list[str] = []
+    known = {word.casefold() for word in re.findall(r"\w+", known_text or "")} | _CONFESSION_COMMON_CAPITALIZED
+    invented: list[str] = []
+    for phrase in dict.fromkeys(_MID_SENTENCE_PROPER_NOUN_RE.findall(strip_dialogue_voice_tags(new_text))):
+        words = [word for word in phrase.split() if word[0].isupper()]
+        if known_text is not None and not _CONFESSION_INSTITUTION_WORDS.intersection(word.casefold() for word in words):
+            invented += [word for word in words if word.casefold() not in known and word not in invented]
+    if invented:
+        issues.append(f"undeclared_character_name ({', '.join(invented[:3])})")
+
+    def _first_person_density(text: str) -> tuple[int, float]:
+        narrated = _CONFESSION_DIRECT_QUOTE_RE.sub(" ", normalize_spanish_dialogue_quotes(text))
+        hits = len(_CONFESSION_FIRST_PERSON_RE.findall(narrated))
+        return hits, hits / max(1, len(narrated.split()))
+
+    old_hits, old_density = _first_person_density(old_text)
+    if old_hits >= 3 and _first_person_density(new_text)[1] < old_density * 0.4:
+        issues.append("confession_pov_shift")
+    return issues
+
+
+def detect_confession_rewrite_regressions(
+    scenes: Sequence[Any],
+    pos: int,
+    new_text: str,
+    *,
+    min_dialogue_ratio: float = 0.0,
+    cast_bible: Any | None = None,
+) -> list[str]:
+    """Categorías estructurales que se romperían al reemplazar la escena `pos` por `new_text`.
+
+    Con `min_dialogue_ratio`, también cuenta diluir el diálogo de una escena que ya no cumple el objetivo de su función.
+    """
+    candidate = [
+        sc.model_copy(update={"narration_text": new_text}) if idx == pos else sc for idx, sc in enumerate(scenes)
+    ]
+    regressions: list[str] = []
+    if len(scenes) >= 5 and pos in get_confession_act4_scene_indices(scenes):
+        # También cuenta empeorar un Acto 4 incompleto: una reparación ajena lo llevó de 1/2 a 0/2 (`20270101_003`).
+        before = find_confession_updates_problem(str(getattr(scenes[pos], "narration_text", "") or ""))
+        after = find_confession_updates_problem(new_text)
+        if after is not None and (before is None or after[0] < before[0]):
+            regressions.append("confession_missing_updates")
+    scene_id = int(getattr(scenes[pos], "scene_id", pos + 1))
+    misplaced_before = {item[0] for item in detect_confession_misplaced_updates(scenes)}
+    misplaced_after = {item[0] for item in detect_confession_misplaced_updates(candidate)}
+    if scene_id in misplaced_after - misplaced_before:
+        regressions.append("confession_misplaced_updates")
+
+    def _plot_keys(items: Sequence[Any]) -> set[str]:
+        found = [*detect_confession_premature_resolution(items), *detect_confession_repeated_outcomes(items)]
+        found += detect_confession_role_contradictions(items[pos : pos + 1], cast_bible)
+        found += detect_confession_entity_collisions(items, cast_bible)
+        return {issue.category for issue in found if issue.severity == "error" and issue.scene_id == scene_id}
+
+    regressions += sorted(_plot_keys(candidate) - _plot_keys(scenes))
+    old_ratio, _old_words, old_quotes = compute_direct_dialogue_ratio(
+        str(getattr(scenes[pos], "narration_text", "") or "")
+    )
+    new_ratio, _new_words, new_quotes = compute_direct_dialogue_ratio(new_text)
+    role_target = resolve_confession_scene_dialogue_target(
+        resolve_confession_scene_role(pos, len(scenes)), min_dialogue_ratio
+    )
+    if (old_quotes > 0 and new_quotes == 0) or new_ratio < min(old_ratio, role_target * 0.75):
+        regressions.append("confession_low_dialogue")
+    return regressions
+
+
+def detect_confession_low_dialogue_ratio(
+    scenes: Sequence[Any],
+    *,
+    min_dialogue_ratio: float = 0.12,
+    test_mode: bool = False,
+) -> list[tuple[int, float, int, str]]:
+    """Valida presencia de diálogo directo en escenas centrales de escalada/conflicto de `confesiones_venganza`.
+
+    Exime bloques naturalmente narrativos/reflexivos:
+    - Bloque 1 (Gancho) y Bloque 2 (Contexto/apuesta en guiones >= 4 escenas).
+    - Últimas 2 escenas (Actualizaciones finales y Cierre reflexivo/epílogo en guiones >= 5 escenas;
+      última escena en guiones más cortos).
+    - Escenas cuyo título indique contexto/cierre/epílogo.
+    """
+    if test_mode or min_dialogue_ratio <= 0.0 or not scenes:
+        return []
+    total_scenes = len(scenes)
+    if total_scenes < 2:
+        return []
+
+    findings: list[tuple[int, float, int, str]] = []
+    for pos, scene in enumerate(scenes):
+        scene_id = int(getattr(scene, "scene_id", pos + 1))
+        text = str(getattr(scene, "narration_text", "") or "")
+        chapter_title = str(getattr(scene, "chapter_title", "") or "")
+        # Eximir Bloque 1 (Gancho), Bloque 2 (Contexto/apuesta) y últimas 2 escenas
+        # (Actualizaciones finales y Cierre reflexivo/epílogo).
+        if pos == 0 or pos == total_scenes - 1:
+            continue
+        if total_scenes >= 4 and pos == 1:
+            continue
+        if total_scenes >= 5 and pos >= total_scenes - 2:
+            continue
+        if chapter_title and _CONFESSION_NARRATIVE_EXEMPT_TITLE_RE.search(chapter_title):
+            continue
+
+        ratio, _dw, quote_count = compute_direct_dialogue_ratio(text)
+        min_quotes_here = 1
+        if quote_count < min_quotes_here or ratio < min_dialogue_ratio:
+            findings.append(
+                (
+                    scene_id,
+                    ratio,
+                    quote_count,
+                    (
+                        f"Escena {scene_id}: bajo ratio de diálogo directo ({ratio * 100:.1f}% < {min_dialogue_ratio * 100:.0f}%, "
+                        f"{quote_count} citas; mínimo {min_quotes_here}). Dramatiza las escenas con diálogo textual real "
+                        'entre comillas dobles ("...") y réplicas cortas en lugar de resumirlas.'
+                    ),
+                )
+            )
+    return findings
+
+
+def validate_confession_outline(
+    outline: Any,
+    *,
+    banned_names: Sequence[str] = (),
+    require_six_blocks: bool = True,
+) -> list[str]:
+    """Valida determinísticamente un `ContemporaryConfessionOutline` antes de redactar escenas."""
+    errors: list[str] = []
+    if outline is None:
+        return ["Outline ausente."]
+
+    timeline = list(getattr(outline, "timeline", []) or []) or list(getattr(outline, "relative_timeline", []) or [])
+    min_timeline_steps = 4 if require_six_blocks else 2
+    if len(timeline) < min_timeline_steps:
+        errors.append(
+            f"El outline debe incluir una `timeline` cronológica estricta con al menos {min_timeline_steps} hitos "
+            f"(recibidos: {len(timeline)})."
+        )
+    else:
+        timeline_contradictions = detect_confession_temporal_contradictions(timeline)
+        for step_idx, msg, _samples in timeline_contradictions:
+            errors.append(f"Timeline del outline (hito {step_idx}): {msg}")
+
+    blocks = list(getattr(outline, "blocks", []) or [])
+    if require_six_blocks and len(blocks) != 6:
+        errors.append(
+            f"Estructura obligatoria de 6 bloques en `confesiones_venganza` (recibidos: {len(blocks)} bloques)."
+        )
+
+    # Validar nombres genéricos/prohibidos en campos del outline
+    outline_corpus_parts = [
+        str(getattr(outline, "working_topic", "") or ""),
+        str(getattr(outline, "setting", "") or ""),
+        str(getattr(outline, "core_angle", "") or ""),
+        str(getattr(outline, "relationship", "") or ""),
+        str(getattr(outline, "conflict", "") or ""),
+        *list(getattr(outline, "characters", []) or []),
+        *timeline,
+    ]
+    for blk in blocks:
+        outline_corpus_parts.append(str(getattr(blk, "title", "") or ""))
+        outline_corpus_parts.extend(str(b) for b in (getattr(blk, "beats", []) or []))
+        outline_corpus_parts.extend(str(f) for f in (getattr(blk, "exclusive_facts", []) or []))
+    outline_corpus = "\n".join(outline_corpus_parts)
+    banned_hits = detect_configurable_banned_names(outline_corpus, extra_names=banned_names)
+    if banned_hits:
+        errors.append(
+            f"Nombres genéricos o prohibidos detectados en el outline ({', '.join(banned_hits[:5])}). "
+            "Usa nombres hispanos naturales variados y rubros específicos."
+        )
+
+    for name, role, phrase in find_client_list_collisions(
+        outline_corpus, employers=find_confession_employers([outline_corpus])
+    ):
+        errors.append(f"'{name}' es el {role} y no puede ser también cliente (dice '{phrase}'). Usa otro nombre.")
+
+    # Validar progresión temporal entre los bloques del outline (usar `time_anchor` si existe; si no, `beats`, sin duplicar ambos)
+    block_texts = [
+        (
+            str(getattr(blk, "time_anchor", "") or "").strip()
+            or " ".join(str(b) for b in (getattr(blk, "beats", []) or [])).strip()
+        )
+        for blk in blocks
+    ]
+    for blk_idx, msg, _samples in detect_confession_temporal_contradictions(block_texts):
+        errors.append(f"Bloque {blk_idx} del outline: {msg}")
+
+    # En estructura completa de 6 bloques, verificar que exista planificación de Actualizaciones (Reddit)
+    if require_six_blocks and blocks:
+        update_search_corpus = [
+            *timeline,
+            *block_texts,
+            *(str(getattr(blk, "title", "") or "") for blk in blocks),
+            *(str(b) for blk in blocks for b in (getattr(blk, "beats", []) or [])),
+        ]
+        has_updates_plan = any(
+            re.search(r"\bactualizaci[oó]n\b", txt, re.IGNORECASE)
+            for txt in update_search_corpus
+        )
+        if not has_updates_plan:
+            errors.append(
+                "El outline de 6 bloques debe planificar explícitamente 'Actualización 1' y 'Actualización 2' "
+                "(formato Reddit) en el Bloque 5 y en `timeline`."
+            )
+
+    return errors
 
 
 def _extract_unambiguous_spanish_present_verbs(unquoted: str) -> list[str]:
@@ -2113,8 +3754,91 @@ def detect_internal_story_anchor_contradictions(scenes: Sequence[Any]) -> list[t
     return issues
 
 
-def _extract_candidate_full_person_names(text: str) -> list[str]:
-    """Extrae posibles nombres completos (`Nombre Apellido`) descartando lugares, fechas y títulos."""
+def _is_toponym_or_place_name(
+    candidate: str,
+    *,
+    allowed_locations_cf: Sequence[str] = (),
+) -> bool:
+    """Devuelve True si `candidate` corresponde a un topónimo, monumento, edificio o lugar en whitelist."""
+    cleaned = " ".join(candidate.strip().split())
+    if not cleaned:
+        return True
+    cand_cf = cleaned.casefold()
+    parts = [p.rstrip(".") for p in cleaned.split()]
+    if any(p.casefold() in _GEOGRAPHIC_AND_PLACE_TOKENS_CF for p in parts):
+        return True
+    for loc in allowed_locations_cf:
+        if not loc:
+            continue
+        if cand_cf == loc or cand_cf in loc or (len(loc) >= 4 and loc in cand_cf):
+            return True
+    return False
+
+
+def collect_sleep_allowed_locations(
+    *,
+    blueprint: Any | None = None,
+    historical_card: Any | None = None,
+    requested_topic: str | None = None,
+) -> list[str]:
+    """Recopila nombres de lugares/escenarios declarados en `blueprint`/`story_bible`/`historical_card`
+    para usarlos como whitelist en `detect_sleep_pov_violations`."""
+    raw_items: list[str] = []
+
+    def _add(val: Any) -> None:
+        s = str(val or "").strip()
+        if s:
+            raw_items.append(s)
+
+    if blueprint is not None:
+        _add(getattr(blueprint, "era_and_setting", None))
+        sleep_bible = getattr(blueprint, "sleep_scene_bible", None)
+        if sleep_bible is not None:
+            _add(getattr(sleep_bible, "historical_setting", None))
+            for loc in getattr(sleep_bible, "location_progression", ()) or ():
+                _add(loc)
+        sb = getattr(blueprint, "story_bible", None)
+        if sb is not None:
+            _add(getattr(sb, "canonical_location", None))
+            for grp in getattr(sb, "verified_facts", ()) or ():
+                for place in getattr(grp, "places_and_ships", ()) or ():
+                    _add(place)
+        fs = getattr(blueprint, "fact_sheet", None)
+        if fs is not None:
+            _add(getattr(fs, "real_location", None))
+            _add(getattr(fs, "exact_location", None))
+            for ent in getattr(fs, "entities", ()) or ():
+                ent_type = str(getattr(ent, "type", "") or "").casefold()
+                if any(k in ent_type for k in ("place", "location", "city", "region", "landmark", "building", "water", "geo")):
+                    _add(getattr(ent, "name", None))
+
+    if historical_card is not None:
+        _add(getattr(historical_card, "specific_location", None))
+        _add(getattr(historical_card, "real_location", None))
+        _add(getattr(historical_card, "exact_period", None))
+
+    if requested_topic:
+        _add(requested_topic)
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        for piece in re.split(r"[,;/|–—]+", item):
+            cleaned = " ".join(piece.strip().split())
+            if len(cleaned) >= 3:
+                key = cleaned.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    out.append(cleaned)
+    return out
+
+
+def _extract_candidate_full_person_names(
+    text: str,
+    *,
+    allowed_locations_cf: Sequence[str] = (),
+) -> list[str]:
+    """Extrae posibles nombres completos (`Nombre Apellido`) descartando lugares, topónimos, fechas y títulos."""
     found: list[str] = []
     seen: set[str] = set()
     for m in _FULL_PROPER_NAME_RE.finditer(text):
@@ -2124,6 +3848,8 @@ def _extract_candidate_full_person_names(text: str) -> list[str]:
             continue
         first, last = parts
         if first in _NON_PERSON_BIGRAM_PREFIXES or last in _NON_PERSON_BIGRAM_SUFFIXES:
+            continue
+        if _is_toponym_or_place_name(cand, allowed_locations_cf=allowed_locations_cf):
             continue
         key = cand.casefold()
         if key not in seen:
@@ -2136,13 +3862,23 @@ def detect_sleep_pov_violations(
     scenes: Sequence[Any],
     *,
     pov_mode: Literal["second_person_pure", "third_person_intimate"] | None,
+    allowed_locations: Sequence[str] | None = None,
 ) -> list[tuple[int, str]]:
     """Valida el modo estricto de POV en `sleep_history`:
-    - `second_person_pure`: prohíbe nombrar un protagonista paralelo en 3.ª persona junto a `you/your`.
+    - `second_person_pure`: prohíbe nombrar un protagonista humano paralelo en 3.ª persona junto a `you/your`,
+      excluyendo topónimos/lugares geográficos, edificios, monumentos y ubicaciones del `story_bible`/`blueprint`.
+      Solo dispara por protagonista paralelo si el nombre propio aparece como sujeto de un verbo de agencia
+      humana explícita o acompañado de pronombres personales de 3.ª persona (`he/she/his/her/him`).
     - `third_person_intimate`: prohíbe `you/your` y limita el nombre completo del protagonista a máx. 1 vez cada 3 escenas.
     """
     if not scenes or not pov_mode:
         return []
+
+    allowed_locs_cf = [
+        " ".join(str(loc or "").strip().split()).casefold()
+        for loc in (allowed_locations or ())
+        if str(loc or "").strip()
+    ]
 
     def _scene_text(sc: Any) -> str:
         return str(getattr(sc, "narration_text", sc) or "")
@@ -2165,7 +3901,7 @@ def detect_sleep_pov_violations(
                         f"POV 'third_person_intimate' prohíbe pronombres de 2.ª persona ({', '.join(sp_hits[:4])}).",
                     )
                 )
-            for full_name in _extract_candidate_full_person_names(txt):
+            for full_name in _extract_candidate_full_person_names(txt, allowed_locations_cf=allowed_locs_cf):
                 key = full_name.casefold()
                 prev_pos = last_full_name_pos.get(key)
                 if prev_pos is not None and (idx - prev_pos) < 3:
@@ -2181,25 +3917,69 @@ def detect_sleep_pov_violations(
 
     if pov_mode == "second_person_pure":
         name_scene_occurrences: dict[str, list[tuple[int, str]]] = {}
+        single_cap_verb_re = re.compile(r"\b([A-Z][a-z]{2,})\s+([a-z]{2,})\b")
+
         for idx, sc in enumerate(scenes, start=1):
             sid = _scene_id(sc, idx)
             txt = _scene_text(sc)
             has_2p = bool(detect_second_person_perspective(txt))
-            for full_name in _extract_candidate_full_person_names(txt):
+            has_3p_pronoun = bool(_THIRD_PERSON_HUMAN_PRONOUN_RE.search(txt))
+            flagged_names_in_scene: set[str] = set()
+
+            # 1) Nombres completos (`Nombre Apellido`) que no sean topónimos/lugares
+            for full_name in _extract_candidate_full_person_names(txt, allowed_locations_cf=allowed_locs_cf):
                 key = full_name.casefold()
-                subj_re = re.compile(
-                    rf"\b{re.escape(full_name)}\s+(?:[a-z]{{2,}}s|[a-z]{{2,}}ed|is|was|has|had)\b",
-                    re.IGNORECASE,
+                subj_verb_matches = list(
+                    re.finditer(rf"\b{re.escape(full_name)}\s+([a-z]{{2,}})\b", txt)
                 )
-                if subj_re.search(txt):
+                has_human_agency = any(
+                    _HUMAN_AGENCY_VERB_RE.match(m.group(1)) is not None for m in subj_verb_matches
+                )
+                has_any_subj_verb_with_3p = has_3p_pronoun and bool(
+                    re.search(
+                        rf"\b{re.escape(full_name)}\s+(?:[a-z]{{2,}}s|[a-z]{{2,}}ed|is|was|has|had)\b",
+                        txt,
+                        re.IGNORECASE,
+                    )
+                )
+                if has_human_agency or has_any_subj_verb_with_3p:
                     name_scene_occurrences.setdefault(key, []).append((sid, full_name))
                     if has_2p:
+                        flagged_names_in_scene.add(key)
                         issues.append(
                             (
                                 sid,
                                 f"POV 'second_person_pure' mezcla 'you' con protagonista paralelo en 3.ª persona ('{full_name}').",
                             )
                         )
+
+            # 2) Nombres de pila individuales (ej. "Thomas walked... he looked...") acompañados de
+            #    verbo de agencia humana explícita Y pronombre personal de 3.ª persona en la misma escena.
+            if has_2p and has_3p_pronoun:
+                for m in single_cap_verb_re.finditer(txt):
+                    cand_name = m.group(1)
+                    verb = m.group(2)
+                    cand_cf = cand_name.casefold()
+                    if not _HUMAN_AGENCY_VERB_RE.match(verb):
+                        continue
+                    if (
+                        cand_cf in _NON_PERSON_SINGLE_CAP_WORDS_CF
+                        or cand_cf in _GEOGRAPHIC_AND_PLACE_TOKENS_CF
+                        or _is_toponym_or_place_name(cand_name, allowed_locations_cf=allowed_locs_cf)
+                    ):
+                        continue
+                    if any(cand_cf in fn.split() for fn in flagged_names_in_scene):
+                        continue
+                    if cand_cf not in flagged_names_in_scene:
+                        flagged_names_in_scene.add(cand_cf)
+                        name_scene_occurrences.setdefault(cand_cf, []).append((sid, cand_name))
+                        issues.append(
+                            (
+                                sid,
+                                f"POV 'second_person_pure' mezcla 'you' con protagonista paralelo en 3.ª persona ('{cand_name}').",
+                            )
+                        )
+
         already_flagged = {(sid, msg) for sid, msg in issues}
         for occs in name_scene_occurrences.values():
             if len(occs) >= 2:
@@ -2290,6 +4070,41 @@ _DISTINCTIVE_SENSORY_IMAGE_STEMS: frozenset[str] = frozenset(
 )
 
 
+_CLOTHING_AND_HISTORICAL_CONTINUITY_STEMS: frozenset[str] = frozenset(
+    {
+        # Prendas, telas, calzado y descriptores de continuidad de vestimenta histórica (EN)
+        "wool", "woolen", "woollen", "cloth", "clothing", "garment", "garments",
+        "attire", "apparel", "tunic", "cloak", "coat", "overcoat", "greatcoat",
+        "mantle", "shawl", "cape", "hood", "boots", "boot", "shoe", "shoes",
+        "hat", "cap", "apron", "trouser", "trousers", "breeches", "shirt",
+        "dress", "skirt", "gown", "sleeve", "sleeves", "collar", "cuff", "cuffs",
+        "linen", "cotton", "flannel", "tweed", "canvas", "oilskin", "waterproof",
+        "leather", "suede", "fur", "felt", "silk", "homespun", "knit", "knitted",
+        "woven", "heavy", "thick", "warm", "sturdy", "layered", "layer", "layers",
+        "worn", "wear", "wearing", "dressed", "wrapped", "buttoned", "fastened",
+        "belted", "hooded", "lined", "rough", "coarse", "plain", "dark", "brown",
+        "gray", "grey", "black", "navy",
+        # Equivalentes en español
+        "ropa", "lana", "capa", "abrigo", "botas", "bota", "zapato", "zapatos",
+        "túnica", "tunica", "lino", "cuero", "impermeable", "vestimenta", "prenda",
+        "prendas", "sombrero", "gorro", "chal", "grueso", "gruesa", "pesado",
+        "pesada", "tejido", "tejida", "algodón", "algodon",
+    }
+)
+
+
+def _is_wardrobe_continuity_phrase(content_words: Sequence[str]) -> bool:
+    """Devuelve True si todas las palabras de contenido son vestimenta/indumentaria de continuidad histórica."""
+    if not content_words:
+        return False
+    for word in content_words:
+        low = word.lower()
+        stem = _normalize_stem_token(low)
+        if low not in _CLOTHING_AND_HISTORICAL_CONTINUITY_STEMS and stem not in _CLOTHING_AND_HISTORICAL_CONTINUITY_STEMS:
+            return False
+    return True
+
+
 def is_severe_consecutive_sensory_duplication(
     prev_text: str,
     curr_text: str,
@@ -2304,11 +4119,26 @@ def is_severe_consecutive_sensory_duplication(
             tuple(prev_words[i : i + 6]) for i in range(0, len(prev_words) - 5)
         }
         for i in range(0, len(curr_words) - 5):
-            if tuple(curr_words[i : i + 6]) in prev_6grams:
-                return True
+            gram = tuple(curr_words[i : i + 6])
+            if gram in prev_6grams:
+                gram_content = [
+                    w
+                    for w in gram
+                    if w not in _SENSORY_MOTIF_STRUCTURAL_STOPWORDS and len(w) >= 4
+                ]
+                if not _is_wardrobe_continuity_phrase(gram_content):
+                    return True
 
-    if matched_motif and len(re.findall(r"[a-zA-Z0-9áéíóúüñÁÉÍÓÚÜÑ']+", matched_motif)) >= 6:
-        return True
+    if matched_motif:
+        motif_words = re.findall(r"[a-zA-Z0-9áéíóúüñÁÉÍÓÚÜÑ']+", matched_motif.lower())
+        if len(motif_words) >= 6:
+            motif_content = [
+                w
+                for w in motif_words
+                if w not in _SENSORY_MOTIF_STRUCTURAL_STOPWORDS and len(w) >= 4
+            ]
+            if not _is_wardrobe_continuity_phrase(motif_content):
+                return True
 
     prev_sents = [
         re.sub(r"\s+", " ", re.sub(r"[^a-z0-9áéíóúüñ\s]", " ", s.lower())).strip()
@@ -2325,66 +4155,288 @@ def is_severe_consecutive_sensory_duplication(
     return False
 
 
-def detect_consecutive_sensory_motif_repetition(scenes: Sequence[Any]) -> list[tuple[int, str]]:
-    """Detecta motivos sensoriales distintivos o frases de >= 3 palabras de contenido repetidas en escenas adyacentes.
+def _extract_scene_sensory_motif_map(text: str) -> dict[str, str]:
+    """Extrae `{clave_normalizada: muestra_legible}` de motivos sensoriales distintivos de una escena.
 
-    Filtra stopwords y palabras estructurales (`the`, `beneath`, `around`, etc.) para no disparar
-    falsos positivos por 3-gramas genéricos como `'the wood beneath'`.
+    Excluye stopwords estructurales y frases puramente de continuidad de vestimenta/indumentaria
+    histórica (ej. `'woolen clothing and a waterproof cloak'`) que no son muletillas sensoriales.
+    """
+    motifs: dict[str, str] = {}
+    if not text:
+        return motifs
+
+    for m in _SENSORY_OF_MOTIF_RE.finditer(text):
+        norm = re.sub(r"\s+", " ", m.group(1).strip().lower())
+        norm = re.sub(r"\bof\s+(?:the|a|an)\s+", "of ", norm)
+        motifs.setdefault(norm, norm)
+
+    for existing in extract_sleep_sensory_motifs(text):
+        cleaned = re.sub(r"\s+", " ", existing.strip().lower())
+        content = [
+            w
+            for w in re.findall(r"[a-zA-Z']+", cleaned)
+            if w not in _SENSORY_MOTIF_STRUCTURAL_STOPWORDS and len(w) >= 4
+        ]
+        if len(content) >= 2 and not _is_wardrobe_continuity_phrase(content):
+            motifs.setdefault(cleaned, cleaned)
+
+    # N-gramas con stemming liviano:
+    # - Exige >= 3 palabras de contenido no-stopword (descarta `'the wood beneath'` con solo 1)
+    #   y descarta frases compuestas 100% por vestimenta/continuidad histórica,
+    # - O bien un 4-grama donde al menos 2 palabras de contenido son anclas sensoriales/imagery
+    #   distintivas (ej. `'clinging to your cloak'` / `'clings to your cloak'`).
+    raw_words = re.findall(r"[a-zA-Z']+", text.lower())
+    for n in (3, 4, 5, 6):
+        for i in range(0, len(raw_words) - n + 1):
+            span = raw_words[i : i + n]
+            content_words = [
+                w
+                for w in span
+                if w not in _SENSORY_MOTIF_STRUCTURAL_STOPWORDS and len(w) >= 4
+            ]
+            if _is_wardrobe_continuity_phrase(content_words):
+                continue
+            if len(content_words) >= 3:
+                stem_key = " ".join(_normalize_stem_token(w) for w in span)
+                motifs.setdefault(stem_key, " ".join(span))
+            elif n == 4 and len(content_words) == 2:
+                stems = [_normalize_stem_token(w) for w in content_words]
+                if all(st in _DISTINCTIVE_SENSORY_IMAGE_STEMS for st in stems):
+                    stem_key = " ".join(_normalize_stem_token(w) for w in span)
+                    motifs.setdefault(stem_key, " ".join(span))
+    return motifs
+
+
+def extract_consecutive_scene_avoid_phrases(
+    text: str,
+    *,
+    max_phrases: int = 8,
+) -> list[str]:
+    """Extrae los motivos y frases sensoriales distintivos de la escena N para inyectarlos como
+    `avoid_phrases` al generador de la escena N+1 y prevenir `consecutive_sensory_repetition` de origen."""
+    if not text or max_phrases <= 0:
+        return []
+
+    candidates: list[str] = []
+    seen_norm: set[str] = set()
+
+    def _add(phrase: str) -> None:
+        cleaned = re.sub(r"\s+", " ", str(phrase or "").strip().lower())
+        if not cleaned or len(cleaned) < 6:
+            return
+        words = re.findall(r"[a-zA-Z']+", cleaned)
+        content = [
+            w
+            for w in words
+            if w not in _SENSORY_MOTIF_STRUCTURAL_STOPWORDS and len(w) >= 4
+        ]
+        if len(content) < 2 or _is_wardrobe_continuity_phrase(content):
+            return
+        if cleaned in seen_norm:
+            return
+        # Evitar sub-fragmentos redundantes si ya agregamos una frase que lo contiene o viceversa
+        for existing in list(candidates):
+            if cleaned in existing or existing in cleaned:
+                if len(cleaned) > len(existing):
+                    candidates.remove(existing)
+                    seen_norm.discard(existing)
+                else:
+                    return
+        seen_norm.add(cleaned)
+        candidates.append(cleaned)
+
+    # 1) Priorizar motivos sensoriales explícitos (`the scent of ...`, plantillas sensoriales)
+    for m in _SENSORY_OF_MOTIF_RE.finditer(text):
+        _add(m.group(1))
+    for existing in extract_sleep_sensory_motifs(text):
+        _add(existing)
+
+    # 2) Completar con n-gramas sensoriales distintivos que contengan anclas en `_DISTINCTIVE_SENSORY_IMAGE_STEMS`
+    motif_map = _extract_scene_sensory_motif_map(text)
+    scored_ngrams: list[tuple[int, int, str]] = []
+    for phrase in motif_map.values():
+        words = re.findall(r"[a-zA-Z']+", phrase.lower())
+        stems = [_normalize_stem_token(w) for w in words if w not in _SENSORY_MOTIF_STRUCTURAL_STOPWORDS]
+        distinctive_hits = sum(1 for st in stems if st in _DISTINCTIVE_SENSORY_IMAGE_STEMS)
+        if distinctive_hits >= 1:
+            scored_ngrams.append((distinctive_hits, len(words), phrase))
+    scored_ngrams.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    for _, _, phrase in scored_ngrams:
+        _add(phrase)
+        if len(candidates) >= max_phrases:
+            break
+
+    return candidates[:max_phrases]
+
+
+def detect_consecutive_sensory_motif_repetition(
+    scenes: Sequence[Any],
+    *,
+    window_scenes: int = 3,
+) -> list[tuple[int, str]]:
+    """Detecta motivos sensoriales distintivos o frases de >= 2 palabras sensoriales / >= 3 palabras de contenido
+    repetidas dentro de una ventana de `window_scenes` escenas (por defecto 3 escenas: actual vs. 2 previas).
+
+    Filtra stopwords, palabras estructurales (`the`, `beneath`, `around`, etc.) y detalles puros de
+    continuidad histórica/vestimenta (`'woolen clothing and a waterproof cloak'`) para evitar falsos positivos.
     """
     if len(scenes) < 2:
         return []
 
-    def _scene_motifs(text: str) -> dict[str, str]:
-        # Mapa {clave_normalizada: muestra_legible}
-        motifs: dict[str, str] = {}
-        for m in _SENSORY_OF_MOTIF_RE.finditer(text):
-            norm = re.sub(r"\s+", " ", m.group(1).strip().lower())
-            norm = re.sub(r"\bof\s+(?:the|a|an)\s+", "of ", norm)
-            motifs.setdefault(norm, norm)
-        for existing in extract_sleep_sensory_motifs(text):
-            cleaned = re.sub(r"\s+", " ", existing.strip().lower())
-            content = [
-                w
-                for w in re.findall(r"[a-zA-Z']+", cleaned)
-                if w not in _SENSORY_MOTIF_STRUCTURAL_STOPWORDS and len(w) >= 4
-            ]
-            if len(content) >= 2:
-                motifs.setdefault(cleaned, cleaned)
-        # N-gramas con stemming liviano:
-        # - Exige >= 3 palabras de contenido no-stopword (descarta `'the wood beneath'` con solo 1),
-        #   o bien un 4-grama donde al menos 2 palabras de contenido son anclas sensoriales/imagery
-        #   distintivas (ej. `'clinging to your cloak'` / `'clings to your cloak'`).
-        raw_words = re.findall(r"[a-zA-Z']+", text.lower())
-        for n in (3, 4, 5, 6):
-            for i in range(0, len(raw_words) - n + 1):
-                span = raw_words[i : i + n]
-                content_words = [
-                    w
-                    for w in span
-                    if w not in _SENSORY_MOTIF_STRUCTURAL_STOPWORDS and len(w) >= 4
-                ]
-                if len(content_words) >= 3:
-                    stem_key = " ".join(_normalize_stem_token(w) for w in span)
-                    motifs.setdefault(stem_key, " ".join(span))
-                elif n == 4 and len(content_words) == 2:
-                    stems = [_normalize_stem_token(w) for w in content_words]
-                    if all(st in _DISTINCTIVE_SENSORY_IMAGE_STEMS for st in stems):
-                        stem_key = " ".join(_normalize_stem_token(w) for w in span)
-                        motifs.setdefault(stem_key, " ".join(span))
+    _SENSORY_BIGRAM_RE = re.compile(
+        r"\b(exposed\s+skin|leather\s+shoes|peat\s+smoke|salt\s+spray|cold\s+mist|damp\s+air|warm\s+glow|"
+        r"wood\s+smoke|pine\s+resin|wet\s+stone|iron\s+latch|wool\s+blanket|oil\s+lamp)\b",
+        re.IGNORECASE,
+    )
+
+    def _scene_motifs_with_sensory_bigrams(text: str) -> dict[str, str]:
+        motifs = _extract_scene_sensory_motif_map(text)
+        for m in _SENSORY_BIGRAM_RE.finditer(text or ""):
+            phrase = " ".join(m.group(1).split())
+            motifs.setdefault(phrase.casefold(), phrase)
         return motifs
 
     issues: list[tuple[int, str]] = []
-    prev_motifs = _scene_motifs(str(getattr(scenes[0], "narration_text", scenes[0]) or ""))
+    lookback = max(1, int(window_scenes) - 1)
+    history: list[dict[str, str]] = [
+        _scene_motifs_with_sensory_bigrams(str(getattr(scenes[0], "narration_text", scenes[0]) or ""))
+    ]
     for idx in range(1, len(scenes)):
         sc = scenes[idx]
         sid = int(getattr(sc, "scene_id", idx + 1) or (idx + 1))
-        curr_motifs = _scene_motifs(str(getattr(sc, "narration_text", sc) or ""))
-        overlap = sorted(set(prev_motifs) & set(curr_motifs))
+        curr_motifs = _scene_motifs_with_sensory_bigrams(str(getattr(sc, "narration_text", sc) or ""))
+        recent_keys: set[str] = set()
+        for prev_map in history[-lookback:]:
+            recent_keys.update(prev_map.keys())
+        overlap = sorted(recent_keys & set(curr_motifs))
         if overlap:
-            # Preferir la coincidencia más larga para reportar con precisión si hay duplicación severa
             best_key = max(overlap, key=lambda k: len(curr_motifs[k].split()))
             issues.append((sid, curr_motifs[best_key]))
-        prev_motifs = curr_motifs
+        history.append(curr_motifs)
+    return issues
+
+
+_SLEEP_SHORE_LOCATION_RE = re.compile(
+    r"\b(?:shore|shoreline|bank|dock|pier|wharf|jetty|harbor\s+edge|beach|cobblestone\s+quay)\b",
+    re.IGNORECASE,
+)
+_SLEEP_IN_BOAT_RE = re.compile(
+    r"\b(?:inside\s+the\s+(?:boat|skiff|vessel|craft|canoe)|seated\s+in\s+the\s+(?:boat|skiff|vessel)|"
+    r"aboard\s+the\s+(?:boat|skiff|vessel)|the\s+(?:boat|skiff)\s+(?:glides|drifts|rocks|sways)\s+beneath\s+you|"
+    r"rowing\s+across|oars\s+dip\s+into)\b",
+    re.IGNORECASE,
+)
+_SLEEP_BOARDING_TRANSITION_RE = re.compile(
+    r"\b(?:step\s+(?:into|aboard|onto)|climb\s+(?:into|aboard)|board\s+the|push\s+off|untie\s+the|"
+    r"settle\s+into\s+the\s+(?:wooden\s+)?seat|lower\s+yourself\s+into)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_sleep_abrupt_spatial_teleport(scenes: Sequence[Any]) -> list[tuple[int, str]]:
+    """Detecta teletransportaciones físicas en `sleep_history` (ej. pasar de la orilla a estar ya dentro del bote sin narrar el embarque)."""
+    if len(scenes) < 2:
+        return []
+    issues: list[tuple[int, str]] = []
+    for idx in range(1, len(scenes)):
+        prev_txt = str(getattr(scenes[idx - 1], "narration_text", scenes[idx - 1]) or "")
+        curr_txt = str(getattr(scenes[idx], "narration_text", scenes[idx]) or "")
+        sid = int(getattr(scenes[idx], "scene_id", idx + 1) or (idx + 1))
+        if (
+            _SLEEP_SHORE_LOCATION_RE.search(prev_txt)
+            and not _SLEEP_IN_BOAT_RE.search(prev_txt)
+            and _SLEEP_IN_BOAT_RE.search(curr_txt)
+            and not _SLEEP_BOARDING_TRANSITION_RE.search(prev_txt[-320:] + " " + curr_txt[:360])
+        ):
+            issues.append(
+                (
+                    sid,
+                    "Transición física faltante: la escena anterior termina en la orilla/muelle y esta escena "
+                    "arranca ya dentro del bote sin narrar el embarque.",
+                )
+            )
+    return issues
+
+
+_ES_MATERIAL_PAIRS: tuple[tuple[str, re.Pattern[str], re.Pattern[str], str], ...] = (
+    (
+        "llave",
+        re.compile(r"\bllave\s+de\s+madera\b|\bmadera\s+(?:tallada|oscura|gastada)\b[^.]{0,60}\bllave\b", re.IGNORECASE),
+        re.compile(r"\b(?:fr[ií]o\s+del\s+metal|metal\s+fr[ií]o|llave\s+met[aá]lica|hierro\s+fr[ií]o|acero\s+fr[ií]o)\b", re.IGNORECASE),
+        "llave descrita como de madera y luego como metal frío",
+    ),
+    (
+        "puerta",
+        re.compile(r"\bpuerta\s+de\s+madera\b", re.IGNORECASE),
+        re.compile(r"\b(?:puerta\s+de\s+hierro|puerta\s+met[aá]lica|chapa\s+met[aá]lica\s+de\s+la\s+puerta)\b", re.IGNORECASE),
+        "puerta descrita como de madera y luego como hierro/metal",
+    ),
+)
+
+_ES_BEDROOM_RE = re.compile(r"\b(?:dormitorio|habitaci[oó]n|cuarto|cama|almohada|s[aá]banas)\b", re.IGNORECASE)
+_ES_FOREST_RE = re.compile(r"\b(?:en\s+medio\s+del\s+bosque|entre\s+los\s+[aá]rboles\s+del\s+bosque|dentro\s+del\s+monte|el\s+bosque\s+me\s+rodeaba)\b", re.IGNORECASE)
+_ES_EXIT_TRANSITION_RE = re.compile(
+    r"\b(?:sal[ií]\s+de|abr[ií]\s+la\s+puerta|cruc[eé]\s+(?:el\s+umbral|la\s+puerta|el\s+patio)|"
+    r"camin[eé]\s+hacia|baj[eé]\s+las\s+escaleras|me\s+levant[eé]\s+y\s+sal[ií]|me\s+adentr[eé])\b",
+    re.IGNORECASE,
+)
+_ES_DIALOGUE_RUNON_RE = re.compile(
+    r'["«—]([^"»—\n]{35,})["»—]'
+)
+_ES_DIALOGUE_RUNON_CUES_RE = re.compile(
+    r"\b(?:ten\s+cuidado|no\s+vayas|escuchame|esc[uú]chame|mir[aá]|o[ií]me|pero\s+recuerda)\s+[a-z\u00e0-\u00ff]{2,}",
+    re.IGNORECASE,
+)
+
+
+def detect_spanish_object_material_contradictions(scenes: Sequence[Any]) -> list[tuple[int, str, str]]:
+    """Detecta inconsistencias físicas de material del mismo objeto en oraciones cercanas en español."""
+    issues: list[tuple[int, str, str]] = []
+    for idx, sc in enumerate(scenes, start=1):
+        sid = int(getattr(sc, "scene_id", idx) or idx)
+        text = str(getattr(sc, "narration_text", sc) or "")
+        for obj_name, pat_a, pat_b, desc in _ES_MATERIAL_PAIRS:
+            m_a = pat_a.search(text)
+            m_b = pat_b.search(text)
+            if m_a and m_b and abs(m_a.start() - m_b.start()) <= 500:
+                issues.append((sid, obj_name, f"Inconsistencia física de objeto: {desc}."))
+    return issues
+
+
+def detect_spanish_abrupt_spatial_teleport(scenes: Sequence[Any]) -> list[tuple[int, str]]:
+    """Detecta cortes espaciales abruptos en español (ej. dormitorio -> bosque sin narrar la salida)."""
+    if len(scenes) < 2:
+        return []
+    issues: list[tuple[int, str]] = []
+    for idx in range(1, len(scenes)):
+        prev_txt = str(getattr(scenes[idx - 1], "narration_text", scenes[idx - 1]) or "")
+        curr_txt = str(getattr(scenes[idx], "narration_text", scenes[idx]) or "")
+        sid = int(getattr(scenes[idx], "scene_id", idx + 1) or (idx + 1))
+        if (
+            _ES_BEDROOM_RE.search(prev_txt[-400:])
+            and not _ES_FOREST_RE.search(prev_txt[-400:])
+            and _ES_FOREST_RE.search(curr_txt[:400])
+            and not _ES_EXIT_TRANSITION_RE.search(prev_txt[-320:] + " " + curr_txt[:360])
+        ):
+            issues.append(
+                (
+                    sid,
+                    "Transición espacial faltante: se corta de un dormitorio/habitación al bosque sin narrar la salida.",
+                )
+            )
+    return issues
+
+
+def detect_spanish_unpunctuated_dialogue_runons(scenes: Sequence[Any]) -> list[tuple[int, str]]:
+    """Detecta diálogos en español sin pausas/comas internas que el TTS pega en una sola cláusula."""
+    issues: list[tuple[int, str]] = []
+    for idx, sc in enumerate(scenes, start=1):
+        sid = int(getattr(sc, "scene_id", idx) or idx)
+        text = str(getattr(sc, "narration_text", sc) or "")
+        for m in _ES_DIALOGUE_RUNON_RE.finditer(text):
+            quote = m.group(1).strip()
+            if not any(p in quote for p in (",", ";", ":", ".", "!", "?", "…")) and _ES_DIALOGUE_RUNON_CUES_RE.search(quote):
+                issues.append((sid, quote))
     return issues
 
 
@@ -2490,15 +4542,274 @@ _CAST_BIBLE_NON_PERSON_TERMS: frozenset[str] = frozenset(
     }
 )
 
-_CAST_BIBLE_NON_PERSON_PREFIXES: frozenset[str] = _NON_PERSON_NAME_PREFIXES | frozenset(
+_CAST_BIBLE_NON_HUMAN_ENTITY_TOKENS: frozenset[str] = frozenset(
     {
-        "banco", "recursos", "ministerio", "juzgado", "notaría", "registro",
-        "carta", "contrato", "cuenta", "caja", "oficina", "departamento",
-        "edificio", "consorcio", "inmobiliaria", "hospital", "clínica",
-        "universidad", "colegio", "escuela", "empresa", "corporación",
-        "grupo", "centro", "día", "año", "semana", "noche",
+        # Instituciones, oficinas, departamentos, documentos, lugares y empresas (ES)
+        "estudio", "notarial", "notaría", "notaria", "escribanía", "escribania",
+        "bufete", "juzgado", "tribunal", "corte", "fiscalía", "fiscalia",
+        "comisaría", "comisaria", "registro", "banco", "finanzas",
+        "recursos", "humanos", "directorio", "junta", "comité", "comite",
+        "departamento", "oficina", "ministerio", "hospital", "clínica", "clinica",
+        "universidad", "facultad", "colegio", "escuela", "empresa",
+        "corporación", "corporacion", "grupo", "asociación", "asociacion",
+        "fundación", "fundacion", "sociedad", "consultoría", "consultoria",
+        "inmobiliaria", "hotel", "restaurante", "avenida", "calle", "plaza",
+        "barrio", "ciudad", "provincia", "estado", "edificio", "consorcio",
+        "centro", "carta", "contrato", "cuenta", "caja", "código", "codigo",
+        "policía", "policia", "correo", "administración", "administracion",
+        "defensa", "municipalidad", "ayuntamiento", "gobierno",
+        "secretaría", "secretaria", "gerencia", "dirección", "direccion",
+        "auditoría", "auditoria", "contaduría", "contaduria",
+        "tesorería", "tesoreria", "cámara", "camara", "sucursal", "agencia",
+        "instituto", "laboratorio", "farmacia", "supermercado", "aeropuerto",
+        "estación", "estacion", "parque", "sala", "comercio",
+        "civil", "penal", "laboral", "comercial", "público", "publico",
+        "pública", "publica", "nacional", "federal", "municipal", "provincial",
+        "central", "general", "superior", "suprema", "supremo",
+        "ejecutivo", "directivo", "legal", "jurídico", "juridico",
+        "jurídica", "juridica", "bancario", "bancaria", "financiero",
+        "financiera", "inmobiliario", "notariales",
+        # Documentos, correos, trámites legales, financieros y administrativos (ES)
+        "acuerdo", "acuerdos", "divorcio", "venta", "ventas", "compra", "compras",
+        "propiedad", "propiedades", "confirmación", "confirmacion",
+        "transferencia", "transferencias", "factura", "facturas", "recibo", "recibos",
+        "certificado", "certificados", "escritura", "escrituras", "sentencia", "sentencias",
+        "demanda", "demandas", "notificación", "notificacion", "informe", "informes",
+        "reporte", "reportes", "acta", "actas", "documento", "documentos",
+        "expediente", "expedientes", "archivo", "archivos", "carpeta", "carpetas",
+        "correos", "mensaje", "mensajes", "asunto", "cuentas", "saldo", "saldos",
+        "préstamo", "prestamo", "hipoteca", "garantía", "garantia", "aval",
+        "crédito", "credito", "pago", "pagos", "depósito", "deposito", "cheque", "cheques",
+        "herencia", "testamento", "resolución", "resolucion", "reunión", "reunion",
+        "audiencia", "juicio", "caso", "plan", "proyecto", "propuesta",
+        "actualización", "actualizacion", "capítulo", "capitulo", "parte", "final",
+        "anexo", "anexos", "cláusula", "clausula", "cláusulas", "clausulas",
+        "comprobante", "comprobantes", "alquiler", "arrendamiento", "comodato",
+        "desalojo", "embargo", "fideicomiso", "liquidación", "liquidacion",
+        "rescisión", "rescision", "renovación", "renovacion", "cesión", "cesion",
+        "balance", "presupuesto", "reclamo", "denuncia", "citación", "citacion",
+        "intimación", "intimacion", "constancia", "copia", "borrador", "resumen",
+        "detalle", "historial", "movimiento", "movimientos", "operación", "operacion",
+        "transacción", "transaccion", "inversión", "inversion", "capital", "cuota",
+        "impuesto", "impuestos", "seguro", "póliza", "poliza", "licencia", "permiso",
+        "autorización", "autorizacion", "solicitud", "trámite", "tramite",
+        "gestión", "gestion", "servicio", "servicios", "asamblea", "sesión", "sesion",
+        "firma", "plazo", "cierre", "apertura", "aviso", "alerta", "respuesta",
+        "nota", "lista", "reglamento", "estatuto", "protocolo", "política", "politica",
+        # Carreras, profesiones y áreas corporativas/académicas (ES)
+        "ingeniería", "ingenieria", "arquitectura", "derecho", "medicina",
+        "contabilidad", "logística", "logistica", "marketing", "sistemas",
+        "presidencia", "economía", "economia", "psicología", "psicologia",
+        "sociología", "sociologia", "biología", "biologia", "informática",
+        "informatica", "tecnología", "tecnologia", "abogacía", "abogacia",
+        # Empresas, marcas y sufijos corporativos (EN/ES)
+        "tech", "solutions", "systems", "global", "digital", "labs",
+        "ventures", "holdings", "partners", "capital", "logistics",
+        "media", "studio", "design", "works", "corp", "inc", "llc", "ltd",
+        "s.a.", "s.r.l.", "s.a.s.", "technologies", "industries",
+        "enterprises", "services", "network", "networks", "software",
+        "cloud", "innovations", "dynamics", "interactive", "creative",
+        "productions", "properties", "realty", "motors", "airlines",
+        "express", "international", "internacional", "soluciones",
+        "tecnologías", "tecnologias", "inversiones", "constructora",
+        "asociados",
+        # Equivalentes en inglés (EN)
+        "office", "department", "ministry", "court", "bank", "finance",
+        "human", "resources", "board", "committee", "clinic", "university",
+        "faculty", "college", "school", "company", "corporation", "group",
+        "association", "foundation", "society", "consulting", "agency",
+        "restaurant", "avenue", "street", "square", "district", "city",
+        "province", "state", "notary", "registry", "firm", "bureau",
+        "council", "institute", "center", "centre", "building",
     }
 )
+
+_CAST_BIBLE_NON_PERSON_PREFIXES: frozenset[str] = (
+    _NON_PERSON_NAME_PREFIXES
+    | _CAST_BIBLE_NON_HUMAN_ENTITY_TOKENS
+    | frozenset({"día", "año", "semana", "noche"})
+)
+
+
+_CAST_BIBLE_ABSTRACT_SUFFIX_EXCEPTIONS: frozenset[str] = frozenset(
+    {
+        "soledad", "trinidad", "caridad", "piedad", "natividad", "felicidad",
+        "florencia", "clemencia", "prudencia", "hortensia",
+        "ventura", "laura", "maura",
+        "maría", "maria", "valeria", "victoria", "gloria", "nuria", "daria",
+        "federico", "enrico", "américo", "americo", "mónica", "monica",
+        "verónica", "veronica", "angélica", "angelica", "jéssica", "jessica",
+        "érica", "erica",
+    }
+)
+_CAST_BIBLE_COMMON_ABSTRACT_SUFFIXES: tuple[str, ...] = (
+    "ría", "ria",
+    "logía", "logia",
+    "ción", "cion",
+    "sión", "sion",
+    "dad", "tad",
+    "miento",
+    "encia", "ancia",
+    "aje",
+    "ura",
+    "tural",
+    "cial",
+    "nal",
+    "rial",
+    "tivo", "tiva",
+    "ico", "ica",
+)
+
+
+def _has_non_human_morphological_suffix(token_lower: str) -> bool:
+    if len(token_lower) < 5 or token_lower in _CAST_BIBLE_ABSTRACT_SUFFIX_EXCEPTIONS:
+        return False
+    return token_lower.endswith(_CAST_BIBLE_COMMON_ABSTRACT_SUFFIXES)
+
+
+def _is_spanish_common_or_abstract_noun_token(token_lower: str) -> bool:
+    if not token_lower:
+        return True
+    if (
+        token_lower in _CAST_BIBLE_NON_HUMAN_ENTITY_TOKENS
+        or token_lower in _CAST_BIBLE_NON_PERSON_PREFIXES
+        or token_lower in _NON_PERSON_NAME_PREFIXES
+    ):
+        return True
+    return _has_non_human_morphological_suffix(token_lower)
+
+
+def _is_cast_bible_non_human_entity_phrase(parts: Sequence[str]) -> bool:
+    """Descarta frases de instituciones, lugares, oficinas, empresas, carreras/disciplinas,
+    títulos de documentos/correos o conceptos/adjetivos abstractos que no son personas."""
+    if not parts:
+        return True
+    lowered = [p.casefold() for p in parts]
+    if lowered[0] in _CAST_BIBLE_NON_PERSON_PREFIXES:
+        return True
+    if any(tok in _CAST_BIBLE_NON_HUMAN_ENTITY_TOKENS for tok in lowered):
+        return True
+    if lowered[-1] in _NON_PERSON_NAME_PREFIXES:
+        return True
+    # Filtro morfológico directo sobre el 1.º o 2.º término (carreras, disciplinas, adjetivos abstractos)
+    if _has_non_human_morphological_suffix(lowered[0]):
+        return True
+    if len(lowered) >= 2 and _has_non_human_morphological_suffix(lowered[1]):
+        return True
+    # Si la mayoría de las palabras del candidato son sustantivos comunes/abstractos en español, descartar
+    common_count = sum(1 for tok in lowered if _is_spanish_common_or_abstract_noun_token(tok))
+    if common_count * 2 > len(lowered):
+        return True
+    return False
+
+
+_COMMON_GIVEN_NAMES_ES_EN: frozenset[str] = frozenset(
+    {
+        # Masculinos ES
+        "adrián", "adrian", "agustín", "agustin", "alberto", "alejandro", "alfredo",
+        "andrés", "andres", "antonio", "arturo", "bruno", "carlos", "césar", "cesar",
+        "cristian", "damián", "damian", "daniel", "david", "diego", "eduardo",
+        "elías", "elias", "emilio", "enrique", "esteban", "fabián", "fabian",
+        "facundo", "federico", "felipe", "fernando", "francisco", "franco",
+        "gabriel", "germán", "german", "gonzalo", "guillermo", "gustavo",
+        "héctor", "hector", "hernán", "hernan", "horacio", "hugo", "ignacio",
+        "iván", "ivan", "jaime", "javier", "joaquín", "joaquin", "jorge",
+        "josé", "jose", "juan", "julián", "julian", "julio", "leandro",
+        "leonardo", "lorenzo", "lucas", "luis", "manuel", "marcelo", "marcos",
+        "mariano", "mario", "martín", "martin", "mateo", "matías", "matias",
+        "mauricio", "maximiliano", "miguel", "nicolás", "nicolas", "omar",
+        "óscar", "oscar", "pablo", "patricio", "pedro", "rafael", "ramiro",
+        "ramón", "ramon", "raúl", "raul", "ricardo", "roberto", "rodrigo",
+        "rubén", "ruben", "salvador", "santiago", "sebastián", "sebastian",
+        "sergio", "simón", "simon", "tomás", "tomas", "valentín", "valentin",
+        "víctor", "victor",
+        # Femeninos ES
+        "abril", "agustina", "alejandra", "alicia", "amalia", "ana", "andrea",
+        "ángela", "angela", "angélica", "angelica", "antonella", "beatriz",
+        "belén", "belen", "camila", "carla", "carmen", "carolina", "catalina",
+        "cecilia", "clara", "claudia", "constanza", "cristina", "daniela",
+        "diana", "elena", "elisa", "emilia", "estefanía", "estefania", "eva",
+        "fernanda", "florencia", "gabriela", "gloria", "graciela", "inés", "ines",
+        "irene", "isabel", "jimena", "josefina", "julia", "juliana", "julieta",
+        "karina", "laura", "leticia", "liliana", "lorena", "lucía", "lucia",
+        "luisa", "magdalena", "marcela", "margarita", "maría", "maria", "mariana",
+        "marta", "martina", "mercedes", "micaela", "milagros", "miriam",
+        "mónica", "monica", "nadia", "natalia", "noelia", "nora", "olga",
+        "patricia", "paula", "pilar", "raquel", "rebeca", "rocío", "rocio",
+        "romina", "rosa", "rosario", "sandra", "sara", "silvia", "sofía", "sofia",
+        "soledad", "sonia", "susana", "tamara", "teresa", "valentina", "valeria",
+        "vanesa", "vanessa", "verónica", "veronica", "victoria", "virginia",
+        "viviana", "ximena", "yanina", "yolanda",
+        # Comunes EN
+        "andrew", "anthony", "ashley", "betty", "brian", "charles", "claire",
+        "edward", "elizabeth", "emily", "emma", "george", "hannah", "james",
+        "jennifer", "jessica", "john", "karen", "kevin", "linda", "lisa",
+        "margaret", "mark", "mary", "matthew", "michael", "nancy", "olivia",
+        "paul", "rachel", "richard", "robert", "sarah", "sophia", "steven",
+        "susan", "thomas", "william",
+    }
+)
+
+_PERSON_CONTEXT_BEFORE_RE = re.compile(
+    r"(?:"
+    r"\b(?:dijo|respondi[oó]|contest[oó]|pregunt[oó]|grit[oó]|susurr[oó]|murmur[oó]|"
+    r"exclam[oó]|anunci[oó]|exigi[oó]|replic[oó]|agreg[oó]|añadi[oó]|insisti[oó]|"
+    r"advirti[oó]|confirm[oó]|aclar[oó]|coment[oó]|explic[oó]|confes[oó]|rog[oó]|"
+    r"pidi[oó]|llam[oó]|escribi[oó]|mir[oó]|sonri[oó]|soy|hola|se\s+llama(?:ba)?)\b|"
+    r"\b(?:llam[eé]|escrib[ií]|respond[ií]|le\s+dije|salud[oóeé]|conoc[ií]|vi|encontr[eé])\s+a\b|"
+    r"\b(?:cruc[eé]|reun[ií]|habl[eé])\s+con\b|"
+    r"\b(?:mi|tu|su|el|la)\s+(?:espos[oa]|marido|mujer|jef[ea]|herman[oa]|cuñad[oa]|"
+    r"suegr[oa]|t[ií][oa]|prim[oa]|novi[oa]|abogad[oa]|doctor[a]?|m[eé]dic[oa]|escriban[oa]|"
+    r"contador[a]?|soci[oa]|vecin[oa]|amig[oa]|compañer[oa]|madre|padre|mam[aá]|pap[aá]|"
+    r"hij[oa]|juez|gerente|director[a]?|president[ea]|colega|cliente|inquilin[oa]|propietari[oa]|dueñ[oa])\b|"
+    r"\b(?:señor|senor|señora|senora|sr\.?|sra\.?|dr\.?|dra\.?|don|doña|dona)\b"
+    r")[\s,:;\"“«-]{0,6}$",
+    re.IGNORECASE,
+)
+
+_PERSON_CONTEXT_AFTER_RE = re.compile(
+    r"^[\s,:;\"”»-]{0,6}(?:"
+    r"(?:me|te|le|nos|les|se)\s+)?"
+    r"(?:dijo|respondi[oó]|contest[oó]|pregunt[oó]|grit[oó]|susurr[oó]|murmur[oó]|"
+    r"exclam[oó]|anunci[oó]|exigi[oó]|replic[oó]|agreg[oó]|añadi[oó]|insisti[oó]|"
+    r"advirti[oó]|confirm[oó]|aclar[oó]|coment[oó]|explic[oó]|confes[oó]|rog[oó]|"
+    r"pidi[oó]|llam[oó]|escribi[oó]|mir[oó]|sonri[oó]|entr[oó]|sali[oó]|lleg[oó]|"
+    r"abri[oó]|cerr[oó]|firm[oó]|tom[oó]|dej[oó]|levant[oó]|acerc[oó]|apareci[oó])\b",
+    re.IGNORECASE,
+)
+
+
+def _has_real_person_signal(
+    text: str,
+    cand: str,
+    *,
+    match_start: int | None = None,
+    match_end: int | None = None,
+    from_relation_match: bool = False,
+) -> bool:
+    """Verifica si un candidato capitalizado tiene señal real de persona humana antes de bloquear como ERROR:
+    a) contexto explícito de diálogo/persona (verbo de habla/acción humana o vínculo/título), o
+    b) primera palabra en lista estándar de nombres de pila ES/EN, o repetición >= 2 veces en la escena.
+    """
+    if from_relation_match:
+        return True
+    parts = [p for p in (cand or "").strip().split() if p]
+    if not parts:
+        return False
+    if parts[0].casefold() in _COMMON_GIVEN_NAMES_ES_EN:
+        return True
+    occurrences = list(re.finditer(r"\b" + re.escape(cand) + r"\b", text))
+    if len(occurrences) >= 2:
+        return True
+    spans = [(match_start, match_end)] if (match_start is not None and match_end is not None) else [
+        (m.start(), m.end()) for m in occurrences
+    ]
+    for s_idx, e_idx in spans:
+        before_win = text[max(0, s_idx - 35) : s_idx]
+        after_win = text[e_idx : min(len(text), e_idx + 35)]
+        if _PERSON_CONTEXT_BEFORE_RE.search(before_win) or _PERSON_CONTEXT_AFTER_RE.search(after_win):
+            return True
+    return False
 
 _CAST_RELATION_NAME_RE = re.compile(
     r"\b(?:mi\s+(?:cuñad[oa]|suegr[oa]|herman[oa]|tí[oa]|prim[oa]|espos[oa]|marido|mujer|"
@@ -2543,7 +4854,10 @@ _DIALOGUE_QUOTE_STRIP_RE = re.compile(r'["“«][^"”»]{1,240}["”»]')
 
 
 def format_cast_bible_prompt_block(cast_bible: Any | None) -> str:
-    """Formatea una `CastBible` en un bloque compacto (< 15 líneas) para inyectar en prompts de `confesiones_venganza`."""
+    """Formatea una `CastBible` en un bloque compacto para inyectar en prompts de `confesiones_venganza`.
+
+    No incluye `scene_beats`: cada prompt ya recibe los beats de su escena y el resumen de las anteriores.
+    """
     if cast_bible is None:
         return ""
     gender = str(getattr(cast_bible, "narrator_gender", "") or "").strip()
@@ -2552,7 +4866,6 @@ def format_cast_bible_prompt_block(cast_bible: Any | None) -> str:
     ant_rel = str(getattr(cast_bible, "antagonist_relation", "") or "").strip()
     supporting = [str(x).strip() for x in (getattr(cast_bible, "supporting_characters", ()) or ()) if str(x).strip()]
     conflict = str(getattr(cast_bible, "core_asset_or_conflict", "") or "").strip()
-    beats = [str(x).strip() for x in (getattr(cast_bible, "scene_beats", ()) or ()) if str(x).strip()]
 
     gender_es = "masculino (hombre)" if gender == "male" else "femenino (mujer)"
     lines = [
@@ -2562,13 +4875,41 @@ def format_cast_bible_prompt_block(cast_bible: Any | None) -> str:
         f"- Personajes secundarios permitidos: {', '.join(supporting) if supporting else '(ninguno adicional)'}",
         f"- Bien/conflicto central: {conflict}",
     ]
-    if beats:
-        lines.append("- Orden causal de escenas: " + " | ".join(beats[:8]))
+    names_by_role: dict[str, list[str]] = {}
+    for entity in getattr(cast_bible, "entities", ()) or ():
+        names_by_role.setdefault(str(entity.role), []).append(str(entity.name).strip())
+    if names_by_role:
+        lines.append("- TABLA DE ENTIDADES (cada nombre tiene UN solo rol; el empleador NUNCA es cliente):")
+        lines += [f"  - {role}: {', '.join(names_by_role[role])}" for role in CAST_ENTITY_ROLES if role in names_by_role]
     lines.append(
         "- REGLA DURA: PROHIBIDO introducir nombres propios de personas fuera de esta ficha "
-        "o cambiar el género del narrador o el vínculo con el antagonista."
+        "o cambiar el género del narrador o el vínculo de cualquier personaje: cada nombre conserva SIEMPRE el rol de esta ficha."
     )
     return "\n".join(lines) + "\n\n"
+
+
+_CAST_BIBLE_STRIP_PREFIX_WORDS: frozenset[str] = frozenset(
+    {
+        "soy", "hola", "mira", "oye", "pero", "cuando", "entonces", "aquí", "aqui",
+        "gracias", "perdón", "perdon", "disculpa", "escucha",
+        "señor", "senor", "señora", "senora", "sr", "sra",
+        "doctor", "doctora", "dr", "dra", "don", "doña", "dona",
+        "juez", "abogado", "abogada",
+        "mi", "tu", "su", "el", "la", "los", "las",
+    }
+)
+
+
+def _strip_cast_bible_leading_prefixes(candidate: str) -> str:
+    """Elimina prefijos iniciales de oración/diálogo o títulos (`Soy`, `Hola`, `Señor`, `Dr.`, `Mi`, etc.)."""
+    tokens = [tok for tok in (candidate or "").strip().split() if tok]
+    while tokens:
+        head_norm = tokens[0].strip(",.;:!?¡¿\"'“”«»()").casefold()
+        if head_norm in _CAST_BIBLE_STRIP_PREFIX_WORDS:
+            tokens.pop(0)
+        else:
+            break
+    return " ".join(tokens).strip(",.;:!?¡¿\"'“”«»()")
 
 
 def detect_cast_bible_violations(
@@ -2597,6 +4938,7 @@ def detect_cast_bible_violations(
         getattr(cast_bible, "core_asset_or_conflict", "") or "",
         *(getattr(cast_bible, "supporting_characters", ()) or ()),
         *(getattr(cast_bible, "scene_beats", ()) or ()),
+        *(entity.name for entity in getattr(cast_bible, "entities", ()) or ()),
     ):
         val = str(raw_field or "").strip()
         if val:
@@ -2605,13 +4947,15 @@ def detect_cast_bible_violations(
     allowed_cap_tokens: set[str] = set()
     for raw_field in (
         getattr(cast_bible, "antagonist_name", "") or "",
+        getattr(cast_bible, "narrator_role", "") or "",
         *(getattr(cast_bible, "supporting_characters", ()) or ()),
     ):
         for tok in re.findall(r"\b[A-ZÁÉÍÓÚÜÑ][a-záéíóúüñ]{2,}\b", str(raw_field or "")):
             allowed_cap_tokens.add(tok.casefold())
 
     def _is_declared_in_cast_bible(candidate: str) -> bool:
-        cand_l = candidate.strip().casefold()
+        cleaned = _strip_cast_bible_leading_prefixes(candidate)
+        cand_l = cleaned.casefold()
         if not cand_l or cand_l in _CAST_BIBLE_NON_PERSON_TERMS:
             return True
         if cand_l in allowed_blob or cand_l in allowed_cap_tokens:
@@ -2619,30 +4963,43 @@ def detect_cast_bible_violations(
         if any(cand_l in ph or ph in cand_l for ph in allowed_phrases if len(ph) >= 3):
             return True
         parts = cand_l.split()
-        if parts and all(p in allowed_cap_tokens for p in parts):
+        if parts and (all(p in allowed_cap_tokens for p in parts) or parts[0] in allowed_cap_tokens):
             return True
         return False
 
     # 1a) Nombres compuestos (2-4 palabras capitalizadas)
     for m in _FULL_PERSON_NAME_RE.finditer(text):
-        cand = m.group(1).strip()
+        raw_cand = m.group(1).strip()
+        cand = _strip_cast_bible_leading_prefixes(raw_cand)
         parts = cand.split()
+        if not parts:
+            continue
+        if len(parts) == 1:
+            # Si tras quitar prefijo ("Soy Sebastián") queda 1 solo nombre, aceptar si está en CastBible
+            if _is_declared_in_cast_bible(cand):
+                continue
+            if parts[0].lower() in _CAST_BIBLE_NON_PERSON_PREFIXES or cand.casefold() in _CAST_BIBLE_NON_PERSON_TERMS:
+                continue
+            continue
         if not (2 <= len(parts) <= 4):
             continue
-        if parts[0].lower() in _CAST_BIBLE_NON_PERSON_PREFIXES or parts[-1].lower() in _NON_PERSON_NAME_PREFIXES:
+        if _is_cast_bible_non_human_entity_phrase(parts):
             continue
         if cand.casefold() in _CAST_BIBLE_NON_PERSON_TERMS:
             continue
         if not _is_declared_in_cast_bible(cand):
-            _add("undeclared_character_name", cand)
+            if _has_real_person_signal(text, cand, match_start=m.start(), match_end=m.end()):
+                _add("undeclared_character_name", cand)
+            else:
+                _add("possible_undeclared_entity", cand)
 
     # 1b) Nombres propios tras marcadores de vínculo o acción interpersonal (ej. "mi suegra Ana", "mi cuñada Lucía")
     for m in _CAST_RELATION_NAME_RE.finditer(text):
-        cand = m.group(1).strip()
+        cand = _strip_cast_bible_leading_prefixes(m.group(1).strip())
         parts = cand.split()
         if not parts:
             continue
-        if parts[0].lower() in _NON_PERSON_NAME_PREFIXES or cand.casefold() in _CAST_BIBLE_NON_PERSON_TERMS:
+        if _is_cast_bible_non_human_entity_phrase(parts) or cand.casefold() in _CAST_BIBLE_NON_PERSON_TERMS:
             continue
         if not _is_declared_in_cast_bible(cand):
             _add("undeclared_character_name", cand)
@@ -2658,6 +5015,346 @@ def detect_cast_bible_violations(
             _add("narrator_gender_contradiction", m.group(0).strip())
 
     return violations
+
+
+# Vínculos agrupados: dentro de un grupo no hay contradicción (novia → esposa, padre ↔ padrastro).
+_CAST_ROLE_GROUPS: dict[str, str] = {
+    **dict.fromkeys(("hermano", "hermana", "hermanastro", "hermanastra", "hermanito", "hermanita"), "hermano"),
+    **dict.fromkeys(("primo", "prima"), "primo"),
+    **dict.fromkeys(("tio", "tia"), "tio"),
+    **dict.fromkeys(("sobrino", "sobrina"), "sobrino"),
+    **dict.fromkeys(("padre", "madre", "papa", "mama", "padrastro", "madrastra"), "progenitor"),
+    **dict.fromkeys(("hijo", "hija", "hijastro", "hijastra"), "hijo"),
+    **dict.fromkeys(("abuelo", "abuela"), "abuelo"),
+    **dict.fromkeys(("suegro", "suegra"), "suegro"),
+    **dict.fromkeys(("cunado", "cunada", "concuno", "concuna"), "cunado"),
+    **dict.fromkeys(("yerno", "nuera"), "yerno"),
+    **dict.fromkeys(
+        ("esposo", "esposa", "marido", "mujer", "novio", "novia", "pareja", "prometido", "prometida"), "pareja"
+    ),
+    **dict.fromkeys(("amante",), "amante"),
+    **dict.fromkeys(("amigo", "amiga"), "amigo"),
+    **dict.fromkeys(
+        (
+            "companero", "companera", "colega", "socio", "socia", "jefe", "jefa", "empleado", "empleada", "vecino",
+            "vecina", "conocido", "conocida", "secretario", "secretaria", "asistente", "abogado", "abogada", "contador",
+            "contadora", "escribano", "escribana", "notario", "notaria", "medico", "medica", "terapeuta", "psicologo",
+            "psicologa", "investigador", "investigadora", "entrenador", "entrenadora", "inquilino", "inquilina",
+        ),
+        "otro",
+    ),
+}
+_CAST_EXCLUSIVE_GROUPS = frozenset(_CAST_ROLE_GROUPS.values()) - {"amante", "amigo", "otro"}
+# El hermano de la pareja es "mi cuñado"; el padre de la pareja, "mi suegro".
+_CAST_IN_LAW_GROUP = {"hermano": "cunado", "progenitor": "suegro"}
+_CAST_RELATION_WORD = r"(?:ex\s*-?\s*)?[a-záéíóúñ]+"
+_CAST_RELATION_MODIFIER = r"(?:\s+(?:menor|mayor|gemel[oa]|pol[ií]tic[oa]|mellizo|melliza|del\s+medio))?"
+
+
+def _cast_role_group(word: str) -> str | None:
+    norm = _strip_accents_lower_guard(word).strip()
+    return _CAST_ROLE_GROUPS.get(norm) or _CAST_ROLE_GROUPS.get(re.sub(r"^ex\s*-?\s*", "", norm))
+
+
+def _declared_cast_roles(cast_bible: Any) -> dict[str, tuple[str, set[str]]]:
+    """Mapa `{nombre_de_pila_o_apellido: (rol_declarado, vínculos_admitidos_con_el_narrador)}`.
+
+    Omite personajes cuyo rol no nombra ningún vínculo reconocible: sin rol claro no hay contradicción que afirmar.
+    """
+    raw_entries = [
+        (str(getattr(cast_bible, "antagonist_name", "") or ""), str(getattr(cast_bible, "antagonist_relation", "") or ""))
+    ]
+    for item in getattr(cast_bible, "supporting_characters", ()) or ():
+        m = re.match(r"\s*([^(:–—,-]+?)\s*[(:–—,-]\s*(.+?)\)?\s*$", str(item or ""))
+        if m:
+            raw_entries.append((m.group(1), m.group(2)))
+
+    def _name_tokens(name: str) -> list[str]:
+        return [
+            tok
+            for tok in re.findall(r"\b[A-ZÁÉÍÓÚÑ][a-záéíóúüñ]{2,}\b", name)
+            if tok.casefold() not in _CAST_BIBLE_STRIP_PREFIX_WORDS
+        ]
+
+    tokens_by_entry = [_name_tokens(name) for name, _role in raw_entries]
+    all_tokens = [tok for tokens in tokens_by_entry for tok in tokens]
+    declared: dict[str, tuple[str, set[str]]] = {}
+    for (_name, role), tokens in zip(raw_entries, tokens_by_entry, strict=True):
+        allowed: set[str] = set()
+        others = "|".join(re.escape(tok) for tok in all_tokens if tok not in tokens)
+        for m in re.finditer(r"[A-Za-zÁÉÍÓÚÑáéíóúñ]+", role):
+            group = _cast_role_group(m.group(0))
+            if group is None:
+                continue
+            owner_tail = role[m.end() :]
+            is_someone_elses = re.match(
+                rf"{_CAST_RELATION_MODIFIER}\s+de\s+(?:ella\b|él\b|mi\b|su\b|la\b|el\b{'|(?:' + others + r')' if others else ''})",
+                owner_tail,
+            )
+            if re.search(r"\bde\s+(?:mi|su|la|el)\s+$", role[: m.start()]):
+                continue  # "amante de mi esposa": `esposa` describe a otra persona
+            allowed.add(_CAST_IN_LAW_GROUP.get(group, "otro") if is_someone_elses else group)
+        if not allowed:
+            continue
+        for tok in tokens:
+            if all_tokens.count(tok) == 1:
+                declared[tok] = (role.strip(), allowed)
+    return declared
+
+
+def find_cast_role_contradictions(text: str, cast_bible: Any | None) -> list[tuple[str, str, str]]:
+    """Ternas `(nombre, rol_declarado, frase)` donde la narración da al personaje un vínculo que contradice la Cast Bible.
+
+    Solo mira lo que afirma el narrador ("mi hermano X", "X, mi primo"): en un diálogo, "mi" es de quien habla.
+    Un parentesco o una relación de pareja exige haber sido declarado; "un tal X" contradice a quien ya es cercano.
+    """
+    if cast_bible is None or not (text or "").strip():
+        return []
+    declared = _declared_cast_roles(cast_bible)
+    if not declared:
+        return []
+    narrated = _CONFESSION_DIRECT_QUOTE_RE.sub(" ", normalize_spanish_dialogue_quotes(text))
+    names = "|".join(sorted(map(re.escape, declared), key=len, reverse=True))
+    title = r"(?:[Dd]octora?\s+|[Dd]ra?\.\s+)?"
+    claim_before = re.compile(
+        rf"\b[Mm]i\s+(?:propi[oa]\s+|mejor\s+|querid[oa]\s+)?(?P<rel>{_CAST_RELATION_WORD}){_CAST_RELATION_MODIFIER}"
+        rf"(?:\s+{title}(?P<n1>{names})\b|,\s+{title}(?P<n2>{names})\b(?=\s*[,.;:]))"
+    )
+    claim_after = re.compile(
+        rf"\b(?P<name>{names})\b(?:\s+[A-ZÁÉÍÓÚÑ][a-záéíóúüñ]+)?(?:,|\s+(?:es|era|fue))\s+(?:que\s+(?:es|era)\s+)?"
+        rf"mi\s+(?:propi[oa]\s+|mejor\s+|querid[oa]\s+)?(?P<rel>{_CAST_RELATION_WORD}){_CAST_RELATION_MODIFIER}"
+        rf"(?!\s*,?\s+y\s+mi\b)(?!\s*,\s+mi\b)(?!\s+[A-ZÁÉÍÓÚÑ])(?=\s*[,.;:!…)]|\s+\w)"
+    )
+    stranger = re.compile(rf"\b[Uu]na?\s+tal\s+(?:de\s+)?(?P<name>{names})\b")
+
+    found: list[tuple[str, str, str]] = []
+    for m in claim_before.finditer(narrated):
+        found.append((m.group("n1") or m.group("n2"), m.group("rel"), m.group(0)))
+    for m in claim_after.finditer(narrated):
+        found.append((m.group("name"), m.group("rel"), m.group(0)))
+    contradictions: list[tuple[str, str, str]] = []
+    for name, relation, phrase in found:
+        role, allowed = declared[name]
+        claimed = _cast_role_group(relation)
+        if claimed is None or claimed in allowed:
+            continue
+        if claimed in _CAST_EXCLUSIVE_GROUPS or (claimed in {"amigo", "amante"} and allowed <= _CAST_EXCLUSIVE_GROUPS):
+            contradictions.append((name, role, " ".join(phrase.split())))
+    for m in stranger.finditer(narrated):
+        role, allowed = declared[m.group("name")]
+        if allowed & (_CAST_EXCLUSIVE_GROUPS | {"amigo"}):
+            contradictions.append((m.group("name"), role, " ".join(m.group(0).split())))
+    return list(dict.fromkeys(contradictions))
+
+
+def detect_confession_role_contradictions(
+    scenes: Sequence[Any],
+    cast_bible: Any | None,
+) -> list[ConfessionPlotIssue]:
+    """Un hallazgo por escena cuyo narrador cambia el vínculo de un personaje respecto de la Cast Bible."""
+    issues: list[ConfessionPlotIssue] = []
+    for pos, sc in enumerate(scenes):
+        hits = find_cast_role_contradictions(str(getattr(sc, "narration_text", "") or ""), cast_bible)
+        if not hits:
+            continue
+        sid = int(getattr(sc, "scene_id", pos + 1))
+        details = "; ".join(f"dice '{phrase}', pero {name} es '{role}'" for name, role, phrase in hits[:4])
+        issues.append(
+            ConfessionPlotIssue(
+                category="confession_role_contradiction",
+                scene_id=sid,
+                message=f"Escena {sid}: contradice el rol declarado en CAST_BIBLE ({details}).",
+                samples=tuple(dict.fromkeys(phrase for _name, _role, phrase in hits))[:5],
+            )
+        )
+    return issues
+
+
+# Orden de prioridad: si un nombre aparece en dos roles, conserva el primero.
+CAST_ENTITY_ROLES: tuple[str, ...] = ("protagonista", "antagonista", "empleador", "cliente", "tercero")
+# Palabras que no distinguen a una empresa de otra: "Estudio Sánchez" y "Sánchez & Asociados" son la misma.
+_COMPANY_GENERIC_WORDS = frozenset(
+    "estudio contable juridico grupo empresa firma compania cia sociedad sa srl sas asociados asociadas hijos hermanos "
+    "consultora consultoria agencia bufete y e de del la las los el".split()
+)
+_COMPANY_MARKER_RE = re.compile(
+    r"&|\b(?:asociad[oa]s|estudio|grupo|empresa|compa[ñn][ií]a|consultor[ai]a?|agencia|bufete|industrias?|constructora|"
+    r"agropecuaria|transportes|laboratorios?|inmobiliaria|seguros|log[ií]stica|distribuidora|corporaci[oó]n|hermanos|hijos|"
+    r"textiles?|servicios|s\.?a\.?s?|s\.?r\.?l\.?)(?![\w])",
+    re.IGNORECASE,
+)
+_ENTITY_NAME = r"[A-ZÁÉÍÓÚÑ][\w'’-]*(?:\.\w+)*"
+_ENTITY_NAME_RUN = rf"{_ENTITY_NAME}(?:(?:\s*,\s*|\s+)(?:(?:y|e|&|de|del|la|las|los|el|a|con)\s+){{0,3}}{_ENTITY_NAME})*"
+_COMPANY_NAME = rf"{_ENTITY_NAME}(?:\s+(?:(?:y|e|&|de|del|la|los)\s+){{0,2}}{_ENTITY_NAME})*"
+_EMPLOYER_CLAIM_RE = re.compile(
+    rf"(?:\b(?:[Tt]rabaj(?:o|é|ando)|(?:[Hh]e|[Hh]abía)\s+trabajado|[Yy]o\s+trabajaba|[Ee]ntré(?:\s+a\s+trabajar)?|[Rr]enuncié)|(?:^|(?<=[.!?…]\s))Trabajaba)\b(?:\s+[a-záéíóúñ]+){{0,4}}?\s+(?:en|a)\s+"
+    rf"(?:(?:la|el)\s+(?:empresa|firma|estudio|consultora|agencia)(?:\s+contable)?\s+)?(?P<direct>{_COMPANY_NAME})"
+    rf"|\b(?:empresa|estudio|firma|consultora|agencia|compañía)(?:\s+contable)?\s+de\s+mi\s+(?:ex\s*)?jef[ea],?\s+"
+    rf"(?P<owned>{_COMPANY_NAME})"
+)
+_CLIENT_LIST_RES: tuple[re.Pattern[str], ...] = (
+    # "los tres clientes principales – A, B y C –", "clientes: A y B", "clientes como A", "los clientes eran A y B"
+    re.compile(
+        rf"\b[Cc]lientes?(?:\s+[a-záéíóúñ]+){{0,3}}?(?:\s*[–—―:(-]\s*|\s+(?:como|eran?|son|fueron|incluyendo)\s+"
+        rf"|,?\s+entre\s+ell[oa]s,?\s+)(?P<names>{_ENTITY_NAME_RUN})"
+    ),
+    # "los tres clientes, A, B y C, firmaron": con coma tiene que ser una enumeración cerrada
+    re.compile(
+        rf"\b[Cc]lientes?(?:\s+[a-záéíóúñ]+){{0,3}}?,\s+(?P<names>{_ENTITY_NAME}[^.;:!?\n\"]*?\s(?:y|e)\s+{_COMPANY_NAME})"
+        r"(?=\s*(?:[,.;:!?)–—\"]|$))"
+    ),
+    # "mi cliente A"
+    re.compile(rf"\b(?:[Mm]i|[Nn]uestro|[Ee]l)\s+(?:mejor\s+|mayor\s+|principal\s+)?cliente\s+(?P<names>{_COMPANY_NAME})"),
+    # "A, uno de mis mejores clientes", "A era nuestro cliente"
+    re.compile(
+        rf"(?P<names>{_COMPANY_NAME})(?:,\s+|\s+(?:es|era|fue)\s+)(?:otr[oa]\s+de\s+|un[oa]\s+de\s+)?"
+        r"(?:mi|mis|nuestro|nuestros|los|el)\s+(?:[a-záéíóúñ]+\s+){0,2}?clientes?\b"
+    ),
+)
+
+
+def _narration_without_quotes(text: str) -> str:
+    """Narración sin diálogo: en boca de un abogado, "mi cliente Carlos Sánchez" es correcto."""
+    unified = normalize_spanish_dialogue_quotes(strip_dialogue_voice_tags(text or ""))
+    return re.sub(r'"[^"\n]*"', '""', unified)
+
+
+def _entity_words(name: str) -> list[str]:
+    return re.findall(r"\w+", _strip_accents_lower_guard(name).replace("&", " y "))
+
+
+def same_story_entity(first: str, second: str) -> bool:
+    """Indica si dos nombres designan a la misma persona o empresa ("Estudio Sánchez" y "Sánchez & Asociados")."""
+    words_a, words_b = _entity_words(first), _entity_words(second)
+    if not words_a or not words_b:
+        return False
+    if words_a == words_b:
+        return True
+    if not (_COMPANY_MARKER_RE.search(first) and _COMPANY_MARKER_RE.search(second)):
+        return False
+    core_a, core_b = (set(words) - _COMPANY_GENERIC_WORDS for words in (words_a, words_b))
+    return bool(core_a) and core_a == core_b
+
+
+def _antagonist_is_client(cast_bible: Any | None) -> bool:
+    return "client" in _strip_accents_lower_guard(str(getattr(cast_bible, "antagonist_relation", "") or ""))
+
+
+def find_cast_entity_conflicts(cast_bible: Any | None) -> list[tuple[str, str, str]]:
+    """Ternas `(nombre, rol_que_conserva, rol_en_conflicto)` de la tabla de entidades: un nombre no puede tener dos roles."""
+    entities = sorted(getattr(cast_bible, "entities", ()) or (), key=lambda item: CAST_ENTITY_ROLES.index(item.role))
+    named = [(str(entity.name), str(entity.role)) for entity in entities]
+    antagonist = str(getattr(cast_bible, "antagonist_name", "") or "").strip()
+    if antagonist and not _antagonist_is_client(cast_bible):
+        named.insert(0, (antagonist, "antagonista"))
+    conflicts: list[tuple[str, str, str]] = []
+    for pos, (name, role) in enumerate(named):
+        for earlier_name, earlier_role in named[:pos]:
+            if earlier_role != role and same_story_entity(earlier_name, name):
+                conflicts.append((name, earlier_role, role))
+                break
+    return conflicts
+
+
+def find_placeholder_entity_names(cast_bible: Any | None) -> list[str]:
+    """Empresas y clientes de la tabla sin nombre propio ("Cliente1", "Cliente Feliz S.A.", "Empresa Contable"): el redactor los leería tal cual."""
+    generic = _COMPANY_GENERIC_WORDS | {"", "empleador", "jefe", "principal", "nombre", "otra"}
+    return [
+        str(entity.name)
+        for entity in getattr(cast_bible, "entities", ()) or ()
+        if entity.role in {"empleador", "cliente"}
+        and (
+            _entity_words(entity.name)[0].startswith("cliente")
+            or all(w.strip("0123456789_") in generic or len(w) == 1 for w in _entity_words(entity.name))
+        )
+    ]
+
+
+def clean_cast_entities(cast_bible: Any) -> Any:
+    """Deja un solo rol por nombre (el de mayor prioridad en `CAST_ENTITY_ROLES`) y quita los nombres de relleno."""
+    rejected = {(name, role) for name, _kept, role in find_cast_entity_conflicts(cast_bible)}
+    placeholders = set(find_placeholder_entity_names(cast_bible))
+    rejected |= {(e.name, e.role) for e in cast_bible.entities if e.name in placeholders}
+    if not rejected:
+        return cast_bible
+    return cast_bible.model_copy(
+        update={"entities": [e for e in cast_bible.entities if (e.name, e.role) not in rejected]}
+    )
+
+
+def find_confession_employers(texts: Sequence[str], cast_bible: Any | None = None) -> list[str]:
+    """Empresa donde trabaja quien narra: la de la tabla de entidades y la que declara la narración ("Trabajé en X")."""
+    employers = [str(e.name) for e in getattr(cast_bible, "entities", ()) or () if e.role == "empleador"]
+    for text in texts:
+        for match in _EMPLOYER_CLAIM_RE.finditer(_narration_without_quotes(text)):
+            name = (match["direct"] or match["owned"]).rstrip(".,")
+            # Sin una marca de empresa puede ser una ciudad ("trabajé en Buenos Aires").
+            if _COMPANY_MARKER_RE.search(name) and not any(same_story_entity(name, known) for known in employers):
+                employers.append(name)
+    return employers
+
+
+def find_client_list_collisions(
+    text: str,
+    *,
+    employers: Sequence[str],
+    cast_bible: Any | None = None,
+) -> list[tuple[str, str, str]]:
+    """Ternas `(nombre, rol_real, frase)` donde la narración presenta como cliente al empleador o al antagonista."""
+    banned = [(name, "empleador") for name in employers]
+    antagonist = str(getattr(cast_bible, "antagonist_name", "") or "").strip()
+    if antagonist and not _antagonist_is_client(cast_bible):
+        banned.append((antagonist, "antagonista"))
+    if not banned:
+        return []
+    collisions: list[tuple[str, str, str]] = []
+    narration = _narration_without_quotes(text)
+    for pattern in _CLIENT_LIST_RES:
+        for match in pattern.finditer(narration):
+            listed = match["names"]
+            padded = f" {' '.join(_entity_words(listed))} "
+            items = re.split(r"\s*,\s*|\s+(?:y|e)\s+", listed)
+            for name, role in banned:
+                words = _entity_words(name)
+                # Un nombre de pila suelto solo cuenta si es el ítem completo: "Carlos Méndez" no es "Carlos Sánchez".
+                in_list = len(words) > 1 and f" {' '.join(words)} " in padded
+                if in_list or any(
+                    same_story_entity(item, name) or (role == "antagonista" and _entity_words(item) == words[:1])
+                    for item in items
+                ):
+                    collisions.append((name, role, " ".join(match.group(0).split())))
+    return list(dict.fromkeys(collisions))
+
+
+def detect_confession_entity_collisions(
+    scenes: Sequence[Any],
+    cast_bible: Any | None = None,
+) -> list[ConfessionPlotIssue]:
+    """Un hallazgo por escena que pone al empleador o al antagonista en la lista de clientes."""
+    texts = [str(getattr(sc, "narration_text", "") or "") for sc in scenes]
+    # Después del golpe, quien narra puede trabajar en la empresa de un cliente: ese empleo no define al empleador.
+    before_outcome = [
+        text
+        for pos, text in enumerate(texts)
+        if len(texts) < 5 or resolve_confession_scene_role(pos, len(texts)) not in {"acto_4", "narrator_outro"}
+    ]
+    employers = find_confession_employers(before_outcome, cast_bible)
+    issues: list[ConfessionPlotIssue] = []
+    for pos, (sc, text) in enumerate(zip(scenes, texts, strict=True)):
+        hits = find_client_list_collisions(text, employers=employers, cast_bible=cast_bible)
+        if not hits:
+            continue
+        sid = int(getattr(sc, "scene_id", pos + 1))
+        details = "; ".join(f"{name} es {role}, pero dice '{phrase}'" for name, role, phrase in hits[:3])
+        issues.append(
+            ConfessionPlotIssue(
+                category="confession_entity_collision",
+                scene_id=sid,
+                message=f"Escena {sid}: un mismo nombre ocupa dos roles ({details}).",
+                samples=tuple(dict.fromkeys(phrase for _name, _role, phrase in hits))[:5],
+            )
+        )
+    return issues
 
 
 def detect_cross_genre_violations(
@@ -2870,6 +5567,167 @@ def detect_protagonist_name_overuse(
     return issues
 
 
+_HISTORICAL_NON_PERSON_TAIL_WORDS: frozenset[str] = frozenset(
+    {
+        "isles", "isle", "island", "islands", "lighthouse", "board", "commissioners",
+        "hebrides", "scotland", "england", "ireland", "wales", "britain", "atlantic",
+        "pacific", "ocean", "sea", "strait", "sound", "bay", "harbor", "harbour",
+        "port", "cape", "head", "point", "rock", "coast", "station", "house",
+        "tower", "beacon", "steamer", "vessel", "ship", "boat", "schooner", "brigantine",
+        "company", "office", "ministry", "department", "archive", "archives", "museum",
+        "university", "college", "society", "committee", "council", "authority",
+        "records", "report", "inquiry", "logbook", "journal", "chronicle", "gazette",
+        "winter", "summer", "autumn", "spring", "storm", "gale", "gales", "wind",
+        "december", "january", "february", "march", "april", "may", "june", "july",
+        "august", "september", "october", "november", "monday", "tuesday", "wednesday",
+        "thursday", "friday", "saturday", "sunday", "christmas", "eve", "day", "night",
+        "north", "south", "east", "west", "outer", "inner", "upper", "lower", "western",
+        "eastern", "northern", "southern", "central", "atlantic", "scottish", "british",
+    }
+)
+
+_PERSON_TITLE_PREFIX_RE = re.compile(
+    r"^(?:Captain|Capt\.?|Superintendent|Keeper|Principal|Assistant|Inspector|Doctor|Dr\.?|Sir|Lord|Mr\.?|Mrs\.?|Ms\.?|Miss|Lieutenant|Lt\.?|Commander|Cmdr\.?|Admiral|Adm\.?|Professor|Prof\.?)\s+",
+    re.IGNORECASE,
+)
+
+_PERSON_NAME_PAIR_RE = re.compile(
+    r"(?<!\w)(?:(?:Captain|Capt\.?|Superintendent|Keeper|Inspector|Doctor|Dr\.?|Mr\.?|Mrs\.?|Sir|Lord)\s+)?"
+    r"([A-Z][a-z]{2,}(?:\s+[A-Z]\.?)?\s+(?:Mc|Mac|O'|De|Van|Von)?[A-Z][a-z]{2,})(?!\w)"
+)
+
+
+def detect_unverified_fact_sheet_person_names(
+    scenes: Sequence[Any],
+    *,
+    fact_sheet: Any | None = None,
+    story_bible: Any | None = None,
+    historical_card: Any | None = None,
+    fact_pack: Any | None = None,
+    channel_mode: str = "archive_documentary",
+) -> list[tuple[int, str, str]]:
+    """Verifica que los nombres propios de personas en escenas de `archive_documentary` existan en `fact_sheet`/`story_bible`/`fact_pack`.
+
+    Bloquea alucinaciones como inventar o mezclar nombres de fareros/tripulantes que no figuran en el
+    `fact_sheet` estructurado generado antes de redactar el guion.
+    Devuelve lista de `(scene_id, offending_name, message)`.
+    """
+    if normalize_channel_mode(channel_mode) != "archive_documentary" or not scenes:
+        return []
+
+    verified_entries: list[str] = []
+    verified_people: list[str] = []
+
+    def _collect(val: Any, *, is_person: bool = False) -> None:
+        if not val or not isinstance(val, str):
+            return
+        cleaned = " ".join(val.strip().split())
+        if len(cleaned) >= 3:
+            verified_entries.append(cleaned.casefold())
+            if is_person:
+                verified_people.append(cleaned.casefold())
+
+    if fact_sheet is not None:
+        _collect(getattr(fact_sheet, "canonical_subject", None))
+        _collect(getattr(fact_sheet, "real_location", None))
+        _collect(getattr(fact_sheet, "exact_location", None))
+        for kp in getattr(fact_sheet, "key_people", ()) or ():
+            _collect(kp, is_person=True)
+        for ent in getattr(fact_sheet, "entities", ()) or ():
+            ent_name = getattr(ent, "name", None)
+            ent_type = str(getattr(ent, "type", "") or "").casefold()
+            _collect(ent_name, is_person=("person" in ent_type or "people" in ent_type or "keeper" in ent_type))
+        for cf in getattr(fact_sheet, "confirmed_facts", ()) or ():
+            _collect(cf)
+        for tl in (*(getattr(fact_sheet, "verified_timeline", ()) or ()), *(getattr(fact_sheet, "key_dates", ()) or ())):
+            _collect(getattr(tl, "event", None))
+
+    if story_bible is not None:
+        _collect(getattr(story_bible, "canonical_subject", None))
+        _collect(getattr(story_bible, "canonical_location", None))
+        for ent in getattr(story_bible, "canonical_entities", ()) or ():
+            _collect(ent, is_person=True)
+        for vf in getattr(story_bible, "verified_facts", ()) or ():
+            for p in getattr(vf, "people", ()) or ():
+                _collect(p, is_person=True)
+            for ps in getattr(vf, "places_and_ships", ()) or ():
+                _collect(ps)
+            for cf in getattr(vf, "confirmed_facts", ()) or ():
+                _collect(cf)
+        for tl in getattr(story_bible, "verified_timeline", ()) or ():
+            _collect(getattr(tl, "event", None))
+
+    if historical_card is not None:
+        _collect(getattr(historical_card, "canonical_subject", None))
+        _collect(getattr(historical_card, "real_location", None))
+        _collect(getattr(historical_card, "specific_location", None))
+        for kp in getattr(historical_card, "key_people", ()) or ():
+            _collect(kp, is_person=True)
+        for ent in getattr(historical_card, "real_entities", ()) or ():
+            ent_name = getattr(ent, "name", None)
+            ent_type = str(getattr(ent, "type", "") or "").casefold()
+            _collect(ent_name, is_person=("person" in ent_type or "people" in ent_type))
+        for vf in getattr(historical_card, "verifiable_facts", ()) or ():
+            _collect(vf)
+
+    if fact_pack is not None:
+        _collect(getattr(fact_pack, "verified_summary", None))
+        for ent in getattr(fact_pack, "verified_entities", ()) or ():
+            _collect(ent, is_person=True)
+        for kf in getattr(fact_pack, "key_facts", ()) or ():
+            _collect(kf)
+
+    # Solo activar la verificación estricta si existe un `fact_sheet`/`story_bible`/`fact_pack` poblado con personas/entidades
+    if not verified_people:
+        return []
+
+    verified_blob = " \n ".join(verified_entries)
+    findings: list[tuple[int, str, str]] = []
+
+    for idx, sc in enumerate(scenes, start=1):
+        sid = int(getattr(sc, "scene_id", idx) or idx)
+        text = str(getattr(sc, "narration_text", "") or "")
+        seen_in_scene: set[str] = set()
+        for match in _PERSON_NAME_PAIR_RE.finditer(text):
+            raw_cand = _PERSON_TITLE_PREFIX_RE.sub("", match.group(1).strip()).strip()
+            parts = raw_cand.split()
+            if len(parts) < 2 or len(parts) > 3:
+                continue
+            low_parts = [p.lower().rstrip(".") for p in parts]
+            if (
+                low_parts[0] in _NON_PERSON_NAME_PREFIXES
+                or low_parts[-1] in _NON_PERSON_NAME_PREFIXES
+                or low_parts[0] in _HISTORICAL_NON_PERSON_TAIL_WORDS
+                or low_parts[-1] in _HISTORICAL_NON_PERSON_TAIL_WORDS
+            ):
+                continue
+            cand_l = raw_cand.casefold()
+            if cand_l in seen_in_scene:
+                continue
+            seen_in_scene.add(cand_l)
+
+            # Aceptar si el nombre completo figura en el dossier/fact_sheet verificado
+            if cand_l in verified_blob:
+                continue
+            # Aceptar si tanto nombre como apellido aparecen juntos en alguna persona verificada (ej. "Donald MacArthur" vs "Donald McArthur")
+            first_tok, last_tok = low_parts[0], low_parts[-1]
+            if any(first_tok in vp and last_tok in vp for vp in verified_people):
+                continue
+
+            findings.append(
+                (
+                    sid,
+                    raw_cand,
+                    (
+                        f"Nombre de persona no verificado en `fact_sheet`/`story_bible`: {raw_cand!r}. "
+                        "Usá exclusivamente los nombres reales declarados en `fact_sheet.key_people` / `entities`."
+                    ),
+                )
+            )
+
+    return findings
+
+
 def detect_internal_fact_consistency_issues(
     scenes: Sequence[Any],
     *,
@@ -2997,6 +5855,16 @@ def detect_character_name_collision(text: str) -> list[str]:
     return collisions
 
 
+_ALLOWED_DIALOGUE_VOICE_TAGS: frozenset[str] = frozenset(
+    {
+        "[voz_femenina]",
+        "[voz_masculina]",
+        "[antagonista]",
+        "[voz_secundaria]",
+    }
+)
+
+
 def detect_structural_markers(text: str) -> list[str]:
     """Detecta encabezados Markdown, numeración de capítulos/escenas o corchetes de acotación."""
     matches: list[str] = []
@@ -3005,6 +5873,8 @@ def detect_structural_markers(text: str) -> list[str]:
         for match in pattern.finditer(text):
             snippet = match.group(0).strip()
             key = snippet.lower()
+            if key in _ALLOWED_DIALOGUE_VOICE_TAGS:
+                continue
             if key and key not in seen:
                 seen.add(key)
                 matches.append(snippet)
@@ -4128,6 +6998,9 @@ def run_script_console_qa_gate(
     - Secciones fuera de longitud esperada o desalineadas del tema.
     """
     report = ScriptConsoleQAReport()
+    if getattr(script, "scenes", None):
+        # Las etiquetas de segunda voz no se leen ni se muestran: el QA evalúa solo lo que se escucha.
+        script = strip_script_dialogue_voice_tags(script)
     scenes = getattr(script, "scenes", None) or []
     language = getattr(script, "language", "en") or "en"
     total_words = 0
@@ -4191,7 +7064,7 @@ def run_script_console_qa_gate(
                 )
             )
 
-        trunc_reason = detect_truncated_block_ending(text, language=language)
+        trunc_reason = detect_truncated_block_ending(text, language=None)
         if trunc_reason is not None:
             tail_sample = " ".join(text.strip().split()[-8:])
             report.findings.append(
@@ -4206,6 +7079,23 @@ def run_script_console_qa_gate(
                     ),
                 )
             )
+
+        if language and language.strip().lower().startswith("es"):
+            unbal_reason = detect_unbalanced_spanish_punctuation(text)
+            if unbal_reason is not None:
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="warning",
+                        category="unbalanced_punctuation",
+                        scene_id=scene_id,
+                        samples=(unbal_reason,),
+                        message=(
+                            f"Escena {scene_id}: UNBALANCED_PUNCTUATION — {unbal_reason} (aviso no bloqueante). "
+                            "Verificá que cada signo de apertura '¿'/'¡' tenga su correspondiente "
+                            "cierre '?'/'!' y viceversa."
+                        ),
+                    )
+                )
 
         glued = detect_suspicious_glued_tokens(text)
         if glued:
@@ -4441,7 +7331,7 @@ def run_script_console_qa_gate(
                     message=f"Escena {scene_id}: sección demasiado corta ({word_count} palabras).",
                 )
             )
-        elif word_count > 600:
+        elif word_count > (1200 if effective_mode == "confesiones_venganza" else 600):
             report.findings.append(
                 ScriptQAFinding(
                     severity="warning",
@@ -4469,9 +7359,19 @@ def run_script_console_qa_gate(
             bp_cast_bible = getattr(blueprint, "cast_bible", None) if blueprint is not None else None
             if bp_cast_bible is not None:
                 cast_violations = detect_cast_bible_violations(text, bp_cast_bible)
-                if cast_violations:
-                    samples_cast = tuple(dict.fromkeys(tok for _, tok in cast_violations))[:5]
-                    details_cast = "; ".join(f"{kind}: '{tok}'" for kind, tok in cast_violations[:4])
+                hard_cast = [
+                    (k, t)
+                    for k, t in cast_violations
+                    if k not in {"undeclared_character_name", "possible_undeclared_entity"}
+                ]
+                soft_cast = [
+                    (k, t)
+                    for k, t in cast_violations
+                    if k in {"undeclared_character_name", "possible_undeclared_entity"}
+                ]
+                if hard_cast:
+                    samples_cast = tuple(dict.fromkeys(tok for _, tok in hard_cast))[:5]
+                    details_cast = "; ".join(f"{kind}: '{tok}'" for kind, tok in hard_cast[:4])
                     report.findings.append(
                         ScriptQAFinding(
                             severity="error",
@@ -4479,8 +7379,23 @@ def run_script_console_qa_gate(
                             scene_id=scene_id,
                             samples=samples_cast,
                             message=(
-                                f"Escena {scene_id}: violación de continuidad de elenco/género respecto a CastBible "
+                                f"Escena {scene_id}: violación de continuidad de género/rol respecto a CastBible "
                                 f"({details_cast})."
+                            ),
+                        )
+                    )
+                if soft_cast:
+                    samples_soft = tuple(dict.fromkeys(tok for _, tok in soft_cast))[:5]
+                    details_soft = "; ".join(f"{kind}: '{tok}'" for kind, tok in soft_cast[:4])
+                    report.findings.append(
+                        ScriptQAFinding(
+                            severity="warning",
+                            category="cast_bible_violation",
+                            scene_id=scene_id,
+                            samples=samples_soft,
+                            message=(
+                                f"Escena {scene_id}: nombre/entidad no declarado en CastBible "
+                                f"({details_soft}; aviso no bloqueante)."
                             ),
                         )
                     )
@@ -4495,6 +7410,49 @@ def run_script_console_qa_gate(
                         message=(
                             f"Escena {scene_id}: salto de interacción por mensaje/chat a presencial "
                             f"({', '.join(spatial_jumps[:2])}) sin narrar la transición física."
+                        ),
+                    )
+                )
+            literary_hits = detect_confession_literary_prose(text)
+            if literary_hits:
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error",
+                        category="confession_literary_prose",
+                        scene_id=scene_id,
+                        samples=tuple(literary_hits[:5]),
+                        message=(
+                            f"Escena {scene_id}: prosa literaria o metáfora melodramática prohibida "
+                            f"({', '.join(literary_hits[:4])}). Reescribe en lenguaje oral cotidiano de Reddit."
+                        ),
+                    )
+                )
+            filler_hits = find_confession_filler(text, plot_text=confession_plot_text(script.title, bp_cast_bible))
+            if filler_hits:
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error",
+                        category="confession_filler_prose",
+                        scene_id=scene_id,
+                        samples=tuple(dict.fromkeys(s for hit in filler_hits for s in hit.samples))[:6],
+                        message=(
+                            f"Escena {scene_id}: relleno ambiental que no avanza la trama: "
+                            + "; ".join(f"'{hit.sentence[:140]}'" for hit in filler_hits[:3])
+                            + "."
+                        ),
+                    )
+                )
+            spain_hits = detect_spain_regionalisms(text)
+            if spain_hits:
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error",
+                        category="confession_regionalism_leak",
+                        scene_id=scene_id,
+                        samples=tuple(spain_hits[:5]),
+                        message=(
+                            f"Escena {scene_id}: modismo o término de España prohibido en español latino neutro "
+                            f"({', '.join(spain_hits[:4])}). Usa computadora, auto, celular, departamento, ustedes."
                         ),
                     )
                 )
@@ -4653,19 +7611,34 @@ def run_script_console_qa_gate(
                     blueprint=blueprint,
                     historical_card=historical_card,
                 )
+                ch_event_years = (
+                    collect_verified_brief_timeline_years(
+                        fact_pack=fact_pack,
+                        blueprint=blueprint,
+                        historical_card=historical_card,
+                    )
+                    if effective_mode == "archive_documentary"
+                    else None
+                )
                 bad_title_reason = is_unnatural_or_ungrammatical_chapter_title(
                     chapter_title,
                     topic=title_topic_ctx or None,
                     brief_text=title_brief_ctx or None,
+                    event_years=ch_event_years,
                 )
                 if bad_title_reason:
+                    is_blocking_title = (
+                        "internal/generic record" in bad_title_reason
+                        or "inconsistent year" in bad_title_reason
+                        or "future year" in bad_title_reason
+                    )
                     report.findings.append(
                         ScriptQAFinding(
-                            severity="warning",
+                            severity="error" if is_blocking_title else "warning",
                             category="chapter_title_quality",
                             scene_id=scene_id,
                             samples=(chapter_title,),
-                            message=f"Escena {scene_id}: chapter_title poco natural ({bad_title_reason}).",
+                            message=f"Escena {scene_id}: chapter_title inválido ({bad_title_reason}).",
                         )
                     )
 
@@ -4861,6 +7834,150 @@ def run_script_console_qa_gate(
                 )
             )
 
+        if effective_mode == "confesiones_venganza":
+            missing_opening_q = detect_confession_missing_opening_question(scenes, test_mode=test_mode)
+            if missing_opening_q is not None:
+                oq_sid, oq_msg = missing_opening_q
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error" if blueprint is not None else "warning",
+                        category="confession_missing_opening_question",
+                        scene_id=oq_sid,
+                        samples=("¿Soy el malo por...?",),
+                        message=oq_msg,
+                    )
+                )
+            hook_quote = (
+                find_hook_quote_in_question(normalize_spanish_dialogue_quotes(scene_texts[0])) if scene_texts else None
+            )
+            if hook_quote is not None:
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error",
+                        category="confession_hook_quote_in_question",
+                        scene_id=scene_ids[0],
+                        samples=(hook_quote.group(0)[-160:],),
+                        message=(
+                            f"Escena {scene_ids[0]}: la pregunta de apertura termina en una cita declarativa y el TTS la lee "
+                            "como pregunta. Cierra la pregunta antes de la cita."
+                        ),
+                    )
+                )
+            for mis_sid, mis_msg, mis_samples in detect_confession_misplaced_updates(scenes, test_mode=test_mode):
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error",
+                        category="confession_misplaced_updates",
+                        scene_id=mis_sid,
+                        samples=mis_samples,
+                        message=mis_msg,
+                    )
+                )
+            plot_issues = [
+                *detect_confession_premature_resolution(scenes, test_mode=test_mode),
+                *detect_confession_repeated_outcomes(scenes, test_mode=test_mode),
+                *detect_confession_role_contradictions(scenes, getattr(blueprint, "cast_bible", None)),
+                *detect_confession_entity_collisions(scenes, getattr(blueprint, "cast_bible", None)),
+            ]
+            for plot_issue in plot_issues:
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity=plot_issue.severity,
+                        category=plot_issue.category,
+                        scene_id=plot_issue.scene_id,
+                        samples=plot_issue.samples,
+                        message=plot_issue.message,
+                    )
+                )
+            missing_updates = detect_confession_missing_updates(scenes, test_mode=test_mode)
+            if missing_updates is not None:
+                upd_sid, upd_msg = missing_updates
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error" if blueprint is not None else "warning",
+                        category="confession_missing_updates",
+                        scene_id=upd_sid,
+                        samples=("Actualización:", "Segunda actualización"),
+                        message=upd_msg,
+                    )
+                )
+            for t_idx, t_msg, t_samples in detect_confession_temporal_contradictions(scene_texts):
+                curr_sid = scene_ids[t_idx - 1] if 1 <= t_idx <= len(scene_ids) else t_idx
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error",
+                        category="confession_temporal_contradiction",
+                        scene_id=curr_sid,
+                        samples=t_samples,
+                        message=t_msg,
+                    )
+                )
+            configured_min_dialogue = (
+                getattr(getattr(channel_cfg, "script", None), "min_dialogue_ratio", None)
+                if channel_cfg is not None
+                else None
+            )
+            if isinstance(configured_min_dialogue, (int, float)) and configured_min_dialogue > 0.0 and not test_mode:
+                dialogue_status = evaluate_confession_global_dialogue(
+                    scenes, min_dialogue_ratio=float(configured_min_dialogue)
+                )
+                global_hard_ok = dialogue_status.hard_ok
+                global_warn_ok = global_hard_ok and (dialogue_status.ratio >= dialogue_status.channel_target)
+
+                per_scene_low = detect_confession_low_dialogue_ratio(
+                    scenes,
+                    min_dialogue_ratio=float(configured_min_dialogue),
+                    test_mode=test_mode,
+                )
+
+                if not global_hard_ok and len(scenes) >= 2:
+                    # Apuntar el error global a la primera escena que conviene reescribir para permitir auto-repair
+                    repair_positions = select_confession_dialogue_repair_positions(
+                        scenes, min_dialogue_ratio=float(configured_min_dialogue)
+                    )
+                    report.findings.append(
+                        ScriptQAFinding(
+                            severity="error",
+                            category="confession_low_dialogue_global",
+                            scene_id=scene_ids[repair_positions[0]] if repair_positions else None,
+                            samples=('"diálogo directo"',),
+                            message=(
+                                f"{dialogue_status.describe_failure()} "
+                                'Incorporá más diálogo textual real entre comillas dobles ("...") en las escenas centrales.'
+                            ),
+                        )
+                    )
+                elif not global_warn_ok and len(scenes) >= 2:
+                    report.findings.append(
+                        ScriptQAFinding(
+                            severity="warning",
+                            category="confession_low_dialogue_global",
+                            message=(
+                                f"Diálogo directo global dentro de la tolerancia ({dialogue_status.ratio * 100:.1f}% entre "
+                                f"{dialogue_status.hard_floor * 100:g}% y {dialogue_status.channel_target * 100:g}%, "
+                                f"{dialogue_status.scenes_with_dialogue}/{dialogue_status.total_scenes} escenas con diálogo; "
+                                "aviso no bloqueante)."
+                            ),
+                        )
+                    )
+
+                for d_sid, d_ratio, d_quotes, d_msg in per_scene_low:
+                    # A nivel por escena:
+                    # - 0 citas en escena central -> ERROR bloqueante (dispara auto-repair).
+                    # - >= 1 cita -> WARNING si el guion completo cumple `min_dialogue_ratio`; si no, ERROR.
+                    finding_sev: Literal["error", "warning"] = (
+                        "error" if (d_quotes == 0 or not global_hard_ok) else "warning"
+                    )
+                    report.findings.append(
+                        ScriptQAFinding(
+                            severity=finding_sev,
+                            category="confession_low_dialogue",
+                            scene_id=d_sid,
+                            samples=('"diálogo directo"',),
+                            message=d_msg,
+                        )
+                    )
+
     if test_mode:
         if total_words > 260:
             report.findings.append(
@@ -4943,6 +8060,68 @@ def run_script_console_qa_gate(
     )
     if scenes:
         sb_for_consistency = getattr(blueprint, "story_bible", None) if blueprint is not None else None
+        fs_for_consistency = getattr(blueprint, "fact_sheet", None) if blueprint is not None else None
+        if effective_mode == "archive_documentary":
+            for unv_sid, unv_name, unv_msg in detect_unverified_fact_sheet_person_names(
+                scenes,
+                fact_sheet=fs_for_consistency,
+                story_bible=sb_for_consistency,
+                historical_card=historical_card,
+                fact_pack=fact_pack,
+                channel_mode=effective_mode,
+            ):
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error",
+                        category="unverified_historical_person",
+                        scene_id=unv_sid,
+                        samples=(unv_name,),
+                        message=f"Escena {unv_sid}: {unv_msg}",
+                    )
+                )
+        if effective_mode == "sleep_history":
+            for tele_sid, tele_msg in detect_sleep_abrupt_spatial_teleport(scenes):
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error",
+                        category="spatial_teleport",
+                        scene_id=tele_sid,
+                        message=f"Escena {tele_sid}: {tele_msg}",
+                    )
+                )
+        if effective_mode == "relatos_nocturnos":
+            for obj_sid, obj_name, obj_msg in detect_spanish_object_material_contradictions(scenes):
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error",
+                        category="object_material_contradiction",
+                        scene_id=obj_sid,
+                        samples=(obj_name,),
+                        message=f"Escena {obj_sid}: {obj_msg}",
+                    )
+                )
+            for tele_sid, tele_msg in detect_spanish_abrupt_spatial_teleport(scenes):
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="error",
+                        category="spatial_teleport",
+                        scene_id=tele_sid,
+                        message=f"Escena {tele_sid}: {tele_msg}",
+                    )
+                )
+            for dlg_sid, dlg_quote in detect_spanish_unpunctuated_dialogue_runons(scenes):
+                report.findings.append(
+                    ScriptQAFinding(
+                        severity="warning",
+                        category="dialogue_punctuation",
+                        scene_id=dlg_sid,
+                        samples=(dlg_quote,),
+                        message=(
+                            f"Escena {dlg_sid}: diálogo sin coma ni pausa interna para TTS ({dlg_quote!r}); "
+                            "insertá coma, punto o guion de pausa."
+                        ),
+                    )
+                )
         for anchor_sid, sev, anchor_msg in detect_internal_fact_consistency_issues(
             scenes,
             story_bible=sb_for_consistency,
@@ -4996,12 +8175,26 @@ def run_script_console_qa_gate(
             else None
         )
         if configured_pov in {"second_person_pure", "third_person_intimate"}:
-            for pov_sid, pov_msg in detect_sleep_pov_violations(scenes, pov_mode=configured_pov):
+            allowed_sleep_locations = collect_sleep_allowed_locations(
+                blueprint=blueprint,
+                historical_card=historical_card,
+                requested_topic=requested_topic,
+            )
+            for pov_sid, pov_msg in detect_sleep_pov_violations(
+                scenes,
+                pov_mode=configured_pov,
+                allowed_locations=allowed_sleep_locations,
+            ):
+                quoted_names = tuple(re.findall(r"'([^']{2,60})'", pov_msg))
+                pov_samples = tuple(
+                    n for n in quoted_names if n not in {"second_person_pure", "third_person_intimate", "you"}
+                )
                 report.findings.append(
                     ScriptQAFinding(
                         severity="error",
                         category="pov_violation",
                         scene_id=pov_sid,
+                        samples=pov_samples,
                         message=f"Escena {pov_sid}: {pov_msg}",
                     )
                 )
@@ -5153,6 +8346,299 @@ _TERMINAL_BLOCK_CLOSING_RE = re.compile(r'(?:[.!?…]|[.!?…]["”’\'\)\»]+|
 _DANGLING_PUNCT_END_RE = re.compile(r"[,;:\-–—(]$")
 
 
+_SPANISH_ABBREV_BEFORE_DOT_RE = re.compile(
+    r"(?:^|[\s\"“«(—-])(?:sr|sra|srta|dr|dra|lic|ing|arq|prof|av|nro|núm|num|tel|dep|depto|dto|ed|ej|etc|pág|pag|art|cap|inc|st|mr|mrs|ms|ee|uu|[A-ZÁÉÍÓÚÜÑ])$",
+    re.IGNORECASE,
+)
+_CLOSING_QUOTES_OR_PARENS = frozenset({'"', "”", "»", "’", "'", ")"})
+_NEXT_SENTENCE_START_RE = re.compile(r"^\s*(?:$|[A-ZÁÉÍÓÚÜÑ¿¡\"“«—-])")
+
+
+def _find_spanish_clause_open_insert_pos(out_chars: list[str]) -> int:
+    """Encuentra la posición de inserción de `¿`/`¡` al inicio de la oración/cláusula actual en `out_chars`."""
+    cur = "".join(out_chars)
+    n = len(cur)
+    i = n - 1
+    while i >= 0:
+        ch = cur[i]
+        if ch in ("?", "!", "…", ":", ";", ",", "—", "–", "“", "«"):
+            pos = i + 1
+            while pos < n and cur[pos].isspace():
+                pos += 1
+            return pos
+        if ch == '"':
+            # Comilla recta: si abre cita (precedida por inicio, espacio, :, — o coma), insertar justo después
+            if i == 0 or cur[i - 1] in (" ", "\t", ":", ",", "—", "–", "("):
+                pos = i + 1
+                while pos < n and cur[pos].isspace():
+                    pos += 1
+                return pos
+        if ch == ".":
+            # Ignorar decimales (3.5) y abreviaturas conocidas (Dr. Pérez)
+            is_decimal = i > 0 and cur[i - 1].isdigit() and i + 1 < n and cur[i + 1].isdigit()
+            is_abbrev = i + 1 < n and cur[i + 1].isspace() and bool(_SPANISH_ABBREV_BEFORE_DOT_RE.search(cur[:i]))
+            if not is_decimal and not is_abbrev:
+                pos = i + 1
+                while pos < n and cur[pos].isspace():
+                    pos += 1
+                return pos
+        i -= 1
+    pos = 0
+    while pos < n and cur[pos].isspace():
+        pos += 1
+    return pos
+
+
+def _normalize_spanish_paired_punctuation_paragraph(para: str) -> str:
+    if not para:
+        return para
+
+    # 0) Colapsar signos repetidos (`??`, `!!`, `¿¿`, `¡¡`) antes de balancear
+    para = re.sub(r"\?{2,}", "?", para)
+    para = re.sub(r"!{2,}", "!", para)
+    para = re.sub(r"¿{2,}", "¿", para)
+    para = re.sub(r"¡{2,}", "¡", para)
+
+    # 1) Pasada hacia adelante: si hay `¿`/`¡` abierto y la oración cierra en `.` / `...` / `…`, cerrarlo con `?`/`!`
+    if para.count("¿") > para.count("?") or para.count("¡") > para.count("!"):
+        open_stack: list[str] = []
+        out: list[str] = []
+        i = 0
+        n = len(para)
+
+        while i < n:
+            ch = para[i]
+            if ch == "¿":
+                open_stack.append("?")
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "¡":
+                open_stack.append("!")
+                out.append(ch)
+                i += 1
+                continue
+            if ch in ("?", "!"):
+                for idx in range(len(open_stack) - 1, -1, -1):
+                    if open_stack[idx] == ch:
+                        open_stack.pop(idx)
+                        break
+                out.append(ch)
+                i += 1
+                continue
+
+            if open_stack and ch in (".", "…"):
+                dot_len = 3 if (ch == "." and para[i : i + 3] == "...") else 1
+                if dot_len == 1 and ch == ".":
+                    if i > 0 and para[i - 1].isdigit() and i + 1 < n and para[i + 1].isdigit():
+                        out.append(ch)
+                        i += 1
+                        continue
+                    if i + 1 < n and para[i + 1].isspace() and _SPANISH_ABBREV_BEFORE_DOT_RE.search(para[:i]):
+                        out.append(ch)
+                        i += 1
+                        continue
+
+                j = i + dot_len
+                while j < n and para[j] in _CLOSING_QUOTES_OR_PARENS:
+                    j += 1
+                if _NEXT_SENTENCE_START_RE.match(para[j:]):
+                    out.append("".join(reversed(open_stack)))
+                    open_stack.clear()
+                    i += dot_len
+                    continue
+
+                out.append(para[i : i + dot_len])
+                i += dot_len
+                continue
+
+            if open_stack and ch in _CLOSING_QUOTES_OR_PARENS and i + 1 < n and para[i + 1] in (".", "…"):
+                dot_start = i + 1
+                dot_len = 3 if (para[dot_start] == "." and para[dot_start : dot_start + 3] == "...") else 1
+                after_dot = dot_start + dot_len
+                if _NEXT_SENTENCE_START_RE.match(para[after_dot:]):
+                    out.append("".join(reversed(open_stack)))
+                    open_stack.clear()
+                    out.append(ch)
+                    i = after_dot
+                    continue
+
+            out.append(ch)
+            i += 1
+
+        para = "".join(out)
+
+    # 2) Pasada de apertura: si aparece `?`/`!` sin un `¿`/`¡` abierto en la cláusula actual,
+    #    insertar automáticamente `¿`/`¡` al inicio de esa oración/cláusula.
+    if para.count("?") > para.count("¿") or para.count("!") > para.count("¡"):
+        open_stack2: list[str] = []
+        out2: list[str] = []
+        for ch in para:
+            if ch == "¿":
+                open_stack2.append("?")
+                out2.append(ch)
+            elif ch == "¡":
+                open_stack2.append("!")
+                out2.append(ch)
+            elif ch in ("?", "!"):
+                matched_idx = -1
+                for idx in range(len(open_stack2) - 1, -1, -1):
+                    if open_stack2[idx] == ch:
+                        matched_idx = idx
+                        break
+                if matched_idx >= 0:
+                    open_stack2.pop(matched_idx)
+                else:
+                    opener = "¿" if ch == "?" else "¡"
+                    insert_pos = _find_spanish_clause_open_insert_pos(out2)
+                    out2.insert(insert_pos, opener)
+                out2.append(ch)
+            else:
+                out2.append(ch)
+        para = "".join(out2)
+
+    return para
+
+
+def normalize_spanish_paired_punctuation(text: str) -> str:
+    """Normalizador determinista bidireccional de puntuación interrogativa/exclamativa en español.
+
+    - Colapsa signos repetidos (`??`, `!!`, `¿¿`, `¡¡`).
+    - Si se abrió `¿`/`¡` y la oración cierra con `.`/`...`/`…` sin su `?`/`!`, inserta o reemplaza el cierre.
+    - Si aparece `?`/`!` sin `¿`/`¡` abierto en la cláusula actual, inserta `¿`/`¡` al inicio de la cláusula.
+    """
+    if not text or not any(ch in text for ch in ("¿", "?", "¡", "!")):
+        return text
+    parts = re.split(r"(\n+)", text)
+    return "".join(
+        _normalize_spanish_paired_punctuation_paragraph(part) if not part.startswith("\n") else part
+        for part in parts
+    )
+
+
+# Citas en español a unificar en comillas dobles. Los tramos que ya están entre comillas dobles se consumen
+# primero para no tocar citas anidadas. Un apóstrofe solo cuenta como contenido si está dentro de una palabra
+# (`don't`, `l'amour`) o cierra una elisión coloquial (`pa'`, `to'`, `na'`); nunca abre ni cierra una cita.
+_SPANISH_QUOTE_SPAN_RE = re.compile(
+    r"""(?P<double>"[^"\n]*"|“[^“”"\n]*”)"""
+    r"""|«\s*(?P<angled>[^«»\n]+?)\s*»"""
+    r"""|(?<!\w)['‘](?=[^\s'’])"""
+    r"""(?P<single>(?:[^'‘’"“”«»\n]|(?<=\w)['’](?=\w)|(?<=\b[PpTtNn][aAoO])['’](?=\s))+)"""
+    r"""(?<=\S)['’](?!\w)"""
+)
+
+
+_SPEECH_VERB = (
+    r"(?:(?:me|te|le|les|nos|se|lo|la)\s+){0,2}"
+    r"(?:dij[eo]|dijeron|dijimos|dec[ií]a|dice|digo|respond(?:[ií]|ió|ieron|ía)|contest(?:[éó]|aron|aba)"
+    r"|pregunt(?:[éó]|aron|aba)|grit(?:[éó]|aron|aba)|susurr[éó]|murmur[éó]|repliqu[eé]|replicó|exclam[éó]|agreg(?:ó|ué)"
+    r"|añad(?:ió|í)|insist(?:ió|í|ía)|coment[éó]|escrib(?:ió|í)|admit(?:ió|í)|confes[éó]|expli(?:có|qué)|repet[ií]|repitió"
+    r"|interrumpi?[óí]|orden[éó]|suplic(?:ó|aba)|supliqué|rog(?:ó|ué)|asegur[éó]|afirm[éó]|advert[ií]|advirtió|sentenció"
+    r"|solt[éó]|continu[éó]|siguió|seguí|sollozó|intervino|intervine|aclar[éó]|ped[ií]|pidió|reclam[éó]|espetó|balbuce[éó])"
+)
+_SPEECH_ATTRIBUTION_RE = re.compile(rf"{_SPEECH_VERB}\b")
+# `—No pienso pagar, dijo María.`: la raya abre el diálogo pero el inciso llega después de una coma.
+_DASH_COMMA_ATTRIBUTION_RE = re.compile(rf"(?P<spoken>.+?[,?!…])\s+(?P<narrated>{_SPEECH_VERB}\b.*)$")
+_DASH_LINE_RE = re.compile(r"(?P<head>\s*)(?P<tag>\[VOZ_[A-Z]+\]\s*)?[—–―]\s*(?=\S)(?P<body>.+)$")
+# Raya en medio de un párrafo: solo es diálogo si la introduce un verbo de habla con dos puntos o si abre una oración
+# y el inciso siguiente es un verbo de habla. Cualquier otra (`mi hermana —la menor— me miró`) es un inciso narrativo.
+_DASH_AFTER_COLON_RE = re.compile(rf"(?:^|[\s,.;!?…]){_SPEECH_VERB}\b[^.!?…—–―\n\"]{{0,60}}:\s+(?=[—–―])")
+_DASH_AT_SENTENCE_START_RE = re.compile(rf"(?<=[.!?…])\s+(?=[—–―]\s*[¿¡A-ZÁÉÍÓÚÑ][^—–―\n\"]*[—–―]\s*{_SPEECH_VERB}\b)")
+
+
+def _dash_dialogue_to_quotes(body: str, tag: str) -> str:
+    """Convierte el contenido de un parlamento con rayas (sin la raya inicial) en réplicas `"..."` y narración."""
+    segments = [seg.strip() for seg in re.split(r"[—–―]", body)]
+    if len(segments) == 1:
+        match = _DASH_COMMA_ATTRIBUTION_RE.match(segments[0])
+        if match:
+            segments = [match.group("spoken"), match.group("narrated")]
+    out = ""
+    spoken = segments[0]
+
+    def _quoted(text: str, *, before_narration: bool) -> str:
+        clean = text.strip()
+        if before_narration and not clean.endswith("..."):
+            clean = clean.rstrip(",;:.").rstrip()
+        return f'{tag}"{clean}"' if clean else ""
+
+    for idx in range(1, len(segments), 2):
+        inciso = segments[idx]
+        following = segments[idx + 1] if idx + 1 < len(segments) else ""
+        closes_speech = not inciso or inciso[0] in ".,;:"
+        is_action = inciso[:1].isupper() and spoken[-1:] in ".?!…"
+        if not (closes_speech or is_action or _SPEECH_ATTRIBUTION_RE.match(inciso)):
+            # Inciso dentro de la misma réplica: `—Mi casa —la de mi abuela— no se vende`.
+            spoken = ", ".join(part for part in (f"{spoken}, {inciso}", following) if part)
+            continue
+        if closes_speech:
+            out += _quoted(spoken, before_narration=bool(inciso)) + inciso
+        elif is_action:
+            out += f"{_quoted(spoken, before_narration=False)} {inciso}"
+        else:
+            out += f"{_quoted(spoken, before_narration=True)}, {inciso}"
+        # La puntuación que sigue al inciso pertenece a la narración: `—No —dijo—. Me voy.`
+        lead = re.match(r"[.,;:]*", following).group(0)  # type: ignore[union-attr]
+        if lead and out[-1:] not in ".,;:!?…":
+            out += lead[0]
+        spoken = following[len(lead) :].strip()
+        if spoken:
+            out += " "
+    return out + _quoted(spoken, before_narration=False)
+
+
+def _normalize_spanish_dash_dialogue(text: str) -> str:
+    """Convierte los diálogos con raya en réplicas `"..."` y deja intactos los incisos narrativos."""
+
+    def _line(line: str) -> str:
+        opening = _DASH_LINE_RE.match(line)
+        if opening and '"' not in line:
+            return opening.group("head") + _dash_dialogue_to_quotes(opening.group("body"), opening.group("tag") or "")
+        for pattern in (_DASH_AFTER_COLON_RE, _DASH_AT_SENTENCE_START_RE):
+            inline = pattern.search(line)
+            if inline and '"' not in line[inline.end() :]:
+                return line[: inline.end()] + _line(line[inline.end() :])
+        return line
+
+    return "\n".join(_line(line) for line in text.split("\n"))
+
+
+_CURLY_DOUBLE_QUOTES = str.maketrans(dict.fromkeys("“”„‟", '"'))
+
+
+def normalize_spanish_dialogue_quotes(text: str) -> str:
+    """Unifica las citas en comillas dobles ASCII (`"..."`).
+
+    Convierte comillas tipográficas (`“...”`), angulares (`«...»`), simples (`'...'`, `‘...’`) y diálogos con raya
+    (`—No voy —dijo María—. Ya te lo dije.`). Solo para textos en español. Conserva los apóstrofes dentro de palabra,
+    los incisos narrativos entre rayas y las citas anidadas, que pasan a comillas simples si eran dobles.
+    """
+    if not text or not any(ch in text for ch in "'‘«“”„‟—–―"):
+        return text
+
+    def _nested_to_single(body: str) -> str:
+        # Solo pares completos: si el modelo abre con `"` y cierra con `”`, la tipográfica suelta es un cierre real.
+        return re.sub(r"“([^“”]*)”|\"([^\"]*)\"", lambda n: f"'{n.group(1) or n.group(2) or ''}'", body)
+
+    def _to_double(m: re.Match[str]) -> str:
+        quoted = m.group("double")
+        if quoted is not None:
+            return f'"{_nested_to_single(quoted[1:-1])}"'
+        angled = m.group("angled")
+        if angled is not None:
+            return f'"{_nested_to_single(angled)}"' if len(angled) >= 2 else m.group(0)
+        spoken = m.group("single")
+        return f'"{spoken}"' if len(spoken) >= 2 else m.group(0)  # letra suelta: `rock 'n' roll`
+
+    unified = _SPANISH_QUOTE_SPAN_RE.sub(_to_double, text).translate(_CURLY_DOUBLE_QUOTES)
+    return _normalize_spanish_dash_dialogue(unified) if re.search(r"[—–―]", unified) else unified
+
+
+def normalize_spanish_narration(text: str) -> str:
+    """Normalización determinista de narración en español previa a los QA guards: comillas y signos `¿?`/`¡!`."""
+    return normalize_spanish_paired_punctuation(normalize_spanish_dialogue_quotes(text))
+
+
 def detect_unbalanced_spanish_punctuation(text: str) -> str | None:
     """Detecta signos invertidos de español (`¿`...`?`, `¡`...`!`) desbalanceados o sin abrir."""
     cleaned = (text or "").strip()
@@ -5245,12 +8731,29 @@ _BLOCKING_QA_GATE_CATEGORIES: frozenset[str] = frozenset(
         "section_length",
         "chronological_discipline",
         "confession_historical_intrusion",
+        "confession_temporal_contradiction",
+        "confession_low_dialogue",
+        "confession_low_dialogue_global",
+        "confession_literary_prose",
+        "confession_regionalism_leak",
+        "confession_missing_updates",
+        "confession_misplaced_updates",
+        "confession_missing_opening_question",
+        "confession_premature_resolution",
+        "confession_repeated_outcome",
+        "confession_role_contradiction",
+        "confession_entity_collision",
+        "confession_hook_quote_in_question",
         "cast_bible_violation",
         "cross_genre_leak",
         "tense_consistency",
         "relatos_documentary_leak",
         "spanish_grammar_typo",
         "internal_anchor_contradiction",
+        "unverified_historical_person",
+        "chapter_title_quality",
+        "spatial_teleport",
+        "object_material_contradiction",
         "pov_violation",
         "consecutive_sensory_repetition",
         "sleep_connector_overuse",
@@ -6911,6 +10414,7 @@ def extract_key_fact_phrases(
     """Extrae firmas de datos/hechos clave (años, cantidades+sustantivo, pistas en mayúsculas y frases concretas) para medir solapamiento."""
     if not text or not text.strip():
         return []
+    text = strip_dialogue_voice_tags(text)
     facts: list[str] = []
     seen: set[str] = set()
 
@@ -8612,15 +12116,26 @@ _SUBGENRE_TITLE_CONTAMINATION_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+_INTERNAL_RECORD_CHAPTER_TITLE_RE = re.compile(
+    r"^(?:(?:1\d{3}|20\d{2})\s*[:–—-]\s*)?"
+    r"(?:compound\s+record|archive\s+record|archival\s+record|evidence\s+file|case\s+file|"
+    r"dossier|record|segment|block|scene|chapter|entry|section|part)\s*(?:#|no\.?\s*)?\d+\b",
+    re.IGNORECASE,
+)
+
+
 def is_unnatural_or_ungrammatical_chapter_title(
     title: str,
     *,
     topic: str | None = None,
     brief_text: str | None = None,
+    event_years: Sequence[int] | None = None,
+    max_year_deviation: int = 50,
 ) -> str | None:
     """Valida que `chapter_title` sea una frase natural, específica y coherente con el subgénero del tema.
 
-    Rechaza artefactos truncados o gramaticalmente rotos (`"1978: Passed Record"`), finales colgantes
+    Rechaza artefactos truncados o gramaticalmente rotos (`"1978: Passed Record"`), nombres internos/genéricos
+    (`"Compound Record 1"`, `"Record 3"`, `"Block 2"`), años inconsistentes con el evento, finales colgantes
     sin recortar años finales (`"Events of 1874"` NO dispara `dangling tail word 'of'`), títulos genéricos
     vacíos (`"Events of 1874"`, `"History of 1912"`) y contaminación de subgénero (`"Disappearance Investigation"`
     en temas que no tratan sobre desapariciones ni investigaciones policiales).
@@ -8629,10 +12144,29 @@ def is_unnatural_or_ungrammatical_chapter_title(
     cleaned = " ".join((title or "").split()).strip()
     if not cleaned:
         return "empty chapter_title"
+    if _INTERNAL_RECORD_CHAPTER_TITLE_RE.match(cleaned):
+        return f"internal/generic record chapter_title: {cleaned!r}"
     if "..." in cleaned or "…" in cleaned:
         return f"truncated chapter_title with ellipsis: {cleaned!r}"
     if cleaned.endswith((":", ";", ",", "-", "–", "—")):
         return f"dangling punctuation in chapter_title: {cleaned!r}"
+
+    # Validar años en el título del capítulo contra años verificados del evento y año actual
+    title_years = [int(y) for y in re.findall(r"\b(1\d{3}|20\d{2})\b", cleaned)]
+    if title_years:
+        curr_year = datetime.now(timezone.utc).year
+        for ty in title_years:
+            if ty > curr_year:
+                return f"future year {ty} in chapter_title: {cleaned!r}"
+        if event_years:
+            valid_ev = [int(y) for y in event_years if isinstance(y, int) and y > 0]
+            if valid_ev:
+                lo_ev, hi_ev = min(valid_ev), max(valid_ev)
+                for ty in title_years:
+                    if ty < lo_ev - max_year_deviation or ty > hi_ev + max_year_deviation:
+                        return (
+                            f"inconsistent year {ty} in chapter_title (event span {lo_ev}–{hi_ev}): {cleaned!r}"
+                        )
 
     # Separar prefijo opcional de año (ej. "1978: Passed Record" o "1978 Passed Record")
     year_prefix_match = re.match(r"^(?:1\d{3}|20\d{2})(?:\s*[:–—-]\s*|\s+)(.+)$", cleaned)

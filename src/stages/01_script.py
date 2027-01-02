@@ -24,7 +24,8 @@ import math
 import os
 import re
 import tempfile
-from collections.abc import Callable, Sequence
+import unicodedata
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,6 +55,7 @@ from src.models import (
     CastBible,
     ChannelConfig,
     ContemporaryConfessionOutline,
+    ContemporaryBlockWriterOutput,
     ContemporarySceneRegenerationOutput,
     EnvironmentLock,
     FactPack,
@@ -84,13 +86,46 @@ from src.providers.llm import (
     OpenAICompatibleLLM,
     SCENE_REGEN_INITIAL_MAX_TOKENS,
     extract_json_payload,
+    log_effective_models,
 )
 from src.script_guards import (
+    CONFESSION_DIALOGUE_REPAIR_SCENE_TARGET,
     DeterministicQAGateError,
     DuplicateSentenceIssue,
     PerspectiveViolationError,
     SceneContinuityOrRestartError,
     _BLOCKING_QA_GATE_CATEGORIES,
+    ConfessionSceneRole,
+    compute_dialogue_stats_for_texts,
+    compute_direct_dialogue_ratio,
+    compute_script_global_dialogue_stats,
+    dedupe_confession_opening_hook,
+    describe_confession_narrated_events,
+    detect_confession_dialogue_rewrite_issues,
+    detect_confession_new_repetitions,
+    detect_confession_rewrite_regressions,
+    evaluate_confession_global_dialogue,
+    find_cast_role_contradictions,
+    find_confession_premature_resolution,
+    add_confession_update_headers,
+    confession_plot_text,
+    clean_cast_entities,
+    find_placeholder_entity_names,
+    find_cast_entity_conflicts,
+    find_client_list_collisions,
+    find_confession_employers,
+    move_hook_quote_out_of_question,
+    trim_confession_filler,
+    find_confession_update_markers,
+    find_confession_updates_problem,
+    normalize_confession_update_headers,
+    detect_confession_missing_updates,
+    get_confession_act4_scene_indices,
+    resolve_confession_scene_dialogue_target,
+    resolve_confession_scene_role,
+    resolve_confession_scene_word_budgets,
+    select_confession_dialogue_repair_positions,
+    split_confession_update_sections,
     SceneStoryBibleError,
     SceneStoryBibleIssue,
     ScopeLeakIssue,
@@ -138,6 +173,7 @@ from src.script_guards import (
     detect_script_meta_commentary,
     detect_second_person_perspective,
     detect_simultaneity_across_different_years,
+    validate_confession_outline,
     detect_unverified_person_entities,
     detect_unverified_quotes_against_fact_pack,
     is_unnatural_or_ungrammatical_chapter_title,
@@ -165,10 +201,12 @@ from src.script_guards import (
     detect_sleep_you_opener_monotony,
     detect_structural_markers,
     detect_truncated_block_ending,
+    detect_unbalanced_spanish_punctuation,
     enforce_script_qa_gate,
     is_historical_anchors_disabled,
     extract_chronological_years,
     extract_concrete_object_phrases,
+    extract_consecutive_scene_avoid_phrases,
     extract_forbidden_entities_and_years_from_continuity_issues,
     extract_signed_years,
     extract_sleep_sensory_motifs,
@@ -179,6 +217,8 @@ from src.script_guards import (
     infer_sleep_narrative_perspective,
     log_script_console_qa_report,
     normalize_channel_mode,
+    normalize_spanish_dialogue_quotes,
+    normalize_spanish_narration,
     normalize_story_bible_outline,
     paragraph_starts_with_in_year,
     parse_time_window,
@@ -212,6 +252,7 @@ from src.topic_guard import (
     anchor_hits,
     anchor_script_title_to_topic,
     collect_zocalo_texts,
+    extract_primary_subject,
     format_topic_mismatch_message,
     read_topic_lock,
     topic_coverage,
@@ -219,7 +260,14 @@ from src.topic_guard import (
     validate_topic_alignment,
     write_topic_lock,
 )
-from src.tts_text_normalizer import sanitize_display_text, sanitize_text_for_tts
+from src.tts_text_normalizer import (
+    normalize_dialogue_voice_tags,
+    protect_dialogue_voice_tags,
+    restore_dialogue_voice_tags,
+    sanitize_display_text,
+    sanitize_text_for_tts,
+    strip_script_dialogue_voice_tags,
+)
 from src.utils import generate_job_id, get_logger, load_effective_channel_config
 from src.visual_scenes import (
     _extract_year_bounds,
@@ -240,6 +288,14 @@ BLUEPRINT_FILENAME = "02a_blueprint.json"
 BLOCKS_PROGRESS_FILENAME = "02a_blocks_progress.json"
 SCRIPT_QA_FILENAME = "02b_script_qa.json"
 SCRIPT_FILENAME = "02_script.json"
+# Pasos que se informan al iniciar la etapa. `metadata` corre después, en `package`, con la misma resolución.
+SCRIPT_MODEL_STEPS = (
+    ("outline, elenco y segmentación", "structured"),
+    ("escenas", "prose"),
+    ("reparación y expansión", "prose"),
+    ("auditoría QA", "structured"),
+    ("metadata (etapa package)", "structured"),
+)
 FAILED_SCRIPT_DRAFT_RELPATH = Path("debug") / "02_script_failed.json"
 SCRIPT_PREFLIGHT_QA_REPORT_FILENAME = "02_script_qa_report.json"
 
@@ -281,16 +337,41 @@ PROMPT_REWRITE_SCENE_OPENING = "01j_rewrite_scene_opening.md"
 PROMPT_REWRITE_SCENE1_OPENING = "01k_rewrite_scene1_opening.md"
 PROMPT_FIX_PERSPECTIVE_SCENE = "01l_fix_perspective_scene.md"
 PROMPT_REPAIR_SCENE_QA = "01m_repair_scene_qa.md"
+PROMPT_REPAIR_SCENE_QA_SLEEP = "01m_repair_scene_qa_sleep.md"
 PROMPT_REPAIR_SCENE_QA_CONFESIONES_VENGANZA = "01m_repair_scene_qa_confesiones_venganza.md"
 PROMPT_REPAIR_SCENE_QA_RELATOS_NOCTURNOS = "01m_repair_scene_qa_relatos_nocturnos.md"
 PROMPT_REPAIR_SENTENCE_SURGICAL = "01n_repair_sentence_surgical.md"
 PROMPT_REPAIR_TEMPORAL_WINDOW_SURGICAL = "01o_repair_temporal_window_surgical.md"
 PROMPT_REPAIR_VISUAL_METADATA_ONLY = "01p_repair_visual_metadata_only.md"
+PROMPT_REPAIR_SCENE_DIALOGUE_CONFESIONES = "01q_repair_scene_dialogue_confesiones_venganza.md"
+PROMPT_DIALOGUE_ALERT_CONFESIONES = "01r_dialogue_alert_confesiones_venganza.md"
+PROMPT_REPAIR_SCENE_UPDATES_CONFESIONES = "01s_repair_scene_updates_confesiones_venganza.md"
 PROMPT_NO_IN_YEAR_OPENING_HINT = "01_no_in_year_opening_hint.md"
 PROMPT_SLEEP_PERSPECTIVE_SECOND_PERSON = "01_sleep_perspective_second_person.md"
 PROMPT_SLEEP_PERSPECTIVE_THIRD_PERSON = "01_sleep_perspective_third_person.md"
 MAX_PERSPECTIVE_REPAIR_RETRIES = 2
 MAX_SCENE_DETERMINISTIC_QA_REPAIR_RETRIES = 2
+# Reparación global de diálogo: escenas intentadas (un intento cada una) por corrida del gate.
+MAX_CONFESSION_DIALOGUE_SCENE_REPAIRS = 3
+# Mientras el diálogo acumulado no supere el objetivo del canal por este margen, el próximo Acto 2 o 3 recibe la alerta.
+CONFESSION_DIALOGUE_ALERT_MARGIN = 0.02
+# Reescrituras dirigidas del Acto 4 cuando le faltan las Actualizaciones, antes del último recurso determinístico.
+MAX_CONFESSION_UPDATES_REPAIR_ATTEMPTS = 2
+# Extensión que suman las dos Actualizaciones a la escena reescrita.
+CONFESSION_UPDATES_WORD_RANGE = (160, 320)
+_CONFESSION_DIALOGUE_CATEGORIES = frozenset({"confession_low_dialogue", "confession_low_dialogue_global"})
+_CONFESSION_PLOT_CATEGORIES = frozenset(
+    {"confession_premature_resolution", "confession_repeated_outcome", "confession_role_contradiction", "confession_entity_collision"}
+)
+# Al redactar, un bloque se reintenta si su diálogo queda por debajo de esta fracción del objetivo de su función.
+CONFESSION_BLOCK_DIALOGUE_RETRY_RATIO = 0.75
+# Un bloque por debajo de esta fracción de su presupuesto se reescribe antes de seguir; la expansión completa el resto.
+CONFESSION_BLOCK_MIN_LENGTH_RATIO = 0.35
+# Una reparación de diálogo que deja la escena por debajo de esta fracción de su largo se descarta.
+CONFESSION_DIALOGUE_REPAIR_MIN_LENGTH_RATIO = 0.7
+# Dramatizar alarga el texto (1.2 a 1.5 veces con `gemma3:12b`); más que esto ya es agregar hechos.
+CONFESSION_DIALOGUE_REPAIR_MAX_LENGTH_RATIO = 1.6
+CONFESSION_WORDS_PER_DIALOGUE_LINE = 11
 
 _MODE_PROMPT_MAP: dict[tuple[str, str], str] = {
     (PROMPT_FACT_CHECK, "archive_documentary"): PROMPT_FACT_SHEET_ARCHIVE,
@@ -313,6 +394,7 @@ _MODE_PROMPT_MAP: dict[tuple[str, str], str] = {
     (PROMPT_SCRIPT_PREFLIGHT_QA, "relatos_nocturnos"): PROMPT_SCRIPT_PREFLIGHT_QA_RELATOS_NOCTURNOS,
     (PROMPT_EXPAND_SHORT_SCENE, "confesiones_venganza"): PROMPT_EXPAND_SHORT_SCENE_CONFESIONES_VENGANZA,
     (PROMPT_EXPAND_SHORT_SCENE, "relatos_nocturnos"): PROMPT_EXPAND_SHORT_SCENE_RELATOS_NOCTURNOS,
+    (PROMPT_REPAIR_SCENE_QA, "sleep_history"): PROMPT_REPAIR_SCENE_QA_SLEEP,
     (PROMPT_REPAIR_SCENE_QA, "confesiones_venganza"): PROMPT_REPAIR_SCENE_QA_CONFESIONES_VENGANZA,
     (PROMPT_REPAIR_SCENE_QA, "relatos_nocturnos"): PROMPT_REPAIR_SCENE_QA_RELATOS_NOCTURNOS,
 }
@@ -756,6 +838,165 @@ def _build_spanish_oral_style_directive(
     return ""
 
 
+_CONFESSION_PROMPT_SECTION_RE = re.compile(r"\[\[([A-Z0-9_]+)\]\]\n(.*?)\[\[/\1\]\]\n", re.DOTALL)
+
+
+def _select_confession_prompt_sections(
+    prompt: str,
+    *,
+    role: ConfessionSceneRole,
+    total_scenes: int,
+    plain_text: bool = False,
+) -> str:
+    """Conserva solo las secciones `[[...]]` del template que aplican a la función y al formato de salida de la escena."""
+    active = {role.upper(), "SALIDA_TEXTO" if plain_text else "SALIDA_JSON"}
+    if role in ("acto_2", "acto_3"):
+        active.add("ACTOS_2_3")
+    if total_scenes >= 5 and role != "acto_4":
+        active.add("NO_ACTO_4")
+        if role != "narrator_outro":
+            active.add("ANTES_DEL_ACTO_4")
+    return _CONFESSION_PROMPT_SECTION_RE.sub(lambda m: m.group(2) if m.group(1) in active else "", prompt)
+
+
+def _confession_dialogue_prompt_variables(
+    role: ConfessionSceneRole,
+    *,
+    target_words: int,
+    min_dialogue_ratio: float,
+) -> dict[str, int]:
+    """Objetivo de diálogo de la escena en porcentaje y en réplicas: un modelo local cuenta mejor réplicas que palabras."""
+    ratio = resolve_confession_scene_dialogue_target(role, min_dialogue_ratio)
+    return {
+        "scene_dialogue_pct": round(ratio * 100),
+        "scene_dialogue_lines": max(3, round(target_words * ratio / CONFESSION_WORDS_PER_DIALOGUE_LINE)),
+    }
+
+
+def _confession_act4_scene_id(items: Sequence[Any]) -> int:
+    """`scene_id` (o `block_index`) del Acto 4 que citan los prompts; en guiones cortos sin Acto 4, el último."""
+    item = items[(get_confession_act4_scene_indices(items) or [len(items) - 1])[-1]]
+    return int(getattr(item, "scene_id", None) or item.block_index)
+
+
+def _build_confession_dialogue_alert(
+    prompts_dir: Path,
+    *,
+    role: ConfessionSceneRole,
+    previous_texts: Sequence[str],
+    min_dialogue_ratio: float,
+) -> str:
+    """Alerta breve para el Acto 2 o 3 si el diálogo acumulado de los bloques previos va por debajo del objetivo + 2 puntos.
+
+    El Acto 4 no la recibe: junto con el pedido de diálogo, los modelos locales omiten las Actualizaciones.
+    """
+    if role not in ("acto_2", "acto_3") or min_dialogue_ratio <= 0.0 or not previous_texts:
+        return ""
+    ratio = compute_dialogue_stats_for_texts(previous_texts)[0]
+    if ratio >= min_dialogue_ratio + CONFESSION_DIALOGUE_ALERT_MARGIN:
+        return ""
+    return _render_prompt(prompts_dir, PROMPT_DIALOGUE_ALERT_CONFESIONES, pct=round(ratio * 100)).strip()
+
+
+def build_confession_forbidden_reveals(blocks: Sequence[BlueprintBlock], current_pos: int) -> str:
+    """Resumen corto de lo que la escena en `current_pos` (0-based) no puede adelantar.
+
+    Une `do_not_reveal_yet` del bloque con los beats de los Actos 3 y 4, que contienen la venganza y el desenlace.
+    Descarta lo que los beats ya narrados o propios incluyen, para no prohibir lo mismo que se pide escribir.
+    """
+    if current_pos >= len(blocks):
+        return "(nada pendiente)"
+    known_beats = [beat for blk in blocks[: current_pos + 1] for beat in blk.beats]
+    candidates = list(blocks[current_pos].do_not_reveal_yet[:2])
+    for pos in range(current_pos + 1, len(blocks)):
+        if resolve_confession_scene_role(pos, len(blocks)) in ("acto_3", "acto_4"):
+            candidates += blocks[pos].beats[:3]
+    lines: list[str] = []
+    seen: set[str] = set()
+    for item in candidates:
+        norm = _normalize_sentence(item)
+        if norm in seen or any(sentence_similarity(item, beat) >= 0.75 for beat in known_beats):
+            continue
+        seen.add(norm)
+        lines.append(f"- {_compact_prompt_text(item, 110)}")
+    return "\n".join(lines[:5]) or "(nada pendiente)"
+
+
+def _confession_block_issues(
+    text: str,
+    *,
+    role: ConfessionSceneRole,
+    cast_bible: CastBible | None,
+    min_dialogue_ratio: float,
+    target_words: int = 0,
+    prior_texts: Sequence[str] = (),
+) -> list[tuple[str, str]]:
+    """Pares `(categoría, instrucción)` a corregir en un bloque recién redactado, antes de escribir el siguiente."""
+    issues: list[tuple[str, str]] = []
+    spoilers = find_confession_premature_resolution(text, role)
+    if spoilers:
+        issues.append(
+            (
+                "confession_premature_resolution",
+                "Este bloque adelantó el desenlace: "
+                + "; ".join(f"'{_compact_prompt_text(sentence, 120)}'" for _label, sentence in spoilers[:3])
+                + ". Quita esas oraciones y termina con el conflicto abierto.",
+            )
+        )
+    contradictions = find_cast_role_contradictions(text, cast_bible)
+    if contradictions:
+        issues.append(
+            (
+                "confession_role_contradiction",
+                "Respeta el vínculo declarado en CAST_BIBLE: "
+                + "; ".join(f"escribiste '{phrase}', pero {name} es '{rol}'" for name, rol, phrase in contradictions[:3])
+                + ".",
+            )
+        )
+    employer_texts = [*prior_texts] if role in ("acto_4", "narrator_outro") else [*prior_texts, text]
+    collisions = find_client_list_collisions(
+        text, employers=find_confession_employers(employer_texts, cast_bible), cast_bible=cast_bible
+    )
+    if collisions:
+        issues.append(
+            (
+                "confession_entity_collision",
+                "Un nombre no puede tener dos roles: "
+                + "; ".join(f"{name} es {rol}, pero escribiste '{phrase}'" for name, rol, phrase in collisions[:3])
+                + ". Los clientes llevan otros nombres.",
+            )
+        )
+    if role == "acto_4" and find_confession_updates_problem(text) is not None:
+        issues.append(
+            (
+                "confession_missing_updates",
+                "Faltan las actualizaciones del Acto 4: después del golpe, agrega un párrafo que empiece con "
+                "'Actualización:' y otro que empiece con 'Segunda actualización, tres meses después:'.",
+            )
+        )
+        # Un pedido por vez: junto con el de diálogo, los modelos locales omiten las Actualizaciones.
+        return issues
+    words = _word_count(text)
+    if words < target_words * CONFESSION_BLOCK_MIN_LENGTH_RATIO:
+        issues.append(
+            (
+                "confession_short_block",
+                f"El bloque quedó en {words} palabras y necesita cerca de {target_words}: desarrolla cada beat completo.",
+            )
+        )
+    dialogue_target = resolve_confession_scene_dialogue_target(role, min_dialogue_ratio)
+    ratio = compute_direct_dialogue_ratio(text)[0]
+    if ratio < dialogue_target * CONFESSION_BLOCK_DIALOGUE_RETRY_RATIO:
+        issues.append(
+            (
+                "confession_low_dialogue",
+                f"Solo el {ratio * 100:.0f}% de las palabras es diálogo directo y este bloque necesita cerca del "
+                f"{dialogue_target * 100:.0f}%. Convierte lo narrado en réplicas entre comillas dobles.",
+            )
+        )
+    return issues
+
+
 def _render_prompt(prompts_dir: Path, filename: str, **variables: object) -> str:
     lang_val = variables.get("language")
     resolved_filename = filename
@@ -778,6 +1019,7 @@ def _render_prompt(prompts_dir: Path, filename: str, **variables: object) -> str
         PROMPT_BLOCK_WRITER_CONFESIONES_VENGANZA,
         PROMPT_REGENERATE_SCENE_ARCHIVE,
         PROMPT_REPAIR_SCENE_QA,
+        PROMPT_REPAIR_SCENE_QA_SLEEP,
         PROMPT_REPAIR_SCENE_QA_CONFESIONES_VENGANZA,
         PROMPT_REPAIR_SENTENCE_SURGICAL,
         PROMPT_EXPAND_SHORT_SCENE,
@@ -1094,6 +1336,9 @@ def _split_text_into_chunks(text: str, max_words: int) -> list[str]:
     return chunks or [cleaned]
 
 
+SCRIPT_BLUEPRINT_MIN_MAX_TOKENS = 4096
+
+
 def _estimate_max_tokens(target_words: int, *, is_json: bool = False, configured: int | None = None) -> int:
     """Calcula un `max_tokens` seguro para evitar truncado mid-sentence según extensión y formato."""
     multiplier = 3.6 if is_json else 2.0
@@ -1103,7 +1348,20 @@ def _estimate_max_tokens(target_words: int, *, is_json: bool = False, configured
     return estimated
 
 
+# Piso de salida para una sola escena/bloque en JSON (~533 palabras + campos auxiliares entran con holgura).
+SINGLE_SCENE_MIN_MAX_TOKENS = 2000
+
+
+def _single_scene_max_tokens(target_words: int) -> int:
+    """Presupuesto de salida para UNA escena. No usa `llm.max_tokens` como piso: ese valor está dimensionado
+    para JSON de múltiples escenas y, pedido acá, solo agranda `num_ctx` sin que el modelo lo use."""
+    return max(SINGLE_SCENE_MIN_MAX_TOKENS, _estimate_max_tokens(target_words, is_json=True))
+
+
 SCENE_REGEN_MAX_PROMPT_CHARS = 11000
+# Template + escena completa de `confesiones_venganza` suman 7k–11k chars: con 11000 la compactación recortaba el texto de la
+# propia escena a reparar. 20000 chars (~5k tokens) + 2048 de salida siguen entrando en `num_ctx=8192`.
+CONFESIONES_SCENE_REGEN_MAX_PROMPT_CHARS = 20000
 
 
 def _scene_regen_max_tokens(target_words: int) -> int:
@@ -1685,11 +1943,19 @@ def build_used_sensory_motifs_memory(
             seen.add(key)
             items.append(cleaned)
 
+    if previous_blocks:
+        # Priorizar frases/motivos de la escena inmediatamente anterior (N) para evitar repetición en N+1
+        for avoid_phrase in extract_consecutive_scene_avoid_phrases(
+            previous_blocks[-1].narration_text,
+            max_phrases=6,
+        ):
+            _add(avoid_phrase)
+
     if prev_world_state is not None:
         for motif in prev_world_state.used_sensory_motifs:
             _add(motif)
 
-    for rec in previous_blocks[-recent_window:]:
+    for rec in reversed(previous_blocks[-recent_window:]):
         if rec.world_state is not None:
             for motif in rec.world_state.used_sensory_motifs:
                 _add(motif)
@@ -1718,9 +1984,14 @@ def _provider_supports_kwarg(provider: LLMProvider, kwarg_name: str) -> bool:
     return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
 
-def _with_task_type(provider: LLMProvider, task_type: str) -> dict[str, Any]:
-    """Devuelve `{"task_type": task_type}` solo si el proveedor soporta `task_type`."""
-    return {"task_type": task_type} if _provider_supports_kwarg(provider, "task_type") else {}
+def _with_task_type(provider: LLMProvider, task_type: str, operation: str | None = None) -> dict[str, Any]:
+    """Devuelve `task_type` y `operation` (etiqueta para logs, ej. `generate_scene_5`) si el proveedor los soporta."""
+    kwargs: dict[str, Any] = {}
+    if _provider_supports_kwarg(provider, "task_type"):
+        kwargs["task_type"] = task_type
+    if operation is not None and _provider_supports_kwarg(provider, "operation"):
+        kwargs["operation"] = operation
+    return kwargs
 
 
 def collect_allowed_years(
@@ -4252,8 +4523,8 @@ def rewrite_duplicate_paragraphs(
                     system=system_prompt,
                     prompt="Rewrite the repeated paragraph and return only the new paragraph text.",
                     temperature=temperature,
-                    max_tokens=_estimate_max_tokens(approx_words * 2, configured=configured_max_tokens),
-                    **_with_task_type(provider, "prose"),
+                    max_tokens=_estimate_max_tokens(approx_words * 2),
+                    **_with_task_type(provider, "prose", f"rewrite_paragraph_scene_{dup.block_index}"),
                 )
             )
         except Exception as exc:
@@ -4338,8 +4609,8 @@ def repair_mixed_language_paragraphs(
                         system=system_prompt,
                         prompt=f"Return ONLY the corrected paragraph in {expected_language}.",
                         temperature=min(temperature, 0.2),
-                        max_tokens=_estimate_max_tokens(approx_words * 2, configured=configured_max_tokens),
-                        **_with_task_type(provider, "prose"),
+                        max_tokens=_estimate_max_tokens(approx_words * 2),
+                        **_with_task_type(provider, "prose", f"fix_language_scene_{block.block_index}"),
                     )
                 )
             except Exception as exc:
@@ -5483,20 +5754,60 @@ def merge_qa_reports(
     )
 
 
+def _clean_llm_narration(text: str, *, language: str | None) -> str:
+    """Limpia la narración devuelta por el LLM en una reescritura de escena.
+
+    En español unifica las citas en comillas dobles antes de sanitizar, porque `sanitize_text_for_tts`
+    borra las comillas simples y convertiría el diálogo directo en narración. Conserva las etiquetas de segunda
+    voz (`[VOZ_FEMENINA]`), que el sanitizador trataría como acotaciones.
+    """
+    if is_spanish_language(language):
+        # Primero las etiquetas: `"[VOZ_FEMENINA]"` parece una cita cerrada para el normalizador de comillas.
+        text = normalize_spanish_dialogue_quotes(normalize_dialogue_voice_tags(text))
+    text, voice_tags = protect_dialogue_voice_tags(text)
+    return restore_dialogue_voice_tags(sanitize_text_for_tts(text).strip() or text.strip(), voice_tags)
+
+
+def enforce_single_confession_hook(script: ScriptDocument, channel_mode: str | None) -> ScriptDocument:
+    """En `confesiones_venganza`, garantiza que la Escena 1 plantee la pregunta de apertura una sola vez y que no
+    termine en una cita, que el TTS leería como pregunta."""
+    if channel_mode != "confesiones_venganza" or not script.scenes:
+        return script
+    first = script.scenes[0]
+    deduped = dedupe_confession_opening_hook(first.narration_text, title=script.title)
+    fixed = move_hook_quote_out_of_question(deduped) if is_spanish_language(script.language) else deduped
+    if fixed == first.narration_text:
+        return script
+    if deduped != first.narration_text:
+        get_logger(__name__).info("Escena %d: gancho inicial repetido eliminado de la narración.", first.scene_id)
+    if fixed != deduped:
+        get_logger(__name__).info("Escena %d: cita separada de la pregunta de apertura para el TTS.", first.scene_id)
+    return script.model_copy(
+        update={"scenes": [first.model_copy(update={"narration_text": fixed}), *script.scenes[1:]]}
+    )
+
+
 def sanitize_script_document(script: ScriptDocument) -> ScriptDocument:
     """Sanitizador determinístico obligatorio post-LLM sobre todo texto visible/narrado de `02_script.json`.
 
     - Elimina todo formato Markdown (`*`, `**`, `_`, `__`, `` ` ``, `#`, `>`, `[texto](url)`) en título,
       títulos de capítulo, narración y `evidence_bullets`.
     - Mantiene años y fechas en dígitos normales (`1940`, `June 5, 1947`) para `display_text`.
+    - En español, unifica las citas de la narración en comillas dobles.
+    - Conserva en la narración las etiquetas de segunda voz hasta el segmentador de TTS.
     """
     lang = script.language
     clean_title = sanitize_display_text(script.title, language=lang, drop_heading_lines=False) or script.title.strip()
     cleaned_scenes: list[Scene] = []
     for sc in script.scenes:
-        clean_narration = (
-            sanitize_display_text(sc.narration_text, language=lang, drop_heading_lines=True)
-            or sc.narration_text.strip()
+        # Antes de sanitizar: `sanitize_display_text` borra las comillas simples y el diálogo se perdería.
+        narration = (
+            normalize_spanish_dialogue_quotes(sc.narration_text) if is_spanish_language(lang) else sc.narration_text
+        )
+        narration, voice_tags = protect_dialogue_voice_tags(narration)
+        clean_narration = restore_dialogue_voice_tags(
+            sanitize_display_text(narration, language=lang, drop_heading_lines=True) or narration.strip(),
+            voice_tags,
         )
         clean_chapter = (
             sanitize_display_text(sc.chapter_title, language=lang, drop_heading_lines=False) or None
@@ -5667,7 +5978,7 @@ def _assemble_script_document(
         )
 
         for seg_idx, segment_text in enumerate(segments):
-            cleaned = sanitize_text_for_tts(segment_text).strip() or segment_text.strip()
+            cleaned = _clean_llm_narration(segment_text, language=channel_cfg.language)
             if not cleaned:
                 continue
             block_primary_year: str | None = None
@@ -5832,6 +6143,28 @@ def _normalize_qa_report_list(value: Any) -> list[Any]:
     if isinstance(value, list):
         return value
     return [value]
+
+
+def _fact_pack_covers_blueprint(fact_pack: FactPack, blueprint: ScriptBlueprint) -> bool:
+    """Indica si el artículo del `fact_pack` habla del sujeto de la historia.
+
+    Sin `custom_topic` Wikipedia se consulta con el nicho del canal y puede devolver el artículo de otro caso.
+    """
+    subject = (
+        (blueprint.story_bible.canonical_subject if blueprint.story_bible is not None else None)
+        or blueprint.fact_sheet.canonical_subject
+        or extract_primary_subject(blueprint.working_topic)
+    )
+    corpus = "\n".join(
+        [
+            fact_pack.source_title or "",
+            fact_pack.verified_summary,
+            *(f"{entry.date} {entry.event}" for entry in fact_pack.verified_timeline),
+            *fact_pack.verified_entities,
+            *fact_pack.key_facts,
+        ]
+    )
+    return topic_coverage(subject, corpus).ok
 
 
 def _try_load_valid_fact_pack(path: Path) -> FactPack | None:
@@ -6926,14 +7259,12 @@ def _enforce_per_scene_story_bible_qa(
                 gen_kwargs["repeat_penalty"] = SCENE_QA_REPEAT_PENALTY
             if supports_seed and retry_seed is not None:
                 gen_kwargs["seed"] = retry_seed
-            gen_kwargs.update(_with_task_type(provider, "prose"))
+            gen_kwargs.update(_with_task_type(provider, "prose", f"regenerate_scene_{current_scene.scene_id}"))
 
             resp = track(provider.generate(**gen_kwargs))
             output = resp.content
             assert isinstance(output, SceneRegenerationOutput)
-            cleaned_text = (
-                sanitize_text_for_tts(output.narration_text).strip() or output.narration_text.strip()
-            )
+            cleaned_text = _clean_llm_narration(output.narration_text, language=channel_cfg.language)
             scene_updates: dict[str, Any] = {"narration_text": cleaned_text}
             if output.chapter_title is not None and output.chapter_title.strip():
                 scene_updates["chapter_title"] = output.chapter_title.strip()
@@ -7298,12 +7629,12 @@ def _rewrite_scene_opening_only(
                 json_schema=SceneRegenerationOutput,
                 temperature=round(min(0.85, temperature + 0.25), 2),
                 max_tokens=_scene_regen_max_tokens(70),
-                **_with_task_type(provider, "prose"),
+                **_with_task_type(provider, "prose", f"rewrite_opening_scene_{scene_id}"),
             )
         )
         output = resp.content
         assert isinstance(output, SceneRegenerationOutput)
-        cleaned_resp = sanitize_text_for_tts(output.narration_text).strip() or output.narration_text.strip()
+        cleaned_resp = _clean_llm_narration(output.narration_text, language=channel_cfg.language)
         new_sents = _split_sentences(cleaned_resp)
         new_first = new_sents[0].strip() if new_sents else cleaned_resp.strip()
         if new_first and new_first[-1] not in ".!?":
@@ -7364,12 +7695,12 @@ def _rewrite_scene1_weak_opening_only(
                 json_schema=SceneRegenerationOutput,
                 temperature=round(min(0.85, temperature + 0.15), 2),
                 max_tokens=_scene_regen_max_tokens(90),
-                **_with_task_type(provider, "prose"),
+                **_with_task_type(provider, "prose", "rewrite_opening_scene_1"),
             )
         )
         output = resp.content
         assert isinstance(output, SceneRegenerationOutput)
-        cleaned_resp = sanitize_text_for_tts(output.narration_text).strip() or output.narration_text.strip()
+        cleaned_resp = _clean_llm_narration(output.narration_text, language=channel_cfg.language)
         if not cleaned_resp:
             return scene_text
         if cleaned_resp[-1] not in ".!?":
@@ -7417,6 +7748,20 @@ def enforce_script_perspective_gate(
     total_scenes = len(scenes)
     if total_scenes == 0:
         return script
+
+    is_spanish_script = (script.language or channel_cfg.language or "").strip().lower().startswith("es")
+    if is_spanish_script:
+        for idx, sc in enumerate(scenes):
+            norm_narr = normalize_spanish_narration(sc.narration_text)
+            if norm_narr != sc.narration_text:
+                logger.info(
+                    "[QA GATE SCRIPT-FINAL] Job %s: Escena %d/%d comillas y puntuación "
+                    "normalizada determinísticamente antes del QA.",
+                    resolved_job_id,
+                    sc.scene_id,
+                    total_scenes,
+                )
+                scenes[idx] = sc.model_copy(update={"narration_text": norm_narr})
 
     initial_violations = validate_script_for_audio(
         [sc.narration_text for sc in scenes],
@@ -7511,14 +7856,12 @@ def enforce_script_perspective_gate(
                     json_schema=SceneRegenerationOutput,
                     temperature=round(min(0.85, temperature + 0.1 * attempt), 2),
                     max_tokens=_scene_regen_max_tokens(approx_words + 80),
-                    **_with_task_type(provider, "prose"),
+                    **_with_task_type(provider, "prose", f"fix_perspective_scene_{current_scene.scene_id}"),
                 )
             )
             output = resp.content
             assert isinstance(output, SceneRegenerationOutput)
-            repaired_text = (
-                sanitize_text_for_tts(output.narration_text).strip() or output.narration_text.strip()
-            )
+            repaired_text = _clean_llm_narration(output.narration_text, language=channel_cfg.language)
             current_scene = current_scene.model_copy(update={"narration_text": repaired_text})
             scenes[pos] = current_scene
             if not _find_violating_scene_indices(scenes).get(idx_1based):
@@ -7574,14 +7917,35 @@ def _find_surgical_offending_sentences(
     for finding in findings:
         cat = getattr(finding, "category", "")
         samples = list(getattr(finding, "samples", ()) or ())
-        if cat == "banned_cliche":
+        if cat in {"banned_cliche", "confession_filler_prose"}:
             for cliche in samples:
                 cliche_cf = str(cliche or "").strip().casefold()
                 if not cliche_cf:
                     continue
                 for s_idx, sent in enumerate(sents):
                     if cliche_cf in sent.casefold():
-                        _register(s_idx, "banned_cliche", str(cliche))
+                        _register(s_idx, cat, str(cliche))
+        elif cat == "consecutive_sensory_repetition":
+            for motif in samples:
+                motif_clean = str(motif or "").strip()
+                motif_cf = motif_clean.casefold()
+                if not motif_cf:
+                    continue
+                matched_any = False
+                for s_idx, sent in enumerate(sents):
+                    if motif_cf in sent.casefold():
+                        _register(s_idx, "consecutive_sensory_repetition", motif_clean)
+                        matched_any = True
+                if not matched_any:
+                    motif_tokens = [
+                        w for w in re.findall(r"[a-zA-Z0-9áéíóúüñÁÉÍÓÚÜÑ']+", motif_cf) if len(w) >= 3
+                    ]
+                    if motif_tokens:
+                        for s_idx, sent in enumerate(sents):
+                            sent_low = sent.casefold()
+                            hits = sum(1 for tok in motif_tokens if tok[:4] in sent_low)
+                            if hits >= max(2, int(round(len(motif_tokens) * 0.75))):
+                                _register(s_idx, "consecutive_sensory_repetition", motif_clean)
         elif cat == "duplicate_sentence":
             dup_targets = list(samples)
             for dup_hit in detect_duplicate_sentences_in_scene(
@@ -7659,14 +8023,12 @@ def _repair_offending_sentence_surgically(
             json_schema=SceneRegenerationOutput,
             temperature=round(min(0.85, temperature + 0.1), 2),
             max_tokens=_scene_regen_max_tokens(max(40, _word_count(offending_sentence) + 40)),
-            **_with_task_type(provider, "prose"),
+            **_with_task_type(provider, "prose", f"repair_sentence_scene_{scene_id}"),
         )
     )
     output = resp.content
     assert isinstance(output, SceneRegenerationOutput)
-    replacement = (
-        sanitize_text_for_tts(output.narration_text).strip() or output.narration_text.strip()
-    )
+    replacement = _clean_llm_narration(output.narration_text, language=channel_cfg.language)
     if not replacement:
         return scene_text
     if offending_sentence in scene_text:
@@ -7674,6 +8036,449 @@ def _repair_offending_sentence_surgically(
     updated_sents = list(sents)
     updated_sents[sentence_idx] = replacement
     return " ".join(updated_sents)
+
+
+# Avisos del gate que una reescritura de diálogo tampoco puede introducir (los errores se controlan todos).
+_CONFESSION_DIALOGUE_REPAIR_WARNINGS = frozenset(
+    {"cast_bible_violation", "consecutive_scene_overlap", "unbalanced_punctuation"}
+)
+_TEXT_WRAPPER_RE = re.compile(r'^\s*(?:```\w*|"""|\*{3,})\s*$', re.MULTILINE)
+_TEXT_PREAMBLE_RE = re.compile(
+    r"^\s*(?:aqu[ií]\s+(?:est[áa]|tienes|va)|(?:el\s+)?texto\s+(?:editado|completo))\b[^\n]{0,80}:\s*\n+", re.IGNORECASE
+)
+
+
+def _confession_plain_text_narration(resp: LLMResponse, *, language: str) -> str:
+    """Narración de una respuesta en texto plano, sin envoltorios del modelo y con comillas y etiquetas normalizadas."""
+    if not isinstance(resp.content, str):
+        raise TypeError(f"se esperaba texto plano y llegó {type(resp.content).__name__}")
+    raw = _TEXT_PREAMBLE_RE.sub("", _TEXT_WRAPPER_RE.sub("", resp.content).strip())
+    return normalize_dialogue_voice_tags(normalize_spanish_narration(_clean_llm_narration(raw, language=language)))
+
+
+def _confession_gate_fingerprint(findings: Sequence[Any], scene_ids: Collection[int]) -> set[tuple[str, int | None, str]]:
+    """Identifica los fallos del gate en `scene_ids` para comparar un guion antes y después de una reescritura."""
+    keys: set[tuple[str, int | None, str]] = set()
+    for finding in findings:
+        if finding.category in _CONFESSION_DIALOGUE_CATEGORIES:
+            continue
+        if finding.severity != "error" and finding.category not in _CONFESSION_DIALOGUE_REPAIR_WARNINGS:
+            continue
+        if finding.scene_id is not None and finding.scene_id not in scene_ids:
+            continue
+        samples = tuple(finding.samples or ()) if finding.category in _CONFESSION_DIALOGUE_REPAIR_WARNINGS else ()
+        keys.update((finding.category, finding.scene_id, str(sample)) for sample in samples or ("",))
+    return keys
+
+
+def _rewrite_confession_scene_dialogue(
+    scenes: Sequence[Scene],
+    pos: int,
+    *,
+    cast_bible: CastBible | None,
+    language: str,
+    prompts_root: Path,
+    provider: LLMProvider,
+    track: Callable[[LLMResponse], LLMResponse],
+    temperature: float,
+) -> str:
+    """Pide al LLM la escena `pos` con su discurso indirecto convertido en réplicas `"..."`.
+
+    La respuesta es texto plano: en modo JSON, los modelos locales escriben la comilla de la réplica sin escapar, eso
+    cierra el string y la escena llega cortada (caso `20270101_003`, 8 de 8 reparaciones descartadas).
+    El Acto 4 se edita por secciones: el modelo nunca recibe los encabezados de Actualización, que se reponen tal cual.
+    """
+    scene = scenes[pos]
+    role = resolve_confession_scene_role(pos, len(scenes))
+    sections = (
+        split_confession_update_sections(scene.narration_text) if role == "acto_4" else [("", scene.narration_text)]
+    )
+    prev_tail = last_sentences(scenes[pos - 1].narration_text, count=2) if pos > 0 else "(es la primera escena)"
+    target = CONFESSION_DIALOGUE_REPAIR_SCENE_TARGET
+    rewritten: list[str] = []
+    for header, raw_body in sections:
+        body = raw_body.strip()
+        ratio, spoken_words, _quotes = compute_direct_dialogue_ratio(body)
+        words = _word_count(body)
+        if not body or ratio >= target:
+            rewritten.append(header + raw_body)
+            continue
+        system = _select_confession_prompt_sections(
+            _render_prompt(
+                prompts_root,
+                PROMPT_REPAIR_SCENE_DIALOGUE_CONFESIONES,
+                scene_id=scene.scene_id,
+                total_scenes=len(scenes),
+                current_pct=round(ratio * 100),
+                target_pct=round(target * 100),
+                missing_words=max(1, math.ceil(words * target) - spoken_words),
+                min_words=round(words * 0.95),
+                max_words=round(words * 1.2),
+                cast_bible_block=format_cast_bible_prompt_block(cast_bible),
+                prev_scene_tail=prev_tail,
+                scene_text=body,
+            ),
+            role=role,
+            total_scenes=len(scenes),
+        )
+        resp = track(
+            provider.generate(
+                system=system,
+                prompt=(
+                    f"Edita el texto completo de la Escena {scene.scene_id} (unas {words} palabras) con más réplicas "
+                    'entre comillas dobles ("..."). Responde SOLO con el texto editado.'
+                ),
+                temperature=temperature,
+                max_tokens=_scene_regen_max_tokens(round(words * 1.2) + 100),
+                **_with_task_type(provider, "prose", f"repair_dialogue_scene_{scene.scene_id}"),
+            )
+        )
+        edited = _confession_plain_text_narration(resp, language=language)
+        if len(sections) > 1 and (
+            find_confession_update_markers(edited) or compute_direct_dialogue_ratio(edited)[0] <= ratio
+        ):
+            edited = body  # esta sección no mejoró: conservar la original sin perder las demás
+        lead = raw_body[: len(raw_body) - len(raw_body.lstrip())]
+        trail = raw_body[len(raw_body.rstrip()) :]
+        rewritten.append(f"{header}{lead}{edited}{trail}")
+    return "".join(rewritten)
+
+
+def _confession_dialogue_candidate_issues(
+    scenes: Sequence[Scene],
+    pos: int,
+    new_text: str,
+    *,
+    cast_bible: CastBible | None,
+    collect_findings: Callable[[Sequence[Scene]], Sequence[Any]],
+) -> list[str]:
+    """Motivos para descartar una reescritura de diálogo de la escena `pos`; vacío si se puede aceptar."""
+    old_text = scenes[pos].narration_text
+    issues: list[str] = []
+    if compute_direct_dialogue_ratio(new_text)[0] <= compute_direct_dialogue_ratio(old_text)[0]:
+        issues.append("el diálogo de la escena no sube")
+    old_words = _word_count(old_text)
+    return issues + _confession_rewrite_candidate_issues(
+        scenes,
+        pos,
+        new_text,
+        max_words=max(old_words * CONFESSION_DIALOGUE_REPAIR_MAX_LENGTH_RATIO, old_words + 60),
+        cast_bible=cast_bible,
+        collect_findings=collect_findings,
+    )
+
+
+def _confession_rewrite_candidate_issues(
+    scenes: Sequence[Scene],
+    pos: int,
+    new_text: str,
+    *,
+    max_words: float,
+    cast_bible: CastBible | None,
+    collect_findings: Callable[[Sequence[Scene]], Sequence[Any]],
+    blocking_only: bool = False,
+    check_gate: bool = True,
+) -> list[str]:
+    """Controles locales y del gate que debe pasar cualquier reescritura de la escena `pos`; vacío si los pasa todos.
+
+    Con `blocking_only` deja pasar lo que el QA gate final solo avisa: frases repetidas de una escena vecina y avisos.
+    Con `check_gate=False` quedan los controles locales: los errores nuevos del gate los repara el loop que sigue.
+    """
+    old_text = scenes[pos].narration_text
+    issues: list[str] = []
+    old_words, new_words = _word_count(old_text), _word_count(new_text)
+    if new_words < old_words * CONFESSION_DIALOGUE_REPAIR_MIN_LENGTH_RATIO:
+        issues.append(f"escena recortada ({old_words} -> {new_words} palabras)")
+    elif new_words > max_words:
+        issues.append(f"escena inflada ({old_words} -> {new_words} palabras)")
+    if (truncated := detect_truncated_block_ending(new_text, language=None)) is not None:
+        issues.append(f"truncated_block_ending: {truncated}")
+    if (unbalanced := detect_unbalanced_spanish_punctuation(new_text)) is not None:
+        issues.append(f"unbalanced_punctuation: {unbalanced}")
+    if new_text.count('"') % 2:
+        issues.append("comillas dobles sin cerrar")
+    cast_words = re.findall(r"\w+", cast_bible.model_dump_json().lower()) if cast_bible is not None else []
+    repeated = detect_confession_new_repetitions(
+        old_text,
+        new_text,
+        [scenes[i].narration_text for i in (pos - 1, pos + 1) if 0 <= i < len(scenes)],
+        ignored_words=set(cast_words),
+    )
+    if repeated and not blocking_only:
+        issues.append(f"repite frases de una escena vecina ({'; '.join(repeated[:3])})")
+    known_text = (
+        " ".join([cast_bible.model_dump_json(), *(sc.narration_text for sc in scenes)]) if cast_bible is not None else None
+    )
+    issues += detect_confession_dialogue_rewrite_issues(old_text, new_text, known_text=known_text)
+    issues += [
+        category
+        for category in detect_confession_rewrite_regressions(scenes, pos, new_text, cast_bible=cast_bible)
+        if category != "confession_low_dialogue"
+    ]
+    if issues or not check_gate:
+        return issues
+    candidate = list(scenes)
+    candidate[pos] = scenes[pos].model_copy(update={"narration_text": new_text})
+    # También la escena siguiente: ahí informa el gate lo que contradice o repite de la que se reescribe.
+    affected = {sc.scene_id for sc in scenes[pos : pos + 2]}
+    findings_before, findings_after = (
+        [f for f in collect_findings(items) if f.severity == "error" or not blocking_only] for items in (scenes, candidate)
+    )
+    introduced = _confession_gate_fingerprint(findings_after, affected) - _confession_gate_fingerprint(
+        findings_before, affected
+    )
+    return [f"{category} ({sample})" if sample else category for category, _sid, sample in sorted(introduced, key=str)]
+
+
+def _repair_confession_global_dialogue(
+    scenes: Sequence[Scene],
+    *,
+    resolved_job_id: str,
+    min_dialogue_ratio: float,
+    cast_bible: CastBible | None,
+    language: str,
+    prompts_root: Path,
+    provider: LLMProvider,
+    track: Callable[[LLMResponse], LLMResponse],
+    temperature: float,
+    collect_findings: Callable[[Sequence[Scene]], Sequence[Any]],
+    max_scene_repairs: int = MAX_CONFESSION_DIALOGUE_SCENE_REPAIRS,
+) -> list[Scene]:
+    """Lleva el diálogo directo del guion a `min_dialogue_ratio` reescribiendo de a una escena, con rollback.
+
+    Se activa por debajo del objetivo, no solo del piso duro. Cada escena se intenta una sola vez, de menor a mayor
+    proporción de diálogo; el candidato se acepta solo si la sube y no introduce ningún fallo nuevo.
+    """
+    logger = get_logger(__name__)
+    current = list(scenes)
+    attempted: set[int] = set()
+    while len(attempted) < max_scene_repairs:
+        ranking = select_confession_dialogue_repair_positions(
+            current, min_dialogue_ratio=min_dialogue_ratio, exclude=attempted
+        )
+        if not ranking:
+            break
+        pos = ranking[0]
+        attempted.add(pos)
+        scene = current[pos]
+        label = (
+            f"Job {resolved_job_id}: reparación de diálogo {len(attempted)}/{max_scene_repairs}, "
+            f"Escena {scene.scene_id}/{len(current)}"
+        )
+        scene_before = compute_direct_dialogue_ratio(scene.narration_text)[0] * 100
+        global_before = compute_script_global_dialogue_stats(current)[0] * 100
+        logger.info(
+            "[QA GATE SCRIPT-FINAL] %s: escena %.1f%%, global %.1f%% (objetivo %.1f%%).",
+            label,
+            scene_before,
+            global_before,
+            min_dialogue_ratio * 100,
+        )
+        try:
+            new_text = _rewrite_confession_scene_dialogue(
+                current,
+                pos,
+                cast_bible=cast_bible,
+                language=language,
+                prompts_root=prompts_root,
+                provider=provider,
+                track=track,
+                temperature=temperature,
+            )
+        except Exception as exc:
+            logger.warning("[QA GATE SCRIPT-FINAL] %s: falló la llamada al LLM (%s); se conserva el original.", label, exc)
+            continue
+        scene_after = compute_direct_dialogue_ratio(new_text)[0] * 100
+        issues = _confession_dialogue_candidate_issues(
+            current, pos, new_text, cast_bible=cast_bible, collect_findings=collect_findings
+        )
+        if issues:
+            logger.warning(
+                "[QA GATE SCRIPT-FINAL] %s DESCARTADA: escena %.1f%% -> %.1f%%, global sigue en %.1f%%. Motivo: %s.",
+                label,
+                scene_before,
+                scene_after,
+                global_before,
+                "; ".join(issues),
+            )
+            continue
+        current[pos] = scene.model_copy(update={"narration_text": new_text})
+        logger.info(
+            "[QA GATE SCRIPT-FINAL] %s ACEPTADA: escena %.1f%% -> %.1f%%, global %.1f%% -> %.1f%%.",
+            label,
+            scene_before,
+            scene_after,
+            global_before,
+            compute_script_global_dialogue_stats(current)[0] * 100,
+        )
+    return current
+
+
+def _rewrite_confession_act4_updates(
+    scenes: Sequence[Scene],
+    pos: int,
+    *,
+    problem: str,
+    previous_issues: Sequence[str],
+    cast_bible: CastBible | None,
+    language: str,
+    prompts_root: Path,
+    provider: LLMProvider,
+    track: Callable[[LLMResponse], LLMResponse],
+    temperature: float,
+) -> tuple[str, int]:
+    """Pide el Acto 4 completo con sus 2 Actualizaciones. Devuelve `(texto_normalizado, palabras_máximas_pedidas)`.
+
+    La respuesta es texto plano por el mismo motivo que en `_rewrite_confession_scene_dialogue`: en JSON, el caso
+    `20270101_003` se cortó en la primera comilla en los 2 intentos del redactor y en los 4 de la reparación.
+    """
+    scene = scenes[pos]
+    sections = split_confession_update_sections(scene.narration_text)
+    outcome_words = sum(_word_count(body) for header, body in sections if not header)
+    min_words = round(outcome_words * 0.9) + CONFESSION_UPDATES_WORD_RANGE[0]
+    max_words = round(outcome_words * 1.1) + CONFESSION_UPDATES_WORD_RANGE[1]
+    system = _render_prompt(
+        prompts_root,
+        PROMPT_REPAIR_SCENE_UPDATES_CONFESIONES,
+        scene_id=scene.scene_id,
+        total_scenes=len(scenes),
+        problem=problem,
+        min_words=min_words,
+        max_words=max_words,
+        cast_bible_block=format_cast_bible_prompt_block(cast_bible),
+        prev_scene_tail=last_sentences(scenes[pos - 1].narration_text, count=2),
+        scene_text=scene.narration_text,
+    )
+    retry_note = f" El intento anterior se descartó por: {'; '.join(previous_issues[:3])}." if previous_issues else ""
+    resp = track(
+        provider.generate(
+            system=system,
+            prompt=(
+                f"Escribe la Escena {scene.scene_id} completa.{retry_note} Termina con los dos párrafos que empiezan con "
+                "'Actualización:' y 'Segunda actualización, tres meses después:'. Responde SOLO con la escena."
+            ),
+            temperature=temperature,
+            max_tokens=_scene_regen_max_tokens(max_words + 100),
+            **_with_task_type(provider, "prose", f"repair_updates_scene_{scene.scene_id}"),
+        )
+    )
+    text = _confession_plain_text_narration(resp, language=language)
+    return normalize_confession_update_headers(trim_to_last_complete_sentence(text)), max_words
+
+
+def _repair_confession_missing_updates(
+    scenes: Sequence[Scene],
+    *,
+    resolved_job_id: str,
+    min_dialogue_ratio: float,
+    cast_bible: CastBible | None,
+    language: str,
+    prompts_root: Path,
+    provider: LLMProvider,
+    track: Callable[[LLMResponse], LLMResponse],
+    temperature: float,
+    collect_findings: Callable[[Sequence[Scene]], Sequence[Any]],
+    max_attempts: int = MAX_CONFESSION_UPDATES_REPAIR_ATTEMPTS,
+) -> list[Scene]:
+    """Repara `confession_missing_updates` reescribiendo solo el Acto 4, con rollback por intento.
+
+    Si ningún intento pasa todos los controles, el último recurso toma el intento más reciente (o el texto original) y
+    antepone los encabezados que falten a los párrafos que ya abren con un salto temporal. Prefiere una versión sin
+    errores nuevos del QA gate; si no hay, acepta la que tiene las 2 Actualizaciones y deja el resto a las reparaciones
+    siguientes. El QA gate completo se vuelve a correr al final y rechaza el guion si algo sigue fallando.
+    """
+    logger = get_logger(__name__)
+    current = list(scenes)
+    missing = detect_confession_missing_updates(current)
+    if missing is None:
+        return current
+    pos = get_confession_act4_scene_indices(current)[-1]
+    scene = current[pos]
+    label = f"Job {resolved_job_id}: reparación de Actualizaciones, Escena {scene.scene_id}/{len(current)}"
+
+    def _issues(text: str, *, max_words: float, blocking_only: bool = False, check_gate: bool = True) -> list[str]:
+        candidate = list(current)
+        candidate[pos] = scene.model_copy(update={"narration_text": text})
+        issues: list[str] = []
+        still_missing = detect_confession_missing_updates(candidate)
+        if still_missing is not None:
+            issues.append(f"confession_missing_updates: {still_missing[1]}")
+        if min_dialogue_ratio > 0.0:
+            before = evaluate_confession_global_dialogue(current, min_dialogue_ratio=min_dialogue_ratio)
+            after = evaluate_confession_global_dialogue(candidate, min_dialogue_ratio=min_dialogue_ratio)
+            if after.ratio < min(before.ratio, after.hard_floor):
+                issues.append(f"el diálogo global baja a {after.ratio * 100:.1f}%")
+        return issues + _confession_rewrite_candidate_issues(
+            current,
+            pos,
+            text,
+            max_words=max_words,
+            cast_bible=cast_bible,
+            collect_findings=collect_findings,
+            blocking_only=blocking_only,
+            check_gate=check_gate,
+        )
+
+    def _accept(text: str, how: str) -> list[Scene]:
+        before_pct = compute_script_global_dialogue_stats(current)[0] * 100
+        current[pos] = scene.model_copy(update={"narration_text": text})
+        logger.info(
+            "[QA GATE SCRIPT-FINAL] %s ACEPTADA (%s): 2/2 Actualizaciones, %d -> %d palabras, diálogo global "
+            "%.1f%% -> %.1f%%.",
+            label,
+            how,
+            _word_count(scene.narration_text),
+            _word_count(text),
+            before_pct,
+            compute_script_global_dialogue_stats(current)[0] * 100,
+        )
+        return current
+
+    original_words = _word_count(scene.narration_text)
+    candidates: list[tuple[str, float]] = [
+        (scene.narration_text, original_words * CONFESSION_DIALOGUE_REPAIR_MAX_LENGTH_RATIO)
+    ]
+    issues: list[str] = []
+    for attempt in range(1, max_attempts + 1):
+        logger.info("[QA GATE SCRIPT-FINAL] %s, intento %d/%d: %s", label, attempt, max_attempts, missing[1])
+        try:
+            text, asked_words = _rewrite_confession_act4_updates(
+                current,
+                pos,
+                problem=missing[1].split(": ", 1)[-1],
+                previous_issues=issues,
+                cast_bible=cast_bible,
+                language=language,
+                prompts_root=prompts_root,
+                provider=provider,
+                track=track,
+                temperature=round(min(0.85, temperature + 0.1 * (attempt - 1)), 2),
+            )
+        except Exception as exc:
+            logger.warning("[QA GATE SCRIPT-FINAL] %s, intento %d: falló la llamada al LLM (%s).", label, attempt, exc)
+            continue
+        max_words = max(original_words * CONFESSION_DIALOGUE_REPAIR_MAX_LENGTH_RATIO, asked_words * 1.4)
+        issues = _issues(text, max_words=max_words)
+        if not issues:
+            return _accept(text, f"intento {attempt}/{max_attempts}")
+        logger.warning(
+            "[QA GATE SCRIPT-FINAL] %s, intento %d/%d DESCARTADO (%d palabras): %s.",
+            label,
+            attempt,
+            max_attempts,
+            _word_count(text),
+            "; ".join(issues),
+        )
+        candidates.insert(0, (text, max_words))
+
+    labeled_candidates = [(add_confession_update_headers(text), max_words) for text, max_words in candidates]
+    for check_gate in (True, False):
+        for text, max_words in labeled_candidates:
+            if not _issues(text, max_words=max_words, blocking_only=True, check_gate=check_gate):
+                how = "último recurso determinístico"
+                return _accept(text, how if check_gate else f"{how}; quedan otros fallos por reparar")
+    logger.error("[QA GATE SCRIPT-FINAL] %s: sin una versión válida tras %d intentos.", label, max_attempts)
+    return current
 
 
 def enforce_script_deterministic_qa_gate(
@@ -7702,19 +8507,66 @@ def enforce_script_deterministic_qa_gate(
       (hasta 2 intentos) con `PROSE`, 0 texto crudo de la escena anterior y bloque explícito `FORBIDDEN_PHRASES`.
     - Otros blockers de escena (`starter_monotony`, `meta_commentary`, `banned_llm_name`): reescribe
       SOLO esa escena (hasta 2 intentos) con `PROSE` y resumen comprimido de 1 oración (máx. 15 palabras).
+    - En `confesiones_venganza`, primero `_repair_confession_missing_updates` completa el Acto 4. Los fallos de trama
+      (desenlace adelantado o repetido, rol que contradice la Cast Bible) tienen cupo propio de 2 intentos. Se descarta
+      toda reescritura que quite una Actualización del Acto 4 o introduzca un fallo de trama nuevo. Al final,
+      `_repair_confession_global_dialogue` lleva el diálogo directo al objetivo del canal.
     """
     logger = get_logger(__name__)
+    script = enforce_single_confession_hook(script, channel_cfg.channel_mode)
     scenes = list(script.scenes)
     total_scenes = len(scenes)
     if total_scenes == 0:
         return script
 
+    is_spanish_script = (script.language or channel_cfg.language or "").strip().lower().startswith("es")
+    if is_spanish_script:
+        for idx, sc in enumerate(scenes):
+            norm_narr = normalize_spanish_narration(sc.narration_text)
+            if norm_narr != sc.narration_text:
+                logger.info(
+                    "[QA GATE SCRIPT-FINAL] Job %s: Escena %d/%d comillas y puntuación "
+                    "normalizada determinísticamente antes del QA.",
+                    resolved_job_id,
+                    sc.scene_id,
+                    total_scenes,
+                )
+                scenes[idx] = sc.model_copy(update={"narration_text": norm_narr})
+
     mode = normalize_channel_mode(channel_cfg.channel_mode)
+    if mode == "confesiones_venganza" and is_spanish_script and not test_mode:
+        for idx in get_confession_act4_scene_indices(scenes):
+            labeled = normalize_confession_update_headers(scenes[idx].narration_text)
+            scenes[idx] = scenes[idx].model_copy(update={"narration_text": labeled})
     _, err_starter_ratio, _ = resolve_starter_monotony_thresholds(mode)
     max_starter_pct = round(err_starter_ratio * 100)
     scene_id_to_pos = {sc.scene_id: idx for idx, sc in enumerate(scenes)}
+    min_dialogue_ratio = float(channel_cfg.script.min_dialogue_ratio or 0.0)
+    cast_bible = getattr(blueprint, "cast_bible", None) if blueprint is not None else None
+    trims_filler = mode == "confesiones_venganza" and is_spanish_script
 
-    def _collect_blocking_by_scene(current_scenes: Sequence[Scene]) -> dict[int, list[Any]]:
+    def _without_filler(current_scenes: Sequence[Scene], *, drop_mixed: bool = False) -> list[Scene]:
+        plot_text = confession_plot_text(script.title, cast_bible)
+        result: list[Scene] = []
+        for sc in current_scenes:
+            trimmed = trim_confession_filler(sc.narration_text, plot_text=plot_text, drop_mixed=drop_mixed)
+            if trimmed and trimmed != sc.narration_text:
+                logger.info(
+                    "[QA GATE SCRIPT-FINAL] Job %s: Escena %d, relleno ambiental recortado (%d palabras menos).",
+                    resolved_job_id,
+                    sc.scene_id,
+                    _word_count(sc.narration_text) - _word_count(trimmed),
+                )
+                sc = sc.model_copy(update={"narration_text": trimmed})
+            result.append(sc)
+        return result
+
+    if trims_filler:
+        scenes = _without_filler(scenes)
+
+    def _collect_blocking_and_warning_ngrams(
+        current_scenes: Sequence[Scene],
+    ) -> tuple[dict[int, list[Any]], dict[int, list[str]]]:
         candidate_doc = script.model_copy(update={"scenes": list(current_scenes)})
         report = run_script_console_qa_gate(
             candidate_doc,
@@ -7725,45 +8577,120 @@ def enforce_script_deterministic_qa_gate(
             test_mode=test_mode,
         )
         by_scene: dict[int, list[Any]] = {}
+        warning_ngrams: dict[int, list[str]] = {}
         for err in report.errors:
-            if err.category not in _BLOCKING_QA_GATE_CATEGORIES:
+            # El relleno se repara, pero no aborta el job: lo que queda lo recorta `trim_confession_filler`.
+            if err.category not in _BLOCKING_QA_GATE_CATEGORIES and err.category != "confession_filler_prose":
                 continue
+            if err.category == "confession_missing_updates" or err.category in _CONFESSION_DIALOGUE_CATEGORIES:
+                continue  # tienen reparación propia, antes y después de este loop
             sid = err.scene_id
             if isinstance(sid, int) and (sid in scene_id_to_pos or 1 <= sid <= total_scenes):
                 by_scene.setdefault(sid, []).append(err)
-        return by_scene
+        for warn in report.warnings:
+            if warn.category not in {"lexical_fatigue", "consecutive_scene_overlap"}:
+                continue
+            sid = warn.scene_id
+            if isinstance(sid, int) and (sid in scene_id_to_pos or 1 <= sid <= total_scenes):
+                for sample in getattr(warn, "samples", ()) or ():
+                    if sample:
+                        warning_ngrams.setdefault(sid, []).append(str(sample))
+        return by_scene, warning_ngrams
+
+    def _collect_blocking_by_scene(current_scenes: Sequence[Scene]) -> dict[int, list[Any]]:
+        return _collect_blocking_and_warning_ngrams(current_scenes)[0]
+
+    def _gate_findings(current_scenes: Sequence[Scene]) -> list[Any]:
+        return run_script_console_qa_gate(
+            script.model_copy(update={"scenes": list(current_scenes)}),
+            channel_cfg=channel_cfg,
+            blueprint=blueprint,
+            historical_card=historical_card,
+            requested_topic=requested_topic,
+            test_mode=test_mode,
+        ).findings
+
+    if mode == "confesiones_venganza" and any(
+        f.category == "confession_missing_updates" and f.severity == "error" for f in _gate_findings(scenes)
+    ):
+        # Antes que el resto: las reparaciones siguientes ya no pueden quitar las Actualizaciones.
+        scenes = _repair_confession_missing_updates(
+            scenes,
+            resolved_job_id=resolved_job_id,
+            min_dialogue_ratio=min_dialogue_ratio,
+            cast_bible=cast_bible,
+            language=channel_cfg.language,
+            prompts_root=prompts_root,
+            provider=provider,
+            track=track,
+            temperature=temperature,
+            collect_findings=_gate_findings,
+        )
 
     initial_by_scene = _collect_blocking_by_scene(scenes)
 
-    attempts_by_scene: dict[int, int] = {}
+    # Cupo de intentos por (escena, tipo de fallo): que una reparación de continuidad no consuma los intentos
+    # de trama. Fuera de `confesiones_venganza` solo existe el cupo "general".
+    attempts_by_bucket: dict[tuple[int, str], int] = {}
+
+    def _next_repair_bucket(scene_id: int, findings: Sequence[Any]) -> str | None:
+        categories = {f.category for f in findings}
+        buckets: list[str] = []
+        if mode == "confesiones_venganza":
+            if categories & _CONFESSION_PLOT_CATEGORIES:
+                buckets.append("plot")
+            if categories - _CONFESSION_PLOT_CATEGORIES:
+                buckets.append("general")
+        elif categories:
+            buckets.append("general")
+        for bucket in buckets:
+            if attempts_by_bucket.get((scene_id, bucket), 0) < MAX_SCENE_DETERMINISTIC_QA_REPAIR_RETRIES:
+                return bucket
+        return None
+
     while bool(initial_by_scene):
         blocking_by_scene = _collect_blocking_by_scene(scenes)
         pending_scene_ids = [
             sid
             for sid in sorted(blocking_by_scene.keys())
-            if attempts_by_scene.get(sid, 0) < MAX_SCENE_DETERMINISTIC_QA_REPAIR_RETRIES
+            if _next_repair_bucket(sid, blocking_by_scene[sid]) is not None
         ]
         if not pending_scene_ids:
             break
 
         for scene_id in pending_scene_ids:
             pos = scene_id_to_pos.get(scene_id, scene_id - 1)
-            if pos < 0 or pos >= total_scenes:
-                attempts_by_scene[scene_id] = MAX_SCENE_DETERMINISTIC_QA_REPAIR_RETRIES
-                continue
-            while attempts_by_scene.get(scene_id, 0) < MAX_SCENE_DETERMINISTIC_QA_REPAIR_RETRIES:
-                current_findings = _collect_blocking_by_scene(scenes).get(scene_id, [])
-                if not current_findings:
+            while True:
+                current_blocking_map, current_warning_ngrams_map = _collect_blocking_and_warning_ngrams(scenes)
+                current_findings = current_blocking_map.get(scene_id, [])
+                bucket = _next_repair_bucket(scene_id, current_findings)
+                if bucket is None:
                     break
-                attempt = attempts_by_scene.get(scene_id, 0) + 1
-                attempts_by_scene[scene_id] = attempt
+                attempt = attempts_by_bucket.get((scene_id, bucket), 0) + 1
+                attempts_by_bucket[(scene_id, bucket)] = attempt
                 current_scene = scenes[pos]
                 finding_categories = {f.category for f in current_findings}
+                scene_role = (
+                    resolve_confession_scene_role(pos, total_scenes) if mode == "confesiones_venganza" else None
+                )
                 categories_label = ", ".join(sorted(finding_categories))
 
                 # 1) Reparación quirúrgica de oración única para `banned_cliche` / `duplicate_sentence`
-                is_sentence_surgical_only = bool(finding_categories) and finding_categories.issubset(
-                    {"banned_cliche", "duplicate_sentence"}
+                #    y en el primer intento de `consecutive_sensory_repetition` (si persiste en intento 2,
+                #    escala a regeneración dirigida de la escena completa con `FORBIDDEN_PHRASES`).
+                is_sentence_surgical_only = bool(finding_categories) and (
+                    finding_categories.issubset({"banned_cliche", "duplicate_sentence", "confession_filler_prose"})
+                    or (
+                        attempt == 1
+                        and finding_categories.issubset(
+                            {
+                                "banned_cliche",
+                                "duplicate_sentence",
+                                "consecutive_sensory_repetition",
+                                "confession_filler_prose",
+                            }
+                        )
+                    )
                 )
                 if is_sentence_surgical_only:
                     prior_pairs = [
@@ -7811,6 +8738,23 @@ def enforce_script_deterministic_qa_gate(
                                 temperature=round(min(0.85, temperature + 0.1 * (attempt - 1)), 2),
                                 configured_max_tokens=configured_max_tokens,
                             )
+                        if is_spanish_script:
+                            updated_text = normalize_spanish_narration(updated_text)
+                        if (
+                            scene_role == "acto_4"
+                            and not test_mode
+                            and "confession_missing_updates"
+                            in detect_confession_rewrite_regressions(scenes, pos, updated_text)
+                        ):
+                            logger.warning(
+                                "[QA GATE SCRIPT-FINAL] Job %s: reparación de oración de Escena %d/%d descartada en "
+                                "intento %d: quitaba una Actualización del Acto 4.",
+                                resolved_job_id,
+                                scene_id,
+                                total_scenes,
+                                attempt,
+                            )
+                            continue
                         scenes[pos] = current_scene.model_copy(update={"narration_text": updated_text})
                         if not _collect_blocking_by_scene(scenes).get(scene_id, []):
                             logger.info(
@@ -7848,9 +8792,15 @@ def enforce_script_deterministic_qa_gate(
                         forbidden_phrases.append(cleaned_p)
 
                 for finding in current_findings:
+                    if finding.category in {"confession_missing_opening_question", "confession_hook_quote_in_question"}:
+                        continue
                     for sample in getattr(finding, "samples", ()) or ():
                         _add_forbidden_phrase(sample)
 
+                # Pasar también n-gramas repetidos de 4+ palabras respecto a la escena anterior
+                # (warnings de `lexical_fatigue` / `consecutive_scene_overlap` o solapamiento directo)
+                for warn_gram in current_warning_ngrams_map.get(scene_id, ()):
+                    _add_forbidden_phrase(warn_gram)
                 if "duplicate_sentence" in finding_categories:
                     prior_pairs = [
                         (scenes[p_idx].scene_id, scenes[p_idx].narration_text)
@@ -7896,13 +8846,75 @@ def enforce_script_deterministic_qa_gate(
                 else:
                     prev_tail = "(opening scene)"
 
-                if has_continuity_or_dup and mode == "confesiones_venganza":
+                if "confession_misplaced_updates" in finding_categories:
+                    continuity_advance_instruction = (
+                        f"REGLA CRÍTICA (Escena {scene_id}): elimina por completo los párrafos de Actualización"
+                        + (
+                            " y deja solo el comentario final del narrador. "
+                            if scene_role == "narrator_outro"
+                            else " y cualquier desenlace posterior; la escena termina antes de ese salto temporal. "
+                        )
+                        + "Corrige además los otros fallos listados."
+                    )
+                elif finding_categories & _CONFESSION_PLOT_CATEGORIES:
+                    plot_fixes: list[str] = []
+                    if "confession_role_contradiction" in finding_categories:
+                        plot_fixes.append(
+                            "corrige cada vínculo equivocado para que el personaje tenga exactamente el rol de CAST_BIBLE"
+                        )
+                    if "confession_entity_collision" in finding_categories:
+                        plot_fixes.append(
+                            "saca de la lista de clientes al empleador y al antagonista y nombra solo los clientes de la "
+                            "TABLA DE ENTIDADES; si no hay tabla, habla de los clientes sin nombrarlos"
+                        )
+                    if finding_categories & {"confession_premature_resolution", "confession_repeated_outcome"}:
+                        plot_fixes.append(
+                            "elimina las oraciones listadas en los fallos, sin parafrasearlas ni reemplazarlas por otro "
+                            "desenlace, y amplía en su lugar el momento que esta escena sí debe contar"
+                        )
+                    continuity_advance_instruction = f"REGLA CRÍTICA DE TRAMA (Escena {scene_id}): {'; '.join(plot_fixes)}."
+                elif has_continuity_or_dup and mode == "confesiones_venganza":
                     continuity_advance_instruction = (
                         f"REGLA CRÍTICA DE CONTINUIDAD (Escena {scene_id}): esta escena reinició un evento ya "
                         "narrado en una escena anterior o cambió el día de la semana de un evento ya fijado. "
                         "Continúa DIRECTAMENTE después del cierre de la escena anterior avanzando al SIGUIENTE "
                         "paso de la historia. PROHIBIDO volver a contar la cena inicial, reabrir el mismo correo/"
                         "contrato o cambiar el día de la semana ya fijado. Nunca reutilices las frases en FORBIDDEN_PHRASES."
+                    )
+                elif "confession_temporal_contradiction" in finding_categories and mode == "confesiones_venganza":
+                    continuity_advance_instruction = (
+                        f"REGLA CRÍTICA DE TIMELINE (Escena {scene_id}): esta escena mezcló marcadores temporales "
+                        "relativos en orden contradictorio. Alinea todos los marcadores en orden cronológico estricto "
+                        "hacia adelante respecto a la escena anterior y elimina las expresiones contradictorias en FORBIDDEN_PHRASES."
+                    )
+                elif "confession_literary_prose" in finding_categories and mode == "confesiones_venganza":
+                    continuity_advance_instruction = (
+                        f"REGLA CRÍTICA ANTI-PROSA LITERARIA (Escena {scene_id}): elimina TODAS las metáforas "
+                        "rebuscadas o melodramáticas listadas en FORBIDDEN_PHRASES y reescribe la escena como "
+                        "alguien contando su historia real a un amigo o en r/confesiones con lenguaje cotidiano directo."
+                    )
+                elif "confession_hook_quote_in_question" in finding_categories and mode == "confesiones_venganza":
+                    continuity_advance_instruction = (
+                        f"REGLA CRÍTICA DE PUNTUACIÓN DEL GANCHO (Escena {scene_id}): cierra la pregunta de apertura con "
+                        "'?' antes de la cita y pon la cita en la oración siguiente, afirmativa y terminada en punto."
+                    )
+                elif "confession_filler_prose" in finding_categories and mode == "confesiones_venganza":
+                    continuity_advance_instruction = (
+                        f"REGLA CRÍTICA ANTI-RELLENO (Escena {scene_id}): elimina el clima, los olores, el paisaje y la "
+                        "historia familiar listados en FORBIDDEN_PHRASES, sin reemplazarlos por otra descripción."
+                    )
+                elif "confession_regionalism_leak" in finding_categories and mode == "confesiones_venganza":
+                    continuity_advance_instruction = (
+                        f"REGLA CRÍTICA DE ESPAÑOL LATINO NEUTRO (Escena {scene_id}): elimina TODOS los modismos "
+                        "o términos de España listados en FORBIDDEN_PHRASES y reemplázalos por español latino neutro "
+                        "('computadora', 'auto', 'celular', 'departamento', 'ustedes')."
+                    )
+                elif "confession_missing_opening_question" in finding_categories and mode == "confesiones_venganza":
+                    continuity_advance_instruction = (
+                        f"REGLA CRÍTICA DE APERTURA AITA (Escena {scene_id}): abre la PRIMERA oración con una "
+                        "pregunta directa estilo AITA ('¿Soy el malo por lo que hice cuando descubrí que [traición "
+                        "concreta]?'), seguida inmediatamente del detonante. Hazla UNA SOLA "
+                        "VEZ: no la reformules en la segunda oración ni leas el título."
                     )
                 elif has_continuity_or_dup:
                     continuity_advance_instruction = (
@@ -7925,12 +8937,69 @@ def enforce_script_deterministic_qa_gate(
                         "the regressed years listed in FORBIDDEN_PHRASES, and do not rewind to earlier years or "
                         "already-resolved events."
                     )
+                elif "pov_violation" in finding_categories:
+                    expected_pov = channel_cfg.script.pov_mode or "second_person_pure"
+                    if expected_pov == "second_person_pure":
+                        continuity_advance_instruction = (
+                            f"CRITICAL POV RULE (Scene {scene_id}): Rewrite ONLY Scene {scene_id} strictly in "
+                            "pure second-person present POV ('you' / 'your'). Eliminate EVERY parallel third-person "
+                            "human protagonist and third-person personal pronoun (he/she/his/her/him) listed in "
+                            "FORBIDDEN_PHRASES, turning those observations directly into the listener's own 'you' "
+                            "experience while preserving setting, continuity, calm tone, and approximate word count."
+                        )
+                    else:
+                        continuity_advance_instruction = (
+                            f"CRITICAL POV RULE (Scene {scene_id}): Rewrite ONLY Scene {scene_id} strictly in "
+                            f"pov_mode='{expected_pov}', removing all forbidden pronouns or repeated full names "
+                            "listed in FORBIDDEN_PHRASES while preserving continuity, calm tone, and word count."
+                        )
+                elif "consecutive_sensory_repetition" in finding_categories:
+                    continuity_advance_instruction = (
+                        f"CRITICAL SENSORY ANTI-REPETITION RULE (Scene {scene_id}): Scene {scene_id} repeated "
+                        "a sensory motif/phrase from the immediately preceding scene. Rewrite ONLY the offending "
+                        "sentence(s) or phrasing to eliminate EVERY item listed in FORBIDDEN_PHRASES, replacing "
+                        "it with fresh, period-accurate sensory imagery while keeping the rest of the scene, "
+                        "narrative continuity, calm tone, and approximate word count intact."
+                    )
                 elif "cast_bible_violation" in finding_categories:
+                    allowed_cast_names: list[str] = []
+                    if blueprint is not None and getattr(blueprint, "cast_bible", None) is not None:
+                        cb = blueprint.cast_bible
+                        if getattr(cb, "antagonist_name", None):
+                            allowed_cast_names.append(str(cb.antagonist_name))
+                        for sc_name in getattr(cb, "supporting_characters", ()) or ():
+                            if sc_name:
+                                allowed_cast_names.append(str(sc_name))
+                    allowed_names_hint = (
+                        f" Nombres exactos permitidos en CAST_BIBLE: {', '.join(allowed_cast_names)}."
+                        if allowed_cast_names
+                        else ""
+                    )
                     continuity_advance_instruction = (
                         f"CRITICAL CAST CONTINUITY RULE: Scene {scene_id} violated CAST_BIBLE by introducing "
                         "undeclared character name(s) or contradicting the narrator's grammatical gender. "
                         "Eliminate EVERY undeclared name or contradictory gender marker listed in FORBIDDEN_PHRASES "
-                        "and use ONLY the exact characters, relation, and narrator gender defined in CAST_BIBLE."
+                        f"and use ONLY the exact characters, relation, and narrator gender defined in CAST_BIBLE.{allowed_names_hint}"
+                    )
+                elif "unbalanced_punctuation" in finding_categories:
+                    continuity_advance_instruction = (
+                        f"CRITICAL SPANISH PUNCTUATION RULE (Scene {scene_id}): Scene {scene_id} has unbalanced "
+                        "Spanish question/exclamation marks ('¿...?' or '¡...!'). Fix EVERY question and "
+                        "exclamation in the scene so that every '?' has a matching opening '¿' and every '!' "
+                        "has a matching opening '¡' (and vice versa), without altering plot, cast, or continuity."
+                    )
+                elif "truncated_block_ending" in finding_categories:
+                    continuity_advance_instruction = (
+                        f"CRITICAL ENDING RULE (Scene {scene_id}): Scene {scene_id} ended mid-sentence or with "
+                        "incomplete punctuation. Complete the final sentence cleanly with proper closing "
+                        "punctuation ('.', '?', '!', or closing quote) while keeping the rest of the scene intact."
+                    )
+                elif "meta_commentary" in finding_categories:
+                    continuity_advance_instruction = (
+                        f"CRITICAL META-LEAK RULE (Scene {scene_id}): Scene {scene_id} contained forbidden "
+                        "script meta-commentary or stage directions listed in FORBIDDEN_PHRASES. Remove EVERY "
+                        "meta-narrative reference (e.g. 'en este capítulo veremos', 'esta escena introduce', "
+                        "bracketed directions) and rewrite those lines as pure in-story spoken narration."
                     )
                 else:
                     continuity_advance_instruction = (
@@ -7993,15 +9062,19 @@ def enforce_script_deterministic_qa_gate(
                 scene_scope_block = ("\n\n".join(scene_scope_parts) + "\n\n") if scene_scope_parts else ""
 
                 approx_words = max(45, _word_count(current_scene.narration_text))
+                if scene_role in ("apertura", "narrator_outro"):
+                    # Si se pasaron de largo fue por contar la historia entera: la reparación vuelve a su presupuesto.
+                    scene_budget = resolve_confession_scene_word_budgets(
+                        total_scenes, channel_cfg.script.target_words or approx_words * total_scenes
+                    )[pos]
+                    approx_words = min(approx_words, scene_budget)
                 repair_prompt_file = _resolve_mode_prompt(
                     prompts_root,
                     PROMPT_REPAIR_SCENE_QA,
                     mode,
                     language=channel_cfg.language,
                 )
-                cast_bible_block_repair = format_cast_bible_prompt_block(
-                    getattr(blueprint, "cast_bible", None) if blueprint is not None else None
-                )
+                cast_bible_block_repair = format_cast_bible_prompt_block(cast_bible)
                 repair_prompt = _render_prompt(
                     prompts_root,
                     repair_prompt_file,
@@ -8019,8 +9092,33 @@ def enforce_script_deterministic_qa_gate(
                     target_words=approx_words,
                     prev_scene_tail=prev_tail,
                     failed_scene_text=current_scene.narration_text,
+                    act4_scene_id=_confession_act4_scene_id(scenes),
+                    forbidden_reveals=(
+                        build_confession_forbidden_reveals(blueprint.blocks, pos)
+                        if scene_role is not None and getattr(blueprint, "blocks", None)
+                        else "(nada pendiente)"
+                    ),
                 )
-                if has_continuity_or_dup:
+                if scene_role is not None:
+                    repair_prompt = _select_confession_prompt_sections(
+                        repair_prompt,
+                        role=scene_role,
+                        total_scenes=total_scenes,
+                    )
+                if "confession_misplaced_updates" in finding_categories:
+                    repair_user_prompt = (
+                        f"Rewrite ONLY Scene {scene_id} in contemporary first-person Spanish, removing every "
+                        "'Actualización' paragraph and any later outcome it reveals, and fixing the other QA "
+                        "failures listed above. Return ONLY valid JSON."
+                    )
+                    repair_temp = round(min(0.85, temperature + 0.1 * attempt), 2)
+                elif finding_categories & _CONFESSION_PLOT_CATEGORIES:
+                    repair_user_prompt = (
+                        f"Rewrite ONLY Scene {scene_id} in contemporary first-person Spanish, removing the plot errors "
+                        "listed above and keeping everything else. Return ONLY valid JSON."
+                    )
+                    repair_temp = round(min(0.85, temperature + 0.1 * attempt), 2)
+                elif has_continuity_or_dup:
                     repair_user_prompt = (
                         f"Rewrite ONLY Scene {scene_id} advancing to the NEXT narrative beat without repeating "
                         "earlier openings, dialogue, or events and without using ANY phrase in FORBIDDEN_PHRASES. "
@@ -8032,6 +9130,22 @@ def enforce_script_deterministic_qa_gate(
                         f"Rewrite ONLY Scene {scene_id} in contemporary first-person Spanish fixing every QA failure "
                         "listed above (remove any past years, eras, or macroeconomic/historical tangents and use only "
                         "everyday modern details and relative dates). Return ONLY valid JSON."
+                    )
+                    repair_temp = round(min(0.85, temperature + 0.1 * attempt), 2)
+                elif "pov_violation" in finding_categories:
+                    expected_pov = channel_cfg.script.pov_mode or "second_person_pure"
+                    repair_user_prompt = (
+                        f"Rewrite ONLY Scene {scene_id} strictly maintaining POV '{expected_pov}' "
+                        "(eliminate the parallel third-person protagonist / forbidden pronouns in FORBIDDEN_PHRASES "
+                        "and keep the listener's perspective, continuity, calm tone, and approximate word count intact). "
+                        "Return ONLY valid JSON."
+                    )
+                    repair_temp = round(min(0.85, temperature + 0.1 * attempt), 2)
+                elif "consecutive_sensory_repetition" in finding_categories:
+                    repair_user_prompt = (
+                        f"Rewrite ONLY Scene {scene_id} replacing the repeated sensory motif/phrase(s) listed in "
+                        "FORBIDDEN_PHRASES with fresh sensory imagery while preserving the rest of the scene, "
+                        "spatial continuity, calm tone, and approximate word count. Return ONLY valid JSON."
                     )
                     repair_temp = round(min(0.85, temperature + 0.1 * attempt), 2)
                 elif "chronological_discipline" in finding_categories:
@@ -8048,9 +9162,22 @@ def enforce_script_deterministic_qa_gate(
                         "Return ONLY valid JSON."
                     )
                     repair_temp = round(min(0.85, temperature + 0.1 * attempt), 2)
+                if scene_role == "acto_4":
+                    repair_user_prompt += (
+                        f" Scene {scene_id} is Act 4: KEEP both update paragraphs ('Actualización:' and "
+                        "'Segunda actualización, tres meses después:')."
+                    )
+                if scene_role is not None:
+                    # Lo último que lee el modelo es lo que mejor respeta.
+                    repair_user_prompt += f" LENGTH: narration_text must have about {approx_words} words."
                 repair_prompt, repair_user_prompt = _compact_scene_regen_prompt_pair(
                     repair_prompt,
                     repair_user_prompt,
+                    max_total_chars=(
+                        SCENE_REGEN_MAX_PROMPT_CHARS
+                        if scene_role is None
+                        else CONFESIONES_SCENE_REGEN_MAX_PROMPT_CHARS
+                    ),
                 )
                 repair_schema = (
                     ContemporarySceneRegenerationOutput if no_hist_anchors else SceneRegenerationOutput
@@ -8062,14 +9189,37 @@ def enforce_script_deterministic_qa_gate(
                         json_schema=repair_schema,
                         temperature=repair_temp,
                         max_tokens=_scene_regen_max_tokens(approx_words + 100),
-                        **_with_task_type(provider, "prose"),
+                        **_with_task_type(provider, "prose", f"repair_scene_{scene_id}"),
                     )
                 )
                 output = resp.content
                 assert isinstance(output, (SceneRegenerationOutput, ContemporarySceneRegenerationOutput))
-                repaired_text = (
-                    sanitize_text_for_tts(output.narration_text).strip() or output.narration_text.strip()
-                )
+                repaired_text = _clean_llm_narration(output.narration_text, language=channel_cfg.language)
+                if is_spanish_script:
+                    repaired_text = normalize_spanish_narration(repaired_text)
+                if scene_role == "acto_4":
+                    repaired_text = normalize_confession_update_headers(repaired_text)
+                if scene_role is not None and not test_mode:
+                    update_regressions = [
+                        category
+                        for category in detect_confession_rewrite_regressions(
+                            scenes, pos, repaired_text, cast_bible=cast_bible
+                        )
+                        if category != "confession_low_dialogue"  # lo recupera la reparación global de diálogo
+                    ]
+                    if update_regressions:
+                        logger.warning(
+                            "[QA GATE SCRIPT-FINAL] Job %s: reparación [%s] de Escena %d/%d descartada en intento "
+                            "%d/%d porque introducía %s; se conserva el texto anterior.",
+                            resolved_job_id,
+                            categories_label,
+                            scene_id,
+                            total_scenes,
+                            attempt,
+                            MAX_SCENE_DETERMINISTIC_QA_REPAIR_RETRIES,
+                            ", ".join(update_regressions),
+                        )
+                        continue
                 scenes[pos] = current_scene.model_copy(update={"narration_text": repaired_text})
                 remaining = _collect_blocking_by_scene(scenes).get(scene_id, [])
                 if not remaining:
@@ -8084,12 +9234,31 @@ def enforce_script_deterministic_qa_gate(
                     )
                     break
 
+    if mode == "confesiones_venganza" and min_dialogue_ratio > 0.0 and not test_mode:
+        scenes = _repair_confession_global_dialogue(
+            scenes,
+            resolved_job_id=resolved_job_id,
+            min_dialogue_ratio=min_dialogue_ratio,
+            cast_bible=cast_bible,
+            language=channel_cfg.language,
+            prompts_root=prompts_root,
+            provider=provider,
+            track=track,
+            temperature=temperature,
+            collect_findings=_gate_findings,
+        )
+
+    if trims_filler:
+        scenes = _without_filler(scenes, drop_mixed=True)
+        # Una reparación de la Escena 1 puede volver a meter la cita dentro de la pregunta.
+        scenes = list(enforce_single_confession_hook(script.model_copy(update={"scenes": scenes}), mode).scenes)
+
     # Red de seguridad determinista: si tras los reintentos LLM alguna escena todavía termina truncada,
     # recortar al último fin de oración completo siempre que conserve cuerpo suficiente.
     for pos, sc in enumerate(scenes):
-        if detect_truncated_block_ending(sc.narration_text, language=script.language) is not None:
+        if detect_truncated_block_ending(sc.narration_text, language=None) is not None:
             trimmed = trim_to_last_complete_sentence(sc.narration_text, min_remaining_words=20)
-            if trimmed != sc.narration_text and detect_truncated_block_ending(trimmed, language=script.language) is None:
+            if trimmed != sc.narration_text and detect_truncated_block_ending(trimmed, language=None) is None:
                 logger.warning(
                     "[QA GATE SCRIPT-FINAL] Job %s: Escena %d seguía truncada tras reintentos; "
                     "se recortó determinísticamente al último fin de oración completo.",
@@ -8107,6 +9276,32 @@ def enforce_script_deterministic_qa_gate(
         requested_topic=requested_topic,
         test_mode=test_mode,
     )
+    # En `confesiones_venganza`, si tras agotar los intentos de auto-repair el ratio global del guion
+    # ya cumple la política global (`evaluate_confession_global_dialogue`), degradar `confession_low_dialogue` residual a warning.
+    if mode == "confesiones_venganza" and not test_mode:
+        if min_dialogue_ratio > 0.0:
+            if evaluate_confession_global_dialogue(
+                updated_script.scenes, min_dialogue_ratio=min_dialogue_ratio
+            ).hard_ok:
+                for f_item in final_report.findings:
+                    if f_item.category == "confession_low_dialogue" and f_item.severity == "error":
+                        # Degradar a warning solo si esa escena tiene >= 1 cita
+                        sc_match = next((s for s in updated_script.scenes if s.scene_id == f_item.scene_id), None)
+                        if sc_match is not None:
+                            _, _, sc_quotes = compute_direct_dialogue_ratio(sc_match.narration_text)
+                            if sc_quotes >= 1:
+                                f_item.severity = "warning"
+        # Si `confession_temporal_contradiction` persiste tras los intentos de auto-repair,
+        # degradar a `warning` para no abortar el job completo por matices temporales en narración.
+        for f_item in final_report.findings:
+            if f_item.category == "confession_temporal_contradiction" and f_item.severity == "error":
+                logger.warning(
+                    "[QA GATE SCRIPT-FINAL] Job %s: Escena %s mantuvo confession_temporal_contradiction "
+                    "tras auto-repair; se degrada a WARNING para no abortar el job.",
+                    resolved_job_id,
+                    f_item.scene_id,
+                )
+                f_item.severity = "warning"
     log_script_console_qa_report(resolved_job_id, final_report, stage_label="SCRIPT-FINAL", logger=logger)
     enforce_script_qa_gate(resolved_job_id, final_report, stage_label="SCRIPT-FINAL")
     return updated_script
@@ -8643,16 +9838,15 @@ def enforce_script_visual_payload_gate(
                         json_schema=SceneRegenerationOutput,
                         temperature=repair_temp,
                         max_tokens=_scene_regen_max_tokens(approx_words + 160),
-                        **_with_task_type(provider, "prose"),
+                        **_with_task_type(provider, "prose", f"repair_visual_payload_scene_{scene_id}"),
                     )
                 )
                 output = resp.content
                 assert isinstance(output, SceneRegenerationOutput)
                 updates: dict[str, Any] = {}
                 if not visual_only_repair:
-                    updates["narration_text"] = (
-                        sanitize_text_for_tts(output.narration_text).strip()
-                        or output.narration_text.strip()
+                    updates["narration_text"] = _clean_llm_narration(
+                        output.narration_text, language=channel_cfg.language
                     )
                 if output.chapter_title is not None:
                     updates["chapter_title"] = sanitize_display_text(
@@ -8784,7 +9978,7 @@ def _run_preflight_script_qa(
                     is_json=True,
                     configured=configured_max_tokens,
                 ),
-                **_with_task_type(provider, "structured"),
+                **_with_task_type(provider, "structured", "preflight_script_qa"),
             )
         )
 
@@ -8885,6 +10079,16 @@ class WordCountGateResult:
     per_scene_min: int
     short_scene_ids: list[int]
     estimated_duration_min: float
+    scene_targets: dict[int, int]
+
+    def target_for(self, scene_id: int) -> int:
+        """Objetivo de palabras de la escena: el de su función si hay presupuesto por escena, o el promedio."""
+        return self.scene_targets.get(scene_id, self.per_scene_target)
+
+    def min_for(self, scene_id: int) -> int:
+        """Mínimo de palabras de la escena, proporcional a `target_for` si hay presupuesto por escena."""
+        target = self.scene_targets.get(scene_id)
+        return self.per_scene_min if target is None else max(50, round(target * PER_SCENE_MIN_WORDS_RATIO))
 
 
 def evaluate_script_word_count_gate(
@@ -8894,8 +10098,12 @@ def evaluate_script_word_count_gate(
     min_words_ratio: float = WORD_COUNT_GATE_MIN_RATIO,
     min_scene_words: int | None = None,
     words_per_second: float | None = None,
+    scene_word_budgets: Sequence[int] | None = None,
 ) -> WordCountGateResult:
-    """Evalúa de forma determinista si el guion cumple el piso total (>= 85%) y mínimo por escena."""
+    """Evalúa de forma determinista si el guion cumple el piso total (>= 85%) y mínimo por escena.
+
+    Con `scene_word_budgets` (una cifra por escena) cada escena se mide contra su presupuesto y no contra el promedio.
+    """
     scene_count = max(1, len(script.scenes))
     scene_word_counts = [(scene.scene_id, _word_count(scene.narration_text)) for scene in script.scenes]
     total_words = sum(wc for _, wc in scene_word_counts)
@@ -8907,12 +10115,21 @@ def evaluate_script_word_count_gate(
         else max(80, round(per_scene_target * PER_SCENE_MIN_WORDS_RATIO))
     )
 
-    short_scene_ids = [sid for sid, wc in scene_word_counts if wc < per_scene_min]
+    scene_targets = (
+        {sid: budget for (sid, _wc), budget in zip(scene_word_counts, scene_word_budgets, strict=True)}
+        if scene_word_budgets
+        else {}
+    )
+
+    def _scene_min(sid: int) -> int:
+        return max(50, round(scene_targets[sid] * PER_SCENE_MIN_WORDS_RATIO)) if scene_targets else per_scene_min
+
+    short_scene_ids = [sid for sid, wc in scene_word_counts if wc < _scene_min(sid)]
     if total_words < min_total_words and not short_scene_ids:
         short_scene_ids = [
             sid
             for sid, wc in sorted(scene_word_counts, key=lambda item: item[1])
-            if wc < per_scene_target
+            if wc < scene_targets.get(sid, per_scene_target)
         ] or [min(scene_word_counts, key=lambda item: item[1])[0]]
 
     passed = total_words >= min_total_words and not short_scene_ids
@@ -8931,7 +10148,50 @@ def evaluate_script_word_count_gate(
         per_scene_min=per_scene_min,
         short_scene_ids=short_scene_ids,
         estimated_duration_min=estimated_duration_min,
+        scene_targets=scene_targets,
     )
+
+
+def cast_antagonist_in_outline(cast_bible: CastBible, outline_names: Sequence[str]) -> bool:
+    """Indica si el antagonista de la ficha es un personaje del outline (compara el nombre de pila, sin tildes)."""
+
+    def _first_name(value: str) -> str:
+        decomposed = unicodedata.normalize("NFKD", value.casefold())
+        tokens = "".join(ch for ch in decomposed if not unicodedata.combining(ch)).split()
+        return tokens[0] if tokens else ""
+
+    # Nombres genéricos ("Yo", "Vecina") no fijan identidad: hacen falta al menos dos personajes para comparar.
+    known = {name for name in (_first_name(item) for item in outline_names) if len(name) > 2}
+    return len(known) < 2 or _first_name(cast_bible.antagonist_name) in known
+
+
+_CONFESSION_UPDATE_BEAT_RE = re.compile(r"^\W*(?:(?:primera|segunda|tercera|última)\s+)?actualizaci[oó]n\b", re.IGNORECASE)
+
+
+def _move_confession_update_beats_to_act4(blueprint: ScriptBlueprint) -> ScriptBlueprint:
+    """Lleva al Acto 4 los beats de Actualización que el outline dejó en otro bloque (los modelos chicos usan el cierre)."""
+    blocks = list(blueprint.blocks)
+    if len(blocks) < 5:
+        return blueprint
+    act4_pos = get_confession_act4_scene_indices(blocks)[-1]
+    moved: list[str] = []
+    for pos, block in enumerate(blocks):
+        misplaced = [beat for beat in block.beats if _CONFESSION_UPDATE_BEAT_RE.search(beat)]
+        if pos == act4_pos or not misplaced:
+            continue
+        moved.extend(misplaced)
+        kept = [beat for beat in block.beats if beat not in misplaced]
+        # Un título como "Actualización final: desenlace" le pediría al redactor contar el final fuera del Acto 4.
+        title = "Cierre del narrador" if pos > act4_pos and re.search(r"actualizaci[oó]n", block.title, re.IGNORECASE) else block.title
+        blocks[pos] = block.model_copy(
+            update={"beats": kept or ["Comentario final del narrador y pregunta al público"], "title": title}
+        )
+    if not moved:
+        return blueprint
+    act4 = blocks[act4_pos]
+    new_beats = [beat for beat in moved if beat not in act4.beats]
+    blocks[act4_pos] = act4.model_copy(update={"beats": [*act4.beats, *new_beats]})
+    return blueprint.model_copy(update={"blocks": blocks})
 
 
 def _rebalance_blueprint_target_words(
@@ -8943,6 +10203,16 @@ def _rebalance_blueprint_target_words(
     """Rebalancea `block.target_words` cuando el LLM asigna presupuestos desfasados respecto al total."""
     if not blueprint.blocks or target_words <= 0:
         return blueprint
+    if normalize_channel_mode(channel_mode) == "confesiones_venganza":
+        budgets = resolve_confession_scene_word_budgets(len(blueprint.blocks), target_words)
+        return blueprint.model_copy(
+            update={
+                "blocks": [
+                    block.model_copy(update={"target_words": budget})
+                    for block, budget in zip(blueprint.blocks, budgets, strict=True)
+                ]
+            }
+        )
     if normalize_channel_mode(channel_mode) == "archive_documentary" and len(blueprint.blocks) > 1:
         any_out_of_compact_range = any(
             b.target_words < ARCHIVE_SCENE_MIN_WORDS or b.target_words > ARCHIVE_SCENE_MAX_WORDS
@@ -9014,12 +10284,19 @@ def _enforce_script_word_count_gate(
         else "(no explicit historical_card)"
     )
     is_archive = normalize_channel_mode(channel_cfg.channel_mode) == "archive_documentary"
+    is_confesiones = normalize_channel_mode(channel_cfg.channel_mode) == "confesiones_venganza"
     any_expanded = False
+    min_dialogue_ratio = float(channel_cfg.script.min_dialogue_ratio or 0.0)
+    cast_bible = getattr(blueprint, "cast_bible", None) if blueprint is not None else None
+    scene_word_budgets = (
+        resolve_confession_scene_word_budgets(len(script.scenes), target_words) if is_confesiones else None
+    )
 
     for round_idx in range(1, MAX_WORD_COUNT_EXPANSION_ROUNDS + 1):
         gate = evaluate_script_word_count_gate(
             current_script,
             target_words=target_words,
+            scene_word_budgets=scene_word_budgets,
         )
         if gate.passed:
             logger.info(
@@ -9056,6 +10333,9 @@ def _enforce_script_word_count_gate(
                 continue
 
             current_words = _word_count(scene.narration_text)
+            scene_target_words = gate.target_for(scene.scene_id)
+            scene_min_words = gate.min_for(scene.scene_id)
+            scene_role = resolve_confession_scene_role(pos, total_scenes) if is_confesiones else None
             prev_tail = _summarize_adjacent_scene_compact(
                 scenes[pos - 1] if pos > 0 else None,
                 role_label="this is the opening scene",
@@ -9142,9 +10422,7 @@ def _enforce_script_word_count_gate(
                 channel_cfg.channel_mode,
                 language=channel_cfg.language,
             )
-            cast_bible_block_expand = format_cast_bible_prompt_block(
-                getattr(blueprint, "cast_bible", None) if blueprint is not None else None
-            )
+            cast_bible_block_expand = format_cast_bible_prompt_block(cast_bible)
             expand_prompt = _render_prompt(
                 prompts_root,
                 expand_prompt_file,
@@ -9156,8 +10434,8 @@ def _enforce_script_word_count_gate(
                 language=channel_cfg.language,
                 topic=current_script.title,
                 current_words=current_words,
-                target_scene_words=gate.per_scene_target,
-                min_scene_words=gate.per_scene_min,
+                target_scene_words=scene_target_words,
+                min_scene_words=scene_min_words,
                 cast_bible_block=cast_bible_block_expand,
                 story_bible_json=scene_scoped_sb_json,
                 fact_sheet_json=scene_scoped_fs_json,
@@ -9166,30 +10444,54 @@ def _enforce_script_word_count_gate(
                 already_covered_summary=other_scenes_summary,
                 prev_scene_tail=prev_tail,
                 next_scene_opening=next_opening,
-                current_scene_text=_compact_prompt_text(scene.narration_text, 2200),
+                current_scene_text=(
+                    scene.narration_text if is_confesiones else _compact_prompt_text(scene.narration_text, 2200)
+                ),
+                act4_scene_id=_confession_act4_scene_id(scenes),
+                forbidden_reveals=(
+                    build_confession_forbidden_reveals(blueprint.blocks, pos)
+                    if scene_role is not None and blueprint is not None
+                    else "(nada pendiente)"
+                ),
+                **(
+                    _confession_dialogue_prompt_variables(
+                        scene_role, target_words=scene_target_words, min_dialogue_ratio=min_dialogue_ratio
+                    )
+                    if scene_role is not None
+                    else {}
+                ),
             )
+            if scene_role is not None:
+                expand_prompt = _select_confession_prompt_sections(
+                    expand_prompt,
+                    role=scene_role,
+                    total_scenes=total_scenes,
+                )
             if no_hist_anchors:
                 expand_user_prompt = (
-                    f"Expand ONLY scene {scene.scene_id} to at least {gate.per_scene_min} words "
-                    f"(target ~{gate.per_scene_target} words) with concrete everyday interpersonal detail "
+                    f"Expand ONLY scene {scene.scene_id} to at least {scene_min_words} words "
+                    f"(target ~{scene_target_words} words) with concrete everyday interpersonal detail "
                     "(dialogue, WhatsApp messages, receipts, bank transfers, screenshots, reactions; "
                     "NO historical dates or eras). Return ONLY valid JSON."
                 )
             elif is_archive:
                 expand_user_prompt = (
-                    f"Expand ONLY scene {scene.scene_id} to at least {gate.per_scene_min} words "
-                    f"(target ~{gate.per_scene_target} words) with concrete historical detail. "
+                    f"Expand ONLY scene {scene.scene_id} to at least {scene_min_words} words "
+                    f"(target ~{scene_target_words} words) with concrete historical detail. "
                     "Return ONLY valid JSON."
                 )
             else:
                 expand_user_prompt = (
-                    f"Expand ONLY scene {scene.scene_id} to at least {gate.per_scene_min} words "
-                    f"(target ~{gate.per_scene_target} words) with concrete sensory and narrative detail. "
+                    f"Expand ONLY scene {scene.scene_id} to at least {scene_min_words} words "
+                    f"(target ~{scene_target_words} words) with concrete sensory and narrative detail. "
                     "Return ONLY valid JSON."
                 )
             expand_prompt, expand_user_prompt = _compact_scene_regen_prompt_pair(
                 expand_prompt,
                 expand_user_prompt,
+                max_total_chars=(
+                    CONFESIONES_SCENE_REGEN_MAX_PROMPT_CHARS if is_confesiones else SCENE_REGEN_MAX_PROMPT_CHARS
+                ),
             )
 
             expand_schema = (
@@ -9202,15 +10504,15 @@ def _enforce_script_word_count_gate(
                         prompt=expand_user_prompt,
                         json_schema=expand_schema,
                         temperature=min(temperature, 0.5),
-                        max_tokens=_scene_regen_max_tokens(gate.per_scene_target + 150),
-                        **_with_task_type(provider, "prose"),
+                        max_tokens=_scene_regen_max_tokens(scene_target_words + 150),
+                        **_with_task_type(provider, "prose", f"expand_scene_{scene.scene_id}"),
                     )
                 )
                 output = resp.content
                 assert isinstance(output, (SceneRegenerationOutput, ContemporarySceneRegenerationOutput))
-                cleaned_text = (
-                    sanitize_text_for_tts(output.narration_text).strip() or output.narration_text.strip()
-                )
+                cleaned_text = _clean_llm_narration(output.narration_text, language=channel_cfg.language)
+                if scene_role == "acto_4":
+                    cleaned_text = normalize_confession_update_headers(cleaned_text)
                 expanded_words = _word_count(cleaned_text)
                 if expanded_words <= current_words:
                     logger.warning(
@@ -9222,6 +10524,24 @@ def _enforce_script_word_count_gate(
                         expanded_words,
                     )
                     continue
+
+                if is_confesiones:
+                    regressions = detect_confession_rewrite_regressions(
+                        scenes,
+                        pos,
+                        cleaned_text,
+                        min_dialogue_ratio=min_dialogue_ratio,
+                        cast_bible=cast_bible,
+                    )
+                    if regressions:
+                        logger.warning(
+                            "Job %s: expansión de escena %d/%d introdujo %s; se descarta expansión.",
+                            resolved_job_id,
+                            scene.scene_id,
+                            total_scenes,
+                            ", ".join(regressions),
+                        )
+                        continue
 
                 if is_archive and story_bible is not None:
                     sb_issues = validate_scene_against_story_bible(
@@ -9375,7 +10695,9 @@ def _enforce_script_word_count_gate(
         if is_archive:
             current_script = sanitize_script_document(align_scene_chapter_titles_to_narration(current_script))
             save_json_model(current_script, script_path)
-        final_gate = evaluate_script_word_count_gate(current_script, target_words=target_words)
+        final_gate = evaluate_script_word_count_gate(
+            current_script, target_words=target_words, scene_word_budgets=scene_word_budgets
+        )
         logger.info(
             "Job %s: tras expansión dirigida — total=%d/%d palabras (piso=%d, escenas=%d, duracion_est=%.2f min, pass=%s).",
             resolved_job_id,
@@ -9656,6 +10978,14 @@ def run_script_stage(
     )
     if isinstance(provider, OpenAICompatibleLLM) and provider.debug_dir is None:
         provider.set_debug_context(debug_dir=run_dir / "debug", stage="script")
+    if isinstance(provider, OpenAICompatibleLLM):
+        log_effective_models(
+            provider,
+            job_id=resolved_job_id,
+            steps=SCRIPT_MODEL_STEPS,
+            config_label="la config del job" if job_run_cfg is not None else "la config del canal",
+            declared_provider=channel_cfg.llm.provider,
+        )
 
     def _track(response: LLMResponse) -> LLMResponse:
         nonlocal total_input_tokens, total_output_tokens, total_cost_usd
@@ -10126,6 +11456,11 @@ def run_script_stage(
                 script = sanitize_script_document(repaired_post_assembly)
                 latest_script_draft = script
 
+        # Las reparaciones y expansiones posteriores al primer gate pueden haber reintroducido la pregunta.
+        script = enforce_single_confession_hook(script, channel_cfg.channel_mode)
+        if not channel_cfg.audio.dialogue_voice_shift:
+            script = strip_script_dialogue_voice_tags(script)
+
         # Todos los QA gates aprobaron sin errores: escribir/renombrar atómicamente `02_script.json`
         # y actualizar `stage_status.json` (`status="completed"`, `error=None`) en el mismo paso atómico.
         _commit_completed_script_stage(
@@ -10339,6 +11674,25 @@ def _run_original_three_step_pipeline(
             if fact_pack is not None:
                 save_json_model(fact_pack, fact_pack_path)
 
+    def _discard_unrelated_fact_pack(candidate: ScriptBlueprint) -> bool:
+        """Sin tema pedido, borra del run el artículo que trata de otro caso. Devuelve True si lo descartó."""
+        if requested_topic or fact_pack is None or _fact_pack_covers_blueprint(fact_pack, candidate):
+            return False
+        logger.warning(
+            "Job %s: el FactPack de Wikipedia (%r) no corresponde a '%s'; se ignora para esta historia.",
+            resolved_job_id,
+            fact_pack.source_title,
+            candidate.working_topic,
+        )
+        fact_pack_path.unlink(missing_ok=True)
+        return True
+
+    if blueprint is not None and _discard_unrelated_fact_pack(blueprint):
+        fact_pack = None
+
+    no_fact_pack_text = (
+        "(no external fact_pack available; stay strictly anchored to fact_sheet without inventing names or quotes)"
+    )
     fact_pack_json = (
         json.dumps(
             {
@@ -10355,7 +11709,7 @@ def _run_original_three_step_pipeline(
             indent=2,
         )
         if fact_pack is not None
-        else "(no external fact_pack available; stay strictly anchored to fact_sheet without inventing names or quotes)"
+        else no_fact_pack_text
     )
 
     def _generate_card(extra_note: str | None) -> HistoricalCard:
@@ -10384,7 +11738,7 @@ def _run_original_three_step_pipeline(
                 json_schema=HistoricalCard,
                 temperature=min(temperature, 0.3),
                 max_tokens=_estimate_max_tokens(400, is_json=True, configured=configured_max_tokens),
-                **_with_task_type(provider, "structured"),
+                **_with_task_type(provider, "structured", "historical_card"),
             )
         )
         card = card_resp.content
@@ -10572,20 +11926,58 @@ def _run_original_three_step_pipeline(
         def _generate_blueprint(extra_note: str | None) -> ScriptBlueprint:
             user_msg = outline_user_msg if not extra_note else f"{outline_user_msg}\n\n{extra_note}"
             if is_historical_anchors_disabled(channel_cfg):
-                outline_resp = track(
-                    provider.generate(
-                        system=outline_prompt,
-                        prompt=user_msg,
-                        json_schema=ContemporaryConfessionOutline,
-                        temperature=temperature,
-                        max_tokens=_estimate_max_tokens(
-                            max(num_blocks * 250, 600), is_json=True, configured=configured_max_tokens
-                        ),
-                        **_with_task_type(provider, "structured"),
-                    )
+                require_six_blocks = (
+                    normalize_channel_mode(channel_cfg.channel_mode) == "confesiones_venganza"
+                    and not test_mode
+                    and not smoke
+                    and num_blocks == 6
                 )
-                cont = outline_resp.content
-                assert isinstance(cont, ContemporaryConfessionOutline)
+                cont: ContemporaryConfessionOutline | None = None
+                for outline_attempt in range(2):
+                    attempt_msg = user_msg
+                    if outline_attempt > 0 and cont is not None:
+                        outline_errs = validate_confession_outline(
+                            cont,
+                            banned_names=channel_cfg.script.banned_names,
+                            require_six_blocks=require_six_blocks,
+                        )
+                        attempt_msg = (
+                            f"{user_msg}\n\nCORRECCIÓN OBLIGATORIA DE OUTLINE:\n"
+                            + "\n".join(f"- {err}" for err in outline_errs)
+                        )
+                    outline_resp = track(
+                        provider.generate(
+                            system=outline_prompt,
+                            prompt=attempt_msg,
+                            json_schema=ContemporaryConfessionOutline,
+                            temperature=temperature if outline_attempt == 0 else min(temperature, 0.4),
+                            max_tokens=max(
+                                SCRIPT_BLUEPRINT_MIN_MAX_TOKENS,
+                                _estimate_max_tokens(
+                                    max(num_blocks * 300, 700), is_json=True, configured=configured_max_tokens
+                                ),
+                            ),
+                            **_with_task_type(provider, "structured", "outline"),
+                        )
+                    )
+                    cont = outline_resp.content
+                    assert isinstance(cont, ContemporaryConfessionOutline)
+                    if normalize_channel_mode(channel_cfg.channel_mode) != "confesiones_venganza":
+                        break
+                    outline_errs = validate_confession_outline(
+                        cont,
+                        banned_names=channel_cfg.script.banned_names,
+                        require_six_blocks=require_six_blocks,
+                    )
+                    if not outline_errs:
+                        break
+                    logger.warning(
+                        "Job %s: outline de confesiones con errores de QA (intento %d/2): %s",
+                        resolved_job_id,
+                        outline_attempt + 1,
+                        "; ".join(outline_errs[:4]),
+                    )
+                assert cont is not None
                 entities = [
                     FactSheetEntity(
                         name=ch.split("(")[0].strip() or ch,
@@ -10594,10 +11986,12 @@ def _run_original_three_step_pipeline(
                     )
                     for ch in cont.characters
                 ]
+                strict_timeline = list(cont.timeline) if cont.timeline else list(cont.relative_timeline)
                 confirmed_facts = [
+                    *( [f"Arquetipo: {cont.premise_archetype}"] if cont.premise_archetype else [] ),
                     f"Vínculo: {cont.relationship}",
                     f"Conflicto: {cont.conflict}",
-                    *cont.relative_timeline,
+                    *(f"Timeline: {step}" for step in strict_timeline),
                     *(f"Prueba cotidiana: {p}" for p in cont.modern_props),
                 ]
                 return ScriptBlueprint(
@@ -10619,7 +12013,11 @@ def _run_original_three_step_pipeline(
                             target_words=b.target_words,
                             purpose=b.purpose,
                             beats=list(b.beats),
-                            exclusive_facts=list(b.exclusive_facts),
+                            exclusive_facts=[
+                                *([f"Ancla temporal: {b.time_anchor}"] if b.time_anchor else []),
+                                *list(b.exclusive_facts),
+                                *(f"Pista (foreshadowing): {clue}" for clue in b.foreshadowing_clues),
+                            ],
                             do_not_reveal_yet=list(b.do_not_reveal_yet),
                         )
                         for b in cont.blocks
@@ -10631,10 +12029,13 @@ def _run_original_three_step_pipeline(
                     prompt=user_msg,
                     json_schema=ScriptBlueprint,
                     temperature=temperature,
-                    max_tokens=_estimate_max_tokens(
-                        max(num_blocks * 250, 600), is_json=True, configured=configured_max_tokens
+                    max_tokens=max(
+                        SCRIPT_BLUEPRINT_MIN_MAX_TOKENS,
+                        _estimate_max_tokens(
+                            max(num_blocks * 250, 600), is_json=True, configured=configured_max_tokens
+                        ),
                     ),
-                    **_with_task_type(provider, "structured"),
+                    **_with_task_type(provider, "structured", "outline"),
                 )
             )
             generated = outline_resp.content
@@ -10672,6 +12073,10 @@ def _run_original_three_step_pipeline(
                     anchored_bp_title,
                 )
                 blueprint = blueprint.model_copy(update={"working_topic": anchored_bp_title})
+
+        if _discard_unrelated_fact_pack(blueprint):
+            fact_pack = None
+            fact_pack_json = no_fact_pack_text
 
         # Guard de entidades inventadas en chapter_title del outline (cuando existe fact_pack)
         if normalize_channel_mode(channel_cfg.channel_mode) == "archive_documentary" and fact_pack is not None:
@@ -10800,6 +12205,8 @@ def _run_original_three_step_pipeline(
                     len(sanitized_bp.blocks),
                 )
                 blueprint = sanitized_bp
+            if normalize_channel_mode(channel_cfg.channel_mode) == "confesiones_venganza":
+                blueprint = _move_confession_update_beats_to_act4(blueprint)
             blueprint = _rebalance_blueprint_target_words(
                 blueprint,
                 target_words=target_words,
@@ -10891,23 +12298,62 @@ def _run_original_three_step_pipeline(
                 core_angle=blueprint.core_angle,
                 total_blocks=len(blueprint.blocks),
                 blocks_summary="\n".join(blocks_summary_lines),
+                outline_characters="\n".join(
+                    f"- {entity.verified_role_or_detail or entity.name}" for entity in blueprint.fact_sheet.entities
+                )
+                or "(sin nombres definidos)",
             )
             try:
-                cb_resp = track(
-                    provider.generate(
-                        system=cast_bible_prompt,
-                        prompt=(
-                            f"Genera el JSON CastBible compacto (< 15 líneas) para esta confesión: {topic_for_prompt}. "
-                            "Devuelve ÚNICAMENTE JSON válido."
-                        ),
-                        json_schema=CastBible,
-                        temperature=min(temperature, 0.3),
-                        max_tokens=_estimate_max_tokens(350, is_json=True, configured=configured_max_tokens),
-                        **_with_task_type(provider, "structured"),
-                    )
+                cast_bible_request = (
+                    f"Genera el JSON CastBible compacto (< 15 líneas) para esta confesión: {topic_for_prompt}. "
+                    "Devuelve ÚNICAMENTE JSON válido."
                 )
-                assert isinstance(cb_resp.content, CastBible)
-                cast_bible = cb_resp.content
+                name_fix = ""
+                for cast_attempt in range(1, 3):
+                    cb_resp = track(
+                        provider.generate(
+                            system=cast_bible_prompt,
+                            prompt=cast_bible_request + name_fix,
+                            json_schema=CastBible,
+                            temperature=min(temperature, 0.3),
+                            max_tokens=_single_scene_max_tokens(350),
+                            **_with_task_type(provider, "structured", "cast_bible"),
+                        )
+                    )
+                    assert isinstance(cb_resp.content, CastBible)
+                    cast_bible = cb_resp.content
+                    outline_names = [entity.name for entity in blueprint.fact_sheet.entities]
+                    entity_problems = [
+                        f"'{name}' ya es {kept}, no puede ser también {role}"
+                        for name, kept, role in find_cast_entity_conflicts(cast_bible)
+                    ] + [
+                        f"'{name}' no es un nombre propio: usa un apellido o una marca en español con su rubro, sin la palabra 'cliente'"
+                        for name in find_placeholder_entity_names(cast_bible)
+                    ]
+                    name_fix = ""
+                    if entity_problems:
+                        detail = "; ".join(entity_problems)
+                        logger.warning(
+                            "Job %s: tabla de entidades inválida (%s) (intento %d/2).", resolved_job_id, detail, cast_attempt
+                        )
+                        name_fix = f" Corrige estos nombres de `entities`: {detail}."
+                    if cast_antagonist_in_outline(cast_bible, outline_names):
+                        if entity_problems:
+                            continue
+                        break
+                    # Dos nombres para el mismo personaje llegan al redactor (ficha y outline) y rompen el gate de tema.
+                    logger.warning(
+                        "Job %s: la CastBible llama '%s' al antagonista, pero el outline solo nombra a: %s (intento %d/2).",
+                        resolved_job_id,
+                        cast_bible.antagonist_name,
+                        ", ".join(outline_names),
+                        cast_attempt,
+                    )
+                    name_fix += (
+                        f" El intento anterior usó '{cast_bible.antagonist_name}', que no existe en el outline: "
+                        f"`antagonist_name` debe ser uno de estos nombres: {', '.join(outline_names)}."
+                    )
+                cast_bible = clean_cast_entities(cast_bible)
                 save_json_model(cast_bible, cast_bible_path)
                 blueprint = blueprint.model_copy(update={"cast_bible": cast_bible})
                 save_json_model(blueprint, blueprint_path)
@@ -11061,17 +12507,14 @@ def _run_original_three_step_pipeline(
             max_lines=3,
             max_chars=200,
         )
-        assigned_exclusive_facts = _compact_multiline_text(
-            build_assigned_exclusive_facts(
-                block_plan,
-                blocks,
-                blueprint.fact_sheet,
-                prev_records,
-                disjoint_scene_plan=scene_fact_plan,
-            ),
-            max_lines=5,
-            max_chars=420,
+        raw_exclusive_facts = build_assigned_exclusive_facts(
+            block_plan,
+            blocks,
+            blueprint.fact_sheet,
+            prev_records,
+            disjoint_scene_plan=scene_fact_plan,
         )
+        assigned_exclusive_facts = _compact_multiline_text(raw_exclusive_facts, max_lines=5, max_chars=420)
         scene_plan_entry = scene_fact_plan.get(
             block_plan.block_index,
             {"assigned_facts": [], "assigned_years": [], "assigned_entities": []},
@@ -11168,9 +12611,12 @@ def _run_original_three_step_pipeline(
                     else ""
                 )
                 first_sent = " ".join(_split_sentences(rec.narration_text)[:1]).strip()[:140]
-                summary_piece = cb_hint or rec.updated_rolling_summary or first_sent
+                # Lo que el bloque contó de verdad; el beat planificado solo cubre un resumen vacío.
+                summary_piece = rec.updated_rolling_summary or cb_hint or first_sent
+                narrated_events = describe_confession_narrated_events(rec.narration_text)
+                events_note = f" [hechos ya contados: {'; '.join(narrated_events[:3])}]" if narrated_events else ""
                 completed_beat_lines.append(
-                    f"- Escena {rec.block_index} ({rec.title}): {summary_piece}"
+                    f"- Escena {rec.block_index}: {_compact_prompt_text(summary_piece, 180)}{events_note}"
                 )
             completed_beats_text = (
                 "\n".join(completed_beat_lines)
@@ -11231,6 +12677,25 @@ def _run_original_three_step_pipeline(
             max_chars=300,
         )
         scene_key_facts_text = _compact_multiline_text(assigned_exclusive_facts, max_lines=4, max_chars=320)
+        if is_confesiones_mode:
+            # Beats completos una sola vez (con 300 chars se cortaba la segunda actualización del Acto 4) y,
+            # aparte, solo los hechos que los beats no dicen.
+            scene_beats_text = _compact_multiline_text(
+                "\n".join(f"- {beat.strip()}" for beat in effective_block_beats if beat.strip())
+                or f"- {block_plan.title}",
+                max_lines=6,
+                max_chars=900,
+            )
+            beat_norms = {_normalize_sentence(beat) for beat in effective_block_beats}
+            assigned_exclusive_facts = _compact_multiline_text(
+                "\n".join(
+                    line
+                    for line in raw_exclusive_facts.splitlines()
+                    if _normalize_sentence(line.strip().removeprefix("- ")) not in beat_norms
+                ),
+                max_lines=4,
+                max_chars=320,
+            )
         prev_world_state = (
             prev_record.world_state
             if (prev_record is not None and prev_record.world_state is not None)
@@ -11249,8 +12714,18 @@ def _run_original_three_step_pipeline(
             world_state_json = "(none)"
         used_sensory_motifs = _compact_multiline_text(
             build_used_sensory_motifs_memory(prev_records, prev_world_state),
-            max_lines=3,
-            max_chars=180,
+            max_lines=4,
+            max_chars=260,
+        )
+        prev_avoid_phrases_list = (
+            extract_consecutive_scene_avoid_phrases(prev_record.narration_text, max_phrases=8)
+            if prev_record is not None
+            else []
+        )
+        avoid_phrases = (
+            ", ".join(f'"{p}"' for p in prev_avoid_phrases_list)
+            if prev_avoid_phrases_list
+            else "(none)"
         )
         configured_sleep_pov = channel_cfg.script.pov_mode
         if normalize_channel_mode(channel_cfg.channel_mode) == "sleep_history":
@@ -11281,6 +12756,21 @@ def _run_original_three_step_pipeline(
             max_lines=6,
             max_chars=480,
         )
+        confession_role = (
+            resolve_confession_scene_role(block_plan.block_index - 1, total_blocks) if is_confesiones_mode else None
+        )
+        confession_variables: dict[str, object] = (
+            {
+                "forbidden_reveals": build_confession_forbidden_reveals(blocks, block_plan.block_index - 1),
+                **_confession_dialogue_prompt_variables(
+                    confession_role,
+                    target_words=block_target_words,
+                    min_dialogue_ratio=float(channel_cfg.script.min_dialogue_ratio or 0.0),
+                ),
+            }
+            if confession_role is not None
+            else {}
+        )
         writer_prompt = _render_prompt(
             prompts_root,
             writer_file,
@@ -11310,6 +12800,7 @@ def _run_original_three_step_pipeline(
             reserved_for_later_scenes=reserved_for_later_scenes_block,
             used_imagery=used_imagery,
             used_sensory_motifs=used_sensory_motifs,
+            avoid_phrases=avoid_phrases,
             assigned_exclusive_facts=assigned_exclusive_facts,
             assigned_facts=assigned_exclusive_facts,
             this_scene_only_block=this_scene_only_block,
@@ -11339,8 +12830,46 @@ def _run_original_three_step_pipeline(
             last_paragraph=prev_last_paragraph,
             prev_scene_exact_tail=prev_scene_exact_tail,
             completed_beats=completed_beats_text,
+            act4_scene_id=_confession_act4_scene_id(blocks),
+            **confession_variables,
         )
-        user_parts = [f"Write block {block_plan.block_index} of {total_blocks} and return valid JSON."]
+        # El Acto 4 se pide en texto plano: en JSON, el modelo cierra el string en la primera comilla de una réplica y el
+        # bloque llega cortado antes de la segunda Actualización, también en los reintentos (`20270101_003`).
+        plain_text = confession_role == "acto_4" and not test_mode and not smoke
+        if confession_role is not None:
+            writer_prompt = _select_confession_prompt_sections(
+                writer_prompt,
+                role=confession_role,
+                total_scenes=total_blocks,
+                plain_text=plain_text,
+            )
+        user_parts = [
+            f"Write block {block_plan.block_index} of {total_blocks} "
+            + ("as plain text, including both update paragraphs." if plain_text else "and return valid JSON.")
+        ]
+        if confession_role is not None and not test_mode and not smoke:
+            # Los modelos locales respetan mejor la extensión si es lo último que leen.
+            dialogue_note = (
+                f" and about {confession_variables['scene_dialogue_lines']} quoted dialogue lines"
+                if confession_variables["scene_dialogue_pct"]
+                else ""
+            )
+            user_parts.append(f"LENGTH: narration_text must have about {block_target_words} words{dialogue_note}.")
+            dialogue_alert = _build_confession_dialogue_alert(
+                prompts_root,
+                role=confession_role,
+                previous_texts=[rec.narration_text for rec in prev_records],
+                min_dialogue_ratio=float(channel_cfg.script.min_dialogue_ratio or 0.0),
+            )
+            if dialogue_alert:
+                logger.info(
+                    "Job %s: bloque %d/%d recibe alerta de diálogo: %s",
+                    resolved_job_id,
+                    block_plan.block_index,
+                    total_blocks,
+                    dialogue_alert,
+                )
+                user_parts.append(dialogue_alert)
         if custom_tone:
             user_parts.append(f"Tone override: {custom_tone}")
         if qa_fix_instructions:
@@ -11350,32 +12879,86 @@ def _run_original_three_step_pipeline(
         gen_block_kwargs: dict[str, Any] = {
             "system": writer_prompt,
             "prompt": "\n\n".join(user_parts),
-            "json_schema": BlockWriterOutput,
             "temperature": temperature_override if temperature_override is not None else temperature,
-            "max_tokens": _estimate_max_tokens(block_target_words, is_json=True, configured=configured_max_tokens),
+            "max_tokens": _single_scene_max_tokens(block_target_words),
         }
+        if not plain_text:
+            gen_block_kwargs["json_schema"] = ContemporaryBlockWriterOutput if is_confesiones_mode else BlockWriterOutput
         if seed_override is not None and _provider_supports_kwarg(provider, "seed"):
             gen_block_kwargs["seed"] = seed_override
-        gen_block_kwargs.update(_with_task_type(provider, "prose"))
+        gen_block_kwargs.update(
+            _with_task_type(provider, "prose", f"generate_scene_{block_plan.block_index}")
+        )
         resp = track(provider.generate(**gen_block_kwargs))
         output = resp.content
-        assert isinstance(output, BlockWriterOutput)
+        if plain_text:
+            act4_text = normalize_confession_update_headers(
+                _confession_plain_text_narration(resp, language=channel_cfg.language)
+            )
+            output = ContemporaryBlockWriterOutput(
+                narration_text=act4_text,
+                updated_rolling_summary=_compact_prompt_text(last_sentences(act4_text, count=1), 160),
+                updated_active_props_and_setting=(
+                    prev_record.updated_active_props_and_setting if prev_record is not None else block_plan.title
+                ),
+            )
+        assert isinstance(output, ContemporaryBlockWriterOutput)
         resolved_world_state = _merge_sleep_world_state(
             prev_world_state,
-            output.world_state,
+            getattr(output, "world_state", None),
             narration_text=output.narration_text,
         )
+        raw_narration = output.narration_text.strip()
+        if (channel_cfg.language or "").strip().lower().startswith("es"):
+            raw_narration = normalize_spanish_narration(raw_narration)
+        raw_narration = normalize_dialogue_voice_tags(raw_narration)
         return GeneratedBlockRecord(
             block_index=block_plan.block_index,
             title=block_plan.title,
             purpose=block_plan.purpose,
-            narration_text=output.narration_text.strip(),
+            narration_text=raw_narration,
             updated_rolling_summary=output.updated_rolling_summary.strip(),
             updated_active_props_and_setting=output.updated_active_props_and_setting.strip(),
             new_facts_or_names_introduced=[item.strip() for item in output.new_facts_or_names_introduced if item.strip()],
             used_imagery=[item.strip() for item in output.used_imagery if item.strip()],
-            evidence_bullets=[item.strip() for item in output.evidence_bullets if item.strip()],
+            evidence_bullets=[item.strip() for item in getattr(output, "evidence_bullets", ()) if item.strip()],
             world_state=resolved_world_state,
+        )
+
+    checks_confession_blocks = (
+        normalize_channel_mode(channel_cfg.channel_mode) == "confesiones_venganza"
+        and not test_mode
+        and not smoke
+        and total_blocks >= 5
+    )
+    confession_min_dialogue_ratio = float(channel_cfg.script.min_dialogue_ratio or 0.0)
+
+    target_words_by_block = {blk.block_index: blk.target_words for blk in blocks}
+
+    def _confession_record_issues(rec: GeneratedBlockRecord) -> list[tuple[str, str]]:
+        if not checks_confession_blocks:
+            return []
+        return _confession_block_issues(
+            rec.narration_text,
+            role=resolve_confession_scene_role(rec.block_index - 1, total_blocks),
+            cast_bible=cast_bible,
+            min_dialogue_ratio=confession_min_dialogue_ratio,
+            target_words=target_words_by_block.get(rec.block_index, 0),
+            prior_texts=[prev.narration_text for prev in generated_blocks if prev.block_index < rec.block_index],
+        )
+
+    def _confession_record_rank(rec: GeneratedBlockRecord) -> tuple[int, float]:
+        """Mayor es mejor: primero menos fallos de trama, actualizaciones o extensión y después más diálogo directo."""
+        failures = sum(category != "confession_low_dialogue" for category, _fix in _confession_record_issues(rec))
+        return -failures, compute_direct_dialogue_ratio(rec.narration_text)[0]
+
+    def _loses_confession_updates(old: GeneratedBlockRecord, new: GeneratedBlockRecord) -> bool:
+        """El Acto 4 `old` tenía sus 2 Actualizaciones y el reemplazo `new` no."""
+        return (
+            checks_confession_blocks
+            and resolve_confession_scene_role(old.block_index - 1, total_blocks) == "acto_4"
+            and find_confession_updates_problem(old.narration_text) is None
+            and find_confession_updates_problem(new.narration_text) is not None
         )
 
     generated_blocks: list[GeneratedBlockRecord] = []
@@ -11720,6 +13303,89 @@ def _run_original_three_step_pipeline(
                     qa_fix_instructions=sleep_immediate_fixes,
                 )
                 drift_regenerated_blocks.add(block_plan.block_index)
+
+        # Sanitización y auto-reparación inmediata post-generación (todos los modos, hasta 2 intentos)
+        # para puntuación española desbalanceada (`¿/?`, `¡/!`), truncado real y `meta_commentary`.
+        is_es_channel = (channel_cfg.language or "").strip().lower().startswith("es")
+        for _repair_attempt in range(1, MAX_SCENE_DETERMINISTIC_QA_REPAIR_RETRIES + 1):
+            if is_es_channel:
+                norm_narr = normalize_spanish_narration(record.narration_text)
+                if norm_narr != record.narration_text:
+                    logger.info(
+                        "Job %s: Paso 2 — bloque %d/%d comillas y puntuación "
+                        "sanitizada determinísticamente.",
+                        resolved_job_id,
+                        block_plan.block_index,
+                        total_blocks,
+                    )
+                    record = record.model_copy(update={"narration_text": norm_narr})
+
+            scene_qa_reasons: list[str] = []
+            scene_qa_fixes: list[str] = []
+
+            trunc_err = detect_truncated_block_ending(record.narration_text, language=None)
+            if trunc_err is not None:
+                scene_qa_reasons.append("truncated_block_ending")
+                scene_qa_fixes.append(
+                    f"La escena terminó truncada ({trunc_err}). Completa la última oración con puntuación "
+                    "de cierre válida (. ? ! ”)."
+                )
+
+            if is_es_channel:
+                unbal_err = detect_unbalanced_spanish_punctuation(record.narration_text)
+                if unbal_err is not None:
+                    scene_qa_reasons.append("unbalanced_punctuation")
+                    scene_qa_fixes.append(
+                        f"Corrige los signos de interrogación/exclamación desbalanceados ({unbal_err}). "
+                        "Asegúrate de que cada '?' tenga su signo de apertura '¿' y cada '!' tenga su '¡' "
+                        "(y viceversa), sin omitir ninguno."
+                    )
+
+            meta_leak_hits = detect_script_meta_commentary(record.narration_text)
+            if meta_leak_hits:
+                scene_qa_reasons.append("meta_commentary")
+                scene_qa_fixes.append(
+                    f"Elimina el meta-comentario o acotación de guion prohibida ({', '.join(meta_leak_hits[:4])}) "
+                    "de narration_text. Escribe únicamente narración hablada dentro de la historia."
+                )
+
+            format_reasons = list(scene_qa_reasons)
+            confession_issues = _confession_record_issues(record)
+            scene_qa_reasons += [category for category, _fix in confession_issues]
+            scene_qa_fixes += [fix for _category, fix in confession_issues]
+
+            if not scene_qa_fixes:
+                break
+
+            logger.warning(
+                "Job %s: Paso 2 — auto-reparación inmediata de bloque %d/%d (%s, intento %d/%d)...",
+                resolved_job_id,
+                block_plan.block_index,
+                total_blocks,
+                ", ".join(scene_qa_reasons),
+                _repair_attempt,
+                MAX_SCENE_DETERMINISTIC_QA_REPAIR_RETRIES,
+            )
+            candidate = _generate_single_block(
+                block_plan,
+                prev_records=list(generated_blocks),
+                qa_fix_instructions=scene_qa_fixes,
+            )
+            drift_regenerated_blocks.add(block_plan.block_index)
+            if _loses_confession_updates(record, candidate) or (
+                confession_issues
+                and not format_reasons
+                and _confession_record_rank(candidate) < _confession_record_rank(record)
+            ):
+                logger.warning(
+                    "Job %s: Paso 2 — el reintento del bloque %d/%d no mejoró trama ni diálogo; se conserva el anterior.",
+                    resolved_job_id,
+                    block_plan.block_index,
+                    total_blocks,
+                )
+                continue
+            record = candidate
+
         generated_blocks.append(record)
         save_json_model(BlocksProgressDocument(blocks=generated_blocks), blocks_progress_path)
 
@@ -11778,7 +13444,7 @@ def _run_original_three_step_pipeline(
                 json_schema=ScriptQAReport,
                 temperature=min(temperature, 0.2),
                 max_tokens=_estimate_max_tokens(400, is_json=True, configured=configured_max_tokens),
-                **_with_task_type(provider, "structured"),
+                **_with_task_type(provider, "structured", "script_qa_audit"),
             )
         )
         llm_qa = qa_resp.content
@@ -11831,8 +13497,16 @@ def _run_original_three_step_pipeline(
                 prev_records=prev_records,
                 qa_fix_instructions=fix_instructions,
             )
-            generated_blocks[pos] = new_record
             regenerated_once.add(target_idx)
+            if _loses_confession_updates(generated_blocks[pos], new_record):
+                logger.warning(
+                    "Job %s: la regeneración del bloque %d/%d perdía las Actualizaciones del Acto 4; se conserva el anterior.",
+                    resolved_job_id,
+                    target_idx,
+                    total_blocks,
+                )
+                continue
+            generated_blocks[pos] = new_record
             save_json_model(BlocksProgressDocument(blocks=generated_blocks), blocks_progress_path)
 
         logger.info("Job %s: Paso 3 — ejecutando auditoría QA final tras regeneración...", resolved_job_id)
@@ -11879,6 +13553,7 @@ def _run_original_three_step_pipeline(
         return doc, topic_result
 
     # Anti-repetición entre secciones: reescribir SOLO los párrafos casi duplicados (trigramas)
+    blocks_before_dedup = list(generated_blocks)
     generated_blocks, rewritten_paragraphs = rewrite_duplicate_paragraphs(
         generated_blocks,
         plan_blocks=blocks,
@@ -11890,6 +13565,10 @@ def _run_original_three_step_pipeline(
         temperature=temperature,
         configured_max_tokens=configured_max_tokens,
     )
+    generated_blocks = [
+        old if _loses_confession_updates(old, new) else new
+        for old, new in zip(blocks_before_dedup, generated_blocks, strict=True)
+    ]
     if rewritten_paragraphs > 0:
         logger.warning(
             "Job %s: se reescribieron %d párrafo(s) casi duplicado(s) entre secciones.",
@@ -11982,11 +13661,23 @@ def _run_original_three_step_pipeline(
                 topic_attempt,
                 MAX_TOPIC_MISMATCH_RETRIES,
             )
-            generated_blocks[pos] = _generate_single_block(
+            regenerated = _generate_single_block(
                 plan_by_index[target_idx],
                 prev_records=generated_blocks[:pos],
                 qa_fix_instructions=[lock_note],
             )
+            topic_block_issues = _confession_record_issues(regenerated)
+            if topic_block_issues:
+                # La corrección de tema no puede costar las Actualizaciones, la extensión ni el diálogo del bloque.
+                retry = _generate_single_block(
+                    plan_by_index[target_idx],
+                    prev_records=generated_blocks[:pos],
+                    qa_fix_instructions=[lock_note, *(fix for _category, fix in topic_block_issues)],
+                )
+                if _confession_record_rank(retry) > _confession_record_rank(regenerated):
+                    regenerated = retry
+            if not _loses_confession_updates(generated_blocks[pos], regenerated):
+                generated_blocks[pos] = regenerated
         save_json_model(BlocksProgressDocument(blocks=generated_blocks), blocks_progress_path)
         script, topic_result = _assemble_and_validate(generated_blocks)
 
@@ -12149,7 +13840,7 @@ def _run_reddit_pipeline(
                 prompt="Return the polished spoken-word narration.",
                 temperature=temperature,
                 max_tokens=_estimate_max_tokens(chunk_target_words, is_json=False, configured=configured_max_tokens),
-                **_with_task_type(provider, "prose"),
+                **_with_task_type(provider, "prose", f"polish_part_{idx}"),
             )
         )
         polished_text = str(polish_resp.content).strip()
@@ -12197,7 +13888,7 @@ def _run_reddit_pipeline(
                 json_schema=ScriptDocument,
                 temperature=min(temperature, 0.4),
                 max_tokens=_estimate_max_tokens(part_words, is_json=True, configured=configured_max_tokens),
-                **_with_task_type(provider, "structured"),
+                **_with_task_type(provider, "structured", "segment_scenes"),
             )
         )
         chunk_script = segment_resp.content

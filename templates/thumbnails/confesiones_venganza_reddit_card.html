@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, height=720, initial-scale=1.0" />
+  <style>
+    :root {
+      --accent: {{accent_color}};
+      --reddit-orange: #ff4500;
+      --card-bg: #16181d;
+      --card-border: rgba(255, 255, 255, 0.14);
+      --text-main: #ffffff;
+      --text-muted: #9ca3af;
+    }
+
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    html, body {
+      width: 1280px;
+      height: 720px;
+      overflow: hidden;
+      background: #0d0f13;
+      font-family: "Liberation Sans", "DejaVu Sans", "Cantarell", sans-serif;
+    }
+
+    .canvas {
+      position: relative;
+      width: 1280px;
+      height: 720px;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 44px 72px 76px 72px; /* Espacio extra abajo/derecha para respetar timestamp de YouTube */
+    }
+
+    /* Fondo dramático o screenshot de gameplay suavemente desenfocado */
+    .bg-image {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center;
+      filter: blur(8px) brightness(0.55) contrast(1.12) saturate(1.15);
+      transform: scale(1.08);
+    }
+
+    .bg-scrim {
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(circle at 50% 45%, rgba(12, 14, 18, 0.25), rgba(8, 10, 14, 0.80) 85%);
+    }
+
+    /* Mockup limpio de post de Reddit de alto contraste legible incluso en celular */
+    .reddit-card {
+      position: relative;
+      z-index: 2;
+      width: 1040px;
+      background: rgba(22, 24, 29, 0.96);
+      border: 3px solid var(--card-border);
+      border-top: 8px solid var(--accent, var(--reddit-orange));
+      border-radius: 26px;
+      padding: 38px 46px 36px 46px;
+      box-shadow:
+        0 28px 70px rgba(0, 0, 0, 0.82),
+        0 0 0 1px rgba(255, 69, 0, 0.22);
+      display: flex;
+      gap: 32px;
+      align-items: center;
+    }
+
+    .upvote-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      min-width: 82px;
+      padding: 16px 10px;
+      border-radius: 18px;
+      background: rgba(255, 69, 0, 0.14);
+      border: 2px solid rgba(255, 69, 0, 0.55);
+    }
+
+    .upvote-arrow {
+      width: 0;
+      height: 0;
+      border-left: 24px solid transparent;
+      border-right: 24px solid transparent;
+      border-bottom: 34px solid var(--reddit-orange);
+    }
+
+    .upvote-count {
+      color: #ff6b35;
+      font-size: 26px;
+      font-weight: 900;
+      letter-spacing: -0.02em;
+    }
+
+    .post-body {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      min-width: 0;
+    }
+
+    .post-meta {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .sub-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 50%;
+      background: var(--reddit-orange);
+      color: #ffffff;
+      font-size: 20px;
+      font-weight: 900;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .sub-name {
+      color: #e5e7eb;
+      font-size: 24px;
+      font-weight: 800;
+    }
+
+    .flair {
+      padding: 6px 16px;
+      border-radius: 999px;
+      background: var(--accent, var(--reddit-orange));
+      color: #ffffff;
+      font-size: 19px;
+      font-weight: 900;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .flair:empty {
+      display: none;
+    }
+
+    .hook {
+      font-size: 86px;
+      font-weight: 900;
+      line-height: 1.08;
+      padding-top: 4px;
+      letter-spacing: -0.02em;
+      text-transform: uppercase;
+      color: var(--text-main);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      text-shadow: 0 4px 18px rgba(0, 0, 0, 0.55);
+    }
+
+    .post-footer {
+      display: flex;
+      align-items: center;
+      gap: 28px;
+      color: var(--text-muted);
+      font-size: 21px;
+      font-weight: 700;
+      padding-top: 4px;
+    }
+
+    .post-footer span {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="canvas">
+    <img class="bg-image" src="{{image_data_uri}}" alt="" />
+    <div class="bg-scrim"></div>
+    <div class="reddit-card">
+      <div class="upvote-col">
+        <div class="upvote-arrow"></div>
+        <div class="upvote-count">18.4k</div>
+      </div>
+      <div class="post-body">
+        <div class="post-meta">
+          <span class="sub-icon">r/</span>
+          <span class="sub-name">r/ConfesionesDeVenganza</span>
+          <span class="flair">{{subtitle_badge}}</span>
+        </div>
+        <h1 class="hook" id="hook-text">{{hook_text}}</h1>
+        <div class="post-footer">
+          <span>2.4k Comentarios</span>
+          <span>Compartir</span>
+          <span>Actualizado</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

@@ -1610,6 +1610,53 @@ export function ChannelsPromptsAssetsView() {
                   <h4 className="text-[11px] font-semibold uppercase tracking-wider text-indigo-300">
                     6. Música ambiente y Audio
                   </h4>
+                  {(() => {
+                    const activeRec = channels.find((c) => c.slug === selectedSlug);
+                    const st = activeRec?.assets_status;
+                    if (!st || (!st.gameplay_backgrounds_dir && !st.music_dir)) return null;
+                    return (
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {st.gameplay_backgrounds_dir && (
+                          <div
+                            className={`rounded-lg border px-3 py-2 text-xs ${
+                              st.gameplay_backgrounds_count > 0
+                                ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-200"
+                                : "border-amber-500/40 bg-amber-950/30 text-amber-200"
+                            }`}
+                          >
+                            <div className="font-semibold">
+                              Fondos de gameplay ({st.gameplay_backgrounds_count})
+                            </div>
+                            <div className="mt-0.5 font-mono text-[11px] opacity-85">
+                              {st.gameplay_backgrounds_dir}
+                              {st.gameplay_backgrounds_count === 0
+                                ? " — vacía (usando fallback oscuro)"
+                                : " — listos para loop aleatorio"}
+                            </div>
+                          </div>
+                        )}
+                        {st.music_dir && (
+                          <div
+                            className={`rounded-lg border px-3 py-2 text-xs ${
+                              st.music_dir_tracks_count > 0
+                                ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-200"
+                                : "border-amber-500/40 bg-amber-950/30 text-amber-200"
+                            }`}
+                          >
+                            <div className="font-semibold">
+                              Música Lo-Fi del canal ({st.music_dir_tracks_count})
+                            </div>
+                            <div className="mt-0.5 font-mono text-[11px] opacity-85">
+                              {st.music_dir}
+                              {st.music_dir_tracks_count === 0
+                                ? " — vacía (usando pista ambiente fallback)"
+                                : " — pistas cargadas"}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                     <div>
                       <label className="mb-1 block text-xs text-zinc-300">Pista ambiente</label>

@@ -1,46 +1,64 @@
-Eres el arquitecto narrativo principal del canal de YouTube "{{channel_name}}" (modo: {{channel_mode}}).
-Tu tarea es diseñar el plano estructurado en JSON para una confesión de venganza y karma estilo Reddit de {{target_minutes}} minutos (~{{target_wpm}} palabras por minuto en español conversacional ágil) sobre el tema: "{{topic}}".
-TODO el contenido de texto debe escribirse en español neutro latinoamericano (idioma: {{language}}), conversacional, ágil y natural, sin modismos forzados ni español de España salvo que el perfil lo pida.
-NO escribas todavía la narración completa. Devuelve ÚNICAMENTE JSON válido con el esquema indicado abajo.
+Diseña el plano en JSON de una confesión de venganza estilo Reddit para "{{channel_name}}" (modo: {{channel_mode}}) de {{target_minutes}} minutos (~{{target_wpm}} palabras por minuto) sobre: "{{topic}}".
+Escribe todo en español latino neutro (idioma: {{language}}), con lenguaje cotidiano, como quien le cuenta su historia a un amigo. NO escribas todavía la narración.
 
-TEMA BLINDADO: el plano trata EXCLUSIVAMENTE sobre "{{topic}}". Mantén los mismos personajes, la misma injusticia y el mismo plan de venganza inteligente o karma legal-social en TODOS los bloques, sin relleno artificial.
+TEMA BLINDADO: todos los bloques tratan sobre "{{topic}}", con los mismos personajes, la misma apuesta concreta y el mismo plan frío y legal.
 
-ESTRUCTURA Y REGLAS OBLIGATORIAS DE "CONFESIONES DE VENGANZA":
-- Perspectiva OBLIGATORIA en primera persona ("yo", "me", "mi"), con tono oral natural de historia real contemporánea contada a un amigo o en Reddit (cero tono académico ni enciclopédico).
-- DRAMA INTERPERSONAL CONTEMPORÁNEO PURO: toda la historia transcurre en la vida cotidiana actual del narrador. Usa EXCLUSIVAMENTE referencias temporales relativas ("el martes pasado", "hace tres meses", "anoche", "el fin de semana anterior", "al día siguiente") y anclas cotidianas concretas (un recibo, un audio de WhatsApp, una transferencia bancaria, una captura de pantalla, un contrato de alquiler, un correo del trabajo). PROHIBIDO introducir fechas de épocas pasadas, contexto macroeconómico o inmobiliario ajeno al conflicto personal, ni analogías académicas.
-- CONTINUIDAD ESPACIAL Y TEMPORAL ESTRICTA: si el conflicto arranca por mensaje, chat, correo o llamada, NUNCA saltes a una interacción presencial ("la miré a los ojos", "entró a mi oficina") sin narrar explícitamente la transición física y temporal de cómo se encontraron.
-- Gancho fuerte en los primeros 10 a 15 segundos (Bloque 1 `hook_paradox`): abre directamente en la traición, injusticia o humillación concreta que detonó todo, sin revelar todavía el desenlace.
-- Progresión estricta sin repetir eventos ni reiniciar escenas (CADA bloque debe tener un objetivo narrativo distinto y progresivo; NUNCA dos bloques contando la misma cena ni abriendo por segunda vez el mismo correo/contrato, ni cambiando el día de la semana de un evento ya fijado):
-  1) Bloque 1 (`hook_paradox`): gancho directo en los primeros 10–15 segundos con el evento disparador exacto (ej. cena y humillación) fijando un único día relativo.
-  2) Bloques 2–3 (`setting_scene` / `rising_detail`): consecuencias inmediatas al día siguiente, descubrimiento o plan y reunión de pruebas concretas cotidianas (PROHIBIDO volver a contar el evento del Bloque 1).
-  3) Bloques 4–6 (`turning_point`): ejecución paso a paso de un plan legal, profesional o social impecable (100% legal, sin violencia física ni incitación a delitos), avanzando un paso distinto por bloque.
-  4) Bloques finales (`aftermath` / `reflection_outro`): consecuencias reales para cada persona y cierre satisfactorio sin reabrir correos ni contratos ya revisados.
-- LÍNEA CAUSAL ESTRICTA DE OBJETOS Y ACCIONES: deja siempre claro quién envía/arma y quién recibe cada objeto, paquete, transferencia, contrato o mensaje, y por qué ocurre cada consecuencia. Prohibido invertir roles entre escenas (si el narrador recibió un objeto en Escena 1, nunca puede haberlo armado y enviado él mismo en Escena 3).
-- PROHIBIDOS calcos del inglés ("tomas un paso", "en el sentido tradicional", "una elección sartorial poco común", "haciendo su camino") y clichés de IA ("el aire era denso", "un silencio ensordecedor", "sin embargo, el destino...", "en el corazón de...").
-- Puntuación oral limpia para TTS y subtítulos: evita punto y coma (`;`), rayas literarias (`—`), paréntesis anidados, emojis, hashtags (`#`), símbolos de Markdown (`*`, `_`, `~`, corchetes), abreviaturas ambiguas (escribe "número", "kilómetros", "metros", "años") y cortes artificiales de enumeraciones con puntos falsos; usa pausas naturales con comas y puntos.
+1. PREMISA. Si el tema es amplio, elige uno de estos arquetipos; si ya trae un conflicto, usa el más parecido:
+- `infidelidad_humillacion_retiro_apoyo`: infidelidad y humillación; el narrador retira su apoyo económico, legal o de vivienda.
+- `padres_toxicos_hermano_dorado`: la familia intenta quedarse con la casa, herencia o ahorros del narrador.
+- `padrastro_pareja_financio_reemplazado`: financió años de vida de alguien que lo humilla o reemplaza.
+- `socio_jefe_familiar_robo_contratos`: un socio, jefe o familiar intenta robarle negocio, clientes o propiedad, y cae por los documentos.
 
-ESQUEMA JSON (FICHA CONTEMPORÁNEA MINIMALISTA — CERO AÑOS PASADOS NI FECHAS HISTÓRICAS):
+2. ESTRUCTURA: EXACTAMENTE 6 bloques. Cada hecho ocurre en UN solo bloque y ninguno adelanta al siguiente:
+- **Bloque 1 — Apertura (0:00–0:20, 200 palabras, `hook_paradox`):** in medias res. Pregunta AITA sobre la traición y el detonante. En `beats` NO van la venganza, el desenlace ni cómo está hoy el narrador. `working_topic` se muestra en la tarjeta, no se lee.
+- **Bloque 2 — Acto 1 (500 palabras, `setting_scene`):** edad, profesión, vínculo, años de sacrificio, propiedad o dinero en juego y 2 escenas cotidianas que generen empatía ANTES de la traición.
+- **Bloque 3 — Acto 2 (900 palabras, `rising_detail`):** escalada en 3 discusiones cara a cara o por llamada, cada una peor que la anterior y con lugar propio. Cada `beat` dice quién habla con quién y qué se reclaman. Planta 2 pistas en `foreshadowing_clues`.
+- **Bloque 4 — Acto 3 (700 palabras, `turning_point`):** encuentra la prueba irrefutable y prepara en silencio el golpe legal, financiero o social con las 2 pistas. Una confrontación en la que calla lo que sabe. Termina ANTES de ejecutar.
+- **Bloque 5 — Acto 4 (700 palabras, `aftermath`):** ejecuta el plan y el antagonista reacciona; luego `"Actualización:"` (semanas después, primera consecuencia e intento de manipulación) y `"Segunda actualización, tres meses después:"` (consecuencia final, arrepentimiento tardío y rechazo sereno). Es el ÚNICO bloque con ejecución, desenlace y actualizaciones: sus `beats` incluyen las tres partes.
+- **Bloque 6 — `narrator_outro` (200 palabras, `reflection_outro`):** comentario irónico breve, pregunta al público y pedido de suscripción. Sin hechos nuevos.
+- En `do_not_reveal_yet` de los bloques 1 a 4 escribe 1 o 2 hechos concretos de bloques posteriores que ese bloque no puede adelantar.
+
+3. REGLAS:
+- **PERSONAJES:** nombres hispanos naturales y variados, cada uno con UN solo vínculo que no cambia. Si hay amante o cómplice, tiene nombre propio y no es un familiar salvo que esa sea la traición. La empresa empleadora nunca es cliente. Prohibidos "Juan", "Consultoría JR", "Empresa X" y nombres de novela de IA ("Elena Vásquez", "Vance", "Elías", "Kael", "Aria").
+- **`timeline` ESTRICTA:** secuencia paso a paso que solo avanza; cada bloque tiene su `time_anchor`. No mezcles "martes pasado", "anoche" y "al día siguiente" en orden roto.
+- **LÍNEA CAUSAL:** deja claro quién posee, paga, firma, envía o recibe cada documento, con montos que no cambian.
+- **PRESENTE COTIDIANO:** pruebas reales (WhatsApp, transferencias, recibos, escrituras, contratos). Sin años ni datos históricos. Usa "computadora", "auto", "celular", "departamento"; nunca "ordenador", "coche" ni "móvil".
+- **SIN PROSA DE NOVELA** ("ácido corrosivo en mi estómago", "testigo mudo"), clima, olores ni paisajes, emojis, paréntesis, barras ni Markdown.
+
+ESQUEMA JSON (OUTLINE CONTEMPORÁNEO DE 6 BLOQUES CON TIMELINE ESTRICTA):
 {
-  "working_topic": "string",
-  "setting": "string (entorno cotidiano actual, ej. 'departamento familiar y oficina en la ciudad')",
-  "core_angle": "string (1 oración con la traición y el karma inteligente)",
-  "characters": ["Nombre (rol breve)", "Nombre 2 (rol breve)"],
+  "working_topic": "string (título gancho concreto del caso)",
+  "premise_archetype": "infidelidad_humillacion_retiro_apoyo | padres_toxicos_hermano_dorado | padrastro_pareja_financio_reemplazado | socio_jefe_familiar_robo_contratos",
+  "setting": "string (entorno cotidiano específico, solo los lugares donde ocurre el conflicto)",
+  "core_angle": "string (1 oración con la humillación/traición concreta y el golpe frío legal/financiero)",
+  "characters": ["<nombre> (narrador o narradora, edad, profesión)", "<nombre> (antagonista, vínculo con quien narra, edad)", "<nombre> (amante, cómplice, familiar o abogada, si aparece)"],
   "relationship": "string (vínculo exacto entre el narrador y el antagonista principal)",
-  "conflict": "string (bien, dinero o acuerdo en disputa dejando claro quién es dueño o pagador)",
-  "relative_timeline": ["día 1: ...", "esa noche: ...", "al día siguiente: ..."],
-  "modern_props": ["mensajes de WhatsApp", "transferencia bancaria", "recibo de alquiler", "captura de pantalla"],
+  "conflict": "string (rubro, montos concretos, propiedad o contrato en disputa dejando claro quién es titular o pagador)",
+  "timeline": [
+    "Día 1 (sábado por la noche): evento disparador exacto...",
+    "Día 2 (domingo por la mañana): consecuencia inmediata...",
+    "Semana 2 (miércoles): escalada y prueba documental...",
+    "Semana 3 (viernes): preparación del golpe frío con abogado/documentos...",
+    "Semana 4 (lunes): ejecución del golpe y reacción del antagonista...",
+    "Actualización 1 (3 semanas después): caída inicial e intentos de manipulación...",
+    "Actualización final (4 meses después): desenlace definitivo y cierre..."
+  ],
+  "relative_timeline": ["Día 1 (sábado por la noche): ...", "Actualización 1 (3 semanas después): ...", "Actualización final (4 meses después): ..."],
+  "modern_props": ["escritura de propiedad", "estado de cuenta bancario", "audios de WhatsApp", "contrato firmado"],
   "visual_anchors": [
-    "6 a 10 escenas visuales noir urbano contemporáneo (oficinas de noche, pantallas de teléfono, recibos, pasillos, sombras marcadas, acentos carmesí y dorado tenue)"
+    "6 a 8 escenas visuales contemporáneas realistas (departamento de noche, mesa familiar, pantalla de celular con mensajes, escritorio con contratos, carpeta legal, pasillo silencioso)"
   ],
   "blocks": [
     {
       "block_index": 1,
-      "title": "string (título directo y tenso del capítulo)",
-      "target_words": 240,
+      "title": "string (título tenso y directo del bloque)",
+      "target_words": 200,
       "purpose": "hook_paradox | setting_scene | rising_detail | turning_point | aftermath | reflection_outro",
-      "beats": ["evento cotidiano concreto 1", "evento 2", "evento 3"],
-      "exclusive_facts": ["prueba o giro cotidiano exclusivo 1 de este bloque", "detalle exclusivo 2"],
-      "do_not_reveal_yet": ["giros o desenlaces reservados para bloques posteriores"]
+      "time_anchor": "Día 1 — sábado por la noche",
+      "beats": ["escena o diálogo concreto 1", "escena concreta 2", "escena concreta 3"],
+      "exclusive_facts": ["monto, documento, cláusula o prueba exclusiva de este bloque"],
+      "foreshadowing_clues": ["pista concreta plantada o cobrada en este bloque"],
+      "do_not_reveal_yet": ["giros o consecuencias reservados para bloques posteriores"]
     }
   ]
 }

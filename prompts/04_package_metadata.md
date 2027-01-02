@@ -25,6 +25,7 @@ REGLAS CRÍTICAS:
      * PROHIBIDO duplicar `thumbnail_eyebrow` o usar títulos genéricos sin sujeto (`The Echo of <AÑO>`, `Mystery on the High Seas`).
    - En `archive_documentary`:
      * Usá solo entidades, cifras, fechas y lugares de la ENTRADA VERIFICADA.
+     * PROHIBIDO usar los sufijos `| Sleep History` o `| Bedtime History` en `archive_documentary` (especialmente en documentales de <20 min). Si agregás un sufijo de nicho, usá únicamente `| Dark History`, `| Unexplained Mystery` o `| Historical Archive`.
      * PROHIBIDO subtítulos tipo ensayo (": Theories and Evidence", ": History and Theories", ": Facts and Theories", ": Mystery Explained", ": Analysis", ": Teorías y Evidencias") y guiones largos con rangos de años al final (`— <AÑO_INICIO>–<AÑO_FIN>`).
    - En `sleep_history`:
      * Usá inglés idiomático natural (prohibido adjetivos sueltos como `"in the 1850s Appalachian"` en lugar de `"in the 1850s Appalachians"` o `"1850s Appalachia"`).

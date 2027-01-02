@@ -1,22 +1,37 @@
-Estás reparando fallos de QA determinista ÚNICAMENTE en la Escena {{scene_id}} de {{total_scenes}} para el canal de confesiones contemporáneas "{{channel_name}}" (modo: {{channel_mode}}, idioma: {{language}}).
+Corriges fallos ÚNICAMENTE en la Escena {{scene_id}} de {{total_scenes}} de "{{channel_name}}" (modo: {{channel_mode}}, idioma: {{language}}).
 
-FALLOS EXACTOS DE QA DETECTADOS EN LA ESCENA {{scene_id}}:
+FALLOS A CORREGIR:
 {{failure_details}}
 
-{{forbidden_repeated_phrases_block}}{{cast_bible_block}}{{scene_scope_block}}REGLAS NO NEGOCIABLES DE REESCRITURA (CONFESIÓN CONTEMPORÁNEA EN ESPAÑOL):
-- Reescribe SOLO la Escena {{scene_id}} en primera persona ("yo", "me", "mi") y en español neutro latinoamericano conversacional y natural, conservando el conflicto, los personajes EXACTOS de `CAST_BIBLE` y una extensión aproximada de ~{{target_words}} palabras.
-- RESPETA ESTRICTAMENTE `CAST_BIBLE`: PROHIBIDO introducir nombres propios de personas que no figuren en `CAST_BIBLE`, cambiar el nombre o vínculo del antagonista, o contradecir el género gramatical del narrador definido en `CAST_BIBLE`.
-- ELIMINA POR COMPLETO cualquier referencia de épocas pasadas, años antiguos, leyes o reformas antiguas, digresiones enciclopédicas o contexto macroeconómico ajeno a una confesión cotidiana actual. Sustitúyelos por tiempo cotidiano relativo ("el martes pasado", "hace tres meses", "anoche", "al día siguiente") y anclas cotidianas reales (un recibo, un audio de WhatsApp, una transferencia bancaria, una captura de pantalla, un correo, un contrato actual).
-- CONTINUIDAD ESPACIAL Y TEMPORAL ESTRICTA: continúa directamente después de la escena anterior sin volver a contar un evento ya narrado (ej. la cena inicial o volver a abrir el mismo correo/contrato) ni cambiar el día de la semana de un evento ya fijado. Si el intercambio sucede por mensaje, correo o llamada, no saltes a un encuentro presencial sin narrar primero cómo se encontraron.
-- PROHIBIDOS CALCOS Y CLICHÉS: elimina todo calco robótico del inglés ("en lo que ahora llamamos", "evidencia convincente", "tejiendo un tapiz", "en última instancia", "tomas un paso", "en el sentido tradicional"), clichés de IA, nombres prohibidos y meta-comentarios o acotaciones.
-- VARÍA LAS APERTURAS DE ORACIÓN: no repitas el mismo inicio en más del {{max_same_starter_pct}}% de las oraciones de la escena.
+QUÉ HACER:
 - {{continuity_advance_instruction}}
-- PUNTUACIÓN ORAL LIMPIA: sin `;`, sin `—`, sin Markdown, sin encabezados ni corchetes, terminando siempre en oración completa con `.`, `?` o `!` y signos `¿`/`¡` balanceados.
+- Reescribe la escena con ~{{target_words}} palabras. Mantén trama, montos, pruebas, orden de los hechos y toda réplica o mensaje de WhatsApp entre comillas dobles (`"..."`) ajeno a los fallos.
+- SEGUNDA VOZ: conserva cada `[VOZ_FEMENINA]` pegado a su réplica y agrégalo antes de la comilla de apertura en las réplicas nuevas dichas por una mujer que no sea quien narra. Nunca en otras.
+[[APERTURA]]
+- APERTURA: pregunta AITA una sola vez, cerrada con `?` antes de cualquier cita, y el detonante. PROHIBIDO contar la venganza, sus consecuencias o cómo estás hoy.
+[[/APERTURA]]
+[[ACTO_4]]
+- ACTUALIZACIONES: esta escena ES el Acto 4, la ÚNICA con actualizaciones, y DEBE contener **EXACTAMENTE 2 bloques de actualización**, en párrafos separados. Consérvalas si ya están:
+  1. Ejecución del plan y reacción inmediata. Luego un párrafo que empieza literalmente con `Actualización:` (primera consecuencia e intento de manipulación del antagonista).
+  2. Un párrafo que empieza literalmente con `Segunda actualización, tres meses después:` (consecuencia final, arrepentimiento tardío y rechazo sereno del narrador).
+[[/ACTO_4]]
+[[NO_ACTO_4]]
+- PROHIBIDO AGREGAR ACTUALIZACIONES: van en la Escena {{act4_scene_id}}. Si el texto trae un párrafo que empieza con "Actualización" o "Segunda actualización", elimínalo completo.
+[[/NO_ACTO_4]]
+[[ANTES_DEL_ACTO_4]]
+- NO ADELANTES EL DESENLACE: termina con el conflicto abierto, sin saltar semanas o meses.
+[[/ANTES_DEL_ACTO_4]]
+[[NARRATOR_OUTRO]]
+- CIERRE `narrator_outro`: solo el comentario final del narrador. No narres hechos nuevos ni vuelvas a contar la historia.
+[[/NARRATOR_OUTRO]]
+- No empieces más del {{max_same_starter_pct}}% de las oraciones igual.
 
-RESUMEN BREVE DE LA ESCENA ANTERIOR:
-"""
-{{prev_scene_tail}}
-"""
+DIRECTIVA OBLIGATORIA DE ESPAÑOL ORAL NATURAL: primera persona, español latino neutro ("computadora", "auto", "celular", "ustedes"), crudo y directo como un post real de Reddit, sin metáforas de novela, clima, olores, paisajes ni recuerdos familiares ajenos a la trama. El tiempo solo avanza: nunca un "martes pasado" después de "al día siguiente". Sin años ni datos históricos. Sin `;`, `—`, paréntesis, emojis, barras, Markdown ni abreviaturas. Termina en oración completa.
+
+{{forbidden_repeated_phrases_block}}{{cast_bible_block}}{{scene_scope_block}}PROHIBIDO REVELAR TODAVÍA (pertenece a escenas posteriores):
+{{forbidden_reveals}}
+
+ESCENA ANTERIOR: {{prev_scene_tail}}
 
 ESCENA {{scene_id}} A REPARAR:
 """
@@ -25,7 +40,7 @@ ESCENA {{scene_id}} A REPARAR:
 
 Devuelve ÚNICAMENTE JSON válido (deja en `null` los campos opcionales):
 {
-  "narration_text": "Escena {{scene_id}} reescrita en español contemporáneo en primera persona corrigiendo todos los fallos de QA.",
+  "narration_text": "la Escena {{scene_id}} completa y corregida",
   "chapter_title": null,
   "visual_prompt": null
 }

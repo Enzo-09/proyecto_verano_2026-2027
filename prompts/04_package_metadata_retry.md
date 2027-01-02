@@ -13,4 +13,7 @@ REGLA ESTRICTA PARA `thumbnail_hook`:
 - Ejemplos VÁLIDOS: `TWO DEAD MEN`, `THE LEAD MASKS`, `1966 RIO MYSTERY`.
 - Ejemplos INVÁLIDOS: `Unearthed` (1 palabra), `THE STRANGE CASE OF BRAZIL` (5 palabras).
 
+REGLA ESTRICTA PARA TÍTULOS EN `archive_documentary`:
+- PROHIBIDO usar `| Sleep History` o `| Bedtime History`; en documentales usá `| Dark History`, `| Unexplained Mystery` o `| Historical Archive` (o sin sufijo).
+
 Reescribí únicamente los campos inválidos señalados (conservando intactos los campos y títulos que ya pasaron la validación) y devolvé el JSON válido completo.

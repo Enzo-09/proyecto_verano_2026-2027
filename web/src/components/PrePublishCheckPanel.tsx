@@ -561,27 +561,48 @@ export function PrePublishCheckPanel({
                       Sin advertencias de continuidad, hechos ni clichés detectados.
                     </p>
                   ) : (
-                    <ul className="max-h-36 space-y-1.5 overflow-y-auto pr-1">
-                      {scriptQa.issues.map((issue, idx) => (
-                        <li
-                          key={`${issue.block_index}-${idx}`}
-                          className="rounded border border-zinc-800 bg-zinc-950/80 p-2 text-[11px]"
+                    <div className="max-h-44 space-y-2 overflow-y-auto pr-1">
+                      {Object.entries(
+                        scriptQa.issues.reduce<Record<string, typeof scriptQa.issues>>(
+                          (acc, issue) => {
+                            const key = issue.type || "other";
+                            (acc[key] ??= []).push(issue);
+                            return acc;
+                          },
+                          {},
+                        ),
+                      ).map(([ruleKey, ruleIssues]) => (
+                        <div
+                          key={ruleKey}
+                          className="rounded border border-zinc-800 bg-zinc-950/80 p-2 text-[11px] space-y-1.5"
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-mono text-[10px] font-semibold text-amber-300">
-                              Bloque #{issue.block_index} ·{" "}
-                              {ISSUE_TYPE_LABELS[issue.type] ?? issue.type}
+                              {ISSUE_TYPE_LABELS[ruleKey] ?? ruleKey}
+                            </span>
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                              {ruleIssues.length}
                             </span>
                           </div>
-                          <p className="mt-0.5 text-zinc-300 line-clamp-2">
-                            “{issue.quote}”
-                          </p>
-                          <p className="mt-0.5 text-[10px] text-zinc-500 line-clamp-2">
-                            Fix: {issue.fix_instruction}
-                          </p>
-                        </li>
+                          {ruleIssues.map((issue, idx) => (
+                            <div
+                              key={`${ruleKey}-${issue.block_index}-${idx}`}
+                              className="border-t border-zinc-800/70 pt-1 first:border-t-0 first:pt-0"
+                            >
+                              <span className="font-mono text-[10px] text-zinc-400">
+                                Bloque #{issue.block_index}:
+                              </span>
+                              <p className="text-zinc-300 line-clamp-2">
+                                “{issue.quote}”
+                              </p>
+                              <p className="text-[10px] text-zinc-500 line-clamp-2">
+                                Fix: {issue.fix_instruction}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
                       ))}
-                    </ul>
+                    </div>
                   )}
                 </>
               )}

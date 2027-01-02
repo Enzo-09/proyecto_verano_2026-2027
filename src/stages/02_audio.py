@@ -10,7 +10,8 @@ Orquesta de forma idempotente:
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,19 +19,42 @@ from typing import Any
 from pydantic import ValidationError
 
 from src.audio_master import (
+    AUDIOBOOK_MAX_INTRA_SCENE_SILENCE_MS,
+    AUDIOBOOK_UPDATE_PAUSE_MS,
+    AUDIOBOOK_UPDATE_SFX_MS,
+    CONFESIONES_CTA_PAUSE_MS,
     CONFESIONES_MAX_SILENCE_SEC,
+    CONFESIONES_TITLE_PAUSE_MS,
     DEFAULT_AMBIENT_DIR,
+    DEFAULT_DUCKING_ATTACK_MS,
+    DEFAULT_DUCKING_RATIO,
+    DEFAULT_DUCKING_RELEASE_MS,
+    DEFAULT_DUCKING_THRESHOLD,
+    DEFAULT_LIMITER_CEILING,
+    DEFAULT_INTRO_CTA_TEXT,
+    LOFI_DUCKING_ATTACK_MS,
+    LOFI_DUCKING_RATIO,
+    LOFI_DUCKING_RELEASE_MS,
+    LOFI_DUCKING_THRESHOLD,
+    LOFI_LIMITER_CEILING,
     MASTER_AUDIO_FILENAME,
     RELATOS_MAX_INTRA_SCENE_SILENCE_SEC,
     SLEEP_CONTINUOUS_BED_TARGET_LUFS,
     VOICE_CLEAN_FILENAME,
+    _AUDIOBOOK_UPDATE_START_RE,
     concat_scene_clips,
+    generate_silence_wav,
+    get_audio_duration_sec,
     master_audio,
+    resolve_channel_ambient_track,
     resolve_flatten_music_dynamics,
     resolve_pacing_profile,
     resolve_scene_ambient_bed,
     resolve_voice_postprocess_profile,
     synthesize_script_scenes,
+    resolve_audiobook_sentence_pause_ms,
+    scene_opens_with_update,
+    tighten_speech_silences_wav,
     trim_dead_silences_wav,
 )
 from src.checkpoints import (
@@ -54,15 +78,20 @@ from src.models import (
     ChannelConfig,
     HistoricalCard,
     ScriptBlueprint,
+    SceneTiming,
     ScriptDocument,
+    TTSConfig,
     TimestampsDocument,
+    WordTimestamp,
     load_json_model,
     save_json_model,
 )
 from src.providers.llm import unload_ollama_models_for_vram_hygiene
 from src.providers.tts import (
+    KokoroNarratorSettings,
     TTSProvider,
     build_tts_provider,
+    resolve_secondary_voice_for_provider,
 )
 from src.script_guards import (
     PerspectiveViolationError,
@@ -80,7 +109,10 @@ from src.subtitles import (
     align_timestamps_with_script,
     compile_ass_subtitles,
     compile_srt_captions,
+    recover_active_audio_subtitle_gaps,
+    resolve_intro_suppression_ms,
     resolve_subtitle_style,
+    resolve_title_intro_range_sec,
     validate_subtitle_token_coverage,
 )
 from src.topic_guard import (
@@ -89,6 +121,11 @@ from src.topic_guard import (
     format_topic_mismatch_message,
     validate_topic_alignment,
 )
+from src.tts_text_normalizer import (
+    DIALOGUE_VOICE_TAG_RE,
+    build_spoken_script,
+    strip_script_dialogue_voice_tags,
+)
 from src.utils import get_logger, load_effective_channel_config, load_job_run_config
 
 SCRIPT_FILENAME = "02_script.json"
@@ -96,6 +133,11 @@ BLUEPRINT_FILENAME = "02a_blueprint.json"
 HISTORICAL_CARD_FILENAME = "02a_historical_card.json"
 AUDIO_MANIFEST_FILENAME = "03_audio_manifest.json"
 CLIPS_DIRNAME = "clips"
+UPDATE_CARD_DURATION_SEC = 1.6
+# La tarjeta inicial dura lo que el gancho hablado: mínimo legible y tope previo a la muestra de QA visual en t=15s
+INTRO_CARD_MIN_SEC = 3.0
+INTRO_CARD_MAX_SEC = 12.0
+_SENTENCE_END_RE = re.compile(r"[.!?…][\"”’'»)\]]*$")
 
 
 @dataclass(slots=True)
@@ -120,6 +162,7 @@ def _build_tts_provider(
     pronunciation_overrides: dict[str, str] | None = None,
     job_dir: str | Path | None = None,
     pitch: str | None = None,
+    narrator: KokoroNarratorSettings | None = None,
 ) -> TTSProvider:
     return build_tts_provider(
         provider_name,
@@ -127,7 +170,96 @@ def _build_tts_provider(
         pronunciation_overrides=pronunciation_overrides,
         job_dir=job_dir,
         pitch=pitch,
+        narrator=narrator,
     )
+
+
+def _resolve_kokoro_narrator(tts_cfg: TTSConfig) -> KokoroNarratorSettings | None:
+    """Narrador local del canal (`tts.kokoro`), como motor principal o como reserva de Edge sin red."""
+    if tts_cfg.kokoro is None:
+        return None
+    return KokoroNarratorSettings(
+        voice=tts_cfg.kokoro.voice_spec,
+        pitch_semitones=tts_cfg.kokoro.pitch_semitones,
+        lang_variant=tts_cfg.kokoro.lang_variant,
+        pronunciation_overrides=dict(tts_cfg.kokoro.pronunciation_overrides),
+        replaces_edge_voice=tts_cfg.voice,
+    )
+
+
+def resolve_update_card_ranges_sec(
+    script: ScriptDocument,
+    scene_timings: Sequence[SceneTiming],
+    words: Sequence[WordTimestamp],
+) -> list[tuple[float, float]]:
+    """Calcula `[inicio, fin]` de cada placa `ACTUALIZACIÓN` a partir de la voz ya alineada.
+
+    La placa entra con el SFX, dentro del hueco entre la última palabra previa y el anuncio hablado
+    (también a mitad de escena). Si la escena solo lo indica en su título, entra en la transición de escena.
+    """
+    timing_by_id = {t.scene_id: t for t in scene_timings}
+    starts_ms: list[int] = []
+
+    def _add(anchor_ms: int) -> None:
+        prev_end_ms = max((w.end_ms for w in words if w.end_ms <= anchor_ms), default=0)
+        starts_ms.append(max(prev_end_ms, anchor_ms - AUDIOBOOK_UPDATE_SFX_MS))
+
+    for scene in script.scenes:
+        timing = timing_by_id.get(scene.scene_id)
+        if timing is None:
+            continue
+        scene_words = [w for w in words if timing.start_ms <= w.start_ms < timing.end_ms]
+        spoken = [
+            w.start_ms
+            for idx, w in enumerate(scene_words)
+            if (idx == 0 or _SENTENCE_END_RE.search(scene_words[idx - 1].word))
+            and _AUDIOBOOK_UPDATE_START_RE.search(" ".join(x.word for x in scene_words[idx : idx + 3]))
+        ]
+        for anchor_ms in spoken:
+            _add(anchor_ms)
+        if not spoken and scene_opens_with_update(scene):
+            _add(timing.start_ms)
+    return [
+        (round(ms / 1000.0, 3), round(ms / 1000.0 + UPDATE_CARD_DURATION_SEC, 3)) for ms in sorted(starts_ms)
+    ]
+
+
+def resolve_opening_hook_end_sec(
+    script: ScriptDocument,
+    scene_timings: Sequence[SceneTiming],
+    words: Sequence[WordTimestamp],
+) -> float | None:
+    """Fin hablado de la primera oración de la Escena 1: hasta ahí queda en pantalla la tarjeta con el título."""
+    if not script.scenes:
+        return None
+    timing = next((t for t in scene_timings if t.scene_id == script.scenes[0].scene_id), None)
+    if timing is None:
+        return None
+    scene_words = [w for w in words if timing.start_ms <= w.start_ms < timing.end_ms]
+    end_ms = next((w.end_ms for w in scene_words if _SENTENCE_END_RE.search(w.word)), None)
+    if end_ms is None:
+        return None
+    hook_end_sec = min(max(end_ms / 1000.0, INTRO_CARD_MIN_SEC), INTRO_CARD_MAX_SEC)
+    return round(min(hook_end_sec, timing.end_ms / 1000.0), 3)
+
+
+def _complete_manifest_from_alignment(
+    manifest: AudioManifest,
+    script: ScriptDocument,
+    channel_cfg: ChannelConfig,
+    words: Sequence[WordTimestamp],
+) -> AudioManifest:
+    """Completa los tiempos del manifiesto que dependen de la voz alineada (placas y tarjeta inicial)."""
+    updates: dict[str, Any] = {}
+    if channel_cfg.audio.enable_update_sfx:
+        updates["update_timestamps"] = resolve_update_card_ranges_sec(script, manifest.scene_timings, words)
+    if (
+        channel_cfg.channel_mode == "confesiones_venganza"
+        and channel_cfg.visual.intro_card_enabled
+        and manifest.title_intro_end_ms is None
+    ):
+        updates["hook_end_sec"] = resolve_opening_hook_end_sec(script, manifest.scene_timings, words)
+    return manifest.model_copy(update=updates) if updates else manifest
 
 
 def _try_load_existing_outputs(
@@ -288,7 +420,10 @@ def run_audio_stage(
     if not script_path.is_file():
         raise FileNotFoundError(f"Guion no encontrado: {script_path}. Ejecutá primero la etapa `script`.")
 
-    script = load_json_model(ScriptDocument, script_path)
+    # Las etiquetas de segunda voz solo llegan al TTS: QA, alineación y subtítulos usan `script`, ya sin etiquetas.
+    voiced_script = load_json_model(ScriptDocument, script_path)
+    script = strip_script_dialogue_voice_tags(voiced_script)
+    spoken_script = script
     resolved_channel = channel_cfg
     job_run_cfg = None
     if resolved_channel is None:
@@ -299,6 +434,11 @@ def run_audio_stage(
         )
     else:
         job_run_cfg = load_job_run_config(run_dir)
+
+    if resolved_channel.channel_mode == "confesiones_venganza":
+        # Voz, alineación, subtítulos y tarjeta salen del mismo texto ya normalizado; el QA sigue sobre `script`.
+        voiced_script = build_spoken_script(voiced_script)
+        spoken_script = strip_script_dialogue_voice_tags(voiced_script)
 
     effective_test_mode = bool(
         smoke or test_mode or (job_run_cfg.test_mode if job_run_cfg is not None else False)
@@ -382,8 +522,31 @@ def run_audio_stage(
                 test_mode=test_mode,
                 output_json=timestamps_path,
             )
-            timestamps = align_timestamps_with_script(raw_timestamps, script)
+            timestamps = align_timestamps_with_script(
+                raw_timestamps,
+                spoken_script,
+                scene_timings=existing_manifest.scene_timings,
+                audio_path=voice_clean_path,
+                logger=logger,
+            )
+            if not test_mode and voice_clean_path.is_file():
+                timestamps = recover_active_audio_subtitle_gaps(
+                    timestamps,
+                    spoken_script,
+                    voice_clean_path,
+                    whisper_language,
+                    raw_timestamps=raw_timestamps,
+                    scene_timings=existing_manifest.scene_timings,
+                    test_mode=test_mode,
+                    logger=logger,
+                )
             save_json_model(timestamps, timestamps_path)
+            completed_manifest = _complete_manifest_from_alignment(
+                existing_manifest, spoken_script, resolved_channel, timestamps.words
+            )
+            if completed_manifest is not existing_manifest:
+                existing_manifest = completed_manifest
+                save_json_model(existing_manifest, manifest_path)
 
             effective_style_cfg = (
                 style_cfg
@@ -393,25 +556,32 @@ def run_audio_stage(
                     resolved_channel.channel_mode,
                 )
             )
+            suppress_before_ms = resolve_intro_suppression_ms(
+                existing_manifest,
+                intro_card_enabled=resolved_channel.visual.intro_card_enabled,
+            )
             compile_ass_subtitles(
                 timestamps,
                 effective_style_cfg,
                 subtitles_path,
                 channel_mode=resolved_channel.channel_mode,
+                suppress_before_ms=suppress_before_ms,
             )
             compile_srt_captions(
                 timestamps,
                 captions_srt_path,
                 channel_mode=resolved_channel.channel_mode,
+                suppress_before_ms=suppress_before_ms,
             )
-            validate_subtitle_token_coverage(script, subtitles_path, raise_on_error=True)
-            validate_subtitle_token_coverage(script, captions_srt_path, raise_on_error=True)
+            validate_subtitle_token_coverage(spoken_script, subtitles_path, raise_on_error=True)
+            validate_subtitle_token_coverage(spoken_script, captions_srt_path, raise_on_error=True)
             if resolved_channel.visual.should_burn_subtitles:
                 run_subtitles_qa_gate(
                     subtitles_path,
                     captions_srt_path,
                     audio_path=voice_clean_path,
                     check_audio_gaps=not test_mode,
+                    uncaptioned_range_sec=resolve_title_intro_range_sec(existing_manifest),
                     logger=logger,
                 )
 
@@ -503,7 +673,10 @@ def run_audio_stage(
         pronunciation_overrides=resolved_channel.tts.pronunciation_overrides or None,
         job_dir=run_dir,
         pitch=resolved_channel.tts.pitch,
+        narrator=_resolve_kokoro_narrator(resolved_channel.tts),
     )
+    narrator_voice = resolved_channel.tts.effective_voice
+    narrator_speed = resolved_channel.tts.effective_speed
     align_fn = aligner or align_audio_with_whisper
     active_substage = "tts"
 
@@ -603,21 +776,44 @@ def run_audio_stage(
             "Job %s: sintetizando %d escena(s) con voz=%s (speed=%.2f, pacing=%s)...",
             job_id,
             len(script.scenes),
-            resolved_channel.tts.voice,
-            resolved_channel.tts.speed,
+            narrator_voice,
+            narrator_speed,
             effective_pacing,
         )
+        effective_secondary_voice = (
+            resolve_secondary_voice_for_provider(
+                resolved_channel.audio.secondary_voice, resolved_channel.tts.provider
+            )
+            if resolved_channel.audio.dialogue_voice_shift
+            else None
+        )
+        if resolved_channel.audio.dialogue_voice_shift:
+            logger.info(
+                "Job %s: segunda voz=%s para %d réplica(s) etiquetada(s).",
+                job_id,
+                effective_secondary_voice or "variación de tono",
+                sum(len(DIALOGUE_VOICE_TAG_RE.findall(sc.narration_text)) for sc in voiced_script.scenes),
+            )
         clips = synthesize_script_scenes(
-            script.scenes,
+            voiced_script.scenes if resolved_channel.audio.dialogue_voice_shift else spoken_script.scenes,
             provider,
-            resolved_channel.tts.voice,
+            narrator_voice,
             run_dir / CLIPS_DIRNAME,
-            speed=resolved_channel.tts.speed,
+            speed=narrator_speed,
+            secondary_voice=effective_secondary_voice,
+            dialogue_voice_shift=resolved_channel.audio.dialogue_voice_shift,
+            enable_update_sfx=(
+                resolved_channel.audio.enable_update_sfx and effective_pacing == "audiobook"
+            ),
             force=force,
             pacing_profile=effective_pacing,
             sentence_pause_ms_range=resolved_channel.tts.sentence_pause_ms_range,
             paragraph_pause_ms_range=resolved_channel.tts.paragraph_pause_ms_range,
             scene_pause_ms_range=resolved_channel.tts.scene_pause_ms_range,
+            emphasis_pause_ms_range=resolved_channel.tts.emphasis_pause_ms_range,
+            update_pause_ms_range=resolved_channel.tts.update_pause_ms_range,
+            chunk_words_range=resolved_channel.tts.chunk_words_range,
+            dialogue_speed_factor=resolved_channel.tts.dialogue_speed_factor,
             logger=logger,
         )
 
@@ -655,22 +851,165 @@ def run_audio_stage(
                     logger=logger,
                 )
 
-        logger.info("Job %s: concatenando voz limpia en %s...", job_id, voice_clean_path.name)
-        scene_timings, _voice_dur = concat_scene_clips(clips, voice_clean_path, logger=logger)
-
         if resolved_channel.channel_mode == "confesiones_venganza":
-            logger.info(
-                "Job %s: recortando silencios muertos > %.1fs en %s (modo confesiones_venganza)...",
-                job_id,
-                CONFESIONES_MAX_SILENCE_SEC,
-                voice_clean_path.name,
-            )
-            trim_dead_silences_wav(
-                voice_clean_path,
-                voice_clean_path,
-                max_silence_sec=CONFESIONES_MAX_SILENCE_SEC,
+            if effective_pacing == "audiobook":
+                # Las pausas de frase (250ms) y párrafo (500ms) ya salen exactas de la síntesis segmentada.
+                # Acá se corrigen clips en caché generados con el silencio de borde de Edge TTS, con un tope
+                # que deja intacta la pausa dramática previa a una Actualización a mitad de escena.
+                target_ms = resolve_audiobook_sentence_pause_ms(resolved_channel.tts.sentence_pause_ms_range)
+                logger.info(
+                    "Job %s: ajustando silencios intra-escena a %d ms en %d clip(s)...",
+                    job_id,
+                    target_ms,
+                    len(clips),
+                )
+                for clip in clips:
+                    tighten_speech_silences_wav(
+                        clip.wav_path,
+                        max_silence_ms=AUDIOBOOK_UPDATE_PAUSE_MS + 100,
+                        target_silence_ms=target_ms,
+                        logger=logger,
+                    )
+            else:
+                logger.info(
+                    "Job %s: recortando silencios muertos intra-escena > %.2fs en %d clip(s) (pacing=%s)...",
+                    job_id,
+                    CONFESIONES_MAX_SILENCE_SEC,
+                    len(clips),
+                    effective_pacing,
+                )
+                for clip in clips:
+                    trim_dead_silences_wav(
+                        clip.wav_path,
+                        clip.wav_path,
+                        max_silence_sec=CONFESIONES_MAX_SILENCE_SEC,
+                        logger=logger,
+                    )
+
+        # Intro sincronizada con el título (opcional, ej. `confesiones_venganza`)
+        clips_dir = run_dir / CLIPS_DIRNAME
+        intro_prefix_parts: list[Path] = []
+        title_intro_end_ms: int | None = None
+
+        def _tighten_intro(path: Path) -> None:
+            if effective_pacing == "audiobook":
+                tighten_speech_silences_wav(
+                    path,
+                    max_silence_ms=AUDIOBOOK_MAX_INTRA_SCENE_SILENCE_MS,
+                    target_silence_ms=resolve_audiobook_sentence_pause_ms(
+                        resolved_channel.tts.sentence_pause_ms_range
+                    ),
+                    logger=logger,
+                )
+
+        title_text = spoken_script.title.strip()
+        if resolved_channel.audio.enable_title_intro and title_text:
+            title_wav = clips_dir / "title_intro.wav"
+            # El texto leído se guarda junto al clip: si el título cambió, el clip en caché ya no sirve.
+            title_txt = title_wav.with_suffix(".txt")
+            cached_title = title_txt.read_text(encoding="utf-8") if title_txt.is_file() else None
+            if force or cached_title != title_text or not (title_wav.is_file() and title_wav.stat().st_size > 0):
+                provider.synthesize(
+                    title_text,
+                    narrator_voice,
+                    title_wav,
+                    speed=narrator_speed,
+                )
+                title_txt.write_text(title_text, encoding="utf-8")
+            _tighten_intro(title_wav)
+            normalize_wav_peak_ceiling(
+                title_wav,
+                target_ceiling_dbfs=DEFAULT_SAFE_PEAK_CEILING_DBFS,
+                skip_if_consecutive_clipped=True,
                 logger=logger,
             )
+            title_dur_sec = get_audio_duration_sec(title_wav, logger=logger)
+            title_intro_end_ms = max(1, round(title_dur_sec * 1000))
+            intro_prefix_parts.append(title_wav)
+
+            title_pause_wav = clips_dir / "title_intro_pause.wav"
+            generate_silence_wav(CONFESIONES_TITLE_PAUSE_MS, title_pause_wav, logger=logger)
+            intro_prefix_parts.append(title_pause_wav)
+
+            if resolved_channel.audio.enable_intro_cta:
+                cta_text = (resolved_channel.audio.intro_cta_text or DEFAULT_INTRO_CTA_TEXT).strip()
+                cta_wav = clips_dir / "title_intro_cta.wav"
+                if force or not (cta_wav.is_file() and cta_wav.stat().st_size > 0):
+                    provider.synthesize(
+                        cta_text,
+                        narrator_voice,
+                        cta_wav,
+                        speed=narrator_speed,
+                    )
+                _tighten_intro(cta_wav)
+                normalize_wav_peak_ceiling(
+                    cta_wav,
+                    target_ceiling_dbfs=DEFAULT_SAFE_PEAK_CEILING_DBFS,
+                    skip_if_consecutive_clipped=True,
+                    logger=logger,
+                )
+                intro_prefix_parts.append(cta_wav)
+                cta_pause_wav = clips_dir / "title_intro_cta_pause.wav"
+                generate_silence_wav(CONFESIONES_CTA_PAUSE_MS, cta_pause_wav, logger=logger)
+                intro_prefix_parts.append(cta_pause_wav)
+
+            logger.info(
+                "Job %s: intro de título sintetizada (title_intro_end_ms=%d ms, cta=%s).",
+                job_id,
+                title_intro_end_ms,
+                resolved_channel.audio.enable_intro_cta,
+            )
+
+        update_scene_ids: set[int] = set()
+        if resolved_channel.audio.enable_update_sfx:
+            update_scene_ids = {sc.scene_id for sc in script.scenes if scene_opens_with_update(sc)}
+
+        logger.info("Job %s: concatenando voz limpia en %s...", job_id, voice_clean_path.name)
+        scene_timings, _voice_dur = concat_scene_clips(
+            clips,
+            voice_clean_path,
+            prefix_parts=intro_prefix_parts or None,
+            update_scene_ids=update_scene_ids or None,
+            enable_update_sfx=resolved_channel.audio.enable_update_sfx,
+            min_update_pause_ms=(resolved_channel.tts.update_pause_ms_range or (AUDIOBOOK_UPDATE_PAUSE_MS,))[0],
+            logger=logger,
+        )
+
+        if resolved_channel.audio.music_mode == "none":
+            effective_ambient_track, used_music_dir = None, False
+            logger.info("Job %s: music_mode='none' activo; se omite cama musical de fondo.", job_id)
+        else:
+            effective_music_dir = resolved_channel.audio.music_dir
+            if effective_music_dir:
+                lofi_sub = Path(effective_music_dir) / "lofi_chill"
+                if lofi_sub.is_dir() and any(lofi_sub.iterdir()):
+                    effective_music_dir = str(lofi_sub)
+            effective_ambient_track, used_music_dir = resolve_channel_ambient_track(
+                resolved_channel.audio.ambient_track,
+                music_dir=effective_music_dir,
+                seed=job_id,
+            )
+            if resolved_channel.audio.music_dir:
+                if used_music_dir:
+                    logger.info(
+                        "Job %s: usando pista Lo-Fi de music_dir (%s): %s",
+                        job_id,
+                        resolved_channel.audio.music_dir,
+                        effective_ambient_track,
+                    )
+                else:
+                    logger.warning(
+                        "Job %s: carpeta de música del canal '%s' está vacía; usando fallback ambient_track=%s.",
+                        job_id,
+                        resolved_channel.audio.music_dir,
+                        effective_ambient_track,
+                    )
+
+        effective_music_xfade = (
+            resolved_channel.audio.music_loop_crossfade_sec
+            if (resolved_channel.audio.music_mode == "lofi" or used_music_dir)
+            else 0.0
+        )
 
         logger.info(
             "Job %s: masterizando audio en %s (voice_lufs=%.1f, voice_post=%s, music_db=%.1f, ducking=%s, flatten=%s, bed=%s, bed_db=%.1f, two_pass=%s)...",
@@ -685,15 +1024,31 @@ def run_audio_stage(
             resolved_channel.audio.ambient_bed_db,
             not test_mode,
         )
+        use_lofi_soft_ducking = (
+            resolved_channel.audio.music_mode == "lofi"
+            or resolved_channel.channel_mode == "confesiones_venganza"
+        )
         master_res = master_audio(
             voice_clean_path,
             master_path,
             target_lufs=resolved_channel.audio.target_lufs,
             target_voice_lufs=resolved_channel.audio.target_voice_lufs,
-            ambient_track=resolved_channel.audio.ambient_track,
+            ambient_track=effective_ambient_track,
             ambient_db=resolved_channel.audio.ambient_db,
             music_gain_db_under_voice=resolved_channel.audio.music_gain_db_under_voice,
             enable_ducking=resolved_channel.audio.enable_ducking,
+            ducking_attack_ms=(
+                LOFI_DUCKING_ATTACK_MS if use_lofi_soft_ducking else DEFAULT_DUCKING_ATTACK_MS
+            ),
+            ducking_release_ms=(
+                LOFI_DUCKING_RELEASE_MS if use_lofi_soft_ducking else DEFAULT_DUCKING_RELEASE_MS
+            ),
+            ducking_threshold=(
+                LOFI_DUCKING_THRESHOLD if use_lofi_soft_ducking else DEFAULT_DUCKING_THRESHOLD
+            ),
+            ducking_ratio=(
+                LOFI_DUCKING_RATIO if use_lofi_soft_ducking else DEFAULT_DUCKING_RATIO
+            ),
             voice_postprocess_profile=effective_voice_post,
             flatten_music_dynamics=effective_flatten_music,
             ambient_bed_track=effective_ambient_bed,
@@ -704,15 +1059,32 @@ def run_audio_stage(
                 else None
             ),
             ambient_dir=ambient_dir,
+            music_loop_crossfade_sec=effective_music_xfade,
+            match_music_to_voice_lufs=use_lofi_soft_ducking,
+            limiter_ceiling=LOFI_LIMITER_CEILING if use_lofi_soft_ducking else DEFAULT_LIMITER_CEILING,
             two_pass=not test_mode,
             logger=logger,
         )
 
+        # La tarjeta se desvanece en la pausa posterior al título: al terminar de irse arranca la Escena 1.
+        computed_hook_end_sec = (
+            round((title_intro_end_ms + CONFESIONES_TITLE_PAUSE_MS) / 1000.0, 3)
+            if title_intro_end_ms is not None
+            else None
+        )
         manifest = AudioManifest(
             voice_clean_path=str(voice_clean_path),
             master_audio_path=str(master_path),
             duration_sec=master_res.duration_sec,
             lufs_measured=master_res.lufs_measured,
+            selected_music_file=(
+                Path(effective_ambient_track).name
+                if used_music_dir and effective_ambient_track
+                else None
+            ),
+            title_intro_end_ms=title_intro_end_ms,
+            hook_end_sec=computed_hook_end_sec,
+            # `update_timestamps` (y `hook_end_sec` si no se lee el título) se completan tras alinear la voz (sub-etapa `subtitles`)
             scene_timings=scene_timings,
         )
         save_json_model(manifest, manifest_path)
@@ -749,8 +1121,29 @@ def run_audio_stage(
             test_mode=test_mode,
             output_json=timestamps_path,
         )
-        timestamps = align_timestamps_with_script(raw_timestamps, script)
+        timestamps = align_timestamps_with_script(
+            raw_timestamps,
+            spoken_script,
+            scene_timings=scene_timings,
+            audio_path=voice_clean_path,
+            logger=logger,
+        )
+        if not test_mode and voice_clean_path.is_file():
+            timestamps = recover_active_audio_subtitle_gaps(
+                timestamps,
+                spoken_script,
+                voice_clean_path,
+                whisper_language,
+                raw_timestamps=raw_timestamps,
+                scene_timings=scene_timings,
+                test_mode=test_mode,
+                logger=logger,
+            )
         save_json_model(timestamps, timestamps_path)
+        completed_manifest = _complete_manifest_from_alignment(manifest, spoken_script, resolved_channel, timestamps.words)
+        if completed_manifest is not manifest:
+            manifest = completed_manifest
+            save_json_model(manifest, manifest_path)
 
         logger.info("Job %s: compilando subtítulos ASS en %s y SRT en %s...", job_id, subtitles_path.name, captions_srt_path.name)
         effective_style_cfg = (
@@ -761,26 +1154,34 @@ def run_audio_stage(
                 resolved_channel.channel_mode,
             )
         )
+        suppress_before_ms = resolve_intro_suppression_ms(
+            manifest,
+            intro_card_enabled=resolved_channel.visual.intro_card_enabled,
+        )
+
         compile_ass_subtitles(
             timestamps,
             effective_style_cfg,
             subtitles_path,
             channel_mode=resolved_channel.channel_mode,
+            suppress_before_ms=suppress_before_ms,
         )
         compile_srt_captions(
             timestamps,
             captions_srt_path,
             channel_mode=resolved_channel.channel_mode,
+            suppress_before_ms=suppress_before_ms,
         )
 
-        ass_cov = validate_subtitle_token_coverage(script, subtitles_path, raise_on_error=True)
-        srt_cov = validate_subtitle_token_coverage(script, captions_srt_path, raise_on_error=True)
+        ass_cov = validate_subtitle_token_coverage(spoken_script, subtitles_path, raise_on_error=True)
+        srt_cov = validate_subtitle_token_coverage(spoken_script, captions_srt_path, raise_on_error=True)
         if resolved_channel.visual.should_burn_subtitles:
             run_subtitles_qa_gate(
                 subtitles_path,
                 captions_srt_path,
                 audio_path=voice_clean_path,
                 check_audio_gaps=not test_mode,
+                uncaptioned_range_sec=resolve_title_intro_range_sec(manifest),
                 logger=logger,
             )
         if ass_cov.overlong_cues:

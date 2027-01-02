@@ -21,7 +21,7 @@ from typing import Any, Literal, TypeVar
 from urllib.parse import urlparse
 
 import httpx
-from dotenv import load_dotenv
+from dotenv import dotenv_values, find_dotenv, load_dotenv
 from openai import BadRequestError, OpenAI
 from pydantic import BaseModel, ValidationError
 
@@ -34,6 +34,9 @@ DEFAULT_MAX_JSON_RETRIES = 2
 DEFAULT_MAX_EMPTY_RETRIES = 2
 DEFAULT_LOCAL_MIN_NUM_CTX = 8192
 DEFAULT_OLLAMA_MAX_CTX = 16384
+# Modelos locales >= 12B (ej. `gemma3:12b`) no entran completos en 8 GB de VRAM: más contexto = más capas en CPU.
+LARGE_OLLAMA_CTX_CAP_PARAMS_B = 12.0
+DEFAULT_LARGE_OLLAMA_MAX_CTX = 8192
 DEFAULT_OLLAMA_CTX_TIERS: tuple[int, ...] = (8192, 12288, 16384)
 DEFAULT_OLLAMA_SAFETY_MARGIN = 512
 DEFAULT_OLLAMA_PRESSURE_WARN_RATIO = 0.70
@@ -126,6 +129,51 @@ def is_reasoning_model(model: str | None) -> bool:
     return bool(_REASONING_MODEL_RE.search(model.strip()))
 
 
+@dataclass(frozen=True, slots=True)
+class ModelResolution:
+    """Modelo elegido para un tipo de tarea y de dónde salió (`config`, `env` o `default`)."""
+
+    model: str
+    origin: Literal["config", "env", "default"]
+    key: str
+
+
+def explain_model_for_task(
+    task: LLMTaskPreset | None = None,
+    *,
+    explicit_model: str | None = None,
+    structured_model: str | None = None,
+    prose_model: str | None = None,
+) -> ModelResolution:
+    """Resuelve el modelo LLM según el tipo de tarea e informa qué campo o variable lo definió.
+
+    Prioridad:
+    - `task == "structured"`: `structured_model` -> `LLM_STRUCTURED_MODEL` -> `explicit_model` -> `LLM_DEFAULT_MODEL` -> `DEFAULT_MODEL`
+    - `task == "prose"`:      `prose_model` -> `LLM_PROSE_MODEL` -> `explicit_model` -> `LLM_DEFAULT_MODEL` -> `DEFAULT_MODEL`
+    - `task is None`:         `explicit_model` -> `LLM_DEFAULT_MODEL` -> `DEFAULT_MODEL`
+    """
+    candidates: list[tuple[Literal["config", "env"], str, str | None]] = []
+    if task == "structured":
+        candidates += [
+            ("config", "structured_model", structured_model),
+            ("env", "LLM_STRUCTURED_MODEL", os.getenv("LLM_STRUCTURED_MODEL")),
+        ]
+    elif task == "prose":
+        candidates += [
+            ("config", "prose_model", prose_model),
+            ("env", "LLM_PROSE_MODEL", os.getenv("LLM_PROSE_MODEL")),
+        ]
+    candidates += [
+        ("config", "model", explicit_model),
+        ("env", "LLM_DEFAULT_MODEL", os.getenv("LLM_DEFAULT_MODEL")),
+    ]
+    for origin, key, value in candidates:
+        cleaned = (value or "").strip()
+        if cleaned:
+            return ModelResolution(model=cleaned, origin=origin, key=key)
+    return ModelResolution(model=DEFAULT_MODEL, origin="default", key="DEFAULT_MODEL")
+
+
 def resolve_model_for_task(
     task: LLMTaskPreset | None = None,
     *,
@@ -133,29 +181,13 @@ def resolve_model_for_task(
     structured_model: str | None = None,
     prose_model: str | None = None,
 ) -> str:
-    """Resuelve el modelo LLM según el tipo de tarea con fallback automático a `LLM_DEFAULT_MODEL`.
-
-    Prioridad:
-    - `task == "structured"`: `structured_model` -> `LLM_STRUCTURED_MODEL` -> `explicit_model` -> `LLM_DEFAULT_MODEL` -> `DEFAULT_MODEL`
-    - `task == "prose"`:      `prose_model` -> `LLM_PROSE_MODEL` -> `explicit_model` -> `LLM_DEFAULT_MODEL` -> `DEFAULT_MODEL`
-    - `task is None`:         `explicit_model` -> `LLM_DEFAULT_MODEL` -> `DEFAULT_MODEL`
-    """
-    default_env = (os.getenv("LLM_DEFAULT_MODEL") or "").strip()
-    base_fallback = (explicit_model or "").strip() or default_env or DEFAULT_MODEL
-
-    if task == "structured":
-        return (
-            (structured_model or "").strip()
-            or (os.getenv("LLM_STRUCTURED_MODEL") or "").strip()
-            or base_fallback
-        )
-    if task == "prose":
-        return (
-            (prose_model or "").strip()
-            or (os.getenv("LLM_PROSE_MODEL") or "").strip()
-            or base_fallback
-        )
-    return base_fallback
+    """Devuelve solo el modelo de `explain_model_for_task` (misma prioridad)."""
+    return explain_model_for_task(
+        task,
+        explicit_model=explicit_model,
+        structured_model=structured_model,
+        prose_model=prose_model,
+    ).model
 
 
 def parse_model_size_billions(model: str | None) -> float | None:
@@ -444,11 +476,22 @@ def _estimate_prompt_tokens(messages: list[dict[str, str]]) -> tuple[int, int]:
     return prompt_chars, prompt_chars // 4
 
 
-def _resolve_ollama_max_ctx(configured_num_ctx: int | None = None) -> int:
-    """Resuelve el techo máximo permitido para `num_ctx` en Ollama (`OLLAMA_MAX_CTX`, default 16384)."""
+def _resolve_ollama_max_ctx(configured_num_ctx: int | None = None, model: str | None = None) -> int:
+    """Resuelve el techo de `num_ctx` en Ollama. Ningún cálculo dinámico, reintento ni config de canal lo supera.
+
+    Precedencia: `OLLAMA_MAX_NUM_CTX` > `OLLAMA_CONTEXT_LENGTH` > `OLLAMA_MAX_CTX` (nombre anterior) >
+    default por tamaño de `model` (8192 si es >= 12B, 16384 en el resto).
+    """
+    for env_name in ("OLLAMA_MAX_NUM_CTX", "OLLAMA_CONTEXT_LENGTH"):
+        env_cap = _env_int(env_name)
+        if env_cap is not None and env_cap >= 1024:
+            return env_cap
     env_max = _env_int("OLLAMA_MAX_CTX")
     if env_max is not None and env_max >= 1024:
         return max(DEFAULT_LOCAL_MIN_NUM_CTX, env_max)
+    size_b = parse_model_size_billions(model)
+    if size_b is not None and size_b >= LARGE_OLLAMA_CTX_CAP_PARAMS_B:
+        return DEFAULT_LARGE_OLLAMA_MAX_CTX
     if configured_num_ctx is not None and configured_num_ctx > DEFAULT_OLLAMA_MAX_CTX:
         return configured_num_ctx
     return DEFAULT_OLLAMA_MAX_CTX
@@ -461,15 +504,17 @@ def resolve_ollama_num_ctx_and_max_tokens(
     configured_num_ctx: int | None = None,
     ollama_max_ctx: int | None = None,
     safety_margin: int = DEFAULT_OLLAMA_SAFETY_MARGIN,
+    model: str | None = None,
 ) -> tuple[int, int | None]:
-    """Calcula `num_ctx` dinámicamente para Ollama (mínimo 8192, escalando a 12288/16384 hasta `OLLAMA_MAX_CTX`)
-    y garantiza que `max_tokens` nunca exceda el espacio libre real dentro de `num_ctx`.
+    """Calcula `num_ctx` dinámicamente para Ollama (8192, escalando a 12288/16384 hasta el techo de
+    `_resolve_ollama_max_ctx`) y garantiza que `max_tokens` nunca exceda el espacio libre real dentro de `num_ctx`.
     """
     max_ctx_cap = (
         max(DEFAULT_LOCAL_MIN_NUM_CTX, ollama_max_ctx)
         if ollama_max_ctx is not None
-        else _resolve_ollama_max_ctx(configured_num_ctx)
+        else _resolve_ollama_max_ctx(configured_num_ctx, model)
     )
+    min_ctx = min(DEFAULT_LOCAL_MIN_NUM_CTX, max_ctx_cap)
     output_budget = max_tokens if max_tokens is not None else DEFAULT_LOCAL_FALLBACK_OUTPUT_TOKENS
     needed_ctx = est_tokens + output_budget + safety_margin
 
@@ -483,9 +528,9 @@ def resolve_ollama_num_ctx_and_max_tokens(
     else:
         if needed_ctx <= max_ctx_cap:
             rounded = ((needed_ctx + DEFAULT_LOCAL_NUM_CTX_STEP - 1) // DEFAULT_LOCAL_NUM_CTX_STEP) * DEFAULT_LOCAL_NUM_CTX_STEP
-            chosen_ctx = min(max_ctx_cap, max(DEFAULT_LOCAL_MIN_NUM_CTX, rounded))
+            chosen_ctx = min(max_ctx_cap, max(min_ctx, rounded))
 
-    chosen_ctx = max(DEFAULT_LOCAL_MIN_NUM_CTX, min(chosen_ctx, max_ctx_cap))
+    chosen_ctx = max(min_ctx, min(chosen_ctx, max_ctx_cap))
 
     if max_tokens is None:
         return chosen_ctx, None
@@ -682,6 +727,7 @@ def save_llm_debug_dump(
     temperature: float | None = None,
     schema_name: str | None = None,
     finish_reason: str | None = None,
+    operation: str | None = None,
 ) -> Path:
     """Guarda en `<debug_dir>/<stage>_attempt_<n>.txt` metadata del prompt truncado y la respuesta cruda completa."""
     dst_dir = Path(debug_dir)
@@ -691,6 +737,7 @@ def save_llm_debug_dump(
 
     header_lines = [
         f"stage: {stage}",
+        f"operation: {operation or 'unknown'}",
         f"attempt: {attempt}",
         f"model: {model}",
         f"schema: {schema_name or 'text'}",
@@ -808,22 +855,30 @@ class OpenAICompatibleLLM(LLMProvider):
             min(resolved_chunk_timeout, resolved_timeout) if resolved_timeout > 0 else resolved_chunk_timeout
         )
         self.model = resolve_model_for_task(None, explicit_model=model)
-        self.structured_model = resolve_model_for_task(
-            "structured",
-            explicit_model=model,
-            structured_model=structured_model,
-        )
-        self.prose_model = resolve_model_for_task(
-            "prose",
-            explicit_model=model,
-            prose_model=prose_model,
-        )
+        self.model_resolutions: dict[LLMTaskPreset, ModelResolution] = {
+            "structured": explain_model_for_task(
+                "structured",
+                explicit_model=model,
+                structured_model=structured_model,
+            ),
+            "prose": explain_model_for_task(
+                "prose",
+                explicit_model=model,
+                prose_model=prose_model,
+            ),
+        }
+        self.structured_model = self.model_resolutions["structured"].model
+        self.prose_model = self.model_resolutions["prose"].model
+        self._configured_model = (model or "").strip() or None
+        self._base_url_is_explicit = base_url is not None
         self.default_task_type = default_task_type
         self.disable_thinking = (
             disable_thinking if disable_thinking is not None else _env_bool("LLM_DISABLE_THINKING", default=True)
         )
         self._ollama_supports_think = True
         self._active_ollama_model: str | None = None
+        # Etiqueta de la llamada en curso (ej. `generate_scene_5`) para logs, timeouts y volcados de debug.
+        self._operation: str = "unknown"
         self.max_tokens = max_tokens if max_tokens is not None else _env_int("LLM_MAX_TOKENS")
         self.num_ctx = num_ctx if num_ctx is not None else _env_int("LLM_NUM_CTX")
         self.max_json_retries = max(0, max_json_retries)
@@ -976,7 +1031,8 @@ class OpenAICompatibleLLM(LLMProvider):
                     except Exception:
                         err_msg = err_text
                     self._logger.error(
-                        "Ollama /api/chat HTTP 400: model=%s prompt_chars=%d est_tokens=%d num_ctx=%s max_tokens=%s error=%s",
+                        "Ollama /api/chat HTTP 400: operation=%s model=%s prompt_chars=%d est_tokens=%d num_ctx=%s max_tokens=%s error=%s",
+                        self._operation,
                         model_name,
                         prompt_chars,
                         est_tokens,
@@ -1003,10 +1059,11 @@ class OpenAICompatibleLLM(LLMProvider):
                     if elapsed_total > total_timeout_s:
                         partial_text = "".join(content_parts)
                         self._logger.error(
-                            "Ollama /api/chat TOTAL TIMEOUT (%.1fs > %.1fs): model=%s partial_chars=%d "
+                            "Ollama /api/chat TOTAL TIMEOUT (%.1fs > %.1fs): operation=%s model=%s partial_chars=%d "
                             "prompt_chars=%d est_tokens=%d num_ctx=%s max_tokens=%s",
                             elapsed_total,
                             total_timeout_s,
+                            self._operation,
                             model_name,
                             len(partial_text),
                             prompt_chars,
@@ -1016,7 +1073,7 @@ class OpenAICompatibleLLM(LLMProvider):
                         )
                         raise LLMTimeoutError(
                             f"Ollama /api/chat excedió el timeout total de {total_timeout_s:.1f}s para `{model_name}` "
-                            f"(partial_chars={len(partial_text)}, prompt_chars={prompt_chars}, est_tokens={est_tokens}, num_ctx={local_num_ctx}).",
+                            f"(operation={self._operation}, partial_chars={len(partial_text)}, prompt_chars={prompt_chars}, est_tokens={est_tokens}, num_ctx={local_num_ctx}).",
                             partial_chars=len(partial_text),
                             partial_text=partial_text,
                         )
@@ -1039,10 +1096,11 @@ class OpenAICompatibleLLM(LLMProvider):
             elapsed_total = time.monotonic() - req_started_at
             self._logger.error(
                 "Ollama /api/chat CHUNK TIMEOUT (chunk=%.1fs, total=%.1fs, elapsed=%.1fs): "
-                "model=%s partial_chars=%d prompt_chars=%d est_tokens=%d num_ctx=%s max_tokens=%s",
+                "operation=%s model=%s partial_chars=%d prompt_chars=%d est_tokens=%d num_ctx=%s max_tokens=%s",
                 chunk_timeout_s,
                 total_timeout_s,
                 elapsed_total,
+                self._operation,
                 model_name,
                 len(partial_text),
                 prompt_chars,
@@ -1052,7 +1110,7 @@ class OpenAICompatibleLLM(LLMProvider):
             )
             raise LLMTimeoutError(
                 f"Ollama /api/chat excedió el timeout de chunk ({chunk_timeout_s:.1f}s; total={total_timeout_s:.1f}s) "
-                f"para `{model_name}` (partial_chars={len(partial_text)}, prompt_chars={prompt_chars}, "
+                f"para `{model_name}` (operation={self._operation}, partial_chars={len(partial_text)}, prompt_chars={prompt_chars}, "
                 f"est_tokens={est_tokens}, num_ctx={local_num_ctx}).",
                 partial_chars=len(partial_text),
                 partial_text=partial_text,
@@ -1066,7 +1124,8 @@ class OpenAICompatibleLLM(LLMProvider):
         eval_tokens = int(final_chunk.get("eval_count") or 0)
         tok_per_s = (eval_tokens / eval_s) if eval_s > 0 else 0.0
         self._logger.info(
-            "Ollama /api/chat OK: model=%s load_s=%.2f prompt_eval_s=%.2f eval_tokens=%d tok_per_s=%.1f done_reason=%s",
+            "Ollama /api/chat OK: operation=%s model=%s load_s=%.2f prompt_eval_s=%.2f eval_tokens=%d tok_per_s=%.1f done_reason=%s",
+            self._operation,
             final_chunk.get("model") or model_name,
             load_s,
             prompt_eval_s,
@@ -1114,9 +1173,13 @@ class OpenAICompatibleLLM(LLMProvider):
                 est_tokens,
                 max_tokens,
                 configured_num_ctx=self.num_ctx,
+                model=model_name,
             )
             if num_ctx_override is not None:
-                local_num_ctx = max(resolved_ctx, num_ctx_override)
+                local_num_ctx = min(
+                    max(resolved_ctx, num_ctx_override),
+                    _resolve_ollama_max_ctx(self.num_ctx, model_name),
+                )
                 if effective_max_tokens is not None:
                     free_space = max(0, local_num_ctx - est_tokens)
                     if effective_max_tokens > free_space:
@@ -1148,7 +1211,8 @@ class OpenAICompatibleLLM(LLMProvider):
 
         use_native_ollama = self._use_native_ollama_chat()
         self._logger.info(
-            "LLM request: model=%s endpoint=%s prompt_chars=%d est_tokens=%d max_tokens=%s num_ctx=%s",
+            "LLM request: operation=%s model=%s endpoint=%s prompt_chars=%d est_tokens=%d max_tokens=%s num_ctx=%s",
+            self._operation,
             model_name,
             "ollama:/api/chat" if use_native_ollama else "openai:/chat/completions",
             prompt_chars,
@@ -1214,7 +1278,8 @@ class OpenAICompatibleLLM(LLMProvider):
             return self._client.chat.completions.create(**kwargs)
         except BadRequestError as exc:
             self._logger.error(
-                "LLM HTTP 400: model=%s prompt_chars=%d est_tokens=%d num_ctx=%s max_tokens=%s error=%s",
+                "LLM HTTP 400: operation=%s model=%s prompt_chars=%d est_tokens=%d num_ctx=%s max_tokens=%s error=%s",
+                self._operation,
                 model_name,
                 prompt_chars,
                 est_tokens,
@@ -1350,8 +1415,10 @@ class OpenAICompatibleLLM(LLMProvider):
         min_p: float | None = None,
         seed: int | None = None,
         task_type: LLMTaskPreset | None = None,
+        operation: str | None = None,
     ) -> LLMResponse:
         effective_task = task_type or self.default_task_type
+        self._operation = operation or (json_schema.__name__ if json_schema is not None else "text")
         preset = DECODING_PRESETS.get(effective_task) if effective_task is not None else None
         target_model = self.resolve_model(effective_task)
         is_local = _is_local_base_url(self.base_url)
@@ -1427,6 +1494,7 @@ class OpenAICompatibleLLM(LLMProvider):
                 est_prompt_tokens,
                 effective_max_tokens,
                 configured_num_ctx=self.num_ctx,
+                model=target_model,
             )
 
         for attempt in range(1, max_attempts + 1):
@@ -1479,6 +1547,7 @@ class OpenAICompatibleLLM(LLMProvider):
                         )
                         save_llm_debug_dump(
                             self.debug_dir,
+                            operation=self._operation,
                             stage=stage_tag,
                             attempt=attempt + timeout_retries_used,
                             model=target_model,
@@ -1499,8 +1568,9 @@ class OpenAICompatibleLLM(LLMProvider):
                     ):
                         timeout_retries_used += 1
                         self._logger.warning(
-                            "Timeout en llamada estructurada (%s, model=%s, partial_chars=%d antes de cortarse); "
+                            "Timeout en llamada estructurada (operation=%s, %s, model=%s, partial_chars=%d antes de cortarse); "
                             "ejecutando 1 reintento automático...",
+                            self._operation,
                             json_schema.__name__,
                             target_model,
                             partial_chars_emitted,
@@ -1548,6 +1618,7 @@ class OpenAICompatibleLLM(LLMProvider):
                 if self.debug_dir is not None:
                     save_llm_debug_dump(
                         self.debug_dir,
+                        operation=self._operation,
                         stage=self.debug_stage,
                         attempt=attempt,
                         model=used_model,
@@ -1595,6 +1666,7 @@ class OpenAICompatibleLLM(LLMProvider):
                 if self.debug_dir is not None:
                     save_llm_debug_dump(
                         self.debug_dir,
+                        operation=self._operation,
                         stage=f"{self.debug_stage}_{json_schema.__name__}",
                         attempt=attempt,
                         model=used_model,
@@ -1620,19 +1692,30 @@ class OpenAICompatibleLLM(LLMProvider):
                         )
                     else:
                         next_max_tokens = (
-                            round(effective_max_tokens * 1.5)
+                            min(8192, int(effective_max_tokens * 1.5))
                             if effective_max_tokens is not None
-                            else None
+                            else 4096
                         )
+                    messages = [dict(m) for m in base_messages]
+                    concise_retry_note = (
+                        "PREVIOUS_OUTPUT_TRUNCATED (finish_reason=length). "
+                        "Return ONLY valid, complete JSON matching JSON_SCHEMA with concise string "
+                        "values and compact list items so the entire JSON object fits within the token limit."
+                    )
+                    if messages and messages[-1].get("role") == "user":
+                        messages[-1]["content"] = f"{messages[-1].get('content', '')}\n\n{concise_retry_note}"
+                    else:
+                        messages.append({"role": "user", "content": concise_retry_note})
                     if is_local:
                         _, cur_est_tokens = _estimate_prompt_tokens(messages)
                         eff_num_ctx_override, next_max_tokens = resolve_ollama_num_ctx_and_max_tokens(
                             cur_est_tokens,
                             next_max_tokens,
                             configured_num_ctx=self.num_ctx,
+                            model=target_model,
                         )
                     self._logger.warning(
-                        "JSON truncado (finish_reason=length) en intento %d/%d para %s (max_tokens=%s -> %s, num_ctx=%s); reintentando.",
+                        "JSON truncado (finish_reason=length) en intento %d/%d para %s (max_tokens=%s -> %s, num_ctx=%s); reintentando con valores concisos.",
                         attempt,
                         max_attempts,
                         json_schema.__name__,
@@ -1668,6 +1751,7 @@ class OpenAICompatibleLLM(LLMProvider):
                         retry_est_tokens,
                         effective_max_tokens,
                         configured_num_ctx=self.num_ctx,
+                        model=target_model,
                     )
 
         if json_schema is None:
@@ -1682,3 +1766,85 @@ class OpenAICompatibleLLM(LLMProvider):
             raw_output=last_raw,
             last_error=last_error,
         ) from last_error
+
+
+_PROVIDER_NAMES_BY_HOST = {
+    "api.openai.com": "openai",
+    "openrouter.ai": "openrouter",
+    "api.deepseek.com": "deepseek",
+    "api.groq.com": "groq",
+}
+
+
+def describe_llm_endpoint(base_url: str | None) -> tuple[str, str]:
+    """Devuelve `(proveedor_real, url_sin_credenciales)` según el endpoint que recibe las llamadas."""
+    if not base_url:
+        return "openai", "https://api.openai.com/v1"
+    parsed = urlparse(base_url)
+    host = (parsed.hostname or "").lower()
+    port = f":{parsed.port}" if parsed.port else ""
+    name = "ollama" if _is_local_base_url(base_url) else _PROVIDER_NAMES_BY_HOST.get(host, host or "desconocido")
+    return name, f"{parsed.scheme}://{host}{port}{parsed.path}"
+
+
+def _describe_env_origin(name: str) -> str:
+    """Distingue un valor de `.env` de uno exportado en el shell, que tiene prioridad (`load_dotenv` no lo pisa)."""
+    dotenv_path = find_dotenv()
+    file_value = dotenv_values(dotenv_path).get(name) if dotenv_path else None
+    if file_value is not None and file_value == os.getenv(name):
+        return f"`.env` ({name})"
+    suffix = ", tiene prioridad sobre `.env`" if file_value else ""
+    return f"variable de entorno del proceso ({name}{suffix})"
+
+
+def log_effective_models(
+    provider: OpenAICompatibleLLM,
+    *,
+    job_id: str,
+    steps: Sequence[tuple[str, LLMTaskPreset]],
+    config_label: str,
+    declared_provider: str | None = None,
+) -> None:
+    """Loguea el proveedor y el modelo que se van a usar en cada paso y de dónde salió cada valor."""
+    logger = get_logger(__name__)
+    real_provider, safe_url = describe_llm_endpoint(provider.base_url)
+    if provider._base_url_is_explicit:
+        url_origin = "parámetro explícito"
+    elif provider.base_url:
+        url_origin = _describe_env_origin("LLM_BASE_URL")
+    else:
+        url_origin = "default: `LLM_BASE_URL` sin definir"
+
+    lines = [f"Job {job_id}: modelos LLM efectivos | proveedor={real_provider} | endpoint={safe_url} <- {url_origin}"]
+    config_model_ignored_by: list[str] = []
+    for label, task in steps:
+        res = provider.model_resolutions[task]
+        if res.origin == "config":
+            origin = f"{config_label} (llm.{res.key})"
+        elif res.origin == "env":
+            origin = _describe_env_origin(res.key)
+            if provider._configured_model and res.key not in config_model_ignored_by:
+                config_model_ignored_by.append(res.key)
+        else:
+            origin = "default del código (sin config ni `.env`)"
+        lines.append(f"  - {label}: {res.model} <- {origin}")
+    logger.info("\n".join(lines))
+
+    if declared_provider and declared_provider.strip().lower() != real_provider:
+        logger.warning(
+            "Job %s: %s declara llm.provider=%s, pero las llamadas van a %s. Ese campo no elige el endpoint: "
+            "lo define `LLM_BASE_URL`.",
+            job_id,
+            config_label,
+            declared_provider,
+            real_provider,
+        )
+    if config_model_ignored_by:
+        logger.warning(
+            "Job %s: llm.model=%s de %s queda sin efecto porque %s tiene prioridad. Para fijar el modelo desde la "
+            "config usá llm.prose_model y llm.structured_model.",
+            job_id,
+            provider._configured_model,
+            config_label,
+            " y ".join(config_model_ignored_by),
+        )

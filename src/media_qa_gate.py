@@ -878,6 +878,7 @@ def _validate_single_subtitle_file(
     max_speech_gap_sec: float = DEFAULT_SUBTITLE_MAX_SPEECH_GAP_SEC,
     active_audio_threshold_db: float = DEFAULT_ACTIVE_AUDIO_THRESHOLD_DBFS,
     check_audio_gaps: bool = True,
+    uncaptioned_range_sec: tuple[float, float] | None = None,
     auto_repair: bool = True,
     logger: Any = None,
 ) -> tuple[int, list[str], list[str]]:
@@ -983,8 +984,10 @@ def _validate_single_subtitle_file(
         if audio_dur_sec > 0.0:
             gaps: list[tuple[float, float]] = []
             first_start_s = cues[0].start_ms / 1000.0
-            if first_start_s > max_speech_gap_sec:
-                gaps.append((0.0, first_start_s))
+            # El título/CTA inicial se lee sobre la tarjeta y no forma parte del guion: medir desde su fin.
+            speech_start_s = uncaptioned_range_sec[1] if uncaptioned_range_sec is not None else 0.0
+            if first_start_s - speech_start_s > max_speech_gap_sec:
+                gaps.append((speech_start_s, first_start_s))
             for i in range(1, len(cues)):
                 prev_e = cues[i - 1].end_ms / 1000.0
                 curr_s = cues[i].start_ms / 1000.0
@@ -1016,6 +1019,7 @@ def run_subtitles_qa_gate(
     max_speech_gap_sec: float = DEFAULT_SUBTITLE_MAX_SPEECH_GAP_SEC,
     active_audio_threshold_db: float = DEFAULT_ACTIVE_AUDIO_THRESHOLD_DBFS,
     check_audio_gaps: bool = True,
+    uncaptioned_range_sec: tuple[float, float] | None = None,
     auto_repair: bool = True,
     logger: Any = None,
 ) -> SubtitleQAReport:
@@ -1026,6 +1030,8 @@ def run_subtitles_qa_gate(
     y reserva `HARD_FAIL` únicamente para errores estructurales graves: archivo vacío,
     timestamps invertidos/solapados, cues con >= 3 líneas, líneas sin envolver > 65 chars,
     huecos activos sin subtítulos o basura cruda (`[Music]`, Markdown, `;`, `—`, markup roto).
+
+    `uncaptioned_range_sec` es el tramo inicial con título/CTA hablados, sin texto en el guion.
     """
     log = logger or get_logger(__name__)
     report = SubtitleQAReport()
@@ -1054,6 +1060,7 @@ def run_subtitles_qa_gate(
             active_audio_threshold_db=active_audio_threshold_db,
             # Verificar cobertura contra audio una sola vez (en el primer archivo) para evitar duplicar alertas
             check_audio_gaps=check_audio_gaps and (idx == 0),
+            uncaptioned_range_sec=uncaptioned_range_sec,
             auto_repair=auto_repair,
             logger=log,
         )

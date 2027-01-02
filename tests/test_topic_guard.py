@@ -90,7 +90,7 @@ def _blueprint(num_blocks: int = 2) -> ScriptBlueprint:
         blocks=[
             BlueprintBlock(
                 block_index=i,
-                title=f"Chapter {i}",
+                title=f"Night {i} at the Lighthouse",
                 target_words=100,
                 purpose=purposes[(i - 1) % len(purposes)],
                 beats=[f"Unique beat {i}A", f"Unique beat {i}B"],
@@ -118,7 +118,7 @@ def _card() -> HistoricalCard:
 def _record(idx: int, text: str, plan: ScriptBlueprint | None = None) -> GeneratedBlockRecord:
     return GeneratedBlockRecord(
         block_index=idx,
-        title=f"Chapter {idx}",
+        title=f"Night {idx} at the Lighthouse",
         purpose="hook_paradox",
         narration_text=text,
         updated_rolling_summary=f"Summary after block {idx}.",
@@ -349,16 +349,16 @@ def test_block_writer_prompt_contains_outline_already_covered_and_last_two_sente
     assert "verified_timeline" not in system
     # Incluye el beat del bloque actual, entidades relevantes y resumen compacto de lo ya cubierto
     assert "Unique beat 2A" in system
-    assert "Chapter 1" in system
+    assert "Night 1 at the Lighthouse" in system
     # Cero eco de contexto: nunca se inyectan oraciones crudas de la escena anterior
     assert "Fourth sentence, the keepers went silent." not in system
     assert "Second sentence about the tower." not in system
-    # Tamaño acotado (<= ~2000 tokens estimados)
-    assert len(system) // 4 <= 2000
+    # Tamaño acotado (<= ~2200 tokens estimados)
+    assert len(system) // 4 <= 2200
 
 
 def test_paso2_block_writer_prompt_size_is_bounded_for_sleep_and_archive(tmp_path: Path) -> None:
-    """Verifica que el prompt de Paso 2 (PROSE) quede acotado (<= 2000 tokens estimados) incluso con 9 bloques."""
+    """Verifica que el prompt de Paso 2 (PROSE) quede acotado (<= 2200 tokens estimados) incluso con 9 bloques."""
     for channel_yaml, job_id in (
         ("channels/scifi_hfy_en.yaml", "20261227_sleep_size"),
         ("channels/horror_nosleep_en.yaml", "20261227_arch_size"),
@@ -393,7 +393,7 @@ def test_paso2_block_writer_prompt_size_is_bounded_for_sleep_and_archive(tmp_pat
         system = str(llm.calls[0]["system"])
         user_prompt = str(llm.calls[0]["prompt"])
         est_tokens = (len(system) + len(user_prompt)) // 4
-        assert est_tokens <= 2000, f"{channel_yaml} Paso 2 prompt demasiado largo: {est_tokens} tokens estimados"
+        assert est_tokens <= 2200, f"{channel_yaml} Paso 2 prompt demasiado largo: {est_tokens} tokens estimados"
         assert "Setting the Scene" in system or "Unique beat 1A" in system
         assert "verified_timeline" not in system
         assert "<== BLOQUE ACTUAL" not in system

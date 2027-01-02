@@ -5,6 +5,7 @@ import {
   fetchJobStageLog,
   fetchJobTask,
   patchJobMetadata,
+  rerenderJob,
   rerunJobStage,
   retryJob,
   uploadJobToYouTube,
@@ -543,6 +544,36 @@ export function JobDetail({
                       : `Ver log completo (${primaryLogToView})`}
                 </button>
               )}
+              {job.status === "failed" &&
+                /checkpoint|hash|desactualizado|stale/i.test(realErrorText) && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const target: "audio" | "video" | "package" =
+                        failedStageName === "video"
+                          ? "video"
+                          : failedStageName === "package" || failedStageName === "package_metadata"
+                            ? "package"
+                            : "audio";
+                      setRetryingFailed(true);
+                      try {
+                        await rerenderJob(job.job_id, target, true);
+                        setSaveMessage(
+                          `Job ${job.job_id} reencolado desde \`${target}\` con --ignore-stale-checkpoint.`,
+                        );
+                        await loadDetail();
+                      } catch (err) {
+                        setActionError(err instanceof Error ? err.message : String(err));
+                      } finally {
+                        setRetryingFailed(false);
+                      }
+                    }}
+                    disabled={retryingFailed}
+                    className="rounded border border-amber-400/50 bg-amber-500/20 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-500/30 disabled:opacity-50"
+                  >
+                    Continuar ignorando checkpoint desactualizado
+                  </button>
+                )}
               {job.status === "failed" && (
                 <button
                   type="button"

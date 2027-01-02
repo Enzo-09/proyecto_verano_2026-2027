@@ -46,6 +46,8 @@ from src.db import (
     list_jobs,
     update_job_stage,
 )
+from src.i18n import is_spanish_language
+from src.metadata_gen import resolve_hook_word_limits
 from src.models import (
     AudioManifest,
     ChannelConfig,
@@ -75,6 +77,7 @@ from src.providers.image import (
     scene_image_path,
 )
 from src.providers.tts import build_tts_provider, get_curated_tts_voices, get_tts_providers_catalog
+from src.script_guards import normalize_spanish_dialogue_quotes
 from src.sources.reddit import search_reddit_posts
 from src.thumbnails import (
     THUMBNAIL_HEIGHT,
@@ -372,8 +375,6 @@ MAX_THUMB_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
 ALLOWED_JOB_IMAGE_ROOT_FILES = {"06_thumbnail.png", "06_thumbnail.jpg", "06_thumbnail_bg.png"}
 ALLOWED_JOB_IMAGE_SUBDIRS = {"scenes", "thumb_assets", "thumb_variants"}
 VARIANT_ACCENT_PALETTE = ("#F59E0B", "#22D3EE", "#EF4444", "#A855F7", "#10B981")
-MIN_HOOK_WORDS = 2
-MAX_HOOK_WORDS = 4
 DEFAULT_VOICE_PREVIEW_CACHE_DIR = Path(".cache/voice_previews")
 DEFAULT_VOICE_PREVIEW_SAMPLES: dict[str, str] = {
     "es": "Esta es una prueba de voz para tu próximo video narrado en yt-story-lab.",
@@ -597,6 +598,7 @@ class RerenderJobRequest(StrictModel):
     """Payload para encolar un re-render desde la etapa mínima necesaria."""
 
     from_stage: Literal["audio", "video", "package"]
+    ignore_stale_checkpoint: bool = False
 
 
 def _compute_script_stats(script: ScriptDocument) -> dict[str, int]:
@@ -968,17 +970,25 @@ class BatchUploadRequest(BaseModel):
     dry_run: bool = False
 
 
-def _validate_strict_hook_words(value: str) -> str:
+def _clean_hook_text(value: str) -> str:
     cleaned = " ".join(value.strip().split())
     if not cleaned:
         raise ValueError("`hook_text` no puede estar vacío.")
-    words = [tok for tok in cleaned.split(" ") if tok]
-    if len(words) < MIN_HOOK_WORDS or len(words) > MAX_HOOK_WORDS:
-        raise ValueError(
-            f"`hook_text` debe tener entre {MIN_HOOK_WORDS} y {MAX_HOOK_WORDS} palabras "
-            f"(recibido: {len(words)})."
-        )
     return cleaned
+
+
+def _enforce_hook_word_limits(hook_text: str, channel_mode: str | None) -> None:
+    """Rechaza con 422 un `hook_text` fuera del rango del canal (4–7 en `confesiones_venganza`, 2–4 en el resto)."""
+    # `sleep_history` conserva en el Studio el rango genérico 2–4 que ya tenía.
+    min_words, max_words = resolve_hook_word_limits(
+        channel_mode if channel_mode == "confesiones_venganza" else None
+    )
+    count = len(hook_text.split())
+    if not min_words <= count <= max_words:
+        raise HTTPException(
+            status_code=422,
+            detail=f"`hook_text` debe tener entre {min_words} y {max_words} palabras (recibido: {count}).",
+        )
 
 
 class ThumbnailGenerateBgRequest(StrictModel):
@@ -1000,8 +1010,8 @@ class ThumbnailRenderRequest(StrictModel):
 
     @field_validator("hook_text")
     @classmethod
-    def _check_hook_words(cls, value: str) -> str:
-        return _validate_strict_hook_words(value)
+    def _check_hook_text(cls, value: str) -> str:
+        return _clean_hook_text(value)
 
 
 class ThumbnailSelectRequest(StrictModel):
@@ -1016,8 +1026,8 @@ class ThumbnailSelectRequest(StrictModel):
 
     @field_validator("hook_text")
     @classmethod
-    def _check_hook_words(cls, value: str) -> str:
-        return _validate_strict_hook_words(value)
+    def _check_hook_text(cls, value: str) -> str:
+        return _clean_hook_text(value)
 
 
 class ThumbnailPickRequest(StrictModel):
@@ -1168,11 +1178,24 @@ _FLAT_OVERRIDE_MAP: dict[str, tuple[str, ...]] = {
     "image_provider": ("visual", "image_provider"),
     "loop_asset": ("visual", "loop_asset"),
     "fallback_loop_asset": ("visual", "fallback_loop_asset"),
+    "gameplay_backgrounds_dir": ("visual", "gameplay_backgrounds_dir"),
+    "gameplay_crop_margin_pct": ("visual", "gameplay_crop_margin_pct"),
+    "intro_card_enabled": ("visual", "intro_card_enabled"),
+    "intro_card_theme": ("visual", "intro_card_theme"),
     "rotation_clip_count": ("visual", "rotation_clip_count"),
     "crossfade_sec": ("visual", "crossfade_sec"),
     "resolution": ("visual", "resolution"),
     "fps": ("visual", "fps"),
     "ambient_track": ("audio", "ambient_track"),
+    "music_dir": ("audio", "music_dir"),
+    "music_mode": ("audio", "music_mode"),
+    "music_loop_crossfade_sec": ("audio", "music_loop_crossfade_sec"),
+    "enable_title_intro": ("audio", "enable_title_intro"),
+    "enable_intro_cta": ("audio", "enable_intro_cta"),
+    "intro_cta_text": ("audio", "intro_cta_text"),
+    "enable_update_sfx": ("audio", "enable_update_sfx"),
+    "dialogue_voice_shift": ("audio", "dialogue_voice_shift"),
+    "secondary_voice": ("audio", "secondary_voice"),
     "ambient_db": ("audio", "ambient_db"),
     "target_lufs": ("audio", "target_lufs"),
     "target_voice_lufs": ("audio", "target_voice_lufs"),
@@ -1183,6 +1206,7 @@ _FLAT_OVERRIDE_MAP: dict[str, tuple[str, ...]] = {
     "ambient_bed_track": ("audio", "ambient_bed_track"),
     "ambient_bed_db": ("audio", "ambient_bed_db"),
     "music_style_hint": ("audio", "music_style_hint"),
+    "min_dialogue_ratio": ("script", "min_dialogue_ratio"),
     "thumbnail_template": ("packaging", "thumbnail_template"),
 }
 
@@ -2212,6 +2236,19 @@ def create_app(
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=_serialize_validation_errors(exc)) from exc
 
+        if is_spanish_language(validated.language):
+            # Un diálogo editado con `'...'` perdería las comillas al generar voz y subtítulos.
+            validated = validated.model_copy(
+                update={
+                    "scenes": [
+                        sc.model_copy(
+                            update={"narration_text": normalize_spanish_dialogue_quotes(sc.narration_text)}
+                        )
+                        for sc in validated.scenes
+                    ]
+                }
+            )
+
         narration_changed = len(current.scenes) != len(validated.scenes)
         visuals_changed = len(current.scenes) != len(validated.scenes)
         if not narration_changed:
@@ -2457,9 +2494,21 @@ def create_app(
             (run_dir / METADATA_FILENAME).unlink(missing_ok=True)
 
         try:
+            custom_cmd = (
+                studio_worker.build_cli_command(
+                    job_id=safe_id,
+                    channel_id=str(job_row["channel_id"]),
+                    test_mode=bool(job_row.get("test_mode")),
+                    from_stage=from_stage,
+                    ignore_stale_checkpoint=True,
+                )
+                if payload.ignore_stale_checkpoint
+                else None
+            )
             await studio_worker.enqueue(
                 job_id=safe_id,
                 channel_id=str(job_row["channel_id"]),
+                command=custom_cmd,
                 test_mode=bool(job_row.get("test_mode")),
                 from_stage=from_stage,
             )
@@ -3043,6 +3092,9 @@ def create_app(
 
     @api.get("/api/channels")
     def list_channels_endpoint() -> dict[str, Any]:
+        from src.audio_master import list_channel_music_tracks
+        from src.video_render import list_gameplay_background_clips
+
         logger = get_logger(__name__)
         items: list[dict[str, Any]] = []
         if channels_root.is_dir():
@@ -3050,12 +3102,20 @@ def create_app(
                 try:
                     raw_yaml = yaml_path.read_text(encoding="utf-8")
                     cfg, _ = load_channel_config(yaml_path, channels_dir=channels_root)
+                    gameplay_clips = list_gameplay_background_clips(cfg.visual.gameplay_backgrounds_dir)
+                    music_tracks = list_channel_music_tracks(cfg.audio.music_dir)
                     items.append(
                         {
                             "slug": yaml_path.stem,
                             "filename": yaml_path.name,
                             "config": cfg.model_dump(mode="json"),
                             "raw_yaml": raw_yaml,
+                            "assets_status": {
+                                "gameplay_backgrounds_dir": cfg.visual.gameplay_backgrounds_dir,
+                                "gameplay_backgrounds_count": len(gameplay_clips),
+                                "music_dir": cfg.audio.music_dir,
+                                "music_dir_tracks_count": len(music_tracks),
+                            },
                         }
                     )
                 except Exception as exc:
@@ -4159,6 +4219,15 @@ def create_app(
             "visual_prompt": full_prompt,
         }
 
+    def _job_channel_mode(job_row: dict[str, Any], run_dir: Path) -> str | None:
+        try:
+            cfg, _ = load_effective_channel_config(
+                run_dir, str(job_row["channel_id"]), channels_dir=channels_root
+            )
+        except Exception:
+            return None
+        return cfg.channel_mode
+
     @api.post("/api/jobs/{job_id}/thumbnail/render")
     def render_thumbnail_studio(
         job_id: str,
@@ -4168,6 +4237,7 @@ def create_app(
         safe_id = str(job_row["job_id"])
         run_dir = runs_root / safe_id
         thumbs_dir = templates_root / "thumbnails"
+        _enforce_hook_word_limits(payload.hook_text, _job_channel_mode(job_row, run_dir))
 
         if ".." in payload.template_id or "/" in payload.template_id or "\\" in payload.template_id:
             raise HTTPException(status_code=403, detail="Identificador de plantilla inválido.")
@@ -4283,6 +4353,7 @@ def create_app(
         job_row = _get_job_or_404(job_id)
         safe_id = str(job_row["job_id"])
         run_dir = runs_root / safe_id
+        _enforce_hook_word_limits(payload.hook_text, _job_channel_mode(job_row, run_dir))
 
         variant_file = _resolve_safe_job_image(run_dir, payload.variant_path)
         _, bg_rel = _resolve_safe_background_path(

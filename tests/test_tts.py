@@ -180,7 +180,7 @@ def test_edge_tts_retries_on_transient_error_with_backoff(tmp_path: Path) -> Non
 
     with (
         patch.dict(sys.modules, {"edge_tts": fake_module}),
-        patch("src.providers.tts.time.sleep") as mock_sleep,
+        patch("src.providers.tts.time") as mock_time,  # solo el del módulo: `subprocess` también usa time.sleep
     ):
         provider = EdgeTTSProvider(max_retries=3, retry_base_delay_sec=2.0, chunk_delay_sec=0.5)
         out_wav = tmp_path / "retry_ok.wav"
@@ -189,7 +189,7 @@ def test_edge_tts_retries_on_transient_error_with_backoff(tmp_path: Path) -> Non
     _assert_standard_wav(out_wav)
     assert duration > 0
     assert attempts == 3
-    assert [call.args[0] for call in mock_sleep.call_args_list] == [2.0, 4.0]
+    assert [call.args[0] for call in mock_time.sleep.call_args_list] == [2.0, 4.0]
 
 
 # --- KokoroLocalProvider ---

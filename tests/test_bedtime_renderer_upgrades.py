@@ -437,12 +437,12 @@ def test_sleep_intro_title_plate_ultra_dim_no_pure_whites_and_3s_crossfade(tmp_p
 
 
 def test_sleep_writer_prompts_enforce_locomotion_consistency_and_lexical_variation() -> None:
-    """Los prompts de Bedtime Stories exigen consistencia de locomoción y variación léxica en 150 palabras."""
-    for rel_path in (
-        "prompts/01b_block_writer_sleep.md",
-        "prompts/es/01b_block_writer_sleep.md",
+    """Los prompts de Bedtime Stories exigen consistencia de locomoción y variación léxica (200 palabras en la base, 150 en `es/`)."""
+    for rel_path, lexical_window in (
+        ("prompts/01b_block_writer_sleep.md", "200 palabras"),
+        ("prompts/es/01b_block_writer_sleep.md", "150 palabras"),
     ):
         text = Path(rel_path).read_text(encoding="utf-8")
         assert "ruedas de carruaje" in text
         assert ("thick undergrowth" in text or "maleza espesa" in text)
-        assert "150 palabras" in text
+        assert lexical_window in text

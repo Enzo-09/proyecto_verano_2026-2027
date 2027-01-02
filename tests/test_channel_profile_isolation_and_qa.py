@@ -801,6 +801,7 @@ def test_qa_gate_failure_never_writes_02_script_json_and_blocks_worker_audio(
     from src.models import (
         BlueprintBlock,
         BlockWriterOutput,
+        ContemporaryBlockWriterOutput,
         CastBible,
         ContemporaryConfessionOutline,
         ContemporaryOutlineBlock,
@@ -866,7 +867,7 @@ def test_qa_gate_failure_never_writes_02_script_json_and_blocks_worker_audio(
                     core_asset_or_conflict="Yo soy el único propietario y pagador del departamento.",
                     scene_beats=["Escena 1: Sofía intenta quedarse con el departamento sin pagar."],
                 )
-            elif json_schema is BlockWriterOutput:
+            elif json_schema is ContemporaryBlockWriterOutput:
                 content = BlockWriterOutput(
                     narration_text=bad_text,
                     updated_rolling_summary="Sofía ocupó mi departamento sin permiso.",
@@ -1023,7 +1024,9 @@ def test_cast_bible_qa_detects_undeclared_antagonist_and_gender_contradiction() 
     cast_errors = [f for f in report.errors if f.category == "cast_bible_violation"]
     assert len(cast_errors) == 1
     assert cast_errors[0].scene_id == 2
-    assert "Ana María" in cast_errors[0].message
+    assert "narrator_gender_contradiction" in cast_errors[0].message
+    cast_warnings = [f for f in report.warnings if f.category == "cast_bible_violation"]
+    assert any(w.scene_id == 2 and "Ana María" in w.message for w in cast_warnings), cast_warnings
 
 
 def test_confesiones_script_force_invalidation_clean_schemas_and_qa_parity(tmp_path: Path) -> None:
@@ -1042,6 +1045,7 @@ def test_confesiones_script_force_invalidation_clean_schemas_and_qa_parity(tmp_p
     from src.checkpoints import compute_stage_input_hash, load_stage_status
     from src.models import (
         BlockWriterOutput,
+        ContemporaryBlockWriterOutput,
         CastBible,
         ContemporaryConfessionOutline,
         ContemporaryOutlineBlock,
@@ -1127,7 +1131,7 @@ def test_confesiones_script_force_invalidation_clean_schemas_and_qa_parity(tmp_p
                     core_asset_or_conflict="Yo soy el único propietario y pagador del departamento.",
                     scene_beats=["Escena 1: Sofía exige las llaves y yo muestro recibos y contrato."],
                 )
-            elif json_schema is BlockWriterOutput:
+            elif json_schema is ContemporaryBlockWriterOutput:
                 content = BlockWriterOutput(
                     narration_text=clean_narration,
                     updated_rolling_summary="Sofía pidió las llaves y reuní mis pruebas.",

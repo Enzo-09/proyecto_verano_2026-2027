@@ -115,7 +115,7 @@ def _sample_blueprint(num_blocks: int = 2, tone_profile: str = "investigative_do
     blocks = [
         BlueprintBlock(
             block_index=i,
-            title=f"Chapter {i}",
+            title=f"Franklin Voyage Stage {i}",
             target_words=100,
             purpose=purposes[(i - 1) % len(purposes)],
             beats=[f"Concrete beat {i}A", f"Concrete beat {i}B"],
@@ -500,6 +500,8 @@ def test_deterministic_qa_detects_cliches_and_ngram_overlap_and_regenerates_only
             LLMResponse(content=blueprint, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.0),
             LLMResponse(content=block1_out, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.0),
             LLMResponse(content=block2_bad, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.0),
+            # El control inmediato de motivos sensoriales pide una reescritura, que vuelve a salir mal
+            LLMResponse(content=block2_bad, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.0),
             LLMResponse(content=qa_llm_clean, input_tokens=50, output_tokens=30, model="mock", estimated_cost_usd=0.0),
             LLMResponse(content=block2_fixed, input_tokens=50, output_tokens=50, model="mock", estimated_cost_usd=0.0),
             LLMResponse(content=qa_final_clean, input_tokens=50, output_tokens=30, model="mock", estimated_cost_usd=0.0),
@@ -516,9 +518,10 @@ def test_deterministic_qa_detects_cliches_and_ngram_overlap_and_regenerates_only
         llm=fake_llm,
     )
 
-    # 1 historical_card + 1 blueprint + 2 blocks + 1 QA + 1 selective regen (ONLY block 2) + 1 final QA + 1 preflight QA = 8 calls
-    assert len(fake_llm.calls) == 8
-    regen_prompt = str(fake_llm.calls[5]["prompt"])
+    # 1 historical_card + 1 blueprint + 2 blocks + 1 immediate rewrite + 1 QA + 1 selective regen (ONLY block 2)
+    # + 1 final QA + 1 preflight QA = 9 calls
+    assert len(fake_llm.calls) == 9
+    regen_prompt = str(fake_llm.calls[6]["prompt"])
     assert "QA_FIX_INSTRUCTIONS" in regen_prompt
     assert "scent of decay" in regen_prompt.lower()
     assert "Write block 2 of 2" in regen_prompt
@@ -1054,7 +1057,7 @@ def test_word_count_gate_expands_only_short_scenes(tmp_path: Path) -> None:
         wc = 230 if i <= 7 else 70
         text = (
             f"In 1845 Sir John Franklin documented stage {i} of the expedition. "
-            + " ".join(f"detail{i}_{j}" for j in range(wc - 11))
+            + " ".join(f"detail{i}x{j}" for j in range(wc - 11))
         )
         scenes.append(
             Scene(
@@ -1083,11 +1086,11 @@ def test_word_count_gate_expands_only_short_scenes(tmp_path: Path) -> None:
 
     expanded_8 = SceneRegenerationOutput(
         narration_text="In 1845 Sir John Franklin recorded Admiralty logs in scene eight. "
-        + " ".join(f"expanded8_{j}" for j in range(215))
+        + " ".join(f"expanded8x{j}" for j in range(215))
     )
     expanded_9 = SceneRegenerationOutput(
         narration_text="In 1845 Sir John Franklin left final records in scene nine. "
-        + " ".join(f"expanded9_{j}" for j in range(215))
+        + " ".join(f"expanded9x{j}" for j in range(215))
     )
     fake_llm = FakeLLM(
         [

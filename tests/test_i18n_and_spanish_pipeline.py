@@ -204,8 +204,11 @@ def test_spanish_channels_subtitles_enabled_distinct_voices_and_kokoro_presets()
     confesiones, _ = load_channel_config(REPO_ROOT / "channels" / "confesiones_venganza_es.yaml")
     misterio, _ = load_channel_config(REPO_ROOT / "channels" / "misterio_es.yaml")
 
-    # Voces distintas por canal
-    assert len({relatos.tts.voice, confesiones.tts.voice, misterio.tts.voice}) == 3
+    # Confesiones comparte `es-MX-JorgeNeural` con Relatos Nocturnos; los separan el ritmo y el tono
+    assert relatos.tts.voice == confesiones.tts.voice == "es-MX-JorgeNeural"
+    assert relatos.tts.speed < confesiones.tts.speed
+    assert relatos.tts.pitch != confesiones.tts.pitch
+    assert misterio.tts.voice != relatos.tts.voice
     # `subtitles_enabled` controla burn-in desde el YAML sin tocar código
     assert relatos.visual.subtitles_enabled is False
     assert relatos.visual.should_burn_subtitles is False
