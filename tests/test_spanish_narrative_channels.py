@@ -60,7 +60,7 @@ def test_spanish_narrative_channels_validate_against_channel_config_and_preserve
     assert confesiones.llm.max_tokens == 6000
     assert confesiones.tts.provider == "edge"
     assert confesiones.tts.voice == "es-MX-JorgeNeural"
-    assert confesiones.tts.speed == pytest.approx(1.05)
+    assert confesiones.tts.speed == pytest.approx(1.0)
     assert confesiones.tts.voice_rotation == "fixed"
     assert confesiones.visual.mode == "atmosphere"
     assert confesiones.visual.resolution == "1920x1080"

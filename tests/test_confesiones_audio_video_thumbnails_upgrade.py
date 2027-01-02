@@ -532,7 +532,7 @@ def test_dastories_clean_preset_update_suppression_aita_opening_and_high_contras
         subtitle_badge="HISTORIA DE REDDIT",
         accent_color="#FFE600",
     )
-    assert '<span class="hook-highlight">7 AÑOS MANTENIÉNDOLA…</span>' in rendered
+    assert '<span class="hook-highlight">7&nbsp;AÑOS MANTENIÉNDOLA…</span>' in rendered
     fake_png = tmp_path / "dastories_hc.png"
     fake_png.write_bytes(b"PNG" + b"\x00" * 512)
     assert (
@@ -610,9 +610,10 @@ def test_confesiones_thumbnail_selector_font_scale_and_variant_highlight_qa(
         picked = pick_template_for_channel(cfg_tpl, REPO_ROOT / "templates" / "thumbnails")
         assert picked.name == f"{short_name}.html"
 
-    # Hook de 10 palabras recibe 64px (rango 64–76px) y nunca baja de 52px
+    # Un hook corto sale gigante; uno largo se achica, pero nunca baja de 52px
     hook = "ME DIVORCIÉ EN SECRETO… MIENTRAS ELLA CREÍA QUE YO SEGUÍA MANTENIÉNDOLA"
-    assert 64 <= compute_confesiones_hook_font_size(hook) <= 76
+    assert compute_confesiones_hook_font_size("NO ME QUEDÉ CALLADA") >= 130
+    assert CONFESIONES_MIN_HOOK_FONT_PX <= compute_confesiones_hook_font_size(hook) < 130
     assert compute_confesiones_hook_font_size(" ".join(["PALABRA"] * 25)) >= CONFESIONES_MIN_HOOK_FONT_PX
 
     # render_thumbnail_variants propaga highlight_span, aplica tope < 1.5 MB y ejecuta QA automático
@@ -653,4 +654,4 @@ def test_confesiones_thumbnail_selector_font_scale_and_variant_highlight_qa(
     assert len(results) == 2
     assert all(r.size_bytes <= CONFESIONES_MAX_THUMBNAIL_BYTES for r in results)
     assert all('<span class="hook-highlight">ME DIVORCIÉ EN SECRETO…</span>' in h for h in captured_htmls)
-    assert "😡 KARMA" in captured_htmls[0]
+    assert "HISTORIA DE REDDIT" in captured_htmls[0]

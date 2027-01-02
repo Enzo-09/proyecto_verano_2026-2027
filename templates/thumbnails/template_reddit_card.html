@@ -7,24 +7,20 @@
     :root {
       --accent: {{accent_color}};
       --highlight-red: #E11D48;
-      --hook-font-size: 68px;
+      --hook-font-size: 130px;
     }
 
-    * {
-      margin: 0;
-      padding: 0;
-      box-sizing: border-box;
-    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
 
     html, body {
       width: 1280px;
       height: 720px;
       overflow: hidden;
-      background: #0b0e14;
+      background: #FF4500;
       font-family: "Liberation Sans", "DejaVu Sans", "Cantarell", sans-serif;
     }
 
-    /* Safe-zone inferior derecha reservada para el badge de duración de YouTube */
+    /* El margen inferior deja libre el reloj de YouTube */
     .canvas {
       position: relative;
       width: 1280px;
@@ -33,180 +29,81 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 36px 56px 96px 56px;
+      padding: 20px 40px 84px;
     }
 
-    /* Fondo Minecraft con shaders + blur gaussiano medio + viñeta oscura */
+    /* Frame luminoso ya corregido en color: sin blur ni oscurecido */
     .bg-image {
       position: absolute;
       inset: 0;
       width: 100%;
       height: 100%;
       object-fit: cover;
-      object-position: center;
-      filter: blur(7px) brightness(0.62) contrast(1.16) saturate(1.22);
-      transform: scale(1.07);
     }
 
-    .bg-vignette {
-      position: absolute;
-      inset: 0;
-      background: radial-gradient(circle at 50% 45%, rgba(10, 12, 18, 0.18), rgba(6, 8, 12, 0.78) 84%);
-    }
-
-    /* Tarjeta blanca grande (82% ancho) con bordes redondeados y sombra proyectada fuerte */
+    /* Publicación de Reddit: cada elemento se lee a 168x94 */
     .viral-card {
       position: relative;
       z-index: 2;
-      width: 82%;
-      max-width: 1050px;
+      width: 1130px;
       background: #FFFFFF;
-      border-radius: 28px;
-      padding: 34px 44px 36px 44px;
-      box-shadow:
-        0 30px 76px rgba(0, 0, 0, 0.85),
-        0 8px 24px rgba(0, 0, 0, 0.45);
+      border: 8px solid #111111;
+      border-radius: 44px;
+      padding: 30px 48px 34px;
+      box-shadow: 0 26px 54px rgba(0, 0, 0, 0.5);
       display: flex;
       flex-direction: column;
       gap: 22px;
     }
 
-    .card-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-    }
-
-    .author-group {
-      display: flex;
-      align-items: center;
-      gap: 16px;
-    }
+    .card-header { display: flex; align-items: center; gap: 26px; }
 
     .avatar {
-      width: 64px;
-      height: 64px;
+      width: 112px;
+      height: 112px;
       border-radius: 50%;
-      background: linear-gradient(135deg, #E11D48 0%, #9F1239 100%);
+      background: #FF4500;
       color: #FFFFFF;
-      font-size: 26px;
+      font-size: 66px;
       font-weight: 900;
-      display: inline-flex;
+      display: flex;
       align-items: center;
       justify-content: center;
       flex-shrink: 0;
     }
 
-    .author-meta {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-
-    .handle-row {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
-
-    .handle {
-      color: #111827;
-      font-size: 26px;
-      font-weight: 900;
-      letter-spacing: -0.01em;
-    }
-
-    .verified {
-      width: 26px;
-      height: 26px;
-      border-radius: 50%;
-      background: #1D9BF0;
-      color: #FFFFFF;
-      font-size: 16px;
-      font-weight: 900;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-    }
-
-    .reactions-row {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .reaction-pill {
-      padding: 4px 12px;
-      border-radius: 999px;
-      font-size: 17px;
-      font-weight: 800;
-      background: #FEF2F2;
-      color: #B91C1C;
-      border: 1.5px solid #FECACA;
-    }
-
     .eyebrow-badge {
-      padding: 8px 18px;
-      border-radius: 999px;
-      background: #111827;
-      color: #FFE600;
-      font-size: 18px;
+      color: #FF4500;
+      font-size: 66px;
       font-weight: 900;
-      letter-spacing: 0.06em;
+      letter-spacing: -0.02em;
+      line-height: 1;
       text-transform: uppercase;
+      white-space: nowrap;
     }
 
-    .eyebrow-badge:empty {
-      display: none;
-    }
-
-    /* Texto gigante 64-76px (mínimo 52px garantizado) con interlineado apretado */
     .hook {
       font-size: var(--hook-font-size);
       font-weight: 900;
-      line-height: 1.12;
-      padding-top: 4px;
+      line-height: 1.06;
       letter-spacing: -0.02em;
       text-transform: uppercase;
       color: #111111;
       display: -webkit-box;
-      -webkit-line-clamp: 4;
+      -webkit-line-clamp: 5;
       -webkit-box-orient: vertical;
       overflow: hidden;
     }
 
-    .hook-highlight {
-      color: var(--highlight-red);
-      background: rgba(255, 230, 0, 0.24);
-      padding: 0 8px;
-      border-radius: 8px;
-      box-decoration-break: clone;
-      -webkit-box-decoration-break: clone;
-    }
+    .hook-highlight { color: var(--highlight-red); }
   </style>
 </head>
 <body>
   <div class="canvas">
     <img class="bg-image" src="{{image_data_uri}}" alt="" />
-    <div class="bg-vignette"></div>
     <div class="viral-card">
       <div class="card-header">
-        <div class="author-group">
-          <div class="avatar">CV</div>
-          <div class="author-meta">
-            <div class="handle-row">
-              <span class="handle">@ConfesionesDeVenganza</span>
-              <span class="verified">✓</span>
-            </div>
-            <div class="reactions-row">
-              <span class="reaction-pill">😡 KARMA</span>
-              <span class="reaction-pill">💔 TRAICIÓN</span>
-              <span class="reaction-pill">🔥 18.4K</span>
-              <span class="reaction-pill">😱 2.9K</span>
-            </div>
-          </div>
-        </div>
+        <div class="avatar">r/</div>
         <span class="eyebrow-badge">{{subtitle_badge}}</span>
       </div>
       <h1 class="hook" id="hook-text" aria-label="{{hook_text}}">{{hook_html}}</h1>

@@ -265,6 +265,14 @@ def audio(
         bool,
         typer.Option("--subtitles-only", help="Regenera únicamente timestamps y subtítulos ASS/SRT sin repetir TTS."),
     ] = False,
+    regenerate: Annotated[
+        bool,
+        typer.Option(
+            "--regenerate",
+            help="Rehace solo el audio de un job ya narrado con los `tts`/`audio` actuales del canal. No toca guion ni "
+            "video y guarda el audio anterior en `audio_anterior/`.",
+        ),
+    ] = False,
 ) -> None:
     """Etapa 02: sintetiza narración, masteriza audio y genera `04_timestamps.json` y `04_subtitles.ass`."""
     eff_test, eff_force, eff_smoke = _resolve_flags(ctx, test_mode, force, smoke)
@@ -278,15 +286,20 @@ def audio(
             else None
         )
         stage_mod = importlib.import_module("src.stages.02_audio")
-        result = stage_mod.run_audio_stage(
-            job_id,
-            channel_cfg=channel_cfg,
-            test_mode=eff_test,
-            smoke=eff_smoke,
-            force=eff_force,
-            subtitles_only=subtitles_only,
-            ignore_stale_checkpoint=ignore_stale_checkpoint,
-        )
+        if regenerate:
+            if subtitles_only:
+                raise ValueError("`--regenerate` y `--subtitles-only` no se combinan.")
+            result = stage_mod.regenerate_job_audio(job_id, channel_id=channel, test_mode=eff_test, smoke=eff_smoke)
+        else:
+            result = stage_mod.run_audio_stage(
+                job_id,
+                channel_cfg=channel_cfg,
+                test_mode=eff_test,
+                smoke=eff_smoke,
+                force=eff_force,
+                subtitles_only=subtitles_only,
+                ignore_stale_checkpoint=ignore_stale_checkpoint,
+            )
     except Exception as exc:
         console.print(f"[bold red]Error en etapa `audio`:[/bold red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc

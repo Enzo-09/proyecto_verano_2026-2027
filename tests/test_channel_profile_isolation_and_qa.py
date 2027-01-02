@@ -838,6 +838,10 @@ def test_qa_gate_failure_never_writes_02_script_json_and_blocks_worker_audio(
         def generate(self, *, system: str, prompt: str, json_schema=None, **kwargs):
             if json_schema is ContemporaryConfessionOutline:
                 content = ContemporaryConfessionOutline(
+                    protagonist_name="Martín",
+                    protagonist_gender="M",
+                    antagonist_name="Sofía",
+                    antagonist_gender="F",
                     working_topic="Mi cuñada ocupó mi departamento",
                     setting="Departamento familiar contemporáneo",
                     core_angle="Venganza legal con contrato vigente y recibos",
@@ -879,6 +883,8 @@ def test_qa_gate_failure_never_writes_02_script_json_and_blocks_worker_audio(
                 content = ScriptQAReport(passed=True, severity="none", issues=[], blocks_to_regenerate=[])
             elif json_schema is ContemporarySceneRegenerationOutput:
                 content = ContemporarySceneRegenerationOutput(narration_text=bad_text)
+            elif json_schema is None:  # reparación puntual de la presentación de Carlos
+                content = bad_text
             else:
                 raise AssertionError(f"Schema inesperado: {json_schema}")
             return LLMResponse(
@@ -1102,6 +1108,10 @@ def test_confesiones_script_force_invalidation_clean_schemas_and_qa_parity(tmp_p
             )
             if json_schema is ContemporaryConfessionOutline:
                 content = ContemporaryConfessionOutline(
+                    protagonist_name="Martín",
+                    protagonist_gender="M",
+                    antagonist_name="Sofía",
+                    antagonist_gender="F",
                     working_topic="Mi cuñada quiso quedarse con mi departamento",
                     setting="Departamento familiar contemporáneo",
                     core_angle="Defensa legal con contrato y recibos",

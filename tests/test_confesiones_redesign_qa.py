@@ -24,6 +24,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _build_valid_six_block_outline() -> ContemporaryConfessionOutline:
     return ContemporaryConfessionOutline(
+        protagonist_name="Martín",
+        protagonist_gender="M",
+        antagonist_name="Rodrigo",
+        antagonist_gender="M",
         working_topic="¿Soy el malo por cancelar la hipoteca de mi hermano después de que me humillara frente a toda la familia?",
         premise_archetype="padres_toxicos_hermano_dorado",
         setting="Estudio de arquitectura propio y casa familiar en las afueras de la ciudad",
@@ -193,7 +197,7 @@ def test_confesiones_prompts_contain_premise_bank_6_blocks_and_anti_cliche_rules
     ):
         assert archetype in outline_md
 
-    for marker in ("Bloque 1", "Bloque 2", "Bloque 3", "Bloque 4", "Bloque 5", "Bloque 6", "Juan", "Consultoría JR", "timeline"):
+    for marker in ("Bloque 1", "Bloque 2", "Bloque 3", "Bloque 4", "Bloque 5", "Bloque 6", "{{banned_names}}", "{{suggested_names}}", "timeline"):
         assert marker in outline_md
     # El redactor identifica cada bloque por su función: un número fijo miente cuando el guion no tiene 6 bloques.
     for marker in ("Apertura", "Acto 1", "Acto 2", "Acto 3", "Acto 4", "narrator_outro", "Juan", "Consultoría JR"):
@@ -212,6 +216,10 @@ def test_validate_confession_outline_passes_valid_and_rejects_broken_timeline_or
 
     # Caso fallido: usa "Juan", "Consultoría JR", mezcla marcadores temporales rotos y solo tiene 3 bloques sin Actualización
     bad_outline = ContemporaryConfessionOutline(
+        protagonist_name="Pedro",
+        protagonist_gender="M",
+        antagonist_name="Juan",
+        antagonist_gender="M",
         working_topic="Mi socio Juan intentó robarme la Consultoría JR",
         setting="Oficina genérica",
         core_angle="Juan me traicionó en un negocio y le di su merecido.",

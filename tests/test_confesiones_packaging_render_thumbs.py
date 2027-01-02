@@ -11,7 +11,6 @@ from src.audio_master import (
     resolve_channel_ambient_track,
 )
 from src.metadata_gen import (
-    deduplicate_confesiones_chapters,
     detect_confession_title_bad_spanish,
     detect_confession_title_empty_clickbait,
     detect_proper_person_names_in_confession_title,
@@ -103,9 +102,9 @@ def test_confesiones_titles_reject_proper_person_names_and_allow_relational_bond
     assert detect_proper_person_names_in_confession_title("MI HERMANO me humilló en la cena y perdieron la casa", person_names) == []
 
     titles = [
-        "PAGUÉ 8 AÑOS DE HIPOTECA… CUANDO MI HERMANO ME HUMILLÓ, EJECUTÉ EL CONTRATO reddit",
-        "MI HERMANO me humilló en la cena: «Esa casa ya es mía». Llamé al escribano y...",
-        "¿Soy el malo por desalojar a MI HERMANO después de que intentó robar mi escritura?",
+        "MI HERMANO ME HUMILLÓ en la cena… Y NO SABÍA CON QUIÉN SE METÍA",
+        "MI HERMANO me humilló en la cena y no esperaba mi respuesta",
+        "¿Soy el malo por no perdonar a MI HERMANO después de esa cena?",
         "Juan se rió cuando le pedí las llaves, hasta que llegó la carta documento...",
         "MI HERMANO quiso $185.000 gratis: lo dejé sin llaves",
     ]
@@ -115,36 +114,20 @@ def test_confesiones_titles_reject_proper_person_names_and_allow_relational_bond
     assert 0 not in errors
 
 
-def test_confesiones_description_rejects_script_copy_and_requires_question_and_hashtags() -> None:
+def test_confesiones_description_hook_has_two_lines_question_and_hashtags() -> None:
     scene1 = (
         "El sábado pasado celebrábamos el cumpleaños de mi madre cuando mi hermano levantó la copa "
         "y anunció delante de todos los invitados que la casa ya le pertenecía."
     )
-    bad_desc = (
-        "El sábado pasado celebrábamos el cumpleaños de mi madre cuando mi hermano levantó la copa "
-        "y anunció delante de todos los invitados que la casa ya le pertenecía."
-    )
-    bad_errs = validate_confesiones_description(bad_desc, scene1_text=scene1)
-    assert len(bad_errs) >= 4
+    errors = validate_confesiones_description(scene1, scene1_text=scene1)
+    for expected in ("copia textualmente", "2 líneas", "pregunta", "hashtags"):
+        assert any(expected in e for e in errors), expected
 
-    # Más de 3 hashtags debe fallar (máximo 3 hashtags relevantes)
-    too_many_hashtags_desc = (
-        "Durante ocho años pagué cada cuota de una propiedad familiar mientras guardaba silencio ante los desplantes.\n\n"
-        "Cuando descubrí la jugada legal detrás de mi espalda, decidí actuar con frialdad y documentos en mano.\n\n"
-        "¿Crees que exageró o hizo lo correcto? Te leo en los comentarios.\n\n"
-        "Aviso: Historia de ficción inspirada en relatos estilo Reddit.\n\n"
-        "#HistoriasDeReddit #Karma #Traicion #Venganza"
-    )
-    assert any("máximo 3" in e.lower() for e in validate_confesiones_description(too_many_hashtags_desc, scene1_text=scene1))
-
-    good_desc = (
-        "Durante ocho años pagué cada cuota de una propiedad familiar mientras guardaba silencio ante los desplantes.\n\n"
-        "Cuando descubrí que intentaban quedarse con la escritura a mis espaldas, tomé una decisión fría e irreversible.\n\n"
-        "¿Crees que exageró o hizo lo correcto? Te leo en los comentarios.\n\n"
-        "Aviso: Esta es una historia de ficción inspirada en relatos estilo Reddit.\n\n"
-        "#HistoriasDeReddit #Karma #Infidelidad"
-    )
-    assert validate_confesiones_description(good_desc, scene1_text=scene1) == []
+    hook = "Mi hermano me humilló en plena cena familiar.\n¿Qué hubieras hecho en mi lugar?\n\n"
+    assert validate_confesiones_description(hook + "#HistoriasDeReddit #Karma #Familia", scene1_text=scene1) == []
+    for count, ok in ((2, False), (3, True), (5, True), (6, False)):
+        tags = " ".join(f"#Tema{n}" for n in range(count))
+        assert (validate_confesiones_description(hook + tags) == []) is ok
 
 
 def test_confesiones_ctr_titles_dastories_tk_styles_and_restrictions() -> None:
@@ -153,12 +136,12 @@ def test_confesiones_ctr_titles_dastories_tk_styles_and_restrictions() -> None:
 
     # Verificar que los prompts incluyan la fórmula de 2/3 golpes, variantes de estilo y SEO actualizado
     prompt_md = (REPO_ROOT / "prompts" / "es" / "04_package_metadata_confesiones_venganza.md").read_text(encoding="utf-8")
-    assert "70 A 95 CARACTERES" in prompt_md
+    assert "MÁXIMO ABSOLUTO: 75" in prompt_md
     assert "Estilo Dastories" in prompt_md
     assert "Estilo TK - Stories" in prompt_md
     assert "PROHIBIDO ESPAÑOL MAL TRADUCIDO DEL INGLÉS" in prompt_md
     assert "¡Su reacción fue brutal!" in prompt_md
-    assert "MÁXIMO 3 HASHTAGS RELEVANTES" in prompt_md
+    assert "de 3 a 5 hashtags" in prompt_md
 
     # Calcos de inglés y clickbait vacío detectados determinísticamente
     assert detect_confession_title_bad_spanish("Divorcié silenciosamente después de 8 años de mentiras")
@@ -171,22 +154,22 @@ def test_confesiones_ctr_titles_dastories_tk_styles_and_restrictions() -> None:
 
     # Títulos válidos con ambas variantes (Dastories en #1 y TK - Stories en #2) pasan sin error
     good_titles = [
-        "MANTUVE A MI ESPOSA Y SU FAMILIA 8 AÑOS… CUANDO ME DESPIDIERON, ME ECHARON DE LA CASA QUE YO PAGABA",
-        "Crié a mi hijastra diez años y me dejó afuera de su graduación. Esa noche cancelé su fondo.",
-        "MI ESPOSA CREYÓ QUE ESTABA DE VIAJE Y METIÓ A OTRO A MI CASA… YO YA HABÍA VENDIDO TODO",
-        "Mi hermano intentó quedarse con mi casa en plena cena, así que llevé la escritura al escribano.",
-        "¿Soy el malo por cancelar el fondo de mi hijastra después de que me echó de su graduación?",
+        "Mi esposa me echó de la casa que yo pagaba… Y NO ME QUEDÉ CALLADO",
+        "Mi hijastra me dejó afuera de su graduación y esa noche tomé una decisión.",
+        "MI ESPOSA CREYÓ QUE ESTABA DE VIAJE… YO YA HABÍA VUELTO",
+        "Mi hermano intentó quedarse con mi casa en plena cena familiar.",
+        "¿Soy el malo por no perdonar a mi hijastra después de su graduación?",
     ]
     assert validate_titles_individually(good_titles, cfg) == {}
 
     # Títulos con fallos: #1 sin estilo Dastories (sin `…`), #2 todo en mayúsculas (rompe TK - Stories),
     # #3 con calco mal traducido, #4 con remate clickbait vacío
     bad_titles = [
-        "Mantuve a mi esposa y su familia ocho años y cuando me despidieron me echaron de mi propia casa",
-        "CRIÉ A MI HIJASTRA DIEZ AÑOS Y ME DEJÓ AFUERA DE SU GRADUACIÓN, ASÍ QUE CANCELÉ TODO",
-        "Divorcié silenciosamente de mi esposa tras ocho años pagando la hipoteca de la casa familiar",
-        "MI HERMANO ME HUMILLÓ DELANTE DE MIS PADRES EN LA CENA… ¡Su reacción fue brutal!",
-        "¿Soy el malo por vender la casa que pagué ocho años después de que mi familia me echó?",
+        "Mi esposa me echó de la casa que yo pagaba hace ocho años",
+        "MI HIJASTRA ME DEJÓ AFUERA DE SU GRADUACIÓN Y TOMÉ UNA DECISIÓN",
+        "Divorcié silenciosamente de mi esposa tras ocho años de hipoteca",
+        "MI HERMANO ME HUMILLÓ EN LA CENA… ¡Su reacción fue brutal!",
+        "¿Soy el malo por vender la casa que pagué ocho años?",
     ]
     bad_errors = validate_titles_individually(bad_titles, cfg, blueprint=bp)
     assert 0 in bad_errors
@@ -194,20 +177,6 @@ def test_confesiones_ctr_titles_dastories_tk_styles_and_restrictions() -> None:
     assert 2 in bad_errors
     assert 3 in bad_errors
     assert 4 not in bad_errors
-
-
-def test_confesiones_chapters_deduplicate_consecuencias_and_keep_exact_timestamps() -> None:
-    raw_chapters = [
-        Chapter(start_sec=0, title="El ultimátum"),
-        Chapter(start_sec=145, title="Consecuencias inmediatas"),
-        Chapter(start_sec=420, title="Consecuencias"),
-        Chapter(start_sec=890, title="Actualización 1: La llamada"),
-    ]
-    deduped = deduplicate_confesiones_chapters(raw_chapters)
-    assert [c.start_sec for c in deduped] == [0, 145, 420, 890]
-    assert deduped[1].title == "Consecuencias inmediatas"
-    assert "consecuencias" not in deduped[2].title.casefold()
-    assert len({c.title.casefold() for c in deduped}) == 4
 
 
 def test_confesiones_eyebrow_and_hook_block_1975_ciudad_leak_and_abstract_hooks() -> None:
@@ -224,14 +193,14 @@ def test_confesiones_eyebrow_and_hook_block_1975_ciudad_leak_and_abstract_hooks(
     assert resolve_verified_eyebrow("1975 · CIUDAD", historical_card=fake_hist_card, channel_mode="confesiones_venganza") == "HISTORIA DE REDDIT"
 
     assert validate_thumbnail_hook("TRAICIÓN Y COLAPSO", anchor_entities=["mi hermano"], title="MI HERMANO me humilló", language="es", channel_mode="confesiones_venganza")
-    assert validate_thumbnail_hook("SOLTÓ LA COPA AL VERME", anchor_entities=["mi hermano"], title="MI HERMANO me humilló en la cena", language="es", channel_mode="confesiones_venganza") == []
+    assert validate_thumbnail_hook("SOLTÓ LA COPA", anchor_entities=["mi hermano"], title="MI HERMANO me humilló en la cena", language="es", channel_mode="confesiones_venganza") == []
 
 
 def test_dastories_subtitles_audio_lofi_and_gameplay_helpers(tmp_path: Path) -> None:
     cfg, _ = load_channel_config(REPO_ROOT / "channels" / "confesiones_venganza_es.yaml")
-    assert cfg.tts.speed == 1.05
+    assert cfg.tts.speed == 1.0
     assert cfg.audio.target_lufs == -16.0
-    assert cfg.audio.music_gain_db_under_voice == -12.5
+    assert cfg.audio.music_gain_db_under_voice == -15.0
     assert cfg.audio.music_dir == "assets/music/confesiones"
     assert cfg.visual.gameplay_backgrounds_dir == "assets/backgrounds/confesiones"
     assert cfg.visual.subtitle_style == "dastories_clean"
@@ -335,7 +304,7 @@ def test_confesiones_thumbnail_presets_isolated_and_both_styles_registered() -> 
     assert "dastories_high_contrast.html" in tpl_names
     assert "archive_documentary.html" not in tpl_names
     assert "sleep_history.html" not in tpl_names
-    assert accents == ["#FFD400", "#FF2E2E", "#FF4500"]
+    assert accents == ["#FFE600", "#E11D48", "#E11D2E"]
 
 
 def test_confesiones_music_credits_and_gameplay_attribution() -> None:
@@ -363,6 +332,10 @@ def test_confesiones_music_credits_and_gameplay_attribution() -> None:
     assert "https://www.youtube.com/watch?v=EtZ2m2Zm3vY" in enriched
     assert CONFESIONES_GAMEPLAY_CREDIT_LINE in enriched
     assert enriched.rstrip().endswith(CONFESIONES_GAMEPLAY_CREDIT_LINE)
+
+    # El aviso de ficción queda siempre al final, después de los créditos
+    with_notice = append_confesiones_credits_to_description(f"{base_desc}\n\nAviso: historia de ficción.")
+    assert with_notice.endswith(f"{CONFESIONES_GAMEPLAY_CREDIT_LINE}\n\nAviso: historia de ficción.")
 
     # Idempotente: no duplica si ya fue anexado
     enriched_again = append_confesiones_credits_to_description(

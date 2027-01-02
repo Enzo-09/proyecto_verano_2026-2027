@@ -102,8 +102,9 @@ _CHAPTER_SCENE_PREFIX_RE = re.compile(
 _NUMBERED_LINE_PREFIX_RE = re.compile(r"^\s*\d{1,3}[.)]\s+")
 _BRACKET_STAGE_DIR_RE = re.compile(r"\[[^\]\n]{1,80}\]")
 # Etiquetas de segunda voz. Son las únicas acotaciones entre corchetes que llegan hasta el segmentador de TTS.
+# `REPLICA_n` es interna (`src/dialogue_voices.py`): ningún guion la lleva.
 DIALOGUE_VOICE_TAG_RE = re.compile(
-    r"\[[ \t]*(VOZ[_ ]FEMENINA|VOZ[_ ]MASCULINA|ANTAGONISTA|VOZ[_ ]SECUNDARIA)[ \t]*\](?:[ \t]*:)?[ \t]*",
+    r"\[[ \t]*(VOZ[_ ]FEMENINA|VOZ[_ ]MASCULINA|ANTAGONISTA|VOZ[_ ]SECUNDARIA|REPLICA_\d+)[ \t]*\](?:[ \t]*:)?[ \t]*",
     re.IGNORECASE,
 )
 _DIALOGUE_VOICE_PLACEHOLDER_RE = re.compile(r"\bxttsvoicetag(\d+)x\b[ \t]*", re.IGNORECASE)

@@ -6,115 +6,84 @@
   <style>
     :root {
       --accent: {{accent_color}};
-      --hook-font-size: 72px;
+      --hook-font-size: 140px;
     }
 
-    * {
-      margin: 0;
-      padding: 0;
-      box-sizing: border-box;
-    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
 
     html, body {
       width: 1280px;
       height: 720px;
       overflow: hidden;
-      background: #090b10;
+      background: var(--accent, #E11D2E);
       font-family: "Liberation Sans", "DejaVu Sans", "Cantarell", sans-serif;
     }
 
-    .canvas {
-      position: relative;
-      width: 1280px;
-      height: 720px;
-      display: flex;
-      overflow: hidden;
-    }
+    .canvas { position: relative; width: 1280px; height: 720px; display: flex; overflow: hidden; }
 
-    /* Mitad izquierda (45%): escena dramática de alto contraste (frío vs. cálido) */
-    .visual-pane {
-      position: relative;
-      width: 45%;
-      height: 100%;
-      overflow: hidden;
-      flex-shrink: 0;
-    }
+    /* Mitad izquierda: frame luminoso con la frase hiriente en un globo de chat */
+    .visual-pane { position: relative; width: 46%; height: 100%; overflow: hidden; flex-shrink: 0; }
 
-    .bg-image {
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-      object-position: center;
-      filter: contrast(1.24) saturate(1.18) brightness(0.92);
-      transform: scale(1.04);
-    }
+    .bg-image { width: 100%; height: 100%; object-fit: cover; }
 
-    .split-grade {
+    .bubble {
       position: absolute;
-      inset: 0;
-      background:
-        linear-gradient(180deg, rgba(14, 116, 144, 0.28) 0%, rgba(225, 29, 72, 0.24) 100%),
-        linear-gradient(90deg, rgba(9, 11, 16, 0.08) 55%, rgba(9, 11, 16, 0.96) 100%);
+      left: 40px;
+      right: 56px;
+      top: 50%;
+      transform: translateY(-50%) rotate(-3deg);
+      padding: 34px 36px;
+      border: 8px solid #111111;
+      border-radius: 48px 48px 48px 10px;
+      background: #FFFFFF;
+      color: #111111;
+      font-size: 78px;
+      font-weight: 900;
+      line-height: 1.06;
+      letter-spacing: -0.02em;
+      box-shadow: 0 20px 40px rgba(0, 0, 0, 0.45);
+      overflow-wrap: break-word;
     }
 
-    /* Bloque tipográfico derecho (55%): máx 3 líneas gigantes + safe-zone inferior derecha libre */
+    .bubble:empty { display: none; }
+
+    /* Mitad derecha: bloque de color pleno con el hook gigante; el pie deja libre el reloj de YouTube */
     .text-pane {
       position: relative;
-      width: 55%;
+      width: 54%;
       height: 100%;
-      background: linear-gradient(135deg, #0b0d14 0%, #160c14 100%);
-      border-left: 6px solid var(--accent, #E11D48);
-      padding: 46px 52px 110px 48px;
+      background: linear-gradient(160deg, var(--accent, #E11D2E) 0%, #B30F3A 100%);
+      border-left: 12px solid #FFFFFF;
+      padding: 30px 24px 120px 40px;
       display: flex;
       flex-direction: column;
       justify-content: center;
-      gap: 24px;
-    }
-
-    .eyebrow {
-      align-self: flex-start;
-      padding: 8px 18px;
-      border-radius: 8px;
-      background: var(--accent, #E11D48);
-      color: #FFFFFF;
-      font-size: 22px;
-      font-weight: 900;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-    }
-
-    .eyebrow:empty {
-      display: none;
     }
 
     .hook {
       font-size: var(--hook-font-size);
       font-weight: 900;
-      line-height: 1.12;
-      padding-top: 6px;
+      line-height: 1.06;
       letter-spacing: -0.02em;
       text-transform: uppercase;
       color: #FFFFFF;
-      text-shadow: 0 5px 18px rgba(0, 0, 0, 0.72);
+      -webkit-text-stroke: 12px #111111;
+      paint-order: stroke fill;
       display: -webkit-box;
       -webkit-line-clamp: 8;
       -webkit-box-orient: vertical;
-      overflow: hidden;
     }
 
-    .hook-highlight {
-      color: #FFD60A;
-    }
+    .hook-highlight { color: #FFE600; }
   </style>
 </head>
 <body>
-  <div class="canvas">
+  <div class="canvas" data-badge="{{subtitle_badge}}">
     <div class="visual-pane">
       <img class="bg-image" src="{{image_data_uri}}" alt="" />
-      <div class="split-grade"></div>
+      <div class="bubble">{{quote_text}}</div>
     </div>
     <div class="text-pane">
-      <span class="eyebrow">{{subtitle_badge}}</span>
       <h1 class="hook" id="hook-text" aria-label="{{hook_text}}">{{hook_html}}</h1>
     </div>
   </div>

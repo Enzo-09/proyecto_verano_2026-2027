@@ -2267,6 +2267,7 @@ def detect_confession_missing_opening_question(
     scenes: Sequence[Any],
     *,
     test_mode: bool = False,
+    aita_phrase: str = "¿Soy el malo",
 ) -> tuple[int, str] | None:
     """Verifica que la primera oración de la Escena 1 sea una pregunta directa de apertura (estilo AITA)."""
     if test_mode or not scenes:
@@ -2283,7 +2284,7 @@ def detect_confession_missing_opening_question(
         sid,
         (
             f"Escena {sid}: la primera oración debe ser una pregunta directa de apertura estilo AITA "
-            "(ej. '¿Soy el malo por lo que hice cuando descubrí que [traición concreta]?')."
+            f"(ej. '{aita_phrase} por [lo que hice]?')."
         ),
     )
 
@@ -2470,14 +2471,23 @@ def resolve_confession_scene_dialogue_target(role: ConfessionSceneRole, min_dial
 
 @dataclass(frozen=True)
 class ConfessionPlotIssue:
-    """Fallo de trama de `confesiones_venganza`: desenlace adelantado o repetido, rol que contradice la Cast Bible o
-    un mismo nombre en dos roles."""
+    """Fallo de trama de `confesiones_venganza`: desenlace adelantado o repetido, rol que contradice la Cast Bible, un
+    mismo nombre en dos roles o un fallo de la auditoría de `src/confession_coherence.py`."""
 
     category: Literal[
         "confession_premature_resolution",
         "confession_repeated_outcome",
         "confession_role_contradiction",
         "confession_entity_collision",
+        "confession_gender_mismatch",
+        "confession_hook_repetition",
+        "confession_illogical_hook",
+        "confession_abrupt_introduction",
+        "confession_cliche_company",
+        "confession_unintroduced_character",
+        "confession_channel_contradiction",
+        "confession_ambiguous_event",
+        "confession_broken_dialogue",
     ]
     scene_id: int
     message: str
@@ -3519,9 +3529,11 @@ def validate_confession_outline(
     require_six_blocks: bool = True,
 ) -> list[str]:
     """Valida determinísticamente un `ContemporaryConfessionOutline` antes de redactar escenas."""
-    errors: list[str] = []
+    from src.confession_coherence import validate_outline_leads
+
     if outline is None:
         return ["Outline ausente."]
+    errors: list[str] = validate_outline_leads(outline)
 
     timeline = list(getattr(outline, "timeline", []) or []) or list(getattr(outline, "relative_timeline", []) or [])
     min_timeline_steps = 4 if require_six_blocks else 2
@@ -4860,18 +4872,23 @@ def format_cast_bible_prompt_block(cast_bible: Any | None) -> str:
     """
     if cast_bible is None:
         return ""
-    gender = str(getattr(cast_bible, "narrator_gender", "") or "").strip()
+    from src.confession_coherence import confession_aita_phrase, resolve_protagonist_gender
+
+    gender = resolve_protagonist_gender(cast_bible)
+    name = str(getattr(cast_bible, "protagonist_name", "") or "").strip()
     role = str(getattr(cast_bible, "narrator_role", "") or "").strip()
     ant_name = str(getattr(cast_bible, "antagonist_name", "") or "").strip()
     ant_rel = str(getattr(cast_bible, "antagonist_relation", "") or "").strip()
     supporting = [str(x).strip() for x in (getattr(cast_bible, "supporting_characters", ()) or ()) if str(x).strip()]
     conflict = str(getattr(cast_bible, "core_asset_or_conflict", "") or "").strip()
 
-    gender_es = "masculino (hombre)" if gender == "male" else "femenino (mujer)"
+    gender_es = "masculino (hombre)" if gender == "M" else "femenino (mujer)"
+    ant_gender = {"F": ", mujer", "M": ", hombre"}.get(str(getattr(cast_bible, "antagonist_gender", "") or ""), "")
     lines = [
         "CAST_BIBLE (CONTINUIDAD ESTRICTA DE ELENCO Y ROLES — NO MODIFICAR):",
-        f"- Narrador (yo): género {gender_es} | rol: {role}",
-        f"- Antagonista único: {ant_name} ({ant_rel})",
+        f"- Narrador (yo): {f'{name} | ' if name else ''}género {gender_es} | rol: {role}",
+        f"- Pregunta de apertura: empieza con '{confession_aita_phrase(gender)}'. Adjetivos y participios del narrador, siempre en {gender_es.split()[0]}.",
+        f"- Antagonista único: {ant_name} ({ant_rel}{ant_gender})",
         f"- Personajes secundarios permitidos: {', '.join(supporting) if supporting else '(ninguno adicional)'}",
         f"- Bien/conflicto central: {conflict}",
     ]
@@ -4932,6 +4949,7 @@ def detect_cast_bible_violations(
     # 1) Construir pool de nombres/entidades permitidos desde CastBible
     allowed_phrases: list[str] = []
     for raw_field in (
+        getattr(cast_bible, "protagonist_name", "") or "",
         getattr(cast_bible, "antagonist_name", "") or "",
         getattr(cast_bible, "antagonist_relation", "") or "",
         getattr(cast_bible, "narrator_role", "") or "",
@@ -4946,6 +4964,7 @@ def detect_cast_bible_violations(
     allowed_blob = " ".join(allowed_phrases)
     allowed_cap_tokens: set[str] = set()
     for raw_field in (
+        getattr(cast_bible, "protagonist_name", "") or "",
         getattr(cast_bible, "antagonist_name", "") or "",
         getattr(cast_bible, "narrator_role", "") or "",
         *(getattr(cast_bible, "supporting_characters", ()) or ()),
@@ -7835,7 +7854,13 @@ def run_script_console_qa_gate(
             )
 
         if effective_mode == "confesiones_venganza":
-            missing_opening_q = detect_confession_missing_opening_question(scenes, test_mode=test_mode)
+            # Import diferido: el módulo de coherencia reutiliza los vínculos y nombres definidos aquí.
+            from src.confession_coherence import confession_aita_phrase, detect_confession_coherence_issues, resolve_protagonist_gender
+
+            aita_phrase = confession_aita_phrase(resolve_protagonist_gender(getattr(blueprint, "cast_bible", None)))
+            missing_opening_q = detect_confession_missing_opening_question(
+                scenes, test_mode=test_mode, aita_phrase=aita_phrase
+            )
             if missing_opening_q is not None:
                 oq_sid, oq_msg = missing_opening_q
                 report.findings.append(
@@ -7843,7 +7868,7 @@ def run_script_console_qa_gate(
                         severity="error" if blueprint is not None else "warning",
                         category="confession_missing_opening_question",
                         scene_id=oq_sid,
-                        samples=("¿Soy el malo por...?",),
+                        samples=(f"{aita_phrase} por...?",),
                         message=oq_msg,
                     )
                 )
@@ -7878,6 +7903,9 @@ def run_script_console_qa_gate(
                 *detect_confession_repeated_outcomes(scenes, test_mode=test_mode),
                 *detect_confession_role_contradictions(scenes, getattr(blueprint, "cast_bible", None)),
                 *detect_confession_entity_collisions(scenes, getattr(blueprint, "cast_bible", None)),
+                *detect_confession_coherence_issues(
+                    scenes, getattr(blueprint, "cast_bible", None), title=str(getattr(script, "title", "") or "")
+                ),
             ]
             for plot_issue in plot_issues:
                 report.findings.append(
@@ -8744,6 +8772,15 @@ _BLOCKING_QA_GATE_CATEGORIES: frozenset[str] = frozenset(
         "confession_role_contradiction",
         "confession_entity_collision",
         "confession_hook_quote_in_question",
+        "confession_gender_mismatch",
+        "confession_hook_repetition",
+        "confession_illogical_hook",
+        "confession_abrupt_introduction",
+        "confession_cliche_company",
+        "confession_unintroduced_character",
+        "confession_channel_contradiction",
+        "confession_ambiguous_event",
+        "confession_broken_dialogue",
         "cast_bible_violation",
         "cross_genre_leak",
         "tense_consistency",

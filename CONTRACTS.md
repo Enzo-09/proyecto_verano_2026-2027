@@ -150,6 +150,7 @@ Plano narrativo estructurado y ficha de hechos verificados generado en el Paso 1
 | `environment_lock` | `EnvironmentLock \| null` | No (`null`) | Bloqueo ambiental opcional (`time_of_day`: `"dusk" \| "night" \| "pre-dawn"`, `weather`, `sky_visible`: `bool`, `ambient_sound_profile`) usado en `sleep_history` para garantizar coherencia total de clima, iluminación, visibilidad del cielo y perfil sonoro. |
 | `sleep_scene_bible` | `SleepSceneBible \| null` | No (`null`) | Contrato de estado fijo por episodio para `sleep_history` (persistido también en `02a_sleep_scene_bible.json` antes de redactar secciones). |
 | `story_bible` | `StoryBible \| null` | No (`null`) | Single Source of Truth bloqueada por episodio para `archive_documentary` (persistida también en `02a_story_bible.json` antes de redactar escenas). |
+| `confession_leads` | `ConfessionLeads \| null` | No (`null`) | Protagonista y antagonista fijados por el outline de `confesiones_venganza`: `protagonist_name`, `protagonist_gender` (`"F" \| "M"`), `antagonist_name` y `antagonist_gender` (`"F" \| "M"`), los cuatro obligatorios dentro del objeto. De acá los toma la `CastBible`. Los blueprints anteriores sin este campo siguen siendo válidos. |
 | `cast_bible` | `CastBible \| null` | No (`null`) | Ficha compacta de continuidad estricta de elenco y roles por episodio para `confesiones_venganza` (persistida también en `02a_cast_bible.json` antes de redactar escenas). |
 | `core_angle` | `string` | Sí | No vacía. |
 | `tone_profile` | `"calm_sleep" \| "investigative_documentary"` | Sí | Literal exacto. |
@@ -176,7 +177,7 @@ Single Source of Truth bloqueada generada antes de redactar las escenas en `arch
 - `SceneRegenerationOutput`: salida JSON estructurada usada por `prompts/01h_regenerate_scene_archive.md` y `prompts/01m_repair_scene_qa.md` al regenerar selectivamente una escena individual de `02_script.json` que falló el QA determinista contra `StoryBible` o `VISUAL_PAYLOAD_VALIDATION` (hasta 3 reintentos). Contiene `narration_text` (`string` no vacía) y opcionalmente `chapter_title` (`string | null`), `visual_prompt` (`string | null`), `evidence_bullets` (`list[string] | null`), `primary_year` (`string | null`) y `date_label` (`string | null`).
 - `ContemporarySceneRegenerationOutput`: variante contemporánea minimalista usada exclusivamente en `confesiones_venganza` (sin `primary_year`, `date_label` ni `evidence_bullets`) con `narration_text`, `chapter_title` (`string | null`) y `visual_prompt` (`string | null`).
 - `ContemporaryBlockWriterOutput`: salida del redactor (Paso 2) en `confesiones_venganza`, con `narration_text`, `updated_rolling_summary`, `updated_active_props_and_setting`, `new_facts_or_names_introduced` y `used_imagery`. `BlockWriterOutput` hereda de este modelo y agrega `evidence_bullets` y `world_state` para el resto de los canales (mismo esquema que antes). El bloque del Acto 4 se pide en texto plano, sin `json_schema`: el código arma esta misma salida con la narración recibida, su última oración como resumen y la utilería del bloque anterior.
-- `ContemporaryConfessionOutline` / `ContemporaryOutlineBlock`: schema JSON de outline contemporáneo minimalista enviado al LLM en `confesiones_venganza` (`working_topic`, `premise_archetype` opcional, `setting`, `core_angle`, `characters`, `relationship`, `conflict`, `timeline` cronológica estricta, `relative_timeline`, `modern_props`, `visual_anchors`, `blocks` con `time_anchor` y `foreshadowing_clues` opcionales) sin `story_bible`, `era_and_setting`, `fact_sheet.key_dates` ni campos de años/época, mapeado internamente a `ScriptBlueprint`.
+- `ContemporaryConfessionOutline` / `ContemporaryOutlineBlock`: schema JSON de outline contemporáneo minimalista enviado al LLM en `confesiones_venganza` (primero los cuatro campos obligatorios de `ConfessionLeads`: `protagonist_name`, `protagonist_gender` (`"F"` o `"M"`), `antagonist_name`, `antagonist_gender` (`"F"` o `"M"`), para que el modelo los decida antes que el título; después `working_topic`, `premise_archetype` opcional, `setting`, `core_angle`, `characters`, `relationship`, `conflict`, `timeline` cronológica estricta, `relative_timeline`, `modern_props`, `visual_anchors`, `blocks` con `time_anchor` y `foreshadowing_clues` opcionales) sin `story_bible`, `era_and_setting`, `fact_sheet.key_dates` ni campos de años/época, mapeado internamente a `ScriptBlueprint`.
 
 ### `02a_cast_bible.json` — `CastBible`
 
@@ -184,6 +185,9 @@ Ficha JSON compacta (< 15 líneas) generada antes de redactar las escenas en `co
 
 | Campo | Tipo | Requerido | Restricciones |
 | --- | --- | --- | --- |
+| `protagonist_name` | `string \| null` | No (`null`) | Nombre de quien narra. La Etapa 01 lo copia de `ScriptBlueprint.confession_leads`. |
+| `protagonist_gender` | `"F" \| "M" \| null` | No (`null`) | Género de quien narra, copiado del outline. Fija la pregunta de apertura ("¿Soy la mala…?" o "¿Soy el malo…?") y la concordancia de guion y títulos. Si falta (fichas anteriores), se deduce de `narrator_gender`. |
+| `antagonist_gender` | `"F" \| "M" \| null` | No (`null`) | Género del antagonista, copiado del outline. |
 | `narrator_gender` | `"male" \| "female"` | Sí | Literal exacto; define el género gramatical obligatorio del narrador en primera persona durante todo el episodio. |
 | `narrator_role` | `string` | Sí | No vacía; rol exacto del narrador (ej. `"propietario del departamento y hermano menor"`). |
 | `antagonist_name` | `string` | Sí | No vacía; nombre propio único y fijo del antagonista principal (ej. `"Sofía"`). |
@@ -192,6 +196,10 @@ Ficha JSON compacta (< 15 líneas) generada antes de redactar las escenas en `co
 | `core_asset_or_conflict` | `string` | Sí | No vacía; bien, dinero o contrato en disputa especificando exactamente quién es dueño, inquilino o pagador. |
 | `entities` | `list[CastEntity]` | No (`[]`) | Máximo 12. Tabla de entidades: `name` (no vacío) y `role` (`"protagonista" \| "antagonista" \| "empleador" \| "cliente" \| "tercero"`). Roles excluyentes: un nombre repetido en dos roles provoca un segundo intento de la ficha y, si persiste, conserva solo el de mayor prioridad (en el orden listado). También se reintenta, y después se descarta, una empresa sin nombre propio (`"Cliente1"`, `"Empresa Contable"`). `QA GATE SCRIPT-FINAL` bloquea con `confession_entity_collision` si la narración presenta como cliente al `empleador` o al antagonista. Las fichas anteriores sin este campo siguen siendo válidas. |
 | `scene_beats` | `list[string]` | No (`[]`) | Resumen causal de 1 línea por escena en orden estricto. |
+
+**La ficha obedece al outline:** tras generarla, la Etapa 01 pisa nombres y géneros con los de `confession_leads`, vuelve a agregar los personajes de `characters` que la ficha perdió (hasta el máximo de 4) y quita las empresas de relleno ("Abogados Gómez"). Si el LLM no devuelve una ficha válida, arma una mínima con esos datos.
+
+**Auditoría de coherencia narrativa (`src/confession_coherence.py`, sin artefacto propio):** corre dentro de `run_script_console_qa_gate` en `SCRIPT-FINAL`, `PRE-TTS` y `PRE-RENDER`. Estas categorías son bloqueantes: `confession_gender_mismatch`, `confession_hook_repetition` (2 o más palabras clave del título de la tarjeta en la pregunta), `confession_illogical_hook`, `confession_abrupt_introduction`, `confession_cliche_company`, `confession_unintroduced_character`, `confession_channel_contradiction`, `confession_ambiguous_event` y `confession_broken_dialogue`. La Etapa 01 corrige sin LLM las que tienen una única solución y reescribe la escena para las demás (hasta 2 intentos); las Etapas 02 y 03 solo bloquean. `confession_unintroduced_character` y `confession_abrupt_introduction` se controlan también al escribir o regenerar cada bloque y se reparan reescribiendo solo la oración que falla (`_repair_confession_introductions`, hasta 2 intentos por control); si persisten, abortan.
 
 ### `02a_sleep_scene_bible.json` — `SleepSceneBible`
 
@@ -372,7 +380,9 @@ Palabras alineadas temporalmente para subtítulos y sincronización fina.
 **Invariantes:**
 - Los `start_ms` deben ser monótonos no decrecientes (`words[i].start_ms >= words[i - 1].start_ms`).
 - El archivo final que escribe la etapa `audio` contiene exactamente los tokens de `02_script.json` (Whisper solo aporta anclas temporales), con `start_ms < end_ms` y `words[i].end_ms <= words[i + 1].start_ms`. El título/CTA introductorio no se incluye.
-- En `confesiones_venganza`, las palabras son las de `build_spoken_script(02_script.json)`, es decir, el texto que se sintetiza: siglas, símbolos, monedas y porcentajes van como se pronuncian (`CEO` -> `director general`, `&` -> `y`). `02_script.json` no cambia y el léxico fonético no aparece en pantalla.
+- En `confesiones_venganza`, las palabras son las de `build_spoken_script(02_script.json)`, es decir, el texto que se sintetiza (`tts_text`): siglas, símbolos, monedas y porcentajes van como se pronuncian (`CEO` -> `director general`, `&` -> `y`). `02_script.json` no cambia.
+- En `confesiones_venganza`, ese texto hablado nunca se muestra. `04_subtitles.ass`, `05_captions.srt` y la tarjeta inicial salen de `build_display_script(02_script.json)` (`display_text`, en `src/display_text.py`): texto original, con edades, plazos, horas, montos y porcentajes en cifras aunque el guion los traiga en letras (`28 años`, `3:00 a.m.`, `$250,000`, `60%`). `build_display_timestamps` les pasa los tiempos de este archivo, y la cobertura de subtítulos se valida contra el texto de pantalla.
+- Reglas de los subtítulos de `confesiones_venganza`: ningún cue de 1 palabra, salvo que la aíslen silencios de más de 0.9 s; comillas abiertas y cerradas en cada cue; palabra activa en amarillo `#FFD60A` si habla quien narra y en cian `#4DE1FF` si habla otro personaje (mismo reparto que `src/dialogue_voices.py`); la supresión durante la tarjeta nunca pasa del inicio de la primera escena.
 
 ```json
 {
@@ -418,13 +428,13 @@ Empaquetado final para publicación en YouTube.
 
 | Campo | Tipo | Requerido | Restricciones |
 | --- | --- | --- | --- |
-| `title_options` | `list[string]` | Sí | Longitud exacta de **5** elementos; cada string no vacía. |
+| `title_options` | `list[string]` | Sí | Longitud exacta de **5** elementos; cada string no vacía. En `confesiones_venganza`, `src/metadata_gen.py` exige además 35–75 caracteres, sujeto claro, género de `protagonist_gender` y ningún dato del desenlace. |
 | `selected_title_index` | `integer` | Sí | `0 <= selected_title_index <= 4`. |
-| `description` | `string` | Sí | No vacía. |
-| `chapters` | `list[Chapter]` | No (`[]`) | Si no está vacía: primer capítulo con `start_sec == 0` y `start_sec` estrictamente creciente. |
+| `description` | `string` | Sí | No vacía. En `confesiones_venganza` el orden es fijo: gancho de 2 líneas, capítulos `MM:SS`, 3–5 hashtags, créditos y aviso de ficción en la última línea. |
+| `chapters` | `list[Chapter]` | No (`[]`) | Si no está vacía: primer capítulo con `start_sec == 0` y `start_sec` estrictamente creciente. En `confesiones_venganza`, títulos en minúscula normal (sentence case), sin etiquetas de estructura interna ni spoilers. |
 | `tags` | `list[string]` | No (`[]`) | Cada elemento no vacío. |
 | `thumbnail_eyebrow` | `string \| null` | No (`null`) | Dato concreto del episodio de 2 a 5 palabras para el badge superior de la miniatura (ej. `"1845 · 129 MEN VANISHED"`); si está presente, no vacía. |
-| `thumbnail_hook` | `string \| null` | No (`null`) | Texto corto para la miniatura seleccionada (2–4 palabras en documental, 2–3 en sleep o 4–7 palabras en primera persona en `confesiones_venganza`, según `resolve_hook_word_limits` en `src/metadata_gen.py`, sincronizado con `thumbnail_variants[selected_thumbnail_index].hook_text`); si está presente, no vacía. |
+| `thumbnail_hook` | `string \| null` | No (`null`) | Texto corto para la miniatura seleccionada (2–4 palabras en documental, 2–3 en sleep o 2–4 palabras en `confesiones_venganza`, sin repetir el título y con cifras que existan en el guion, según `resolve_hook_word_limits` en `src/metadata_gen.py`, sincronizado con `thumbnail_variants[selected_thumbnail_index].hook_text`); si está presente, no vacía. |
 | `thumbnail_highlight_span` | `string \| null` | No (`null`) | Frase marcada dentro de `thumbnail_hook` para resaltado en rojo/amarillo en las plantillas de `confesiones_venganza` (ej. `"VENDÍ TODO"`). |
 | `thumbnail_hooks` | `list[string]` | No (`[]`) | Lista de hasta 3 hooks psicológicamente distintos para las variantes de miniatura; cada elemento no vacío. |
 | `thumbnail_anchor_entities` | `list[string]` | No (`[]`) | Sustantivos/entidades verificadas del `fact_sheet` o título que anclan la miniatura al episodio; cada elemento no vacío. |
@@ -530,7 +540,7 @@ Empaquetado final para publicación en YouTube.
 | `min_scenes` | `integer \| null` | No (`null`) | Si está presente, `>= 1`. |
 | `max_scenes` | `integer \| null` | No (`null`) | Si está presente, `>= 1` y `>= min_scenes` cuando ambos se definen. |
 | `banned_cliches` | `list[string]` | No (`[]`) | Lista configurable por canal de frases cliché prohibidas (matching case-insensitive). |
-| `banned_names` | `list[string]` | No (`[]`) | Lista configurable por canal de nombres cliché/LLM prohibidos (ej. `"Elena Vasquez"`, `"Vance"`). |
+| `banned_names` | `list[string]` | No (`[]`) | Lista configurable por canal de nombres cliché/LLM prohibidos (ej. `"Elena Vasquez"`, `"Vance"`). En `confesiones_venganza`, `src/confession_names.py` los pasa a los prompts de outline y ficha junto con nombres sugeridos, y reemplaza sin LLM los de personas en el outline, la `CastBible` y las escenas por un nombre libre del mismo género. No cambia empresas ni un nombre que venga en `custom_topic`. |
 | `forbidden_patterns` | `list[string]` | No (`[]`) | Lista configurable por canal de patrones regex prohibidos (Cross-Genre Guard, ej. efemérides `< 1990` o lenguaje enciclopédico en confesiones). |
 | `forbidden_topics` | `list[string]` | No (`[]`) | Lista configurable por canal de temas/términos prohibidos (matching case-insensitive con límite de palabra, ej. `"Titanic"`, `"Tlatelolco"`, `"Tratado de"`, `"paperbacks"`). |
 | `max_same_starter_ratio` | `float` | No (`0.4`) | `0.0 <= max_same_starter_ratio <= 1.0`. Proporción máxima permitida de oraciones en una escena que arrancan con el mismo patrón inicial (`en`: palabra/artículo inicial; `es`: bigrama/trigrama cuando abre con artículo/preposición). |
@@ -572,9 +582,32 @@ Prioridad del modelo: `prose_model` / `structured_model` del canal > `LLM_PROSE_
 | `chunk_words_range` | `[int, int] \| null` | No (`null`) | Solo perfil `"audiobook"`. Palabras por fragmento de síntesis (`3 <= min < max <= 60`). Divide las oraciones que superan `max` en puntuación interna o antes de una conjunción; es un objetivo: una oración corta o sin corte natural queda entera. No cambia palabras ni subtítulos. |
 | `dialogue_speed_factor` | `float` | No (`1.0`) | `0.85 <= dialogue_speed_factor <= 1.15`. Multiplica la velocidad de los fragmentos que son mayormente cita (ej. `0.97` = 3% más lento). Vale para Edge y Kokoro. |
 | `kokoro` | `KokoroVoiceConfig \| null` | No (`null`) | Voz local del canal. Se usa si `provider` es `"kokoro"` y `voice` es una voz de Edge (`...Neural`), y como reserva de esa voz si Edge falla. Una voz de Kokoro puesta en `voice` tiene prioridad. Ver abajo. |
+| `punchline_pause_ms_range` | `[int, int] \| null` | No (`null`) | `0 <= min_ms <= max_ms <= 10000`. Solo con `"audiobook"`: pausa antes y después de réplicas fuertes (con emoción, o del antagonista en la Escena 1), giros y remates de párrafo de hasta 8 palabras. Tope real 700 ms. Entre una réplica fuerte y su acotación la pausa es de 350 ms. |
+| `voices_by_gender` | `dict["F" \| "M", GenderVoices]` | No (`{}`) | Vacío o con los dos géneros. En `confesiones_venganza`, el narrador usa siempre una voz del género del protagonista (`CastBible.protagonist_gender` o, si falta, `narrator_gender`); `voice` se respeta solo si ya es de ese género. Con este campo, cada personaje tiene su propia voz (ver `GenderVoices`) y `audio.secondary_voice` no se usa. |
+| `emotion_prosody` | `dict["burlon" \| "frio" \| "enojado" \| "quebrado" \| "susurro", SpeechProsody]` | No (`{}`) | Ajuste de cada réplica según su acotación (`con una sonrisa burlona`, `gritó`). |
+| `age_prosody` | `dict["joven" \| "adulto" \| "mayor", SpeechProsody]` | No (`{}`) | Ajuste según la edad del personaje, deducida del parentesco o de `N años`. Se suma al de emoción. |
 | `pronunciation_overrides` | `dict[string, string]` | No (`{}`) | Diccionario opcional `{término: pronunciación}` aplicado exclusivamente al texto enviado al motor TTS (sin alterar `02_script.json`, subtítulos ni visuales; en `confesiones_venganza` usar solo respeldeos de la misma palabra, porque los subtítulos no los muestran); se combina sobre `config/pronunciation_overrides.yaml` teniendo prioridad los overrides del canal. |
 
-Los cinco campos anteriores a `pronunciation_overrides` solo entran en el hash de la etapa `tts` si difieren de su valor por defecto, para no invalidar jobs anteriores.
+Los nueve campos anteriores a `pronunciation_overrides` y `audio.enable_card_sfx` solo entran en el hash de la etapa `tts` si difieren de su valor por defecto, para no invalidar jobs anteriores.
+
+### `GenderVoices`
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `narrator` | `string` | Sí | Voz de Edge del narrador de ese género. |
+| `secondary` | `list[string]` | Sí | 1 a 6 voces de Edge, distintas entre sí y de `narrator`. Se reparten en orden: la primera es para el antagonista de ese género. |
+| `kokoro` | `KokoroVoiceConfig \| null` | No (`null`) | Narrador local de ese género. Si es `null`, vale `tts.kokoro`. |
+| `kokoro_secondary` | `list[string]` | No (`[]`) | Hasta 6 voces locales distintas, para jobs con Kokoro y como reserva de `secondary` si Edge falla. |
+
+### `SpeechProsody`
+
+Edge TTS no acepta estilos ni emociones SSML: el tono se aproxima con estos tres ajustes. Kokoro los aplica por remuestreo y ganancia.
+
+| Campo | Tipo | Requerido | Restricciones |
+| --- | --- | --- | --- |
+| `speed_factor` | `float` | No (`1.0`) | `0.8 <= speed_factor <= 1.2`. Multiplica la velocidad de la réplica. |
+| `pitch_hz` | `integer` | No (`0`) | `-25 <= pitch_hz <= 25`. |
+| `volume_pct` | `integer` | No (`0`) | `-40 <= volume_pct <= 40`. |
 
 ### `KokoroVoiceConfig`
 
@@ -608,8 +641,9 @@ Los cinco campos anteriores a `pronunciation_overrides` solo entran en el hash d
 | `enable_intro_cta` | `bool` | No (`false`) | Si es `true` (junto con `enable_title_intro`), agrega un micro-CTA breve de ~4s tras el título antes del relato. |
 | `intro_cta_text` | `string \| null` | No (`null`) | Texto opcional del micro-CTA introductorio (por defecto `"Antes de empezar, suscríbete para nuevas historias todos los días."`). |
 | `enable_update_sfx` | `bool` | No (`false`) | Si es `true`, inserta una pausa de 900 ms y un SFX sutil de transición (swoosh/chime suave) antes de cada bloque de `"Actualización"`. |
+| `enable_card_sfx` | `bool` | No (`false`) | Requiere `enable_title_intro` y `visual.intro_card_enabled`. Agrega un soplo suave al entrar y al salir la tarjeta inicial. Suena solo en `03_master.wav`; la voz arranca 250 ms después, y ese margen ya está incluido en `title_intro_end_ms`. |
 | `dialogue_voice_shift` | `bool` | No (`false`) | Si es `true`, activa la diferenciación vocal de citas de personajes secundarios mediante `secondary_voice` o micro-variación natural. |
-| `secondary_voice` | `string \| null` | No (`null`) | Voz secundaria opcional. Lee **todas** las citas etiquetadas en el guion, sea cual sea la etiqueta; los prompts de `confesiones_venganza` solo piden `[VOZ_FEMENINA]`, así que debe ser una voz femenina. Si el job usa Kokoro, una voz de Edge se traduce a su equivalente local. |
+| `secondary_voice` | `string \| null` | No (`null`) | Voz secundaria opcional, usada solo si `tts.voices_by_gender` está vacío. Lee **todas** las citas etiquetadas en el guion, sea cual sea la etiqueta; los prompts de `confesiones_venganza` solo piden `[VOZ_FEMENINA]`, así que debe ser una voz femenina. Si el job usa Kokoro, una voz de Edge se traduce a su equivalente local. |
 | `music_style_hint` | `string \| null` | No (`null`) | Etiqueta descriptiva opcional del estilo musical esperado para el canal (si está presente, no vacía). |
 
 ### `VisualConfig`

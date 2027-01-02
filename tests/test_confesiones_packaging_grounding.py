@@ -59,18 +59,16 @@ OFFICE_SCENES = (
 )
 
 GOOD_TITLES = [
-    "MI JEFE ME LLAMÓ REEMPLAZABLE FRENTE AL EQUIPO… RENUNCIÉ Y TRES CLIENTES SE FUERON CONMIGO",
-    "Mi jefe me llamó reemplazable frente a todo el equipo. Esa tarde renuncié y perdió tres clientes.",
-    "MI JEFE ME GRITÓ FRENTE A LOS EMPLEADOS… SUS TRES CLIENTES PRINCIPALES SE FUERON CONMIGO",
-    "Mi jefe dijo que yo era reemplazable. El estudio contable perdió el 60% de sus ingresos.",
-    "¿Soy el malo por renunciar y llevarme a los clientes después de que mi jefe me humilló?",
+    "MI JEFE ME LLAMÓ REEMPLAZABLE FRENTE AL EQUIPO… Y RENUNCIÉ ESA TARDE",
+    "Mi jefe me llamó reemplazable frente a todos y no esperaba mi respuesta.",
+    "MI JEFE ME GRITÓ FRENTE A LOS EMPLEADOS… Y GUARDÉ LOS CONTRATOS",
+    "Mi jefe dijo que yo era reemplazable. Sus clientes pensaban otra cosa.",
+    "¿Soy el malo por renunciar después de que mi jefe me humilló?",
 ]
-GOOD_HOOKS = ["ME LLAMÓ REEMPLAZABLE Y PERDIÓ CLIENTES", "RENUNCIÉ ESA MISMA TARDE", "SUS CLIENTES SE FUERON CONMIGO"]
+GOOD_HOOKS = ["PERDIÓ TRES CLIENTES", "60% MENOS INGRESOS", "NO LO VIO VENIR"]
 GOOD_DESCRIPTION = (
-    "Durante casi diez años llevé las cuentas más importantes de un estudio contable, hasta que mi jefe me humilló.\n\n"
-    "No discutí: guardé los contratos, hablé con los clientes y tomé una decisión.\n\n"
-    "¿Crees que exageré o hice lo correcto? Te leo en los comentarios.\n\n"
-    "Aviso: historia de ficción inspirada en relatos estilo Reddit.\n\n"
+    "Mi jefe me humilló frente a todo el equipo después de casi diez años en el estudio contable.\n"
+    "¿Exageré al renunciar esa misma tarde?\n\n"
     "#HistoriasDeReddit #Karma #Jefes"
 )
 # Salida real del job afectado
@@ -148,8 +146,8 @@ def test_broken_or_impersonal_titles_are_rejected(title: str, facts: ScriptFacts
 
 
 def test_title_over_the_limit_is_rejected_instead_of_cut(cfg: Any) -> None:
-    long_title = "MI JEFE ME HUMILLÓ FRENTE A TODOS… " + "RENUNCIÉ Y SUS CLIENTES SE FUERON CONMIGO " * 2
-    assert len(long_title) > 100
+    long_title = "MI JEFE ME HUMILLÓ FRENTE A TODOS… RENUNCIÉ Y SUS CLIENTES SE FUERON CONMIGO"
+    assert 75 < len(long_title) < 100
     assert any("excede el máximo" in e for e in validate_titles_individually([long_title], cfg)[0])
 
 
@@ -210,8 +208,8 @@ def test_description_is_rejected_when_it_leaves_the_script(facts: ScriptFacts) -
     assert validate_confesiones_description(GOOD_DESCRIPTION, script_facts=facts) == []
     for bad in (
         GOOD_DESCRIPTION.replace("#Jefes", "#Infidelidad"),
-        GOOD_DESCRIPTION.replace("tomé una decisión", "vendí la casa sin avisar"),
-        GOOD_DESCRIPTION.replace("Durante casi", "[PÁRRAFO 1] Durante casi"),
+        GOOD_DESCRIPTION.replace("renunciar esa misma tarde", "vender la casa sin avisar"),
+        GOOD_DESCRIPTION.replace("Mi jefe", "[LÍNEA 1] Mi jefe"),
     ):
         assert validate_confesiones_description(bad, script_facts=facts)
 
@@ -239,7 +237,7 @@ def test_hook_must_be_anchored_to_script_facts(facts: ScriptFacts) -> None:
 def test_missing_hooks_come_from_the_script_and_never_from_llm_titles(facts: ScriptFacts) -> None:
     for kwargs in ({"script_facts": facts}, {}):
         hooks = normalize_thumbnail_hooks(
-            ["SOLTÓ LA COPA"],
+            ["SILENCIO"],
             title_options=HALLUCINATED_TITLES,
             story_title=OFFICE_TITLE,
             language="es",
@@ -247,16 +245,16 @@ def test_missing_hooks_come_from_the_script_and_never_from_llm_titles(facts: Scr
             **kwargs,
         )
         assert len(hooks) == 3
-        assert "RENUNCIÉ ESA MISMA TARDE" in hooks
+        assert len(set(hooks)) == 3
         assert not any("CASA" in h or "DIVORCI" in h for h in hooks)
 
 
 def test_script_fallbacks_pass_their_own_gate(facts: ScriptFacts, cfg: Any) -> None:
-    hooks = script_hook_candidates(facts, min_words=4, max_words=7)
-    titles = script_title_candidates(facts, max_chars=100)
+    hooks = script_hook_candidates(facts, min_words=2, max_words=4)
+    titles = script_title_candidates(facts, max_chars=75)
     assert hooks and titles
-    assert all(4 <= len(h.split()) <= 7 and not grounding_errors(h, facts, field="hook") for h in hooks)
-    assert all(len(t) <= 100 and detect_incomplete_phrase(t) is None for t in titles)
+    assert all(2 <= len(h.split()) <= 4 and not grounding_errors(h, facts, field="hook") for h in hooks)
+    assert all(len(t) <= 75 and detect_incomplete_phrase(t) is None for t in titles)
     assert not any("Carlos" in t for t in titles)
 
 
@@ -278,7 +276,7 @@ def test_prompts_have_no_story_examples(path: Path, facts: ScriptFacts) -> None:
     text = path.read_text(encoding="utf-8")
     assert find_ungrounded_themes(text, facts) == []
     assert not re.search(r"hijastr|universidad|hermano|suegra|préstamo|llaves", text, re.IGNORECASE)
-    assert "{{fact_premise}}" in text
+    assert "{{fact_premise}}" in text or "{{premise_clause}}" in text
     used = set(re.findall(r"\{\{(fact_\w+)\}\}", text))
     assert used <= set(script_facts_prompt_vars(facts))
 
@@ -292,7 +290,7 @@ def _output(**overrides: Any) -> PackageMetadataLLMOutput:
         "title_variants": GOOD_TITLES[1:],
         "thumbnail_eyebrow": "HISTORIA DE REDDIT",
         "thumbnail_hook": GOOD_HOOKS[0],
-        "thumbnail_highlight_span": "PERDIÓ CLIENTES",
+        "thumbnail_highlight_span": "TRES CLIENTES",
         "thumbnail_hooks": GOOD_HOOKS,
         "thumbnail_anchor_entities": ["mi jefe", "reunión anual"],
         "thumbnail_bg_prompt": "Photorealistic office at night, man holding a signed contract, no text",
@@ -311,7 +309,7 @@ HALLUCINATED = _output(
     thumbnail_hooks=["VENDÍ LA CASA SIN AVISARLE A NADIE", "ME DIVORCIÉ EN SECRETO"],
     thumbnail_anchor_entities=["casa", "esposa infiel"],
     thumbnail_bg_prompt="Man holding house keys, his wife behind him, no text",
-    description=GOOD_DESCRIPTION.replace("No discutí", "Mi esposa me fue infiel y vendí la casa"),
+    description=GOOD_DESCRIPTION.replace("¿Exageré", "Mi esposa me fue infiel y vendí la casa. ¿Exageré"),
     tags=["infidelidad", "jefe abusivo"],
     chapter_titles=["El divorcio"],
 )
@@ -323,6 +321,9 @@ class _FakeLLM:
         self.calls: list[tuple[str, str]] = []
 
     def generate(self, system: str, prompt: str, **_: Any) -> LLMResponse:
+        # La etapa de textos usa otro prompt y otro esquema; sin respuesta, el paquete sigue con lo que ya tenía.
+        if "estratega de YouTube" not in system:
+            raise RuntimeError("sin modelo de prosa")
         self.calls.append((system, prompt))
         content = self.outputs[min(len(self.calls), len(self.outputs)) - 1]
         return LLMResponse(content=content, input_tokens=1, output_tokens=1, model="fake", estimated_cost_usd=0.0)
@@ -365,7 +366,7 @@ def test_hallucinated_package_is_regenerated(tmp_path: Path, cfg: Any) -> None:
     assert "no existen en el guion" in retry
     assert meta.title_options == GOOD_TITLES
     assert meta.thumbnail_hooks == GOOD_HOOKS
-    assert meta.thumbnail_highlight_span == "PERDIÓ CLIENTES"
+    assert meta.thumbnail_highlight_span == "TRES CLIENTES"
     assert meta.description.startswith(GOOD_DESCRIPTION.split("\n")[0])
 
 
@@ -377,8 +378,8 @@ def test_persistent_hallucination_never_reaches_the_metadata(tmp_path: Path, cfg
     for text in (*texts, *meta.tags, *meta.thumbnail_anchor_entities):
         assert find_ungrounded_themes(text, facts) == [], text
     for title in meta.title_options:
-        assert len(title) <= 100 and detect_incomplete_phrase(title) is None
-    assert all(4 <= len(hook.split()) <= 7 for hook in meta.thumbnail_hooks)
+        assert len(title) <= 75 and detect_incomplete_phrase(title) is None
+    assert all(2 <= len(hook.split()) <= 4 for hook in meta.thumbnail_hooks)
     assert len(set(meta.thumbnail_hooks)) == 3
     assert OFFICE_TITLE in meta.description
     assert meta.thumbnail_highlight_span is None and meta.thumbnail_bg_prompt is None

@@ -13,10 +13,11 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Annotated, Any
 
-from pydantic import AfterValidator, Field, ValidationError, ValidationInfo, model_validator
+from pydantic import AfterValidator, Field, ValidationError, ValidationInfo, create_model, model_validator
 
 from src.db import create_job, get_job, init_db, update_job_stage
 from src.i18n import is_spanish_language, normalize_language_code, t
@@ -35,21 +36,35 @@ from src.models import (
     load_json_model,
     save_json_model,
 )
+from src.confession_coherence import align_narrator_gender, confession_aita_phrase
 from src.packaging_grounding import (
     ScriptFacts,
+    chapter_errors,
+    chapter_sentence_case,
     description_grounding_errors,
+    detect_broken_infinitive,
     detect_incomplete_phrase,
     detect_placeholder_leak,
     extract_script_facts,
     find_ungrounded_themes,
+    gender_errors,
     grounding_errors,
+    has_conjugated_verb,
+    hashtag_is_grounded,
+    hook_fact_errors,
+    hook_repeats_title,
     is_first_person,
+    premise_clause,
+    quote_errors,
+    scene_chapter_candidates,
     script_facts_prompt_vars,
     script_hook_candidates,
     script_title_candidates,
+    spoiler_errors,
+    subject_errors,
 )
 from src.providers.llm import LLMProvider, OpenAICompatibleLLM, log_effective_models
-from src.tts_text_normalizer import strip_script_dialogue_voice_tags
+from src.tts_text_normalizer import split_sentences_safe, strip_script_dialogue_voice_tags
 from src.utils import get_logger, load_effective_channel_config
 
 SCRIPT_FILENAME = "02_script.json"
@@ -67,6 +82,9 @@ PROMPT_PACKAGING_METADATA_RETRY_SLEEP = "04_package_metadata_retry_sleep.md"
 PROMPT_PACKAGING_METADATA_CONFESIONES = "04_package_metadata_confesiones_venganza.md"
 PROMPT_PACKAGING_METADATA_RETRY_CONFESIONES = "04_package_metadata_retry_confesiones_venganza.md"
 PROMPT_DESCRIPTION_FALLBACK_CONFESIONES = "04_package_description_fallback_confesiones_venganza.md"
+PROMPT_COPY_CONFESIONES = "04_package_copy_confesiones_venganza.md"
+PROMPT_REVIEW_CONFESIONES = "04_package_review_confesiones_venganza.md"
+PROMPT_TITLE_FALLBACK_CONFESIONES = "04_package_title_fallback_confesiones_venganza.md"
 PROMPT_PACKAGING_METADATA_RELATOS = "04_package_metadata_relatos_nocturnos.md"
 
 _RELATOS_FORBIDDEN_FANTASY_WORDS_RE = re.compile(
@@ -133,8 +151,14 @@ CONFESIONES_ALLOWED_EYEBROWS: tuple[str, ...] = (
     "KARMA INSTANTÁNEO",
     "ACTUALIZACIÓN FINAL",
 )
-CONFESIONES_MIN_HOOK_WORDS = 4
-CONFESIONES_MAX_HOOK_WORDS = 7
+CONFESIONES_MIN_HOOK_WORDS = 2
+CONFESIONES_MAX_HOOK_WORDS = 4
+CONFESIONES_MAX_TITLE_CHARS = 75  # más largo, YouTube lo corta en el móvil
+CONFESIONES_MIN_TITLE_CHARS = 35
+CONFESIONES_MIN_HASHTAGS = 3
+CONFESIONES_MAX_HASHTAGS = 5
+CONFESIONES_MAX_DESCRIPTION_LINE_CHARS = 200
+CONFESIONES_DEFAULT_HASHTAGS: tuple[str, ...] = ("#HistoriasDeReddit", "#ConfesionesDeVenganza", "#Karma")
 CONFESIONES_BANNED_ABSTRACT_HOOKS: frozenset[str] = frozenset(
     {
         "traicion y colapso",
@@ -188,7 +212,7 @@ DEFAULT_METADATA_MAX_TOKENS = 2048
 DEFAULT_METADATA_TIMEOUT_SEC = 180.0
 MAX_VALIDATION_RETRIES = 1
 # El gate contra `02_script.json` rechaza más candidatos: se regenera más veces antes de usar los textos de reserva.
-CONFESIONES_MAX_VALIDATION_RETRIES = 3
+CONFESIONES_MAX_VALIDATION_RETRIES = 1
 
 BLACKLISTED_THUMBNAIL_HOOKS: tuple[str, ...] = (
     "the hidden room",
@@ -233,11 +257,11 @@ _SLEEP_FALLBACK_HOOKS_ES: tuple[str, ...] = (
 # Último recurso de `confesiones_venganza`, solo si el guion no ofrece ninguna frase utilizable (4–7 palabras, sin
 # género del narrador ni hechos propios de un episodio)
 _CONFESIONES_FALLBACK_HOOKS_ES: tuple[str, ...] = (
-    "CREYÓ QUE NUNCA ME ENTERARÍA",
-    "NO GRITÉ, SOLO JUNTÉ PRUEBAS",
-    "DESPUÉS NO PUDO NI MIRARME",
-    "ESTA VEZ NO PENSABA PERDONAR",
-    "TODO CAMBIÓ CON UNA PRUEBA",
+    "NO LO VIO VENIR",
+    "ESTA VEZ NO PERDONÉ",
+    "ME CANSÉ DE CALLAR",
+    "SE LE ACABÓ",
+    "YA NO HAY VUELTA",
 )
 
 _TIMESTAMP_LINE_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?\s+\S")
@@ -327,7 +351,7 @@ def _sanitize_confesiones_hook(cleaned: str) -> str:
         return tok.strip("¿¡\"'“”‘’" + _TRAILING_HOOK_PUNCT).casefold()
 
     if len(words) > max_words and _bare(words[0]) not in _CONFESIONES_SUBORDINATE_STARTERS:
-        cuts = [n for n in range(max_words, min_words - 1, -1) if _bare(words[n - 1]) not in _TRAILING_CONNECTORS]
+        cuts = [n for n in range(max_words, max(3, min_words) - 1, -1) if _bare(words[n - 1]) not in _TRAILING_CONNECTORS]
         cut = next((n for n in cuts if _CLAUSE_END_RE.search(words[n - 1])), None) or next(
             (n for n in cuts if _bare(words[n]) in _CONFESIONES_CLAUSE_OPENERS), None
         )
@@ -411,7 +435,7 @@ def _is_valid_hook_length(cleaned: str, *, channel_mode: str | None = None) -> b
 
 
 def _confesiones_hook_candidates_from_title(title: str) -> list[str]:
-    """Cláusulas completas de 4–7 palabras del título, empezando por el giro final (el golpe de karma)."""
+    """Cláusulas completas del título dentro del rango del canal, empezando por el giro final (el golpe de karma)."""
     candidates: list[str] = []
     for clause in reversed([c for c in re.split(r"[,.;:…¿?¡!]+", title) if c.strip()]):
         cleaned = sanitize_thumbnail_hook(clause, channel_mode="confesiones_venganza").upper()
@@ -594,7 +618,7 @@ def normalize_thumbnail_hooks(
     """Sanitiza hooks con `sanitize_thumbnail_hook()` y garantiza exactamente `count` hooks.
 
     En `confesiones_venganza` los faltantes salen del guion (`script_facts` o `story_title`), nunca de `title_options`:
-    esos títulos los escribió el LLM. Con `script_facts` puede repetir un hook antes que inventar uno.
+    esos títulos los escribió el LLM. Si el guion no alcanza, completa con reacciones neutras que no afirman hechos.
     """
     logger = get_logger(__name__)
     result: list[str] = []
@@ -653,13 +677,13 @@ def normalize_thumbnail_hooks(
                 script_facts, min_words=CONFESIONES_MIN_HOOK_WORDS, max_words=CONFESIONES_MAX_HOOK_WORDS
             )
             for derived in script_hooks:
+                if any(hook_repeats_title(derived, title) for title in (primary_title, script_facts.premise)):
+                    continue
                 if _add(derived, fallback_mode=True):
                     return result
-            for derived in script_hooks:  # mejor repetir el inicio del título que salirse del guion
-                if _add(derived):
+            for neutral in _CONFESIONES_FALLBACK_HOOKS_ES:  # no afirman ningún hecho: mejor que tres hooks iguales
+                if _add(neutral, fallback_mode=True):
                     return result
-            if result:
-                return [result[i % len(result)] for i in range(count)]
 
         for title in (story_title,) if is_confesiones else (*(title_options or ()), story_title):
             title_candidates = (
@@ -703,6 +727,40 @@ class PackageMetadataLLMOutput(StrictModel):
     description: NonBlankStr
     tags: list[NonBlankStr] = Field(min_length=1)
     chapter_titles: list[NonBlankStr] = Field(default_factory=list)
+
+
+def _confesiones_output_schema(scene_count: int) -> type[PackageMetadataLLMOutput]:
+    """Mismo contrato, con obligatorios los campos que un modelo local omite si son opcionales."""
+    return create_model(
+        "ConfesionesPackageLLMOutput",
+        __base__=PackageMetadataLLMOutput,
+        title_variants=(list[NonBlankStr], Field(min_length=4, max_length=4)),
+        thumbnail_highlight_span=(NonBlankStr, ...),
+        thumbnail_hooks=(list[NonBlankStr], Field(min_length=3, max_length=3)),
+        chapter_titles=(list[NonBlankStr], Field(min_length=scene_count, max_length=scene_count)),
+    )
+
+
+class ConfesionesCopyLLMOutput(StrictModel):
+    """Textos públicos que escribe el modelo de prosa con `prompts/04_package_copy_confesiones_venganza.md`."""
+
+    title_harms: list[NonBlankStr] = Field(min_length=6, max_length=6)
+    title_endings: list[NonBlankStr] = Field(min_length=6, max_length=6)
+    dilemmas: list[NonBlankStr] = Field(min_length=3, max_length=3)
+    hooks_consequence: list[NonBlankStr] = Field(min_length=3, max_length=3)
+    hooks_stakes: list[NonBlankStr] = Field(min_length=3, max_length=3)
+    hooks_reaction: list[NonBlankStr] = Field(min_length=3, max_length=3)
+    description_line_1: NonBlankStr
+    description_line_2: NonBlankStr
+    chapter_titles: list[NonBlankStr] = Field(min_length=1)
+
+
+class ConfesionesReviewLLMOutput(StrictModel):
+    """Números de los títulos y hooks gramaticalmente correctos, del mejor al peor, y veredicto sobre la descripción."""
+
+    best_titles: list[int]
+    best_hooks: list[int]
+    description_ok: bool = True
 
 
 _WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9À-ÿ]+(?:['’][A-Za-z0-9À-ÿ]+)?")
@@ -1609,7 +1667,7 @@ _CONFESIONES_BAD_SPANISH_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bme\s+costé\b|\bte\s+\w+(?:aron|ieron)\b|\b(?:haciendo\s+su\s+camino|tomas\s+un\s+paso|en\s+lo\s+que\s+ahora\s+llamamos|evidencia\s+convincente)\b",
+        r"\b(?:shock\w*|\w*righto|cringe|drama\s+queen)\b|\bme\s+costé\b|\bte\s+\w+(?:aron|ieron)\b|\b(?:haciendo\s+su\s+camino|tomas\s+un\s+paso|en\s+lo\s+que\s+ahora\s+llamamos|evidencia\s+convincente)\b",
         re.IGNORECASE,
     ),
 )
@@ -1633,13 +1691,16 @@ _CONFESIONES_FICTION_DISCLAIMER_RE = re.compile(
 )
 
 
+_MIXED_CASE_WORD_RE = re.compile(r"\b(?:[A-ZÁÉÍÓÚÑ]{2,}[a-záéíóúñ]+|[a-záéíóúñ]+[A-ZÁÉÍÓÚÑ]+|[A-ZÁÉÍÓÚÑ][a-záéíóúñ]+[A-ZÁÉÍÓÚÑ]+)\w*")
+
+
 def detect_confession_title_bad_spanish(title: str) -> list[str]:
-    """Detecta calcos mal traducidos del inglés o verbos sin pronombre reflexivo natural en español."""
+    """Detecta calcos del inglés, verbos sin su pronombre reflexivo y palabras con mayúsculas mezcladas ("DESCUBrí")."""
     if not title:
         return []
     hits: list[str] = []
     seen: set[str] = set()
-    for pat in _CONFESIONES_BAD_SPANISH_TITLE_PATTERNS:
+    for pat in (*_CONFESIONES_BAD_SPANISH_TITLE_PATTERNS, _MIXED_CASE_WORD_RE):
         for m in pat.finditer(title):
             val = m.group(0).strip()
             key = val.casefold()
@@ -1665,69 +1726,83 @@ def detect_confession_title_empty_clickbait(title: str) -> list[str]:
     return hits
 
 
+_HASHTAG_RE = re.compile(r"#[A-Za-z0-9À-ÿ_]+")
+
+
+def split_confesiones_description(description: str) -> tuple[list[str], list[str]]:
+    """Separa el gancho (líneas de texto) y los hashtags; descarta capítulos, créditos y avisos, que arma el sistema."""
+    hashtags = list(dict.fromkeys(_HASHTAG_RE.findall(description or "")))
+    lines = []
+    for raw in (description or "").splitlines():
+        line = " ".join(_HASHTAG_RE.sub(" ", raw).split())
+        if (
+            not re.search(r"\w", line)
+            or _TIMESTAMP_LINE_RE.match(line)
+            or _CHAPTER_HEADER_RE.match(line)
+            or _CONFESIONES_FICTION_DISCLAIMER_RE.search(line)
+        ):
+            continue
+        lines.append(line)
+    if len(lines) == 1:  # el modelo escribió las dos frases en la misma línea
+        sentences = split_sentences_safe(lines[0])
+        if len(sentences) >= 2:
+            lines = [" ".join(sentences[:-1]), sentences[-1]]
+    return lines, hashtags
+
+
 def validate_confesiones_description(
     description: str,
     *,
     scene1_text: str = "",
     script_facts: ScriptFacts | None = None,
 ) -> list[str]:
-    """Valida que la descripción SEO de `confesiones_venganza` cumpla la estructura CTR:
-    2 párrafos cortos sin copiar el guion + pregunta abierta + aviso de ficción + máximo 3 hashtags.
+    """Valida lo que escribe el LLM: gancho de 2 líneas sin spoilers y de 3 a 5 hashtags.
+
+    Los capítulos, los créditos y el aviso de ficción los agrega `build_confesiones_description` en el orden fijo.
     """
-    errors: list[str] = []
     text = (description or "").strip()
     if not text:
         return ["`description` no puede estar vacía."]
+    errors: list[str] = []
+    lines, hashtags = split_confesiones_description(text)
+    hook = " ".join(lines)
 
-    # 0) Solo hechos de `02_script.json`
     if script_facts is not None:
         errors.extend(description_grounding_errors(text, script_facts))
+        errors.extend(spoiler_errors(hook, script_facts, field="`description`"))
+        errors.extend(gender_errors(hook, script_facts, field="`description`"))
+        if lines:
+            errors.extend(subject_errors(lines[0], script_facts, field="La línea 1 de `description`"))
+            if not is_first_person(lines[0]):
+                errors.append("La línea 1 de `description` debe estar en primera persona: quien narra recibió el daño.")
+        names = detect_proper_person_names_in_confession_title(hook, script_facts.person_names)
+        if names:
+            errors.append(f"`description` usa nombres propios ({', '.join(names)}); nombra a las personas por su vínculo.")
 
-    # 1) Prohibido copiar textualmente el primer párrafo del guion (>= 8 palabras consecutivas idénticas)
+    # Prohibido copiar el primer párrafo del guion (>= 8 palabras consecutivas idénticas)
     if scene1_text:
         s1_words = _WORD_TOKEN_RE.findall(_strip_accents_meta(scene1_text))
-        desc_words = _WORD_TOKEN_RE.findall(_strip_accents_meta(text))
-        if len(s1_words) >= 8 and len(desc_words) >= 8:
-            s1_ngrams = {" ".join(s1_words[i : i + 8]) for i in range(len(s1_words) - 7)}
-            for j in range(len(desc_words) - 7):
-                if " ".join(desc_words[j : j + 8]) in s1_ngrams:
-                    errors.append(
-                        "`description` copia textualmente fragmentos del primer párrafo del guion; "
-                        "escribe 2 párrafos cortos resumiendo el conflicto sin copiar el guion."
-                    )
-                    break
+        desc_words = _WORD_TOKEN_RE.findall(_strip_accents_meta(hook))
+        s1_ngrams = {tuple(s1_words[i : i + 8]) for i in range(len(s1_words) - 7)}
+        if any(tuple(desc_words[j : j + 8]) in s1_ngrams for j in range(len(desc_words) - 7)):
+            errors.append(
+                "`description` copia textualmente fragmentos del primer párrafo del guion; "
+                "escribe el gancho con tus palabras."
+            )
 
-    # 2) Al menos 2 párrafos cortos de texto (sin contar la línea de hashtags)
-    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
-    non_hashtag_paragraphs = [
-        p for p in paragraphs if not all(tok.startswith("#") for tok in p.split())
-    ]
-    if len(non_hashtag_paragraphs) < 2:
+    if len(lines) != 2:
+        errors.append(f"`description` debe tener un gancho de exactamente 2 líneas (recibido: {len(lines)}).")
+    if any(len(line) > CONFESIONES_MAX_DESCRIPTION_LINE_CHARS for line in lines):
         errors.append(
-            "`description` debe incluir 2 párrafos cortos resumiendo el conflicto sin spoilear el final, "
-            "más pregunta abierta y aviso breve de ficción."
+            f"Cada línea del gancho de `description` admite hasta {CONFESIONES_MAX_DESCRIPTION_LINE_CHARS} caracteres."
         )
-
-    # 3) Pregunta abierta para disparar comentarios
-    if "?" not in text:
+    if "?" not in hook:
+        errors.append("El gancho de `description` debe incluir una pregunta que abra la curiosidad.")
+    if not CONFESIONES_MIN_HASHTAGS <= len(hashtags) <= CONFESIONES_MAX_HASHTAGS:
         errors.append(
-            "`description` debe incluir una pregunta abierta para disparar comentarios "
-            "(ej. '¿Crees que exageró o hizo lo correcto? Te leo en los comentarios.')."
+            f"`description` debe incluir entre {CONFESIONES_MIN_HASHTAGS} y {CONFESIONES_MAX_HASHTAGS} hashtags "
+            f"relevantes (detectados: {len(hashtags)})."
         )
-
-    # 4) Aviso breve de ficción inspirada en relatos estilo Reddit
-    if not _CONFESIONES_FICTION_DISCLAIMER_RE.search(text):
-        errors.append(
-            "`description` debe incluir un aviso breve de ficción inspirada en relatos estilo Reddit."
-        )
-
-    # 5) Máximo 3 hashtags relevantes (1 a 3)
-    hashtags = re.findall(r"#[A-Za-z0-9À-ÿ_]+", text)
-    if len(hashtags) == 0 or len(hashtags) > 3:
-        errors.append(
-            f"`description` debe incluir entre 1 y 3 hashtags relevantes (máximo 3; detectados: {len(hashtags)})."
-        )
-
     return errors
 
 
@@ -1747,70 +1822,33 @@ def sanitize_confesiones_eyebrow(eyebrow: str | None) -> str:
     return "HISTORIA DE REDDIT"
 
 
-def deduplicate_confesiones_chapters(
-    chapters: list[Chapter],
-    *,
-    suggested_titles: list[str] | None = None,
-    script: ScriptDocument | None = None,
-) -> list[Chapter]:
-    """Garantiza capítulos únicos sin palabras clave repetidas (ej. 'Consecuencias' x2) mapeados a timestamps reales."""
-    if not chapters:
-        return chapters
-
-    fallback_labels = [
-        "El ultimátum",
-        "La apuesta real",
-        "Las señales que ignoré",
-        "La prueba definitiva",
-        "Actualización 1: La caída",
-        "Actualización 2: El karma final",
-    ]
-    stopwords = {
-        "el", "la", "los", "las", "un", "una", "de", "del", "en", "y", "a", "por", "para",
-        "con", "sin", "que", "mi", "mis", "su", "sus", "lo", "al", "se", "actualizacion",
-    }
-
-    result: list[Chapter] = []
-    used_exact: set[str] = set()
-    used_core_nouns: set[str] = set()
-
-    for idx, ch in enumerate(chapters):
-        raw_title = (
-            suggested_titles[idx].strip()
-            if suggested_titles and idx < len(suggested_titles) and suggested_titles[idx].strip()
-            else ch.title.strip()
-        )
-        norm_exact = _strip_accents_meta(raw_title)
-        tokens = [t for t in _WORD_TOKEN_RE.findall(norm_exact) if len(t) >= 5 and t not in stopwords]
-        is_duplicate = norm_exact in used_exact or any(tok in used_core_nouns for tok in tokens)
-
-        if is_duplicate:
-            # Con guion, su propio título (aunque repita una palabra) es mejor que una etiqueta inventada. Si no está
-            # disponible y la escena menciona Actualización, usar etiqueta de actualización.
-            scene_text = (
-                script.scenes[idx].narration_text
-                if script is not None and idx < len(script.scenes)
-                else ""
+def finalize_confesiones_chapter_titles(
+    script: ScriptDocument,
+    suggested: dict[int, str],
+    script_facts: ScriptFacts,
+) -> list[str]:
+    """Un título por escena: el del LLM si pasa el control, si no el del guion y, en último caso, una frase de la escena."""
+    result: list[str] = []
+    used_stems: list[set[str]] = []
+    for idx, scene in enumerate(script.scenes):
+        candidates = [
+            suggested.get(idx, ""),
+            scene.chapter_title or "",
+            *scene_chapter_candidates(scene.narration_text, script_facts),
+        ]
+        chosen = ""
+        for raw in candidates:
+            title = align_narrator_gender(
+                chapter_sentence_case(raw, script_facts.proper_names), script_facts.protagonist_gender
             )
-            if script is not None and _strip_accents_meta(ch.title.strip()) not in used_exact:
-                candidate = ch.title.strip()
-            elif re.search(r"\bactualizaci[oó]n\s+final\b", scene_text, re.IGNORECASE):
-                candidate = "Actualización 2: El karma final"
-            elif re.search(r"\bactualizaci[oó]n\b", scene_text, re.IGNORECASE):
-                candidate = "Actualización 1: La llamada"
-            else:
-                candidate = fallback_labels[idx % len(fallback_labels)]
-            if _strip_accents_meta(candidate) in used_exact:
-                candidate = f"{candidate} ({idx + 1})"
-            raw_title = candidate
-            norm_exact = _strip_accents_meta(raw_title)
-            tokens = [t for t in _WORD_TOKEN_RE.findall(norm_exact) if len(t) >= 5 and t not in stopwords]
-
-        used_exact.add(norm_exact)
-        for tok in tokens:
-            used_core_nouns.add(tok)
-        result.append(Chapter(start_sec=ch.start_sec, title=raw_title))
-
+            stems = {t[:5] for t in _WORD_TOKEN_RE.findall(_strip_accents_meta(title)) if len(t) >= 4}
+            if not title or any(stems <= seen or seen <= stems for seen in used_stems):
+                continue
+            if not chapter_errors(title, script_facts, field="capítulo"):
+                chosen = title
+                used_stems.append(stems)
+                break
+        result.append(chosen or f"{t('labels.chapter_part', script.language)} {idx + 1}")
     return result
 
 
@@ -2144,12 +2182,21 @@ def validate_titles_individually(
                 )
             if script_facts is not None:
                 item_errors.extend(grounding_errors(title, script_facts, field=f"El título #{idx + 1} ({title!r})"))
+                item_errors.extend(gender_errors(title, script_facts, field=f"El título #{idx + 1} ({title!r})"))
+                item_errors.extend(subject_errors(title, script_facts, field=f"El título #{idx + 1} ({title!r})"))
+                item_errors.extend(spoiler_errors(title, script_facts, field=f"El título #{idx + 1} ({title!r})"))
+                item_errors.extend(quote_errors(title, script_facts, field=f"El título #{idx + 1} ({title!r})"))
                 if not is_first_person(title):
                     item_errors.append(
                         f"El título #{idx + 1} ({title!r}) no está narrado en primera persona por el protagonista."
                     )
             elif detect_placeholder_leak(title):
                 item_errors.append(f"El título #{idx + 1} ({title!r}) dejó sin completar un marcador de la plantilla.")
+            broken_infinitive = detect_broken_infinitive(title)
+            if broken_infinitive:
+                item_errors.append(
+                    f"El título #{idx + 1} ({title!r}) deja un infinitivo suelto ('{broken_infinitive}'); conjuga el verbo."
+                )
             leaked_names = detect_proper_person_names_in_confession_title(title, person_names_confesiones)
             if leaked_names:
                 item_errors.append(
@@ -2169,15 +2216,15 @@ def validate_titles_individually(
                     f"El título #{idx + 1} ({title!r}) usa un remate clickbait vacío ({', '.join(empty_cb)}); "
                     "el final debe insinuar un hecho concreto o consecuencia verificable."
                 )
-            if len(title) > MAX_YOUTUBE_TITLE_CHARS:
+            if len(title) > CONFESIONES_MAX_TITLE_CHARS:
                 item_errors.append(
                     f"El título #{idx + 1} ({len(title)} chars) excede el máximo de "
-                    f"{MAX_YOUTUBE_TITLE_CHARS} caracteres; reescribilo más corto con la idea completa (óptimo: 70–95)."
+                    f"{CONFESIONES_MAX_TITLE_CHARS} caracteres; reescribilo más corto con la idea completa."
                 )
-            elif idx in (0, 1) and len(title) < 60:
+            elif len(title) < CONFESIONES_MIN_TITLE_CHARS:
                 item_errors.append(
-                    f"El título #{idx + 1} ({len(title)} chars) es demasiado corto; usa la fórmula de 2 o 3 golpes "
-                    "en el rango óptimo de 70 a 95 caracteres."
+                    f"El título #{idx + 1} ({len(title)} chars) es demasiado corto; nombra a la persona, lo que hizo y "
+                    "deja abierta la respuesta (45 a 70 caracteres)."
                 )
             if idx == 0:
                 upper_words = [w for w in _WORD_TOKEN_RE.findall(title) if len(w) >= 3 and w.isupper()]
@@ -2584,7 +2631,15 @@ def validate_thumbnail_hook(
         if cut_reason:
             errors.append(f"`thumbnail_hook` ({hook!r}) está incompleto: {cut_reason}; cerrá la idea completa.")
         if script_facts is not None:
-            errors.extend(grounding_errors(hook, script_facts, field=f"`thumbnail_hook` ({hook!r})"))
+            errors.extend(hook_fact_errors(hook, script_facts, field=f"`thumbnail_hook` ({hook!r})"))
+            if title and hook_repeats_title(hook, title):
+                errors.append(
+                    f"`thumbnail_hook` ({hook!r}) solo repite palabras del título ({title!r}); "
+                    "aporta una consecuencia, una cifra o una reacción."
+                )
+        bad_spanish = detect_confession_title_bad_spanish(hook)
+        if bad_spanish:
+            errors.append(f"`thumbnail_hook` ({hook!r}) contiene palabras mal escritas ({', '.join(bad_spanish)}).")
         norm_conf_hook = _strip_accents_meta(hook)
         if norm_conf_hook in CONFESIONES_BANNED_ABSTRACT_HOOKS:
             errors.append(
@@ -3730,6 +3785,9 @@ def append_confesiones_credits_to_description(
     if not credit_lines:
         return base
     credits_block = "Créditos:\n" + "\n".join(credit_lines)
+    head, separator, notice = base.rpartition("\n\n")
+    if separator and "\n" not in notice and _CONFESIONES_FICTION_DISCLAIMER_RE.search(notice):
+        return f"{head}\n\n{credits_block}\n\n{notice}"  # el aviso de ficción cierra siempre la descripción
     return f"{base}\n\n{credits_block}" if base else credits_block
 
 
@@ -3748,6 +3806,36 @@ def build_description_with_chapters(
     if not body:
         return f"{header}\n{block}"
     return f"{body}\n\n{header}\n{block}"
+
+
+def build_confesiones_description(
+    raw_description: str,
+    chapters: list[Chapter],
+    *,
+    script_facts: ScriptFacts,
+    language: str = "es",
+    selected_music_file: str | None = None,
+    music_dir: str | Path | None = None,
+) -> str:
+    """Arma la descripción en el orden fijo: gancho, capítulos, hashtags, créditos y aviso de ficción al final."""
+    lines, hashtags = split_confesiones_description(raw_description)
+    defaults = {tag.casefold() for tag in CONFESIONES_DEFAULT_HASHTAGS}
+    hashtags = [tag for tag in hashtags if tag.casefold() in defaults or hashtag_is_grounded(tag, script_facts)]
+    for default in CONFESIONES_DEFAULT_HASHTAGS:
+        if len(hashtags) < CONFESIONES_MIN_HASHTAGS and default.casefold() not in {h.casefold() for h in hashtags}:
+            hashtags.append(default)
+    hook = "\n".join(align_narrator_gender(line, script_facts.protagonist_gender) for line in lines)
+    blocks = [
+        hook,
+        f"{t('labels.chapters_header', language)}\n{format_chapters_block(chapters)}" if chapters else "",
+        " ".join(hashtags[:CONFESIONES_MAX_HASHTAGS]),
+        t("labels.fiction_notice", language),
+    ]
+    return append_confesiones_credits_to_description(
+        "\n\n".join(block for block in blocks if block),
+        selected_music_file=selected_music_file,
+        music_dir=music_dir,
+    )
 
 
 def merge_tags(
@@ -3982,19 +4070,243 @@ def load_script_facts(script: ScriptDocument, run_dir: Path) -> ScriptFacts:
     return extract_script_facts(script, cast_bible=cast_bible)
 
 
+def _confesiones_reserve_titles(script_facts: ScriptFacts, *, prompts_dir: Path, language: str) -> list[str]:
+    """Títulos de reserva de `prompts/`, completados con la premisa real; se omiten los que no se pueden completar."""
+    clause = premise_clause(script_facts)
+    rendered = _render_prompt(
+        prompts_dir,
+        PROMPT_TITLE_FALLBACK_CONFESIONES,
+        **{
+            **script_facts_prompt_vars(script_facts),
+            "language": language,
+            "premise_clause": clause or "[SIN PREMISA]",  # el control de marcadores descarta la línea
+            "premise_clause_upper": clause.upper() or "[SIN PREMISA]",
+        },
+    )
+    return [line.strip() for line in rendered.splitlines() if line.strip()]
+
+
+@dataclass(slots=True)
+class _ConfesionesCopy:
+    """Textos del modelo de prosa que ya pasaron los controles, ordenados por la revisión de gramática."""
+
+    titles: list[str]
+    hooks: list[str]
+    description: str | None
+    chapters: dict[int, str]
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+
+
+def _generate_confesiones_copy(
+    provider: LLMProvider,
+    *,
+    prompts_dir: Path,
+    language: str,
+    script: ScriptDocument,
+    channel_cfg: ChannelConfig,
+    blueprint: ScriptBlueprint | None,
+    script_facts: ScriptFacts,
+) -> _ConfesionesCopy | None:
+    """Pide los textos públicos al modelo de prosa y le hace revisar la gramática de los que pasan los controles.
+
+    Es una mejora sobre la respuesta principal: si falla, devuelve `None` y el paquete sigue con lo que ya había.
+    """
+    logger = get_logger(__name__)
+    # El modelo `structured` arma bien el JSON, pero los locales chicos no escriben español confiable.
+    options: dict[str, Any] = {"task_type": "prose"} if isinstance(provider, OpenAICompatibleLLM) else {}
+    fact_vars = {**script_facts_prompt_vars(script_facts), "language": language}
+    user_prompt = "Devolvé únicamente el JSON."
+    responses = []
+    try:
+        response = provider.generate(
+            system=_render_prompt(prompts_dir, PROMPT_COPY_CONFESIONES, **fact_vars),
+            prompt=user_prompt,
+            json_schema=ConfesionesCopyLLMOutput,
+            temperature=channel_cfg.llm.temperature,
+            max_tokens=1300,
+            **options,
+        )
+        responses.append(response)
+        copy = response.content
+        if not isinstance(copy, ConfesionesCopyLLMOutput):
+            copy = ConfesionesCopyLLMOutput.model_validate(copy)
+    except Exception as exc:  # noqa: BLE001 - la red, el JSON o el modelo pueden fallar y el paquete debe salir igual
+        logger.warning("No se pudieron generar los textos con el modelo de prosa; sigo con los del paquete: %s", exc)
+        return None
+
+    gender = script_facts.protagonist_gender
+    titles = [
+        align_narrator_gender(title, gender)
+        for title in compose_confesiones_titles(copy, script_facts)
+    ]
+    title_errors = validate_titles_individually(
+        ["", "", *titles], channel_cfg, blueprint=blueprint, script_facts=script_facts
+    )
+    for idx in sorted(title_errors):
+        logger.info("Título descartado: %s", title_errors[idx][0])
+    titles = [title for idx, title in enumerate(titles, start=2) if idx not in title_errors]
+    hooks: list[str] = []
+    hook_kind: dict[str, int] = {}
+    raw_hooks = [*copy.hooks_consequence, *copy.hooks_stakes, *copy.hooks_reaction]
+    for pos, raw in enumerate(raw_hooks):
+        hook = align_narrator_gender(sanitize_thumbnail_hook(raw, channel_mode="confesiones_venganza"), gender).upper()
+        if hook not in hooks and not validate_thumbnail_hook(
+            hook, language=language, channel_mode="confesiones_venganza", script_facts=script_facts
+        ):
+            hooks.append(hook)
+            hook_kind[hook] = pos // 3  # consecuencia, cifra o reacción
+
+    description_ok = True
+    if titles or hooks:
+        try:
+            response = provider.generate(
+                system=_render_prompt(
+                    prompts_dir,
+                    PROMPT_REVIEW_CONFESIONES,
+                    **fact_vars,
+                    numbered_titles="\n".join(f"{n}. {title}" for n, title in enumerate(titles, 1)),
+                    numbered_hooks="\n".join(f"{n}. {hook}" for n, hook in enumerate(hooks, 1)),
+                    description_hook=f"{copy.description_line_1}\n{copy.description_line_2}",
+                ),
+                prompt=user_prompt,
+                json_schema=ConfesionesReviewLLMOutput,
+                temperature=0.1,
+                max_tokens=200,
+                **options,
+            )
+            responses.append(response)
+            review = response.content
+            if not isinstance(review, ConfesionesReviewLLMOutput):
+                review = ConfesionesReviewLLMOutput.model_validate(review)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("No se pudo revisar la gramática de los textos con el LLM; queda el control por reglas: %s", exc)
+        else:
+            best_titles = [titles[n - 1] for n in dict.fromkeys(review.best_titles) if 1 <= n <= len(titles)]
+            best_hooks = [hooks[n - 1] for n in dict.fromkeys(review.best_hooks) if 1 <= n <= len(hooks)]
+            description_ok = review.description_ok
+            titles = best_titles or titles
+            hooks = [*best_hooks, *(hook for hook in hooks if hook not in best_hooks)]  # las reglas ya los filtraron
+            logger.info("Revisión de gramática: %d títulos y %d hooks aprobados.", len(best_titles), len(best_hooks))
+
+    # Una miniatura de cada tipo antes de repetir tipo.
+    kinds = [hook_kind[hook] for hook in hooks]
+    hooks = [hook for _, _, hook in sorted((kinds[:n].count(kinds[n]), kinds[n], hook) for n, hook in enumerate(hooks))]
+
+    hashtags = " ".join(CONFESIONES_DEFAULT_HASHTAGS)
+    closing = re.sub(r"(?<=\?)\s*descúbrelo\W*$", "", copy.description_line_2, flags=re.IGNORECASE)
+    description: str | None = f"{copy.description_line_1}\n{closing}\n\n{hashtags}"
+    issues = validate_confesiones_description(
+        description or "",
+        scene1_text=script.scenes[0].narration_text if script.scenes else "",
+        script_facts=script_facts,
+    )
+    if not description_ok:
+        issues.append("la revisión de gramática lo rechazó")
+    if issues:
+        logger.warning("Gancho de la descripción descartado: %s", " | ".join(issues))
+        description = None
+    chapters = {}
+    for pos, raw in enumerate(copy.chapter_titles[: len(script.scenes)]):
+        chapter = chapter_sentence_case(raw, script_facts.proper_names)
+        if not chapter_errors(chapter, script_facts, field="capítulo"):
+            chapters[pos] = chapter
+    return _ConfesionesCopy(
+        titles=titles,
+        hooks=hooks,
+        description=description,
+        chapters=chapters,
+        input_tokens=sum(int(r.input_tokens) for r in responses),
+        output_tokens=sum(int(r.output_tokens) for r in responses),
+        cost_usd=sum(float(r.estimated_cost_usd) for r in responses),
+    )
+
+
+def _title_pieces(title: str) -> set[str]:
+    """El daño y el final de un título: dos opciones que comparten alguno son el mismo ángulo."""
+    norm = _strip_accents_meta(title).strip(" .?")
+    return {re.split(r"…|\.|,|\s(?:y|pero)\s", norm)[0].strip(), " ".join(norm.split()[-3:])}
+
+
+def _order_titles_by_style(titles: list[str]) -> list[str]:
+    """Reparte los títulos aprobados: Dastories, narrativo, dos ángulos más y el dilema; sin repetir el mismo daño."""
+    dilemmas = [t for t in titles if t.startswith("¿Soy ")]
+    stories = [t for t in titles if not t.startswith("¿")]
+    used: set[str] = set()
+
+    def _pick(dramatic: bool | None) -> str:
+        for title in stories:
+            pieces = _title_pieces(title)
+            if not pieces & used and (dramatic is None or ("…" in title) is dramatic):
+                used.update(pieces)
+                return title
+        return ""
+
+    return [_pick(True), _pick(False), _pick(True) or _pick(None), _pick(None), *dilemmas[:1]]
+
+
+def _with_hashtags_of(hook: str, description: str) -> str:
+    """Une el gancho del modelo de prosa con los hashtags temáticos de la respuesta principal."""
+    lines, defaults = split_confesiones_description(hook)
+    hashtags = [*split_confesiones_description(description)[1], *defaults]
+    unique = list({tag.casefold(): tag for tag in reversed(hashtags)}.values())[::-1]
+    return "\n".join(lines) + "\n\n" + " ".join(unique[:CONFESIONES_MAX_HASHTAGS])
+
+
+def compose_confesiones_titles(copy: ConfesionesCopyLLMOutput, script_facts: ScriptFacts) -> list[str]:
+    """Arma títulos "sujeto + daño + final abierto" que entran en el móvil, sin repetir daño hasta usarlos todos.
+
+    Alterna el estilo Dastories (`…` + MAYÚSCULAS en el final) y el narrativo (minúsculas).
+    """
+    relation = script_facts.relationship
+    subject = f"{relation[:1].upper()}{relation[1:]}"
+
+    def _clean(text: str) -> str:
+        cleaned = " ".join(text.replace("...", "…").split()).strip(" .,;:…¿?¡!")
+        cleaned = re.sub(rf"^{re.escape(relation)}\s+", "", cleaned, flags=re.IGNORECASE)
+        return f"{cleaned[:1].lower()}{cleaned[1:]}"
+
+    # "me" al comienzo garantiza que el sujeto siga siendo la otra persona.
+    harms = [h for h in dict.fromkeys(map(_clean, copy.title_harms)) if re.match(r"(?:me|nos)\s", h)]
+    endings = [
+        e
+        for e in dict.fromkeys(map(_clean, copy.title_endings))
+        if re.match(r"(?:y|pero)\s", e) and "," not in e and has_conjugated_verb(e)
+    ]
+    titles: list[str] = []
+    for turn in range(len(endings)):
+        for pos, harm in enumerate(harms):
+            ending = endings[(pos + turn) % len(endings)]
+            dramatic = (pos + turn) % 2 == 0
+            title = f"{subject} {harm}… {ending.upper()}" if dramatic else f"{subject} {harm} {ending}"
+            if len(title) <= CONFESIONES_MAX_TITLE_CHARS:
+                titles.append(title)
+    aita = confession_aita_phrase(script_facts.protagonist_gender)
+    dilemmas = [re.sub(r"^(?:soy (?:el|la) mal[oa] )?por\s+", "", _clean(raw)) for raw in copy.dilemmas]
+    return [*dict.fromkeys(titles)][:12] + [f"{aita} por {dilemma}?" for dilemma in dict.fromkeys(dilemmas)]
+
+
 def _finalize_confesiones_titles(
     titles: list[str],
     *,
     channel_cfg: ChannelConfig,
     blueprint: ScriptBlueprint | None,
     script_facts: ScriptFacts,
+    prompts_dir: Path = Path("prompts"),
+    alternatives: list[str] | None = None,
 ) -> list[str]:
-    """Cinco títulos validados: los del LLM que pasan el gate y, en los demás lugares, texto literal del guion.
+    """Cinco títulos validados: los del LLM que pasan el gate y, en los demás lugares, otros suyos o texto del guion.
 
-    Nunca recorta: un título que no entra completo se reemplaza.
+    Nunca recorta: un título que no entra completo se reemplaza. `alternatives` son títulos de intentos anteriores.
     """
-    llm_titles = [_sanitize_title_middots(title) for title in titles][:5]
-    reserve = script_title_candidates(script_facts, max_chars=MAX_YOUTUBE_TITLE_CHARS)
+    gender = script_facts.protagonist_gender
+    llm_titles = [align_narrator_gender(_sanitize_title_middots(title), gender) for title in titles][:5]
+    llm_pool = [*llm_titles, *(align_narrator_gender(_sanitize_title_middots(a), gender) for a in alternatives or [])]
+    reserve = [
+        *script_title_candidates(script_facts, max_chars=CONFESIONES_MAX_TITLE_CHARS),
+        *_confesiones_reserve_titles(script_facts, prompts_dir=prompts_dir, language=channel_cfg.language),
+    ]
 
     def _passes(title: str, slot: int) -> bool:
         # Los lugares previos van vacíos: `validate_titles_individually` los omite y aplica las reglas del lugar `slot`.
@@ -4003,12 +4315,14 @@ def _finalize_confesiones_titles(
         )
 
     result: list[str | None] = [None] * 5
-    used: set[str] = set()
 
-    def _take(slot: int, title: str) -> bool:
-        if title.casefold() in used:
+    def _take(slot: int, title: str, *, similarity: float = 0.85) -> bool:
+        taken = [_strip_accents_meta(other) for other in result if other]
+        if any(SequenceMatcher(None, _strip_accents_meta(title), other).ratio() >= similarity for other in taken):
             return False
-        used.add(title.casefold())
+        pieces = _title_pieces(title)
+        if similarity < 1.0 and any(pieces & _title_pieces(other) for other in result if other):
+            return False
         result[slot] = title
         return True
 
@@ -4016,21 +4330,24 @@ def _finalize_confesiones_titles(
         if _passes(title, slot):
             _take(slot, title)
     no_style_slot = 4  # solo los dos primeros lugares exigen un estilo
-    for slot in range(5):
-        if result[slot] is not None:
-            continue
-        in_style = (t for t in (*reserve, *llm_titles) if _passes(t, slot))
-        any_style = (t for t in (*reserve, *llm_titles) if _passes(t, no_style_slot))
-        for candidate in (*in_style, *any_style, *reserve):
-            if _take(slot, candidate):
-                get_logger(__name__).warning("Título #%d reemplazado por texto del guion: %r", slot + 1, candidate)
-                break
+    for similarity in (0.85, 1.0):  # primero ángulos distintos; si no alcanzan, variantes del mismo
+        for slot in range(5):
+            if result[slot] is not None:
+                continue
+            in_style = [title for title in (*llm_pool, *reserve) if _passes(title, slot)]
+            any_style = [title for title in (*llm_pool, *reserve) if _passes(title, no_style_slot)]
+            if slot == 4:  # el último lugar es el dilema "¿Soy la mala por…?"
+                in_style.sort(key=lambda title: not title.startswith("¿Soy "))
+            for candidate in (*in_style, *any_style):
+                if _take(slot, candidate, similarity=similarity):
+                    get_logger(__name__).warning("Título #%d reemplazado: %r", slot + 1, candidate)
+                    break
 
     final = [title for title in result if title is not None]
     if not final:
         raise ValueError(
             "Ningún título pasó la validación contra `02_script.json` y el guion no ofrece una frase utilizable "
-            f"de hasta {MAX_YOUTUBE_TITLE_CHARS} caracteres; revisá `title` en el guion y volvé a ejecutar `package`."
+            f"de hasta {CONFESIONES_MAX_TITLE_CHARS} caracteres; revisá `title` en el guion y volvé a ejecutar `package`."
         )
     return [final[i % len(final)] for i in range(5)] if len(final) < 5 else final
 
@@ -4046,7 +4363,12 @@ def _finalize_confesiones_hooks(
     """Tres hooks: los del LLM que pasan el gate y el resto derivado del guion."""
     valid = [
         hook
-        for hook in (sanitize_thumbnail_hook(raw, channel_mode="confesiones_venganza") for raw in hooks)
+        for hook in (
+            align_narrator_gender(
+                sanitize_thumbnail_hook(raw, channel_mode="confesiones_venganza"), script_facts.protagonist_gender
+            )
+            for raw in hooks
+        )
         if hook
         and not validate_thumbnail_hook(
             hook,
@@ -4066,6 +4388,22 @@ def _finalize_confesiones_hooks(
     )
 
 
+def _confesiones_chapters(
+    script: ScriptDocument,
+    audio_manifest: AudioManifest,
+    suggested: dict[int, str],
+    script_facts: ScriptFacts,
+    *,
+    auto_interval_sec: int,
+) -> list[Chapter]:
+    """Capítulos con el tiempo real de cada escena y su título ya controlado."""
+    titles = finalize_confesiones_chapter_titles(script, suggested, script_facts)
+    scenes = [scene.model_copy(update={"chapter_title": title}) for scene, title in zip(script.scenes, titles)]
+    return compute_chapters(
+        script.model_copy(update={"scenes": scenes}), audio_manifest, auto_interval_sec=auto_interval_sec
+    )
+
+
 def _finalize_confesiones_description(
     description: str,
     *,
@@ -4073,8 +4411,8 @@ def _finalize_confesiones_description(
     prompts_dir: Path,
     language: str,
 ) -> str:
-    """Conserva la descripción si se sostiene en el guion; si no, usa la plantilla de reserva con la premisa real."""
-    errors = description_grounding_errors(description, script_facts)
+    """Conserva el gancho del LLM si pasa el control; si no, usa la plantilla de reserva con la premisa real."""
+    errors = [e for e in validate_confesiones_description(description, script_facts=script_facts) if "hashtags" not in e]
     if not errors:
         return description
     get_logger(__name__).warning("`description` reemplazada por la reserva del guion: %s", " | ".join(errors))
@@ -4246,6 +4584,9 @@ def generate_metadata(
     first_attempt_valid_titles: dict[int, str] = {}
     last_valid_description: str | None = None
     grounded_hooks: list[str] = []
+    seen_titles: list[str] = []
+    valid_chapters: dict[int, str] = {}
+    output_schema = _confesiones_output_schema(len(script.scenes)) if script_facts is not None else PackageMetadataLLMOutput
     max_retries = CONFESIONES_MAX_VALIDATION_RETRIES if script_facts is not None else MAX_VALIDATION_RETRIES
 
     for attempt in range(max_retries + 1):
@@ -4258,7 +4599,7 @@ def generate_metadata(
         response = provider.generate(
             system=system_prompt,
             prompt=user_prompt,
-            json_schema=PackageMetadataLLMOutput,
+            json_schema=output_schema,
             temperature=resolved_channel.llm.temperature,
             max_tokens=metadata_max_tokens,
         )
@@ -4293,6 +4634,7 @@ def generate_metadata(
             )
 
         all_candidate_titles = [candidate.title, *candidate.title_variants]
+        seen_titles.extend(all_candidate_titles)
         title_errors_by_idx = validate_titles_individually(
             all_candidate_titles,
             resolved_channel,
@@ -4344,12 +4686,26 @@ def generate_metadata(
             elif not description_errors:
                 last_valid_description = candidate.description
             if script_facts is not None:
-                for pos, extra_hook in enumerate(candidate.thumbnail_hooks, start=1):
-                    extra_field = f"`thumbnail_hooks` #{pos} ({extra_hook!r})"
-                    extra_errors = grounding_errors(extra_hook, script_facts, field=extra_field)
+                for extra_hook in candidate.thumbnail_hooks:
+                    extra_errors = validate_thumbnail_hook(
+                        extra_hook,
+                        title=candidate.title,
+                        language=resolved_channel.language,
+                        channel_mode=resolved_channel.channel_mode,
+                        script_facts=script_facts,
+                    )
                     hook_errors.extend(extra_errors)
                     if not extra_errors:
                         grounded_hooks.append(extra_hook)
+                for pos, raw_chapter in enumerate(candidate.chapter_titles[: len(script.scenes)]):
+                    chapter = chapter_sentence_case(raw_chapter, script_facts.proper_names)
+                    chapter_issues = chapter_errors(
+                        chapter, script_facts, field=f"`chapter_titles` #{pos + 1} ({raw_chapter!r})"
+                    )
+                    if not chapter_issues:
+                        valid_chapters.setdefault(pos, chapter)
+                    elif pos not in valid_chapters:
+                        background_errors.extend(chapter_issues)
                 bg_themes = find_ungrounded_themes(candidate.thumbnail_bg_prompt, script_facts, english=True)
                 if bg_themes:
                     background_errors.append(
@@ -4475,11 +4831,40 @@ def generate_metadata(
 
     if package_output is not None:
         if script_facts is not None:
-            title_options = _finalize_confesiones_titles(
-                [package_output.title, *package_output.title_variants],
+            main_titles = [package_output.title, *package_output.title_variants]
+            copy = _generate_confesiones_copy(
+                provider,
+                prompts_dir=Path(prompts_dir),
+                language=resolved_channel.language,
+                script=script,
                 channel_cfg=resolved_channel,
                 blueprint=blueprint,
                 script_facts=script_facts,
+            )
+            if copy is not None:
+                total_input_tokens += copy.input_tokens
+                total_output_tokens += copy.output_tokens
+                total_cost_usd += copy.cost_usd
+                # Los del modelo `structured` solo quedan si el de prosa no aportó nada.
+                seen_titles = copy.titles or seen_titles
+                main_titles = _order_titles_by_style(copy.titles) if copy.titles else main_titles
+                grounded_hooks = copy.hooks or grounded_hooks
+                valid_chapters = {**valid_chapters, **copy.chapters}
+                package_output = package_output.model_copy(
+                    update={
+                        "description": _with_hashtags_of(copy.description, package_output.description)
+                        if copy.description
+                        else package_output.description,
+                        **({"thumbnail_hook": copy.hooks[0], "thumbnail_hooks": copy.hooks} if copy.hooks else {}),
+                    }
+                )
+            title_options = _finalize_confesiones_titles(
+                main_titles,
+                channel_cfg=resolved_channel,
+                blueprint=blueprint,
+                script_facts=script_facts,
+                prompts_dir=Path(prompts_dir),
+                alternatives=seen_titles,
             )
             package_output = package_output.model_copy(
                 update={
@@ -4495,11 +4880,6 @@ def generate_metadata(
                         for entity in package_output.thumbnail_anchor_entities
                         if not grounding_errors(entity, script_facts, field="entidad")
                     ],
-                    # Vacío = el capítulo conserva el título que ya tiene en el guion
-                    "chapter_titles": [
-                        "" if grounding_errors(label, script_facts, field="capítulo") else label
-                        for label in package_output.chapter_titles
-                    ],
                 }
             )
         else:
@@ -4510,25 +4890,24 @@ def generate_metadata(
                 channel_mode=resolved_channel.channel_mode,
                 language=resolved_channel.language,
             )
-        final_chapters = (
-            deduplicate_confesiones_chapters(
-                chapters,
-                suggested_titles=list(package_output.chapter_titles or []),
-                script=script,
+        if script_facts is not None:
+            final_chapters = _confesiones_chapters(
+                script, audio_manifest, valid_chapters, script_facts, auto_interval_sec=auto_interval_sec
             )
-            if resolved_channel.channel_mode == "confesiones_venganza"
-            else chapters
-        )
-        final_description = build_description_with_chapters(
-            package_output.description,
-            final_chapters,
-            language=resolved_channel.language,
-        )
-        if resolved_channel.channel_mode == "confesiones_venganza":
-            final_description = append_confesiones_credits_to_description(
-                final_description,
+            final_description = build_confesiones_description(
+                package_output.description,
+                final_chapters,
+                script_facts=script_facts,
+                language=resolved_channel.language,
                 selected_music_file=selected_music_file,
                 music_dir=resolved_channel.audio.music_dir,
+            )
+        else:
+            final_chapters = chapters
+            final_description = build_description_with_chapters(
+                package_output.description,
+                final_chapters,
+                language=resolved_channel.language,
             )
         final_tags = merge_tags(
             package_output.tags,
@@ -4597,6 +4976,7 @@ def generate_metadata(
                 channel_cfg=resolved_channel,
                 blueprint=blueprint,
                 script_facts=script_facts,
+                prompts_dir=Path(prompts_dir),
             )
             legacy_output = legacy_output.model_copy(
                 update={
@@ -4618,16 +4998,21 @@ def generate_metadata(
                     ),
                 }
             )
-        final_description = build_description_with_chapters(
-            legacy_output.description,
-            chapters,
-            language=resolved_channel.language,
-        )
-        if resolved_channel.channel_mode == "confesiones_venganza":
-            final_description = append_confesiones_credits_to_description(
-                final_description,
+        if script_facts is not None:
+            chapters = _confesiones_chapters(script, audio_manifest, {}, script_facts, auto_interval_sec=auto_interval_sec)
+            final_description = build_confesiones_description(
+                legacy_output.description,
+                chapters,
+                script_facts=script_facts,
+                language=resolved_channel.language,
                 selected_music_file=selected_music_file,
                 music_dir=resolved_channel.audio.music_dir,
+            )
+        else:
+            final_description = build_description_with_chapters(
+                legacy_output.description,
+                chapters,
+                language=resolved_channel.language,
             )
         final_tags = merge_tags(
             legacy_output.tags,

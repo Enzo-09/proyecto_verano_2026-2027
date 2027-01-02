@@ -156,10 +156,10 @@ class _Writer:
         self.calls.append(kwargs)
         n = len(self.calls)
         if is_act4:
-            text = f'Ese día {n} entregué los recibos. "No voy a firmar nada", me dijo Sofía.'
+            text = f'Ese día {n} entregué los recibos. "No voy a firmar nada", me dijo mi cuñada Sofía.'
             return LLMResponse(content=text, input_tokens=1, output_tokens=1, model="m", estimated_cost_usd=0.0)
         content = ContemporaryBlockWriterOutput(
-            narration_text=f'Ese día {n} guardé otro recibo del banco. "No voy a firmar nada", me dijo Sofía.',
+            narration_text=f'Ese día {n} guardé otro recibo del banco. "No voy a firmar nada", me dijo mi cuñada Sofía.',
             updated_rolling_summary=f"En el bloque {n} el narrador junta otra prueba contra su cuñada Sofía.",
             updated_active_props_and_setting="Departamento, recibos del banco y audios de WhatsApp.",
             used_imagery=[f"recibo número {n}"],

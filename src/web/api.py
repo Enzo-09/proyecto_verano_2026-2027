@@ -88,6 +88,7 @@ from src.thumbnails import (
     _sanitize_sleep_thumbnail_badge,
     build_sleep_thumbnail_bg_prompt,
     render_thumbnail_variants,
+    resolve_confesiones_quote,
     resolve_template_path,
 )
 from src.utils import (
@@ -978,7 +979,7 @@ def _clean_hook_text(value: str) -> str:
 
 
 def _enforce_hook_word_limits(hook_text: str, channel_mode: str | None) -> None:
-    """Rechaza con 422 un `hook_text` fuera del rango del canal (4–7 en `confesiones_venganza`, 2–4 en el resto)."""
+    """Rechaza con 422 un `hook_text` fuera del rango del canal (2–4 en todos)."""
     # `sleep_history` conserva en el Studio el rango genérico 2–4 que ya tenía.
     min_words, max_words = resolve_hook_word_limits(
         channel_mode if channel_mode == "confesiones_venganza" else None
@@ -1194,6 +1195,7 @@ _FLAT_OVERRIDE_MAP: dict[str, tuple[str, ...]] = {
     "enable_intro_cta": ("audio", "enable_intro_cta"),
     "intro_cta_text": ("audio", "intro_cta_text"),
     "enable_update_sfx": ("audio", "enable_update_sfx"),
+    "enable_card_sfx": ("audio", "enable_card_sfx"),
     "dialogue_voice_shift": ("audio", "dialogue_voice_shift"),
     "secondary_voice": ("audio", "secondary_voice"),
     "ambient_db": ("audio", "ambient_db"),
@@ -4317,6 +4319,11 @@ def create_app(
                         label=f"C · Plantilla {_template_label(alt_tpl_id)}",
                     )
                 )
+
+        if _job_channel_mode(job_row, run_dir) == "confesiones_venganza":
+            quote_text = resolve_confesiones_quote(run_dir, hook=payload.hook_text)
+            for spec in specs:
+                spec.quote_text = quote_text
 
         try:
             rendered_results = render_thumbnail_variants(specs, templates_dir=thumbs_dir)

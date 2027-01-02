@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from src.models import (
+    AudioConfig,
     ChannelConfig,
     JobRunConfig,
     StageCheckpointEntry,
@@ -164,13 +165,26 @@ _TTS_FIELDS_HASHED_ONLY_IF_SET = (
     "chunk_words_range",
     "dialogue_speed_factor",
     "kokoro",
+    "punchline_pause_ms_range",
+    "voices_by_gender",
+    "emotion_prosody",
+    "age_prosody",
 )
+_AUDIO_FIELDS_HASHED_ONLY_IF_SET = ("enable_card_sfx",)
 
 
 def _tts_config_payload(tts: TTSConfig) -> dict[str, Any]:
     payload = tts.model_dump(mode="json")
     for name in _TTS_FIELDS_HASHED_ONLY_IF_SET:
-        if getattr(tts, name) == TTSConfig.model_fields[name].default:
+        if getattr(tts, name) == TTSConfig.model_fields[name].get_default(call_default_factory=True):
+            payload.pop(name)
+    return payload
+
+
+def _audio_config_payload(audio: AudioConfig) -> dict[str, Any]:
+    payload = audio.model_dump(mode="json")
+    for name in _AUDIO_FIELDS_HASHED_ONLY_IF_SET:
+        if getattr(audio, name) == AudioConfig.model_fields[name].default:
             payload.pop(name)
     return payload
 
@@ -227,7 +241,7 @@ def compute_stage_input_components(
             components[f"prompt:{rel_posix}"] = _sha256_file(p_file)
     elif stage == "tts":
         components["config.tts"] = _sha256_json(_tts_config_payload(channel_cfg.tts))
-        components["config.audio"] = _sha256_json(channel_cfg.audio.model_dump(mode="json"))
+        components["config.audio"] = _sha256_json(_audio_config_payload(channel_cfg.audio))
         components["file:02_script.json"] = _sha256_file(root / "02_script.json")
     elif stage == "subtitles":
         components["config.subtitles"] = _sha256_json(

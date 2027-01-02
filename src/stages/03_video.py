@@ -26,6 +26,7 @@ from src.checkpoints import (
     record_stage_status,
 )
 from src.db import create_job, get_job, init_db, update_job_stage
+from src.display_text import build_display_script, build_display_timestamps
 from src.media_qa_gate import SubtitlesQAGateError, run_pre_render_audio_qa_gate, run_subtitles_qa_gate
 from src.models import (
     AudioManifest,
@@ -208,11 +209,11 @@ def validate_subtitles_for_burn_in(
     return ass_file, dialogue_count
 
 
-def _subtitles_differ_from_voice(spoken_script: ScriptDocument, subtitle_path: Path) -> bool:
-    """Indica si a un archivo de subtítulos existente le falta alguna palabra de las que pronuncia la voz."""
+def _subtitles_differ_from_script(display_script: ScriptDocument, subtitle_path: Path) -> bool:
+    """Indica si a un archivo de subtítulos existente le falta alguna palabra del texto de pantalla."""
     return (
         subtitle_path.is_file()
-        and validate_subtitle_token_coverage(spoken_script, subtitle_path).missing_token_count > 0
+        and validate_subtitle_token_coverage(display_script, subtitle_path).missing_token_count > 0
     )
 
 
@@ -435,7 +436,8 @@ def run_video_stage(
             f"Manifiesto de audio no encontrado: {audio_manifest_path}. Ejecutá primero la etapa `audio`."
         )
 
-    script = strip_script_dialogue_voice_tags(load_json_model(ScriptDocument, script_path))
+    voiced_script = load_json_model(ScriptDocument, script_path)
+    script = strip_script_dialogue_voice_tags(voiced_script)
     audio_manifest = load_json_model(AudioManifest, audio_manifest_path)
 
     resolved_channel = channel_cfg
@@ -446,10 +448,10 @@ def run_video_stage(
             channels_dir=channels_dir,
         )
 
-    # Mismo texto que sintetizó la etapa 02: los subtítulos y la tarjeta muestran exactamente lo que se escucha.
-    spoken_script = (
-        build_spoken_script(script) if resolved_channel.channel_mode == "confesiones_venganza" else script
-    )
+    # `spoken_script` es lo que sintetizó la etapa 02 y solo sirve para alinear; en pantalla va `display_script`, con cifras.
+    is_confesiones = resolved_channel.channel_mode == "confesiones_venganza"
+    spoken_script = build_spoken_script(script) if is_confesiones else script
+    display_script = build_display_script(script) if is_confesiones else script
     suppress_before_ms = resolve_intro_suppression_ms(
         audio_manifest,
         intro_card_enabled=resolved_channel.visual.intro_card_enabled,
@@ -473,6 +475,18 @@ def run_video_stage(
             blueprint = load_json_model(ScriptBlueprint, blueprint_path)
         except ValidationError as exc:
             logger.warning("Job %s: `02a_blueprint.json` inválido (%s); se continuará sin blueprint.", job_id, exc)
+
+    def _subtitle_words(words: TimestampsDocument) -> TimestampsDocument:
+        """Tiempos de la voz sobre el texto que se muestra."""
+        if not is_confesiones:
+            return words
+        cast_bible = blueprint.cast_bible if blueprint is not None else None
+        return build_display_timestamps(words, voiced_script, cast_bible=cast_bible, tts_cfg=resolved_channel.tts)
+
+    # Con las ventanas de escena, una palabra del guion fechada durante el título vuelve a su lugar.
+    align_kwargs: dict[str, Any] = (
+        {"scene_timings": audio_manifest.scene_timings, "audio_path": audio_manifest.voice_clean_path} if is_confesiones else {}
+    )
 
     historical_card: HistoricalCard | None = None
     if historical_card_path.is_file():
@@ -531,12 +545,12 @@ def run_video_stage(
                 skip_over_max_lines=True,
             )
         )
-        if spoken_script is not script and not video_manifest_path.is_file():
-            # Jobs anteriores pueden tener subtítulos con siglas o cifras que la voz lee de otra forma.
-            srt_needs_rewrap = srt_needs_rewrap or _subtitles_differ_from_voice(spoken_script, captions_srt_path)
+        if is_confesiones and not video_manifest_path.is_file():
+            # Jobs anteriores pueden tener subtítulos con el texto expandido que lee la voz.
+            srt_needs_rewrap = srt_needs_rewrap or _subtitles_differ_from_script(display_script, captions_srt_path)
             ass_needs_rewrap = ass_needs_rewrap or (
                 resolved_channel.visual.should_burn_subtitles
-                and _subtitles_differ_from_voice(spoken_script, subtitles_path)
+                and _subtitles_differ_from_script(display_script, subtitles_path)
             )
         need_srt = force or srt_needs_rewrap or not captions_srt_path.is_file() or captions_srt_path.stat().st_size == 0
         need_ass = (
@@ -546,10 +560,11 @@ def run_video_stage(
         if need_srt or need_ass:
             try:
                 ts_doc = load_json_model(TimestampsDocument, timestamps_path)
-                aligned_ts = align_timestamps_with_script(ts_doc, spoken_script)
+                aligned_ts = align_timestamps_with_script(ts_doc, spoken_script, **align_kwargs)
+                shown_ts = _subtitle_words(aligned_ts)
                 if need_srt:
                     compile_srt_captions(
-                        aligned_ts,
+                        shown_ts,
                         captions_srt_path,
                         channel_mode=resolved_channel.channel_mode,
                         suppress_before_ms=suppress_before_ms,
@@ -566,7 +581,7 @@ def run_video_stage(
                         resolved_channel.channel_mode,
                     )
                     compile_ass_subtitles(
-                        aligned_ts,
+                        shown_ts,
                         doc_style,
                         subtitles_path,
                         channel_mode=resolved_channel.channel_mode,
@@ -742,7 +757,7 @@ def run_video_stage(
             _, validated_dialogue_count = validate_subtitles_for_burn_in(
                 subtitles_path,
                 captions_srt_path,
-                script=spoken_script,
+                script=display_script,
             )
             voice_ref_path = Path(audio_manifest.voice_clean_path)
             qa_audio_ref = voice_ref_path if voice_ref_path.is_file() else master_audio_path
@@ -766,7 +781,7 @@ def run_video_stage(
                 if timestamps_path.is_file():
                     try:
                         ts_doc = load_json_model(TimestampsDocument, timestamps_path)
-                        aligned_ts = align_timestamps_with_script(ts_doc, spoken_script)
+                        aligned_ts = align_timestamps_with_script(ts_doc, spoken_script, **align_kwargs)
                         if not test_mode and qa_audio_ref.is_file():
                             whisper_lang = (resolved_channel.language or script.language or "en").strip()
                             aligned_ts = recover_active_audio_subtitle_gaps(
@@ -784,15 +799,16 @@ def run_video_stage(
                             resolved_channel.visual.subtitle_style,
                             resolved_channel.channel_mode,
                         )
+                        shown_ts = _subtitle_words(aligned_ts)
                         compile_ass_subtitles(
-                            aligned_ts,
+                            shown_ts,
                             doc_style,
                             subtitles_path,
                             channel_mode=resolved_channel.channel_mode,
                             suppress_before_ms=suppress_before_ms,
                         )
                         compile_srt_captions(
-                            aligned_ts,
+                            shown_ts,
                             captions_srt_path,
                             channel_mode=resolved_channel.channel_mode,
                             suppress_before_ms=suppress_before_ms,
@@ -919,7 +935,7 @@ def run_video_stage(
                 historical_card=historical_card,
                 fact_sheet=fact_sheet,
                 story_bible=story_bible,
-                script=spoken_script,
+                script=display_script,
                 audio_manifest=audio_manifest,
                 channel_mode=resolved_channel.channel_mode,
                 language=resolved_channel.language or script.language,

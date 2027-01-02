@@ -257,9 +257,9 @@ def test_confesiones_prompts_enforce_causal_chain_and_forbid_emojis_and_hashes()
 
 def test_confesiones_audio_pause_ranges_are_snappy_for_reddit_story_pacing() -> None:
     cfg, _ = load_channel_config(Path("channels/confesiones_venganza_es.yaml"))
-    assert cfg.tts.sentence_pause_ms_range == (180, 260)
-    assert cfg.tts.paragraph_pause_ms_range == (450, 600)
-    assert cfg.tts.scene_pause_ms_range == (500, 600)
+    assert cfg.tts.sentence_pause_ms_range == (220, 300)
+    assert cfg.tts.paragraph_pause_ms_range == (550, 700)
+    assert cfg.tts.scene_pause_ms_range == (650, 800)
 
     segments = segment_narration_for_pauses(
         "Abrí la puerta despacio. La caja seguía ahí en el pasillo. Saqué el teléfono y saqué una foto.",
@@ -269,4 +269,4 @@ def test_confesiones_audio_pause_ranges_are_snappy_for_reddit_story_pacing() -> 
     )
     assert len(segments) == 3
     for _, pause_ms in segments[:-1]:
-        assert 180 <= pause_ms <= 260
+        assert 220 <= pause_ms <= 300

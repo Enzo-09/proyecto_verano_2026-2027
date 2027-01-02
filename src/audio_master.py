@@ -14,12 +14,14 @@ import shutil
 import tempfile
 import uuid
 import wave
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from src.dialogue_voices import DialogueCue
 from src.models import Scene, SceneTiming
 from src.providers.tts import (
     TTS_CHANNELS,
@@ -468,7 +470,7 @@ AUDIOBOOK_PARAGRAPH_PAUSE_MS: tuple[int, int] = (500, 500)
 AUDIOBOOK_UPDATE_PAUSE_MS: int = 700
 AUDIOBOOK_UPDATE_SFX_MS: int = 380
 # Techo duro de silencio dentro de una escena y margen que se conserva en los bordes de cada fragmento TTS
-AUDIOBOOK_MAX_INTRA_SCENE_SILENCE_MS: int = 600
+AUDIOBOOK_MAX_INTRA_SCENE_SILENCE_MS: int = 700
 AUDIOBOOK_EDGE_PAD_MS: int = 25
 # Micro-fade de cada fragmento (10–15 ms): cae sobre el margen de silencio, no sobre la voz
 AUDIOBOOK_CHUNK_FADE_MS: int = 12
@@ -482,7 +484,7 @@ DEFAULT_INTRO_CTA_TEXT = "Antes de empezar, suscríbete para nuevas historias to
 LOFI_DUCKING_ATTACK_MS: float = 40.0
 LOFI_DUCKING_RELEASE_MS: float = 600.0
 LOFI_DUCKING_THRESHOLD: float = 0.05
-LOFI_DUCKING_RATIO: float = 1.5
+LOFI_DUCKING_RATIO: float = 2.0
 # -1.5 dBFS por muestra: deja margen para que el true peak entre muestras no pase de -1.0 dBFS
 LOFI_LIMITER_CEILING: float = 0.8414
 # Corrección máxima al igualar la sonoridad de la pista con la voz (evita amplificar pistas casi mudas)
@@ -490,6 +492,14 @@ MAX_MUSIC_LOUDNESS_OFFSET_DB: float = 12.0
 
 # Pausa entre una réplica con segunda voz y su acotación ("...", me dijo)
 DIALOGUE_INLINE_PAUSE_MS: int = 120
+# Lo mismo tras una réplica fuerte: la frase queda en el aire antes de `me dijo Ana con una sonrisa burlona`
+STRONG_DIALOGUE_INLINE_PAUSE_MS: int = 350
+# Remate: última oración de un párrafo, corta y aislada (`El silencio se hizo eterno.`)
+PUNCHLINE_MAX_WORDS: int = 8
+# Entrada y salida de la tarjeta inicial. La entrada suena sola: la voz arranca `CARD_SFX_LEAD_IN_MS` después.
+CARD_SFX_IN_MS: int = 320
+CARD_SFX_OUT_MS: int = 300
+CARD_SFX_LEAD_IN_MS: int = 250
 _DIALOGUE_PITCH_SHIFT_MAP: dict[str, float] = {
     "VOZ_FEMENINA": 1.035,
     "VOZ_MASCULINA": 0.965,
@@ -751,6 +761,77 @@ def generate_update_transition_sfx_wav(
     return target
 
 
+def generate_card_sfx_wav(
+    output_wav: str | Path,
+    *,
+    entering: bool,
+    sample_rate: int = MASTER_SAMPLE_RATE,
+    logger: Any = None,
+) -> Path:
+    """Soplo suave de la tarjeta inicial: sube y queda más brillante al entrar; baja y más grave al salir."""
+    target = Path(output_wav)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    dur_sec = (CARD_SFX_IN_MS if entering else CARD_SFX_OUT_MS) / 1000.0
+    rise = dur_sec * (0.6 if entering else 0.25)
+    center_hz = 1500 if entering else 900
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"anoisesrc=c=pink:r={sample_rate}:a=0.5:d={dur_sec:.3f}:seed=7",
+        "-af",
+        f"bandpass=f={center_hz}:width_type=q:w=0.8,"
+        f"afade=t=in:st=0:d={rise:.3f}:curve=qsin,afade=t=out:st={rise:.3f}:d={dur_sec - rise:.3f}:curve=qsin,volume=-12dB",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        str(TTS_CHANNELS),
+        "-c:a",
+        TTS_CODEC,
+        str(target),
+    ]
+    run_cmd(cmd, logger=logger or get_logger(__name__))
+    return target
+
+
+def overlay_card_sfx(
+    voice_wav: str | Path,
+    output_wav: str | Path,
+    *,
+    card_out_ms: int,
+    logger: Any = None,
+) -> Path:
+    """Suma la entrada (0 ms) y la salida (`card_out_ms`) de la tarjeta a la voz ya normalizada, sin cambiar su duración."""
+    target = Path(output_wav)
+    sfx_in = generate_card_sfx_wav(target.with_name("card_in.wav"), entering=True, logger=logger)
+    sfx_out = generate_card_sfx_wav(target.with_name("card_out.wav"), entering=False, logger=logger)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(voice_wav),
+        "-i",
+        str(sfx_in),
+        "-i",
+        str(sfx_out),
+        "-filter_complex",
+        f"[2:a]adelay={card_out_ms}:all=1[out_sfx];[0:a][1:a][out_sfx]amix=inputs=3:duration=first:normalize=0[out]",
+        "-map",
+        "[out]",
+        "-ar",
+        str(MASTER_SAMPLE_RATE),
+        "-ac",
+        str(TTS_CHANNELS),
+        "-c:a",
+        TTS_CODEC,
+        str(target),
+    ]
+    run_cmd(cmd, logger=logger or get_logger(__name__))
+    return target
+
+
 def build_crossfaded_music_loop_wav(
     input_music: str | Path,
     output_wav: str | Path,
@@ -891,6 +972,8 @@ def segment_narration_for_pauses(
     emphasis_pause_ms_range: tuple[int, int] | None = None,
     update_pause_ms_range: tuple[int, int] | None = None,
     chunk_words_range: tuple[int, int] | None = None,
+    punchline_pause_ms_range: tuple[int, int] | None = None,
+    strong_tags: frozenset[str] = frozenset(),
     seed_key: str = "",
 ) -> list[tuple[str, int]]:
     """Segmenta un texto narrado en `(fragmento, pausa_posterior_ms)` según perfil.
@@ -900,6 +983,8 @@ def segment_narration_for_pauses(
     - `audiobook`: pausas controladas (250 ms en coma/oración, 500 ms en párrafo, 900 ms antes de "Actualización").
       Con `chunk_words_range` divide las oraciones largas en fragmentos de esa cantidad de palabras, y con
       `emphasis_pause_ms_range` alarga la pausa al entrar o salir de un diálogo y alrededor de un giro.
+      Con `punchline_pause_ms_range`, los giros, los remates de párrafo y las réplicas de `strong_tags` llevan esa
+      pausa, más larga, antes y después.
     - `archive_documentary`: pausas variables según puntuación (cláusulas/comas breves,
       oraciones normales, preguntas/elipsis, citas más largas y saltos de párrafo).
     """
@@ -960,17 +1045,42 @@ def segment_narration_for_pauses(
         continues = idx > 0 and raw_items[idx - 1][1] in {"comma", "breath", "clause", "inline"}
         twists.append(twists[-1] if continues else _STORY_TWIST_RE.search(seg_text) is not None)
 
+    dramatic = pacing_profile == "audiobook" and punchline_pause_ms_range is not None
+    strong = [
+        (match := DIALOGUE_VOICE_TAG_RE.match(seg_text)) is not None and match.group(1).upper() in strong_tags
+        for seg_text, _kind in raw_items
+    ]
+    # La acotación de una réplica fuerte (`me dijo Ana con una sonrisa burlona`) cierra con la misma pausa que ella
+    closes_strong: list[bool] = []
+    for idx, is_strong in enumerate(strong):
+        continues = idx > 0 and raw_items[idx - 1][1] in {"inline", "comma", "breath", "clause"}
+        closes_strong.append(is_strong or (continues and closes_strong[-1]))
+    punchlines = [
+        idx > 1
+        and kind in {"paragraph", "end"}
+        and raw_items[idx - 1][1] == raw_items[idx - 2][1] == "sentence"
+        and len(seg_text.split()) <= PUNCHLINE_MAX_WORDS
+        for idx, (seg_text, kind) in enumerate(raw_items)
+    ]
+
     result: list[tuple[str, int]] = []
     for idx, (seg_text, kind) in enumerate(raw_items):
         if kind == "end" or idx == len(raw_items) - 1:
             result.append((seg_text, 0))
             continue
 
+        seed = f"{seed_key}:{idx}:{seg_text[-32:]}"
         if kind == "inline":
-            result.append((seg_text, DIALOGUE_INLINE_PAUSE_MS))
+            pause_ms = DIALOGUE_INLINE_PAUSE_MS
+            if dramatic and strong[idx]:
+                pause_ms = STRONG_DIALOGUE_INLINE_PAUSE_MS
+            elif dramatic and strong[idx + 1]:
+                pause_ms = _deterministic_pause_in_range(*punchline_pause_ms_range, seed)
+            elif dramatic and emphasis_pause_ms_range and seg_text.endswith(":"):
+                pause_ms = _deterministic_pause_in_range(*emphasis_pause_ms_range, seed)
+            result.append((seg_text, pause_ms))
             continue
 
-        seed = f"{seed_key}:{idx}:{seg_text[-32:]}"
         if pacing_profile == "sleep_history":
             if kind == "paragraph":
                 low, high = paragraph_pause_ms_range or SLEEP_PARAGRAPH_PAUSE_MS
@@ -981,6 +1091,15 @@ def segment_narration_for_pauses(
             next_text = raw_items[idx + 1][0] if idx + 1 < len(raw_items) else ""
             if _AUDIOBOOK_UPDATE_START_RE.search(next_text):
                 pause_ms = resolve_update_pause_ms(update_pause_ms_range, seed)
+            elif (
+                dramatic
+                and kind in {"sentence", "paragraph"}
+                and (closes_strong[idx] or strong[idx + 1] or twists[idx] or twists[idx + 1] or punchlines[idx + 1])
+            ):
+                pause_ms = min(
+                    AUDIOBOOK_MAX_INTRA_SCENE_SILENCE_MS,
+                    _deterministic_pause_in_range(*punchline_pause_ms_range, seed),
+                )
             elif kind == "comma" and emphasis_pause_ms_range and seg_text.endswith(":") and spans[idx + 1].starts_quoted:
                 # `...y añadió en voz baja:` / `"No me digas..."`
                 pause_ms = _deterministic_pause_in_range(*emphasis_pause_ms_range, seed)
@@ -1203,6 +1322,7 @@ def _synthesize_segmented_scene(
     tight_silence_ms: int | None = None,
     chunk_words_range: tuple[int, int] | None = None,
     dialogue_speed_factor: float = 1.0,
+    dialogue_cues: Mapping[str, DialogueCue] | None = None,
     logger: Any = None,
 ) -> None:
     """Sintetiza múltiples segmentos con pausas orgánicas y soporte opcional de voz secundaria en citas.
@@ -1210,6 +1330,7 @@ def _synthesize_segmented_scene(
     Con `tight_silence_ms` se quita el silencio que el motor TTS agrega en los bordes de cada fragmento
     (Edge TTS: ~0.2s al inicio y ~0.86s al final), de modo que la pausa real sea la configurada.
     `dialogue_speed_factor` multiplica la velocidad de los fragmentos que son mayormente cita.
+    `dialogue_cues` da la voz y la prosodia de cada etiqueta `[REPLICA_n]`; reemplaza a `secondary_voice`.
     """
     log = logger or get_logger(__name__)
 
@@ -1283,7 +1404,14 @@ def _synthesize_segmented_scene(
                     ordered_parts.append(sfx_part)
                 raw_part = tmp_dir / f"seg_{idx:03d}_raw.wav"
                 faded_part = tmp_dir / f"seg_{idx:03d}.wav"
-                if speaker_tag is not None and use_shift:
+                cue = (dialogue_cues or {}).get(speaker_tag or "")
+                prosody: dict[str, int] = {}
+                if cue is not None:
+                    use_voice = cue.voice
+                    use_speed = round(_speed_for(idx) * cue.speed_factor, 4)
+                    if getattr(tts, "supports_prosody", False) and (cue.pitch_hz or cue.volume_pct):
+                        prosody = {"pitch_hz": cue.pitch_hz, "volume_pct": cue.volume_pct}
+                elif speaker_tag is not None and use_shift:
                     use_voice = secondary_voice or voice
                     use_speed = (
                         _speed_for(idx)
@@ -1293,10 +1421,10 @@ def _synthesize_segmented_scene(
                 else:
                     use_voice = voice
                     use_speed = _speed_for(idx)
-                tts.synthesize(seg_text, use_voice, raw_part, speed=use_speed)
+                tts.synthesize(seg_text, use_voice, raw_part, speed=use_speed, **prosody)
                 _tighten(raw_part)
                 source_for_fade = raw_part
-                if speaker_tag is not None and use_shift and not secondary_voice:
+                if speaker_tag is not None and cue is None and use_shift and not secondary_voice:
                     pitch_factor = _DIALOGUE_PITCH_SHIFT_MAP.get(speaker_tag.upper(), 1.025)
                     shifted_part = tmp_dir / f"seg_{idx:03d}_shifted.wav"
                     source_for_fade = _apply_subtle_voice_shift_wav(
@@ -1373,6 +1501,8 @@ def synthesize_script_scenes(
     update_pause_ms_range: tuple[int, int] | None = None,
     chunk_words_range: tuple[int, int] | None = None,
     dialogue_speed_factor: float = 1.0,
+    punchline_pause_ms_range: tuple[int, int] | None = None,
+    dialogue_cues: Mapping[str, DialogueCue] | None = None,
     logger: Any = None,
 ) -> list[SceneAudioClip]:
     """Sintetiza cada escena con `tts` y devuelve la lista de clips en orden.
@@ -1429,6 +1559,8 @@ def synthesize_script_scenes(
                 emphasis_pause_ms_range=emphasis_pause_ms_range,
                 update_pause_ms_range=update_pause_ms_range,
                 chunk_words_range=chunk_words_range,
+                punchline_pause_ms_range=punchline_pause_ms_range,
+                strong_tags=frozenset(tag for tag, cue in (dialogue_cues or {}).items() if cue.strong),
                 seed_key=f"scene_{scene.scene_id}",
             )
             if not segments:
@@ -1459,6 +1591,7 @@ def synthesize_script_scenes(
                 ),
                 chunk_words_range=chunk_words_range,
                 dialogue_speed_factor=dialogue_speed_factor,
+                dialogue_cues=dialogue_cues,
                 logger=log,
             )
 
@@ -2244,6 +2377,7 @@ def master_audio(
     enable_ambient_bed_ducking: bool | None = None,
     match_music_to_voice_lufs: bool = False,
     limiter_ceiling: float = DEFAULT_LIMITER_CEILING,
+    card_sfx_out_ms: int | None = None,
     two_pass: bool = True,
     logger: Any = None,
 ) -> MasterResult:
@@ -2251,6 +2385,7 @@ def master_audio(
 
     Con `match_music_to_voice_lufs`, la ganancia de música es relativa a la sonoridad real de la pista: todas quedan
     a la misma distancia de la voz antes del ducking, aunque estén masterizadas a niveles distintos.
+    `card_sfx_out_ms` agrega el SFX de la tarjeta inicial (entrada en 0 y salida en ese instante), solo en el máster.
     """
     effective_voice_lufs = target_voice_lufs if target_voice_lufs is not None else target_lufs
     effective_music_db = music_gain_db_under_voice if music_gain_db_under_voice is not None else ambient_db
@@ -2291,6 +2426,11 @@ def master_audio(
             two_pass=two_pass,
             logger=log,
         )
+
+        if card_sfx_out_ms is not None:
+            normalized_wav = overlay_card_sfx(
+                normalized_wav, tmp_dir / "voice_with_card_sfx.wav", card_out_ms=card_sfx_out_ms, logger=log
+            )
 
         ambient_path = _resolve_ambient_path(ambient_track, amb_dir)
         bed_kind, bed_path = _resolve_ambient_bed(ambient_bed_track, amb_dir)

@@ -11,6 +11,7 @@ import pytest
 
 import src.video_render as vr
 from src.audio_master import MasterResult, generate_silence_wav
+from src.display_text import build_display_script, build_display_timestamps
 from src.metadata_gen import compute_chapters
 from src.models import (
     AudioManifest,
@@ -23,7 +24,6 @@ from src.models import (
 )
 from src.subtitles import (
     _extract_subtitle_cues,
-    align_timestamps_with_script,
     compile_ass_subtitles,
     compile_srt_captions,
     resolve_subtitle_style,
@@ -40,6 +40,7 @@ from src.utils import load_channel_config
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MODE = "confesiones_venganza"
 CHANNEL = "confesiones_venganza_es"
+CFG = load_channel_config(CHANNEL, channels_dir=REPO_ROOT / "channels")[0]
 stage_audio = importlib.import_module("src.stages.02_audio")
 stage_video = importlib.import_module("src.stages.03_video")
 
@@ -181,13 +182,15 @@ def _run_audio(
     return result, calls
 
 
-def test_subtitles_match_the_synthesized_words_exactly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_voice_reads_the_expanded_text_and_subtitles_show_the_original(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     result, calls = _run_audio(tmp_path, monkeypatch, _script(OPENING, BODY))
     assert calls[-1] == TITLE, "El título se sintetiza aparte, después de las escenas"
     heard = [word for text in calls[:-1] for word in _heard(text)]
     assert "director" in heard and "ceo" not in heard
-    assert _read(result.subtitles_path) == heard
-    assert _read(result.captions_srt_path) == heard
+    written = _words(" ".join(sc.narration_text for sc in build_display_script(_script(OPENING, BODY)).scenes))
+    assert "ceo" in written and "director" not in written
+    assert _read(result.subtitles_path) == written
+    assert _read(result.captions_srt_path) == written
 
 
 # --- 2. Tarjeta inicial -------------------------------------------------------------------------------
@@ -223,7 +226,7 @@ def test_card_reads_its_title_without_subtitles_and_story_starts_when_it_leaves(
         tmp_path / "m.wav",
         tmp_path / "out.mp4",
         gameplay_clips=[tmp_path / "parkour_01.mp4"],
-        episode_title=build_spoken_script(script).title,
+        episode_title=build_display_script(script).title,
         script=script,
         audio_manifest=manifest,
         audio_duration=40.0,
@@ -285,9 +288,9 @@ def test_spoken_title_does_not_open_a_chapter_of_its_own() -> None:
 
 
 def test_video_stage_detects_subtitles_written_before_the_fix(tmp_path: Path) -> None:
-    script = _script("Todos conocían la personalidad del CEO de la empresa.")
-    spoken = build_spoken_script(script)
-    tokens = script.scenes[0].narration_text.split()
+    script = _script("El CEO tenía veintiocho años y me debía $250,000 desde la fusión.")
+    spoken, display = build_spoken_script(script), build_display_script(script)
+    tokens = spoken.scenes[0].narration_text.split()
     old = TimestampsDocument(
         language="es",
         words=[
@@ -296,10 +299,11 @@ def test_video_stage_detects_subtitles_written_before_the_fix(tmp_path: Path) ->
     )
     srt = tmp_path / "05_captions.srt"
     compile_srt_captions(old, srt, channel_mode=MODE)
-    assert stage_video._subtitles_differ_from_voice(spoken, srt)
-    compile_srt_captions(align_timestamps_with_script(old, spoken), srt, channel_mode=MODE)
-    assert not stage_video._subtitles_differ_from_voice(spoken, srt)
-    assert "director general" in srt.read_text(encoding="utf-8")
+    assert stage_video._subtitles_differ_from_script(display, srt)
+    shown = build_display_timestamps(old, script, cast_bible=None, tts_cfg=CFG.tts)
+    compile_srt_captions(shown, srt, channel_mode=MODE)
+    assert not stage_video._subtitles_differ_from_script(display, srt)
+    assert _read(srt) == _words("El CEO tenía 28 años y me debía $250,000 desde la fusión.")
 
 
 # --- 3. Resaltado palabra activa ----------------------------------------------------------------------

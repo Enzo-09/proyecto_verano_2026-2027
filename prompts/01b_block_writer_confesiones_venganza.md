@@ -2,13 +2,16 @@ Escribes el Bloque {{block_index}}/{{total_blocks}} de una confesión de Reddit 
 
 FUNCIÓN DE ESTE BLOQUE. Escribe SOLO esto:
 [[APERTURA]]
-- **Apertura (0:00–0:20):** empieza en medio del conflicto. La primera oración es una pregunta estilo AITA que nombra la traición y deja en suspenso lo que hiciste: `"¿Soy el malo por lo que hice cuando descubrí que [traición concreta]?"`. Hazla UNA SOLA VEZ: la segunda oración ya avanza la historia.
-- **CITA FUERA DE LA PREGUNTA:** nunca cierres la pregunta con una cita, porque la voz lee el insulto como duda. Cierra el `?` antes y cuenta la frase en otra oración, corta y afirmativa: `¿Soy el malo por [lo que hice]? [Nombre] me dijo: "[frase]".`
+- **Apertura (0:00–0:20):** empieza en medio del conflicto. La primera oración es la pregunta estilo AITA sobre tu reacción inmediata: `"{{aita_phrase}} por [lo que hice]?"`. Hazla UNA SOLA VEZ: la segunda ya avanza la historia.
+- **SIN REPETIR LA TARJETA:** antes se lee "{{intro_card_title}}": la pregunta no usa sus palabras clave. PROHIBIDO "descubrí que me humilló": eso se cuenta directo.
+- **CITA FUERA DE LA PREGUNTA:** cierra el `?` y cuenta la frase en otra oración afirmativa: `{{aita_phrase}} por [lo que hice]? Mi [vínculo] me dijo: "[frase]".`
 - Después, solo el detonante: el momento exacto en que algo se rompió. Termina ahí, con la duda abierta.
 - PROHIBIDO revelar la venganza, cómo la ejecutaste, qué le pasó al antagonista o cómo estás hoy.
 [[/APERTURA]]
 [[ACTO_1]]
-- **Acto 1 (contexto y empatía):** edad, profesión, vínculo, años de sacrificio y el dinero o la propiedad en juego. Muéstralo en **2 escenas cotidianas concretas ANTES de la traición**, cada una con un intercambio breve entre comillas y ligada al vínculo, al sacrificio o al dinero en juego. Termina con la primera señal de que algo anda mal.
+- **Acto 1 (contexto y empatía):** quién eres, el vínculo, años de sacrificio y el dinero o la propiedad en juego.
+- **PRESENTACIÓN FLUIDA:** retoma el cierre anterior y preséntate en 2 o 3 frases ligadas al conflicto: tu nombre, cuando alguien te habla; tu edad y oficio, cuando explican qué perdías. En Escena 2 está PROHIBIDO juntar nombre + edad + profesión en un mismo bloque tipo currículum, y las empresas tipo "Abogados Gómez".
+- **ESCENAS:** Muéstralo en **2 escenas cotidianas concretas ANTES de la traición**, cada una con un intercambio breve entre comillas y ligada al vínculo, al sacrificio o al dinero en juego. Termina con la primera señal de que algo anda mal.
 [[/ACTO_1]]
 [[ACTO_2]]
 - **Acto 2 (escalada):** **3 discusiones distintas**, cada una en un lugar y momento propios, donde el antagonista cruza un límite peor que el anterior. Planta 2 pistas (foreshadowing) que se usarán en el Acto 3. Termina con el narrador todavía perdiendo.
@@ -52,12 +55,12 @@ CIERRE EXACTO DEL BLOQUE ANTERIOR (`prev_scene_exact_tail`). Continúa directame
 """
 
 DIRECTIVA OBLIGATORIA DE ESPAÑOL ORAL NATURAL:
-1. **TONO ORAL NATURAL:** post real de Reddit en primera persona: crudo, directo, frases cortas y medias. Cada párrafo avanza el conflicto, la evidencia o la consecuencia; si no, bórralo. PROHIBIDO describir clima, olores, paisajes o la historia de tu casa o tus abuelos si no cambian la trama. Los detalles son montos, mensajes, documentos y lo que alguien hizo. Sin metáforas de novela ("ácido corrosivo en mi estómago", "testigo mudo").
+1. **TONO ORAL NATURAL:** post real de Reddit en primera persona: crudo, directo, frases cortas y medias. Cada párrafo avanza el conflicto, la evidencia o la consecuencia; si no, bórralo. PROHIBIDO describir clima, olores, paisajes o la historia de tu casa o tus abuelos si no cambian la trama. Sin metáforas de novela ("ácido corrosivo en mi estómago", "testigo mudo").
 2. **ESPAÑOL LATINO NEUTRO:** "computadora", "auto", "celular", "departamento", "ustedes". Nunca "ordenador", "coche", "móvil" ni "vosotros".
-3. **LÍNEA CAUSAL:** el tiempo solo avanza: nunca un "martes pasado" después de "al día siguiente". Prohibido cambiar el día de la semana de un evento ya fijado o quién firma, paga o envía cada cosa. Si hablan por chat o llamada, narra el encuentro antes de un "la miré a los ojos". CERO DATOS HISTÓRICOS.
-4. **PERSONAJES:** solo los de CAST_BIBLE, siempre con el mismo nombre y vínculo. En la TABLA DE ENTIDADES cada nombre tiene un solo rol: el empleador nunca es cliente, y los clientes se llaman igual en todos los bloques. Nada de "Juan", "Consultoría JR" ni empresas genéricas.
-5. **PARA LEER EN VOZ ALTA:** sin paréntesis, emojis, hashtags (`#`), Markdown, barras, punto y coma, rayas (`—`), abreviaturas ni enumeraciones. Los mensajes de WhatsApp y audios también van entre comillas dobles. Termina en oración completa.
-6. **SEGUNDA VOZ:** pon `[VOZ_FEMENINA]` justo antes de la comilla de apertura de cada réplica dicha por una mujer que no sea quien narra. Forma: `[VOZ_FEMENINA]"[réplica de ella]", me dijo.` Nunca en lo que dice el narrador, un hombre, ni en mensajes escritos. Es el único corchete permitido y no cuenta como palabra.
+3. **LÍNEA CAUSAL:** el tiempo solo avanza: nunca un "martes pasado" después de "al día siguiente". Prohibido cambiar el día de la semana de un evento ya fijado o quién firma, paga o envía cada cosa. Una llamada se oye y un mensaje se lee. Si hablan por chat o llamada, narra el encuentro antes de un "la miré a los ojos". CERO DATOS HISTÓRICOS.
+4. **PERSONAJES:** solo los de CAST_BIBLE, siempre con el mismo nombre y vínculo. La primera vez que menciones a cualquier personaje nuevo, incluye su relación en la misma oración (ej: "mi esposa Laura", "mi hermana Valeria"). Tus adjetivos y participios concuerdan siempre con tu género. En la TABLA DE ENTIDADES cada nombre tiene un solo rol: el empleador nunca es cliente, y los clientes se llaman igual en todos los bloques. Nada de "Juan", "Consultoría JR" ni empresas genéricas.
+5. **PARA LEER EN VOZ ALTA:** sin paréntesis, emojis, hashtags (`#`), Markdown, barras, punto y coma, rayas (`—`), abreviaturas ni enumeraciones. Edades, horas y montos en dígitos: `35 años`, `3:00 a.m.`, `$250,000`; nunca "treinta y cinco". Termina en oración completa. Cada réplica, pregunta, audio o mensaje de WhatsApp va entre comillas dobles y abre tras punto o dos puntos.
+6. **SEGUNDA VOZ:** pon `[VOZ_FEMENINA]` justo antes de la comilla de apertura de cada réplica dicha por una mujer que no sea quien narra. Forma: `[VOZ_FEMENINA]"[réplica de ella]", me dijo.` Nunca en lo que dice el narrador, un hombre, ni en mensajes escritos. Es el único corchete permitido.
 
 [[SALIDA_JSON]]
 Devuelve ÚNICAMENTE JSON válido:

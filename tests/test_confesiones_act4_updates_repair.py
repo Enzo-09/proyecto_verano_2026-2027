@@ -62,7 +62,7 @@ ACT_2 = (
     "guardé una copia de cada correo."
 )
 ACT_3 = (
-    "La prueba apareció en la impresora: una carta para los clientes con mi firma falsificada. Visité a Mariano el "
+    "La prueba apareció en la impresora: una carta para los clientes con mi firma falsificada. Visité a mi abogado Mariano el "
     'lunes temprano. "Con esto tienes un caso muy sólido", me dijo. "Entonces no voy a esperar más", le respondí. '
     "Preparé tres copias y las ordené por fecha."
 )

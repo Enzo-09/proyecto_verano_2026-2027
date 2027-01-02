@@ -105,26 +105,29 @@ tts_provider: edge
 tts:
   provider: edge
   voice: es-MX-JorgeNeural
-  speed: 1.05
+  speed: 1.0
   pitch: null
   voice_pool: []
   voice_rotation: fixed
   pacing_profile: audiobook
   sentence_pause_ms_range:
-  - 180
-  - 260
+  - 220
+  - 300
   paragraph_pause_ms_range:
-  - 450
-  - 600
+  - 550
+  - 700
   scene_pause_ms_range:
-  - 500
-  - 600
+  - 650
+  - 800
   emphasis_pause_ms_range:
-  - 320
-  - 420
+  - 380
+  - 480
   update_pause_ms_range:
-  - 450
   - 600
+  - 700
+  punchline_pause_ms_range:
+  - 550
+  - 700
   chunk_words_range:
   - 12
   - 22
@@ -134,10 +137,10 @@ tts:
     voice_blend:
       em_alex: 0.65
       im_nicola: 0.35
-    speed: 1.08
+    speed: 1.03
     pitch_semitones: 0.0
     lang_variant: es-419
-    pronunciation_overrides:
+    pronunciation_overrides: &respelling
       Excel: Éksel
       Gmail: Yímeil
       Google: Gúguel
@@ -150,13 +153,49 @@ tts:
       Uber: Úber
       WhatsApp: Uátsap
       YouTube: Yutúb
+  # El narrador usa siempre la voz del género del protagonista (`02a_cast_bible.json`). Las secundarias se reparten
+  # en orden: la primera de su género es para el antagonista.
+  voices_by_gender:
+    F:
+      narrator: es-MX-DaliaNeural
+      secondary:
+      - es-CO-SalomeNeural
+      - es-US-PalomaNeural
+      - es-PE-CamilaNeural
+      kokoro:
+        voice: ef_dora
+        speed: 1.03
+        lang_variant: es-419
+        pronunciation_overrides: *respelling
+      kokoro_secondary:
+      - blend:if_sara=0.7,ef_dora=0.3
+      - blend:ef_dora=0.5,af_heart=0.5
+    M:
+      narrator: es-MX-JorgeNeural
+      secondary:
+      - es-CO-GonzaloNeural
+      - es-PE-AlexNeural
+      - es-US-AlonsoNeural
+      kokoro_secondary:
+      - em_santa
+      - em_alex
+  # Edge TTS no acepta estilos SSML: el tono de cada réplica se aproxima con velocidad, tono y volumen.
+  emotion_prosody:
+    burlon: {speed_factor: 0.94, pitch_hz: 12, volume_pct: 0}
+    frio: {speed_factor: 0.9, pitch_hz: -10, volume_pct: -8}
+    enojado: {speed_factor: 1.07, pitch_hz: 10, volume_pct: 20}
+    quebrado: {speed_factor: 0.9, pitch_hz: 6, volume_pct: -15}
+    susurro: {speed_factor: 0.92, pitch_hz: -5, volume_pct: -25}
+  age_prosody:
+    joven: {speed_factor: 1.03, pitch_hz: 12}
+    mayor: {speed_factor: 0.95, pitch_hz: -12}
   pronunciation_overrides: {}
 audio:
   ambient_track: assets/music/demo_ambient.wav
   ambient_db: -25.0
   target_lufs: -16.0
   target_voice_lufs: -16.0
-  music_gain_db_under_voice: -12.5
+  music_gain_db_under_voice: -15.0
   enable_ducking: true
   voice_postprocess_profile: audiobook_clean
   flatten_music_dynamics: false
@@ -169,6 +208,7 @@ audio:
   enable_intro_cta: false
   intro_cta_text: Antes de empezar, suscríbete para nuevas historias todos los días.
   enable_update_sfx: true
+  enable_card_sfx: true
   dialogue_voice_shift: true
   secondary_voice: es-CO-SalomeNeural
   music_style_hint: lofi_chill_instrumental

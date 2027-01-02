@@ -11,6 +11,7 @@ Orquesta de forma idempotente:
 from __future__ import annotations
 
 import re
+import shutil
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,7 @@ from src.audio_master import (
     AUDIOBOOK_MAX_INTRA_SCENE_SILENCE_MS,
     AUDIOBOOK_UPDATE_PAUSE_MS,
     AUDIOBOOK_UPDATE_SFX_MS,
+    CARD_SFX_LEAD_IN_MS,
     CONFESIONES_CTA_PAUSE_MS,
     CONFESIONES_MAX_SILENCE_SEC,
     CONFESIONES_TITLE_PAUSE_MS,
@@ -66,7 +68,15 @@ from src.checkpoints import (
     load_stage_status,
     record_stage_status,
 )
+from src.confession_coherence import resolve_protagonist_gender
 from src.db import create_job, get_job, init_db, update_job_stage
+from src.dialogue_voices import (
+    DialogueCue,
+    assign_dialogue_voices,
+    build_voice_fallbacks,
+    resolve_gendered_tts,
+)
+from src.display_text import build_display_script, build_display_timestamps
 from src.media_qa_gate import (
     DEFAULT_SAFE_PEAK_CEILING_DBFS,
     normalize_wav_peak_ceiling,
@@ -75,6 +85,7 @@ from src.media_qa_gate import (
 )
 from src.models import (
     AudioManifest,
+    CastBible,
     ChannelConfig,
     HistoricalCard,
     ScriptBlueprint,
@@ -90,8 +101,10 @@ from src.providers.llm import unload_ollama_models_for_vram_hygiene
 from src.providers.tts import (
     KokoroNarratorSettings,
     TTSProvider,
+    VoiceFallback,
     build_tts_provider,
     resolve_secondary_voice_for_provider,
+    resolve_voice_gender,
 )
 from src.script_guards import (
     PerspectiveViolationError,
@@ -126,13 +139,21 @@ from src.tts_text_normalizer import (
     build_spoken_script,
     strip_script_dialogue_voice_tags,
 )
-from src.utils import get_logger, load_effective_channel_config, load_job_run_config
+from src.utils import (
+    JOB_CONFIG_FILENAME,
+    get_logger,
+    load_channel_config,
+    load_effective_channel_config,
+    load_job_run_config,
+)
 
 SCRIPT_FILENAME = "02_script.json"
 BLUEPRINT_FILENAME = "02a_blueprint.json"
+CAST_BIBLE_FILENAME = "02a_cast_bible.json"
 HISTORICAL_CARD_FILENAME = "02a_historical_card.json"
 AUDIO_MANIFEST_FILENAME = "03_audio_manifest.json"
 CLIPS_DIRNAME = "clips"
+PREVIOUS_AUDIO_DIRNAME = "audio_anterior"
 UPDATE_CARD_DURATION_SEC = 1.6
 # La tarjeta inicial dura lo que el gancho hablado: mínimo legible y tope previo a la muestra de QA visual en t=15s
 INTRO_CARD_MIN_SEC = 3.0
@@ -163,6 +184,7 @@ def _build_tts_provider(
     job_dir: str | Path | None = None,
     pitch: str | None = None,
     narrator: KokoroNarratorSettings | None = None,
+    voice_fallbacks: dict[str, VoiceFallback] | None = None,
 ) -> TTSProvider:
     return build_tts_provider(
         provider_name,
@@ -171,6 +193,7 @@ def _build_tts_provider(
         job_dir=job_dir,
         pitch=pitch,
         narrator=narrator,
+        voice_fallbacks=voice_fallbacks,
     )
 
 
@@ -184,6 +207,34 @@ def _resolve_kokoro_narrator(tts_cfg: TTSConfig) -> KokoroNarratorSettings | Non
         lang_variant=tts_cfg.kokoro.lang_variant,
         pronunciation_overrides=dict(tts_cfg.kokoro.pronunciation_overrides),
         replaces_edge_voice=tts_cfg.voice,
+    )
+
+
+def _load_cast_bible(run_dir: Path) -> CastBible | None:
+    """Ficha de elenco del job: su archivo propio o la copia del blueprint."""
+    try:
+        if (run_dir / CAST_BIBLE_FILENAME).is_file():
+            return load_json_model(CastBible, run_dir / CAST_BIBLE_FILENAME)
+        if (run_dir / BLUEPRINT_FILENAME).is_file():
+            return load_json_model(ScriptBlueprint, run_dir / BLUEPRINT_FILENAME).cast_bible
+    except ValidationError:
+        pass
+    return None
+
+
+def _resolve_subtitle_text(
+    run_dir: Path,
+    script_path: Path,
+    spoken_script: ScriptDocument,
+    timestamps: TimestampsDocument,
+    channel_cfg: ChannelConfig,
+) -> tuple[ScriptDocument, TimestampsDocument]:
+    """Guion y palabras que se muestran. En `confesiones_venganza` es el texto original con cifras, no el que lee la voz."""
+    if channel_cfg.channel_mode != "confesiones_venganza":
+        return spoken_script, timestamps
+    written = load_json_model(ScriptDocument, script_path)
+    return build_display_script(written), build_display_timestamps(
+        timestamps, written, cast_bible=_load_cast_bible(run_dir), tts_cfg=channel_cfg.tts
     )
 
 
@@ -388,6 +439,7 @@ def run_audio_stage(
     force: bool = False,
     subtitles_only: bool = False,
     ignore_stale_checkpoint: bool = False,
+    regenerate_existing: bool = False,
     runs_dir: str | Path = "runs",
     channels_dir: str | Path = "channels",
     prompts_dir: str | Path = "prompts",
@@ -402,8 +454,13 @@ def run_audio_stage(
     Si `subtitles_only=True`, reutiliza `03_voice_clean.wav`, `03_master.wav` y `03_audio_manifest.json`
     existentes sin invocar TTS ni masterización, y regenera únicamente `04_timestamps.json`,
     `04_subtitles.ass` y `05_captions.srt`.
+
+    Con `regenerate_existing=True` rehace el audio de un job ya narrado sin tocar su guion: equivale a `force` +
+    `ignore_stale_checkpoint`, y los errores del QA de guion pre-TTS quedan como advertencia.
     """
     logger = get_logger(__name__)
+    if regenerate_existing:
+        force = ignore_stale_checkpoint = True
     init_db(db_path)
 
     run_dir = Path(runs_dir) / job_id
@@ -560,21 +617,24 @@ def run_audio_stage(
                 existing_manifest,
                 intro_card_enabled=resolved_channel.visual.intro_card_enabled,
             )
+            display_script, subtitle_words = _resolve_subtitle_text(
+                run_dir, script_path, spoken_script, timestamps, resolved_channel
+            )
             compile_ass_subtitles(
-                timestamps,
+                subtitle_words,
                 effective_style_cfg,
                 subtitles_path,
                 channel_mode=resolved_channel.channel_mode,
                 suppress_before_ms=suppress_before_ms,
             )
             compile_srt_captions(
-                timestamps,
+                subtitle_words,
                 captions_srt_path,
                 channel_mode=resolved_channel.channel_mode,
                 suppress_before_ms=suppress_before_ms,
             )
-            validate_subtitle_token_coverage(spoken_script, subtitles_path, raise_on_error=True)
-            validate_subtitle_token_coverage(spoken_script, captions_srt_path, raise_on_error=True)
+            validate_subtitle_token_coverage(display_script, subtitles_path, raise_on_error=True)
+            validate_subtitle_token_coverage(display_script, captions_srt_path, raise_on_error=True)
             if resolved_channel.visual.should_burn_subtitles:
                 run_subtitles_qa_gate(
                     subtitles_path,
@@ -667,16 +727,41 @@ def run_audio_stage(
             db_path=db_path,
         )
 
+    tts_cfg = resolved_channel.tts
+    cast_bible: CastBible | None = None
+    if resolved_channel.channel_mode == "confesiones_venganza":
+        cast_bible = _load_cast_bible(run_dir)
+        narrator_gender = resolve_protagonist_gender(cast_bible)
+        tts_cfg = resolve_gendered_tts(tts_cfg, narrator_gender)
+        if narrator_gender is None:
+            logger.warning(
+                "Job %s: la ficha de elenco no indica el género del protagonista; se usa la voz del canal (%s).",
+                job_id,
+                tts_cfg.effective_voice,
+            )
+        elif resolve_voice_gender(tts_cfg.effective_voice) not in (None, narrator_gender):
+            logger.warning(
+                "Job %s: el protagonista es %s pero la voz %s no lo es y el job no define `tts.voices_by_gender`; "
+                "usá `audio --job %s --regenerate` para aplicar la configuración actual del canal.",
+                job_id,
+                narrator_gender,
+                tts_cfg.effective_voice,
+                job_id,
+            )
+        else:
+            logger.info("Job %s: protagonista %s -> voz %s.", job_id, narrator_gender, tts_cfg.effective_voice)
+
     provider = tts or _build_tts_provider(
-        resolved_channel.tts.provider,
+        tts_cfg.provider,
         language=resolved_channel.language,
-        pronunciation_overrides=resolved_channel.tts.pronunciation_overrides or None,
+        pronunciation_overrides=tts_cfg.pronunciation_overrides or None,
         job_dir=run_dir,
-        pitch=resolved_channel.tts.pitch,
-        narrator=_resolve_kokoro_narrator(resolved_channel.tts),
+        pitch=tts_cfg.pitch,
+        narrator=_resolve_kokoro_narrator(tts_cfg),
+        voice_fallbacks=build_voice_fallbacks(tts_cfg) or None,
     )
-    narrator_voice = resolved_channel.tts.effective_voice
-    narrator_speed = resolved_channel.tts.effective_speed
+    narrator_voice = tts_cfg.effective_voice
+    narrator_speed = tts_cfg.effective_speed
     align_fn = aligner or align_audio_with_whisper
     active_substage = "tts"
 
@@ -710,7 +795,12 @@ def run_audio_stage(
             test_mode=test_mode,
         )
         log_script_console_qa_report(job_id, qa_report, stage_label="PRE-TTS", logger=logger)
-        enforce_script_qa_gate(job_id, qa_report, stage_label="PRE-TTS")
+        try:
+            enforce_script_qa_gate(job_id, qa_report, stage_label="PRE-TTS")
+        except RuntimeError as exc:
+            if not regenerate_existing:
+                raise
+            logger.warning("Job %s: se regenera el audio de un guion que hoy no pasaría el QA: %s", job_id, exc)
 
         _enforce_topic_guard(job_id, run_dir, script, resolved_channel, logger)
         _enforce_perspective_guard(job_id, script, resolved_channel, logger)
@@ -787,7 +877,13 @@ def run_audio_stage(
             if resolved_channel.audio.dialogue_voice_shift
             else None
         )
-        if resolved_channel.audio.dialogue_voice_shift:
+        tts_scenes = voiced_script.scenes if resolved_channel.audio.dialogue_voice_shift else spoken_script.scenes
+        dialogue_cues: dict[str, DialogueCue] = {}
+        if resolved_channel.audio.dialogue_voice_shift and tts_cfg.voices_by_gender:
+            tts_scenes, dialogue_cues = assign_dialogue_voices(voiced_script.scenes, cast_bible, tts_cfg)
+            for tag, cue in dialogue_cues.items():
+                logger.info("Job %s: %s = %s", job_id, tag, cue)
+        elif resolved_channel.audio.dialogue_voice_shift:
             logger.info(
                 "Job %s: segunda voz=%s para %d réplica(s) etiquetada(s).",
                 job_id,
@@ -795,7 +891,7 @@ def run_audio_stage(
                 sum(len(DIALOGUE_VOICE_TAG_RE.findall(sc.narration_text)) for sc in voiced_script.scenes),
             )
         clips = synthesize_script_scenes(
-            voiced_script.scenes if resolved_channel.audio.dialogue_voice_shift else spoken_script.scenes,
+            tts_scenes,
             provider,
             narrator_voice,
             run_dir / CLIPS_DIRNAME,
@@ -814,6 +910,8 @@ def run_audio_stage(
             update_pause_ms_range=resolved_channel.tts.update_pause_ms_range,
             chunk_words_range=resolved_channel.tts.chunk_words_range,
             dialogue_speed_factor=resolved_channel.tts.dialogue_speed_factor,
+            punchline_pause_ms_range=resolved_channel.tts.punchline_pause_ms_range,
+            dialogue_cues=dialogue_cues,
             logger=logger,
         )
 
@@ -903,7 +1001,17 @@ def run_audio_stage(
                 )
 
         title_text = spoken_script.title.strip()
+        card_sfx = (
+            resolved_channel.audio.enable_card_sfx
+            and resolved_channel.audio.enable_title_intro
+            and resolved_channel.visual.intro_card_enabled
+            and bool(title_text)
+        )
         if resolved_channel.audio.enable_title_intro and title_text:
+            if card_sfx:
+                lead_in_wav = clips_dir / "title_intro_lead_in.wav"
+                generate_silence_wav(CARD_SFX_LEAD_IN_MS, lead_in_wav, logger=logger)
+                intro_prefix_parts.append(lead_in_wav)
             title_wav = clips_dir / "title_intro.wav"
             # El texto leído se guarda junto al clip: si el título cambió, el clip en caché ya no sirve.
             title_txt = title_wav.with_suffix(".txt")
@@ -924,7 +1032,7 @@ def run_audio_stage(
                 logger=logger,
             )
             title_dur_sec = get_audio_duration_sec(title_wav, logger=logger)
-            title_intro_end_ms = max(1, round(title_dur_sec * 1000))
+            title_intro_end_ms = max(1, round(title_dur_sec * 1000)) + (CARD_SFX_LEAD_IN_MS if card_sfx else 0)
             intro_prefix_parts.append(title_wav)
 
             title_pause_wav = clips_dir / "title_intro_pause.wav"
@@ -1062,6 +1170,8 @@ def run_audio_stage(
             music_loop_crossfade_sec=effective_music_xfade,
             match_music_to_voice_lufs=use_lofi_soft_ducking,
             limiter_ceiling=LOFI_LIMITER_CEILING if use_lofi_soft_ducking else DEFAULT_LIMITER_CEILING,
+            # Suena mientras la tarjeta se desvanece, en la pausa que sigue al título
+            card_sfx_out_ms=title_intro_end_ms if card_sfx else None,
             two_pass=not test_mode,
             logger=logger,
         )
@@ -1159,22 +1269,25 @@ def run_audio_stage(
             intro_card_enabled=resolved_channel.visual.intro_card_enabled,
         )
 
+        display_script, subtitle_words = _resolve_subtitle_text(
+            run_dir, script_path, spoken_script, timestamps, resolved_channel
+        )
         compile_ass_subtitles(
-            timestamps,
+            subtitle_words,
             effective_style_cfg,
             subtitles_path,
             channel_mode=resolved_channel.channel_mode,
             suppress_before_ms=suppress_before_ms,
         )
         compile_srt_captions(
-            timestamps,
+            subtitle_words,
             captions_srt_path,
             channel_mode=resolved_channel.channel_mode,
             suppress_before_ms=suppress_before_ms,
         )
 
-        ass_cov = validate_subtitle_token_coverage(spoken_script, subtitles_path, raise_on_error=True)
-        srt_cov = validate_subtitle_token_coverage(spoken_script, captions_srt_path, raise_on_error=True)
+        ass_cov = validate_subtitle_token_coverage(display_script, subtitles_path, raise_on_error=True)
+        srt_cov = validate_subtitle_token_coverage(display_script, captions_srt_path, raise_on_error=True)
         if resolved_channel.visual.should_burn_subtitles:
             run_subtitles_qa_gate(
                 subtitles_path,
@@ -1262,3 +1375,77 @@ def run_audio_stage(
             db_path=db_path,
         )
         raise
+
+
+def regenerate_job_audio(
+    job_id: str,
+    *,
+    channel_id: str | None = None,
+    test_mode: bool = False,
+    smoke: bool = False,
+    runs_dir: str | Path = "runs",
+    channels_dir: str | Path = "channels",
+    **stage_kwargs: Any,
+) -> AudioStageResult:
+    """Rehace solo el audio de un job ya narrado con las secciones `tts` y `audio` actuales de su canal.
+
+    `00_job_config.json` congela la configuración al crear el job, así que los cambios del YAML no le llegan. Acá se
+    aplican esas dos secciones y, si la etapa termina bien, se guardan en el job para que el video use la misma. El
+    proveedor elegido para el job se respeta; los demás ajustes de audio propios del job se reemplazan por los del canal.
+    La primera vez, el audio original se copia a `audio_anterior/`; las siguientes no lo pisan.
+    """
+    logger = get_logger(__name__)
+    run_dir = Path(runs_dir) / job_id
+    audio_files = (
+        VOICE_CLEAN_FILENAME,
+        MASTER_AUDIO_FILENAME,
+        AUDIO_MANIFEST_FILENAME,
+        TIMESTAMPS_FILENAME,
+        SUBTITLES_FILENAME,
+        CAPTIONS_SRT_FILENAME,
+        JOB_CONFIG_FILENAME,
+    )
+    missing = [name for name in (MASTER_AUDIO_FILENAME, AUDIO_MANIFEST_FILENAME) if not (run_dir / name).is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"`--regenerate` es para jobs ya narrados y en `{run_dir}` falta {', '.join(missing)}. "
+            "Ejecutá la etapa `audio` sin ese flag."
+        )
+    script = load_json_model(ScriptDocument, run_dir / SCRIPT_FILENAME)
+    job_channel, job_cfg = load_effective_channel_config(
+        run_dir, channel_id or script.channel_id, channels_dir=channels_dir
+    )
+    current, _ = load_channel_config(channel_id or job_channel.channel_id, channels_dir=channels_dir)
+    channel_cfg = job_channel.model_copy(
+        update={
+            "tts": current.tts.model_copy(update={"provider": job_channel.tts.provider}),
+            "tts_provider": job_channel.tts_provider,
+            "audio": current.audio,
+        }
+    )
+
+    backup_dir = run_dir / PREVIOUS_AUDIO_DIRNAME
+    if not backup_dir.exists():
+        partial = backup_dir.with_name(f"{PREVIOUS_AUDIO_DIRNAME}.tmp")
+        partial.mkdir(exist_ok=True)
+        for name in audio_files:
+            if (run_dir / name).is_file():
+                shutil.copy2(run_dir / name, partial / name)
+        partial.rename(backup_dir)
+        logger.info("Job %s: audio anterior guardado en %s.", job_id, backup_dir)
+
+    result = run_audio_stage(
+        job_id,
+        channel_cfg=channel_cfg,
+        test_mode=test_mode,
+        smoke=smoke,
+        regenerate_existing=True,
+        runs_dir=runs_dir,
+        channels_dir=channels_dir,
+        **stage_kwargs,
+    )
+    if job_cfg is not None:
+        save_json_model(
+            job_cfg.model_copy(update={"resolved_channel_config": channel_cfg}), run_dir / JOB_CONFIG_FILENAME
+        )
+    return result

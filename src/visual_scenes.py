@@ -9372,10 +9372,43 @@ def render_relatos_atmosphere_plate(
     return out_path
 
 
+# Lo que le hicieron a quien narra, en orden de prioridad. Se pinta solo esa frase, nunca `mi cumpleaños` o `así respondí`.
+_CONFESIONES_CONFLICT_STEMS = (
+    r"humill|ech[óa]|corri[óe]|rob|traicion|engañ|minti|insult|golpe|despid|abandon|arruin|estaf|burl|acus|difam|amenaz|"
+    r"expuls|destru|exclu|rechaz|manipul|chantaje|extorsion|escupi|hundi|sabote|falsific|desalo|deshered|demand|ocult|"
+    r"ridiculiz|maltrat"
+)
+_CONFESIONES_OBJECT = r"(?:\s+(?:con\s+)?(?:mis?|mi|nuestr[oa]s?|l[oa]s?|el|todos?)\b(?:\s+(?:mis?|l[oa]s?))?\s+[\wáéíóúñ]+)?"
+_CONFESIONES_CONFLICT_RES: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        # `me humilló`, `me había robado`, `nos echó de casa`
+        rf"\b(?:me|nos)\s+(?:ha\s+|hab[ií]an?\s+|quiso\s+|intentó\s+)?(?:{_CONFESIONES_CONFLICT_STEMS})\w*(?:\s+de\s+(?:mi\s+)?casa\b)?",
+        r"\b(?:me|nos)\s+dej(?:ó|aron|aba)\s+(?:en\s+la\s+calle|sin\s+\w+|fuera|plantad[oa]|sol[oa])",
+        # `intentó quedarse con mi negocio`, `se quedó con la casa`
+        rf"\b(?:(?:intent|quis|trat)\w+\s+(?:de\s+)?(?:quedarse|\w+me)|se\s+qued(?:ó|aron))\b{_CONFESIONES_OBJECT}",
+        rf"\b(?:{_CONFESIONES_CONFLICT_STEMS})(?:\w*(?:ó|aron|ieron|aba|aban|ía|ían|o|arme|irme|erme))\b{_CONFESIONES_OBJECT}",
+        rf"\bus(?:ó|aron|aba|aban)\b{_CONFESIONES_OBJECT}",
+        r"\bno\s+(?:es|son|era|eran)\s+m[ií][oa]s?\b",
+        r"\b(?:traición|infidelidad|engaño|estafa|mentira|robo|amante)\b",
+        # Cualquier otra cosa que le hicieron: `me escondió`, `me quitaron`
+        r"\b(?:me|nos)\s+(?!dij|cont|pregunt|pidi|llam|invit|respond|gust|qued|d[ií][oó]|sent|arrep)\w+(?:ó|aron|ieron|aban?)\b",
+    )
+)
+
+
 def _select_confesiones_highlight_word_indices(words: list[str]) -> set[int]:
-    """Selecciona entre 4 y 7 palabras de mayor impacto emocional para resaltar en la tarjeta inicial."""
+    """Índices de la frase del conflicto principal (`me humilló`, `me robó`), que va en rojo en la tarjeta inicial.
+
+    Sin un conflicto reconocible, resalta la oración que sigue al primer corte o el final del título.
+    """
     if not words:
         return set()
+    text = " ".join(words)
+    for pattern in _CONFESIONES_CONFLICT_RES:
+        if match := pattern.search(text):
+            first = text[: match.start()].count(" ")
+            return set(range(first, first + len(match.group(0).split())))
     # Priorizar la segunda mitad tras `…` / `,` / `.` (donde vive la traición o el golpe de karma)
     split_idx = None
     for idx, w in enumerate(words):
@@ -9524,7 +9557,7 @@ def render_confesiones_intro_card(
     badge_clean = sanitize_display_text(category_badge, language="es", drop_heading_lines=False).strip().upper()
     draw.text((handle_x, ay0 + int(66 * scale)), badge_clean, fill=muted_color, font=meta_font, anchor="lm")
 
-    # Título grande con 4–7 palabras de mayor impacto resaltadas en rojo (#D90429) o amarillo (#FFD60A)
+    # Título grande con la frase del conflicto en rojo (#D90429) o amarillo (#FFD60A)
     cursor_y = ay0 + avatar_d + title_gap
     all_words = display_title.split()
     highlight_indices = _select_confesiones_highlight_word_indices(all_words)

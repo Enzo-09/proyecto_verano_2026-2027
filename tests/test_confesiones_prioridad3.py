@@ -249,5 +249,5 @@ def test_thumbnail_prompts_tie_expression_and_tension_to_the_hook() -> None:
     retry = (folder / "04_package_metadata_retry_confesiones_venganza.md").read_text(encoding="utf-8")
     for text in (main, retry):
         assert "thumbnail_bg_prompt" in text and "instante que" in text and "primer plano medio" in text
-        assert "4 y 7 palabras" in text or "4 a 7 palabras" in text
+        assert "2 a 4 palabras" in text
     assert "UNA expresión inequívoca" in main and "CARGA EMOCIONAL" in main

@@ -33,6 +33,7 @@ from src.models import (
     WordTimestamp,
     save_json_model,
 )
+from src.packaging_grounding import detect_incomplete_phrase
 from src.script_guards import compute_direct_dialogue_ratio, dedupe_confession_opening_hook
 from src.subtitles import resolve_intro_suppression_ms
 from src.tts_text_normalizer import sanitize_display_text
@@ -60,7 +61,7 @@ def _script(narration: str, *, title: str = TITLE, channel_id: str = CHANNEL, la
     )
 
 
-# --- 1. Hook de miniatura: 4–7 palabras ---------------------------------------------------------------
+# --- 1. Hook de miniatura: 2–4 palabras ---------------------------------------------------------------
 
 
 def _hook_errors(hook: str, mode: str = MODE, language: str = "es") -> list[str]:
@@ -70,21 +71,21 @@ def _hook_errors(hook: str, mode: str = MODE, language: str = "es") -> list[str]
     return [e for e in errors if "debe tener entre" in e]
 
 
-@pytest.mark.parametrize(("count", "ok"), [(3, False), (4, True), (7, True), (8, False)])
-def test_confesiones_hook_range_is_4_to_7(count: int, ok: bool) -> None:
+@pytest.mark.parametrize(("count", "ok"), [(1, False), (2, True), (4, True), (5, False)])
+def test_confesiones_hook_range_is_2_to_4(count: int, ok: bool) -> None:
     hook = " ".join("UNO DOS TRES CUATRO CINCO SEIS SIETE OCHO NUEVE".split()[:count])
     assert (_hook_errors(hook) == []) is ok
     if not ok:
-        assert "entre 4 y 7 palabras" in _hook_errors(hook)[0]
+        assert "entre 2 y 4 palabras" in _hook_errors(hook)[0]
 
 
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
-        ("VENDÍ LA CASA SIN AVISARLE A NADIE", "VENDÍ LA CASA SIN AVISARLE A NADIE"),
+        ("NO ME QUEDÉ CALLADA", "NO ME QUEDÉ CALLADA"),
         ("ME DIVORCIÉ EN SECRETO… MIENTRAS ELLA CREÍA QUE YO SEGUÍA MANTENIÉNDOLA", "ME DIVORCIÉ EN SECRETO"),
-        ("VENDÍ LA CASA SIN AVISAR CUANDO ME DEJARON EN LA CALLE", "VENDÍ LA CASA SIN AVISAR"),
-        ("¿Y LA CASA QUE PAGUÉ? NO LA VERÁS NUNCA MÁS EN TU VIDA", "¿Y LA CASA QUE PAGUÉ?"),
+        ("VENDÍ LA CASA CUANDO ME DEJARON EN LA CALLE", "VENDÍ LA CASA"),
+        ("¿Y MI CASA? NO LA VERÁS NUNCA MÁS EN TU VIDA", "¿Y MI CASA?"),
     ],
 )
 def test_confesiones_hook_is_cut_only_at_phrase_end(raw: str, expected: str) -> None:
@@ -96,20 +97,19 @@ def test_confesiones_hook_is_cut_only_at_phrase_end(raw: str, expected: str) -> 
     [
         "LE QUITÉ LA CASA QUE PAGUÉ DURANTE OCHO AÑOS DE MATRIMONIO",  # sin corte natural
         "CUANDO VOLVÍ A CASA, MI ESPOSA YA NO ESTABA ALLÍ",  # la primera cláusula no se entiende sola
-        "SOLTÓ LA COPA",
+        "SILENCIO",
     ],
 )
 def test_unfixable_hooks_are_replaced_by_complete_phrases(raw: str) -> None:
     title = "MANTUVE A MI ESPOSA 8 AÑOS… CUANDO ME DESPIDIERON, ME ECHARON DE LA CASA QUE PAGABA"
     hooks = normalize_thumbnail_hooks([raw], story_title=title, language="es", channel_mode=MODE)
-    assert hooks[0] == "ME ECHARON DE LA CASA QUE PAGABA"
     assert len(set(hooks)) == 3
-    assert all(4 <= len(h.split()) <= 7 for h in hooks)
+    assert all(2 <= len(h.split()) <= 4 and detect_incomplete_phrase(h) is None for h in hooks)
 
 
 def test_other_channels_keep_their_hook_limits() -> None:
     assert [resolve_hook_word_limits(m) for m in (MODE, "sleep_history", "archive_documentary", None)] == [
-        (4, 7),
+        (2, 4),
         (2, 3),
         (2, 4),
         (2, 4),
@@ -126,17 +126,17 @@ def test_legacy_llm_schema_uses_channel_limits() -> None:
         "title_options": ["a", "b", "c", "d", "e"],
         "description": "d",
         "tags": ["t"],
-        "thumbnail_hook": "VENDÍ LA CASA SIN AVISARLE A NADIE",
+        "thumbnail_hook": "ME DIVORCIÉ EN SECRETO… MIENTRAS ELLA CREÍA QUE YO SEGUÍA MANTENIÉNDOLA",
     }
     confesiones = MetadataLLMOutput.model_validate(raw, context={"channel_mode": MODE})
-    assert confesiones.thumbnail_hook == "VENDÍ LA CASA SIN AVISARLE A NADIE"
+    assert confesiones.thumbnail_hook == "ME DIVORCIÉ EN SECRETO"
     assert len(str(MetadataLLMOutput.model_validate(raw).thumbnail_hook).split()) <= 4
 
 
 def test_confesiones_prompts_ask_for_the_same_range() -> None:
     for name in ("04_package_metadata", "04_package_metadata_retry"):
         text = (REPO_ROOT / "prompts" / "es" / f"{name}_confesiones_venganza.md").read_text(encoding="utf-8")
-        assert "4 y 7 palabras" in text or "4 a 7 palabras" in text
+        assert "2 a 4 palabras" in text
         assert "9 y 15" not in text and "2 a 5 palabras" not in text
 
 
@@ -164,7 +164,7 @@ def test_studio_api_applies_hook_range_per_channel(tmp_path: Path) -> None:
         assert res.status_code in (404, 422), res.text
         return res.status_code == 422 and "palabras" in res.text
 
-    assert [_word_error("20270101_901", n) for n in (3, 4, 7, 8)] == [True, False, False, True]
+    assert [_word_error("20270101_901", n) for n in (1, 2, 4, 5)] == [True, False, False, True]
     assert [_word_error("20270101_902", n) for n in (1, 2, 4, 5)] == [True, False, False, True]
 
 
@@ -320,7 +320,7 @@ def _band_db(path: Path, hz: float, start: float, end: float) -> float:
 def test_audio_stage_passes_confesiones_mix_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     kwargs = _run_audio(tmp_path, monkeypatch)[3]
     assert kwargs["match_music_to_voice_lufs"] is True
-    assert kwargs["music_gain_db_under_voice"] == -12.5
+    assert kwargs["music_gain_db_under_voice"] == -15.0
     assert kwargs["ducking_ratio"] == audio_master.LOFI_DUCKING_RATIO
     assert kwargs["limiter_ceiling"] == audio_master.LOFI_LIMITER_CEILING
 
@@ -367,7 +367,7 @@ def _frame_power(path: Path) -> np.ndarray:
 
 
 @pytest.mark.parametrize("track", sorted((REPO_ROOT / "assets" / "music" / "confesiones").glob("*.mp3")), ids=lambda p: p.stem)
-def test_every_channel_track_sits_about_18_to_21_db_under_voice(
+def test_every_channel_track_sits_22_to_28_db_under_voice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, track: Path
 ) -> None:
     voice = _speech_like(tmp_path / "voz.wav", 60.0)
@@ -392,8 +392,7 @@ def test_every_channel_track_sits_about_18_to_21_db_under_voice(
     music_power = _frame_power(_mix(voice, track, tmp_path / "solo_musica.wav"))
     speaking = voice_power > 1e-3
     under = 10 * np.log10(voice_power[speaking].mean() / music_power[speaking].mean())
-    # Objetivo ~18–21 dB. En 6 min de narración real da 19.0–20.5; en 60 s pesa más la intro suave de cada pista.
-    assert 18.0 <= under <= 22.5
+    assert 22.0 <= under <= 28.0
 
 
 @pytest.mark.parametrize("template", ["template_split_drama.html", "dastories_high_contrast.html"])

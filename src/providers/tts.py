@@ -455,6 +455,9 @@ def resolve_kokoro_lang(language: str | None) -> str:
 class TTSProvider(ABC):
     """Interfaz base para proveedores de síntesis de voz."""
 
+    # `True` si `synthesize` acepta `pitch_hz` y `volume_pct` por fragmento
+    supports_prosody: bool = False
+
     @abstractmethod
     def synthesize(
         self,
@@ -497,6 +500,14 @@ class KokoroNarratorSettings:
     lang_variant: str | None = None
     pronunciation_overrides: dict[str, str] = field(default_factory=dict)
     replaces_edge_voice: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VoiceFallback:
+    """Reserva de una voz de Edge, para que un corte de red no le cambie el género ni la iguale al narrador."""
+
+    edge_voice: str | None = None
+    kokoro_voice: str | None = None
 
 
 KOKORO_VOICE_PRESETS: dict[str, KokoroVoicePreset] = {
@@ -645,6 +656,24 @@ EDGE_ALTERNATE_VOICE_MAP: dict[str, str] = {
 }
 
 
+# Voces de Edge en español usadas por los canales. Edge no informa el género en el nombre.
+_FEMALE_EDGE_VOICE_RE = re.compile(
+    r"(?:andrea|belkys|camila|catalina|dalia|elena|elvira|karina|karla|lorena|margarita|maria|marta|paloma|paola|ramona|"
+    r"salome|sofia|tania|teresa|valentina|ximena|yolanda)neural$"
+)
+_KOKORO_GENDER_RE = re.compile(r"\b[a-z]([fm])_")
+
+
+def resolve_voice_gender(voice: str) -> str | None:
+    """`F` o `M` de una voz en español de Edge o de Kokoro (en un blend, el de la primera voz)."""
+    norm = voice.strip().lower()
+    if norm.startswith("es-") and norm.endswith("neural"):
+        return "F" if _FEMALE_EDGE_VOICE_RE.search(norm) else "M"
+    preset = KOKORO_VOICE_PRESETS.get(norm)
+    match = _KOKORO_GENDER_RE.search(preset.components[0][0] if preset is not None else norm)
+    return match.group(1).upper() if match else None
+
+
 def resolve_edge_alternate_voice(
     edge_voice: str,
     *,
@@ -763,6 +792,8 @@ class EdgeTTSProvider(TTSProvider):
     de `kokoro-onnx` dejando un warning en los logs.
     """
 
+    supports_prosody = True
+
     def __init__(
         self,
         *,
@@ -777,8 +808,10 @@ class EdgeTTSProvider(TTSProvider):
         job_dir: str | Path | None = None,
         pitch: str | None = None,
         narrator: KokoroNarratorSettings | None = None,
+        voice_fallbacks: dict[str, VoiceFallback] | None = None,
     ) -> None:
         self.language = language
+        self.voice_fallbacks = dict(voice_fallbacks or {})
         self.narrator = narrator
         self.max_chars = max_chars
         self.max_retries = max(0, max_retries)
@@ -826,6 +859,9 @@ class EdgeTTSProvider(TTSProvider):
         voice: str,
         output_wav: Path,
         speed: float = 1.0,
+        *,
+        pitch_hz: int = 0,
+        volume_pct: int = 0,
     ) -> float:
         cleaned_text, cleaned_voice = _validate_synthesis_args(text, voice, speed)
         try:
@@ -884,8 +920,12 @@ class EdgeTTSProvider(TTSProvider):
                 "voice": active_voice,
                 "rate": rate,
             }
-            if self.pitch:
+            if pitch_hz:
+                comm_kwargs["pitch"] = f"{pitch_hz:+d}Hz"
+            elif self.pitch:
                 comm_kwargs["pitch"] = self.pitch
+            if volume_pct:
+                comm_kwargs["volume"] = f"{volume_pct:+d}%"
             communicate = edge_tts.Communicate(**comm_kwargs)
             await communicate.save(str(dest_mp3))
 
@@ -986,7 +1026,10 @@ class EdgeTTSProvider(TTSProvider):
             if not _is_transient_edge_error(primary_exc, edge_tts):
                 raise
 
-            alt_voice = resolve_edge_alternate_voice(cleaned_voice, language=effective_lang)
+            own_fallback = self.voice_fallbacks.get(cleaned_voice.lower())
+            alt_voice = (own_fallback.edge_voice if own_fallback else None) or resolve_edge_alternate_voice(
+                cleaned_voice, language=effective_lang
+            )
             final_exc: Exception = primary_exc
             if alt_voice is not None:
                 self._logger.warning(
@@ -1016,6 +1059,8 @@ class EdgeTTSProvider(TTSProvider):
                 and (self.narrator.replaces_edge_voice or "").lower() == cleaned_voice.lower()
             ):
                 fallback_voice = self.narrator.voice
+            elif own_fallback is not None and own_fallback.kokoro_voice:
+                fallback_voice = own_fallback.kokoro_voice
             fallback_speed = fallback_default_speed if speed == 1.0 else speed
             self._logger.warning(
                 "EdgeTTS falló por red/rate-limit (%s) usando voz `%s` (scene_id=%s); "
@@ -1031,6 +1076,7 @@ class EdgeTTSProvider(TTSProvider):
                 fallback_voice,
                 target_wav,
                 speed=fallback_speed,
+                **({"pitch_hz": pitch_hz, "volume_pct": volume_pct} if pitch_hz or volume_pct else {}),
             )
 
 
@@ -1229,6 +1275,8 @@ class KokoroTTSProvider(TTSProvider):
     en `assets/tts/kokoro/` la primera vez que se utiliza.
     """
 
+    supports_prosody = True
+
     def __init__(
         self,
         *,
@@ -1274,6 +1322,12 @@ class KokoroTTSProvider(TTSProvider):
         if effective_lang == "es" and self.narrator is not None and self.narrator.lang_variant:
             return self.narrator.lang_variant
         return effective_lang
+
+    @staticmethod
+    def _prosody_pitch_ratio(voice: str, pitch_hz: int) -> float:
+        """Kokoro no entiende Hz: se pasa a proporción sobre la frecuencia media medida de sus voces en español."""
+        base_hz = 185.0 if resolve_voice_gender(voice) == "F" else 125.0
+        return 1.0 + pitch_hz / base_hz
 
     def _resolve_pitch_ratio(self, voice: str) -> float:
         if self.narrator is None or voice != self.narrator.voice:
@@ -1400,6 +1454,9 @@ class KokoroTTSProvider(TTSProvider):
         voice: str,
         output_wav: Path,
         speed: float = 1.0,
+        *,
+        pitch_hz: int = 0,
+        volume_pct: int = 0,
     ) -> TTSSynthesisResult:
         """Sintetiza `text` con Kokoro ONNX y devuelve `(output_wav, duration_ms, cost_usd=0.0)`."""
         cleaned_text, cleaned_voice = _validate_synthesis_args(text, voice, speed)
@@ -1418,7 +1475,7 @@ class KokoroTTSProvider(TTSProvider):
         engine_lang = self._resolve_engine_lang(effective_lang)
         # Tono: se sintetiza más rápido (o lento) y se remuestrea en la misma proporción. Cambia tono y timbre sin
         # estirar el tiempo, que es lo que mete artefactos, y la duración final respeta `speed`.
-        pitch_ratio = self._resolve_pitch_ratio(cleaned_voice)
+        pitch_ratio = self._resolve_pitch_ratio(cleaned_voice) * self._prosody_pitch_ratio(cleaned_voice, pitch_hz)
         engine_speed = speed if pitch_ratio == 1.0 else min(2.0, max(0.5, speed / pitch_ratio))
         normalized_text = normalize_text_for_tts(
             cleaned_text,
@@ -1502,7 +1559,7 @@ class KokoroTTSProvider(TTSProvider):
             ]
         sample_rate = round(sample_rate * pitch_ratio)
         merged = np.concatenate(audio_parts)
-        merged = normalize_float32_audio_headroom(merged)
+        merged = normalize_float32_audio_headroom(merged * (1.0 + volume_pct / 100.0))
         merged = np.clip(merged, -1.0, 1.0)
         target_wav = Path(output_wav)
         target_wav.parent.mkdir(parents=True, exist_ok=True)
@@ -1527,8 +1584,13 @@ class KokoroTTSProvider(TTSProvider):
         voice: str,
         output_wav: Path,
         speed: float = 1.0,
+        *,
+        pitch_hz: int = 0,
+        volume_pct: int = 0,
     ) -> float:
-        result = self.synthesize_with_metadata(text, voice, output_wav, speed=speed)
+        result = self.synthesize_with_metadata(
+            text, voice, output_wav, speed=speed, pitch_hz=pitch_hz, volume_pct=volume_pct
+        )
         return result.duration_ms / 1000.0
 
 
@@ -1540,6 +1602,7 @@ def build_tts_provider(
     job_dir: str | Path | None = None,
     pitch: str | None = None,
     narrator: KokoroNarratorSettings | None = None,
+    voice_fallbacks: dict[str, VoiceFallback] | None = None,
 ) -> TTSProvider:
     """Factory centralizada para instanciar el proveedor TTS configurado en un canal."""
     normalized = provider_name.strip().lower()
@@ -1551,6 +1614,7 @@ def build_tts_provider(
             job_dir=job_dir,
             pitch=pitch,
             narrator=narrator,
+            voice_fallbacks=voice_fallbacks,
         )
     if normalized == "kokoro":
         return KokoroTTSProvider(

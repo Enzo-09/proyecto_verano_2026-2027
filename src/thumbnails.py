@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import html
 import io
+import math
 import os
 import re
 import shutil
@@ -24,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageOps, ImageStat, UnidentifiedImageError
 from pydantic import ValidationError
 
 from src.metadata_gen import (
@@ -70,6 +71,16 @@ MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024  # Límite de YouTube: 2 MB
 CONFESIONES_MAX_THUMBNAIL_BYTES = 1_500_000  # Tope estricto para miniaturas de confesiones (< 1.5 MB)
 CONFESIONES_MIN_HOOK_FONT_PX = 52
 DASTORIES_MIN_HOOK_FONT_PX = 68
+# Caja (ancho, alto) y tope en px del hook en cada plantilla: con 2–4 palabras el texto debe leerse a 168x94.
+CONFESIONES_HOOK_BOXES: dict[str, tuple[int, int, int]] = {
+    "dastories_high_contrast.html": (690, 600, 190),
+    "template_reddit_card.html": (1010, 330, 190),
+    "template_split_drama.html": (610, 560, 180),
+}
+# Brillo medio (0–255) que se busca en los fondos de confesiones y mínimo aceptable tras la corrección de color.
+CONFESIONES_BG_TARGET_LUMA = 130.0
+CONFESIONES_BG_MIN_LUMA = 90.0
+CONFESIONES_BG_CANDIDATES = 18
 YOUTUBE_DURATION_BADGE_SAFE_ZONE: tuple[int, int, int, int] = (1040, 610, 1280, 720)
 
 SCRIPT_FILENAME = "02_script.json"
@@ -313,25 +324,36 @@ def _pick_accent_color(channel_cfg: ChannelConfig, template_name: str) -> str:
     return TEMPLATE_DEFAULT_ACCENTS.get(template_name, "#F59E0B")
 
 
+def _text_width_em(text: str) -> float:
+    """Ancho aproximado, en `em`, de un texto en Liberation Sans Bold con `letter-spacing: -0.02em`."""
+    widths = {" ": 0.28, "I": 0.28, "Í": 0.28, "J": 0.56, "M": 0.83, "W": 0.94, ".": 0.28, ",": 0.28, "¡": 0.33, "!": 0.33}
+    return sum(widths.get(ch.upper(), 0.56 if ch.isdigit() else 0.71) - 0.02 for ch in text)
+
+
 def compute_confesiones_hook_font_size(
     hook_text: str,
     *,
     min_px: int = CONFESIONES_MIN_HOOK_FONT_PX,
-    max_px: int = 76,
+    max_px: int = 190,
+    box: tuple[int, int] = (1010, 330),
 ) -> int:
-    """Calcula el font-size en px para miniaturas de confesiones (68–76px en hooks de 4–7 palabras, piso 52px)."""
-    char_len = len(" ".join((hook_text or "").strip().split()))
-    if char_len <= 36:
-        size = max_px
-    elif char_len <= 58:
-        size = 68
-    elif char_len <= 78:
-        size = 64
-    elif char_len <= 96:
-        size = 56
-    else:
-        size = min_px
-    return max(min_px, min(max_px, size))
+    """El font-size más grande con el que el hook entra en `box` (ancho, alto) sin cortar palabras."""
+    words = re.sub(r"(?<=\d) (?=\w)", "_", " ".join((hook_text or "").split())).split()  # "48 HORAS" no se parte
+    for size in range(max_px, min_px, -2):
+        lines, current = 1, 0.0
+        for word in words:
+            width = _text_width_em(word) * size
+            if width > box[0]:
+                break
+            joined = width if current == 0 else current + 0.26 * size + width
+            if joined > box[0]:
+                lines, current = lines + 1, width
+            else:
+                current = joined
+        else:
+            if lines * 1.06 * size <= box[1]:
+                return size
+    return min_px
 
 
 def build_highlighted_hook_html(
@@ -361,6 +383,12 @@ def build_highlighted_hook_html(
                     f"{html.escape(tail, quote=True)}"
                 )
     words = cleaned.split()
+    if 2 <= len(words) <= 4:  # en un hook corto, lo fuerte va al final ("LE DIERON 48 HORAS")
+        head_n = len(words) // 2
+        return (
+            f'{html.escape(" ".join(words[:head_n]), quote=True)} '
+            f'<span class="hook-highlight">{html.escape(" ".join(words[head_n:]), quote=True)}</span>'
+        )
     split_n = min(4, max(2, len(words) // 2))
     head_txt = " ".join(words[:split_n])
     tail_txt = " ".join(words[split_n:])
@@ -422,6 +450,7 @@ def render_thumbnail_html(
     subtitle_badge: str | None = "",
     accent_color: str = "#F59E0B",
     extra_css: str | None = "",
+    quote_text: str = "",
 ) -> str:
     """Inyecta variables de forma segura en una plantilla HTML+CSS."""
     path = Path(template_path)
@@ -442,12 +471,15 @@ def render_thumbnail_html(
 
     raw_html = path.read_text(encoding="utf-8")
     hook_html = build_highlighted_hook_html(cleaned_hook, highlight_span=highlight_span)
+    if path.name.lower() in CONFESIONES_HOOK_BOXES:
+        hook_html = re.sub(r"(?<=\d) (?=\w)", "&nbsp;", hook_html)
     replacements = {
         "{{image_data_uri}}": image_data_uri,
         "{{hook_text}}": html.escape(cleaned_hook, quote=True),
         "{{hook_html}}": hook_html,
         "{{subtitle_badge}}": html.escape(cleaned_badge, quote=True),
         "{{accent_color}}": accent_color.strip(),
+        "{{quote_text}}": html.escape(" ".join((quote_text or "").split()), quote=True),
     }
     for placeholder, value in replacements.items():
         raw_html = raw_html.replace(placeholder, value)
@@ -456,12 +488,10 @@ def render_thumbnail_html(
     if is_sleep_template:
         hook_px = _compute_sleep_hook_font_size(cleaned_hook)
         extra_blocks.append(f":root {{ --hook-font-size: {hook_px}px; }}")
-    elif path.name.lower() == "dastories_high_contrast.html":
-        hook_px = compute_confesiones_hook_font_size(cleaned_hook, min_px=DASTORIES_MIN_HOOK_FONT_PX, max_px=92)
-        extra_blocks.append(f":root {{ --hook-font-size: {hook_px}px; }}")
-    elif path.name.lower() in {"template_reddit_card.html", "template_split_drama.html"}:
-        max_px = 76
-        hook_px = compute_confesiones_hook_font_size(cleaned_hook, min_px=CONFESIONES_MIN_HOOK_FONT_PX, max_px=max_px)
+    elif path.name.lower() in CONFESIONES_HOOK_BOXES:
+        box_w, box_h, max_px = CONFESIONES_HOOK_BOXES[path.name.lower()]
+        min_px = DASTORIES_MIN_HOOK_FONT_PX if path.name.lower().startswith("dastories") else CONFESIONES_MIN_HOOK_FONT_PX
+        hook_px = compute_confesiones_hook_font_size(cleaned_hook, min_px=min_px, max_px=max_px, box=(box_w, box_h))
         extra_blocks.append(f":root {{ --hook-font-size: {hook_px}px; }}")
     elif path.name.lower() == "confesiones_venganza.html":
         if len(cleaned_hook) > 22:
@@ -555,6 +585,122 @@ def _probe_video_duration_sec(video_path: Path) -> float | None:
         return dur if dur > 0 else None
     except ValueError:
         return None
+
+
+def resolve_confesiones_quote(run_dir: Path, script: ScriptDocument | None = None, *, hook: str = "") -> str:
+    """Comienzo de la frase hiriente para el globo de chat (hasta 6 palabras), o `""` si no hay una usable."""
+    if script is None:
+        script_path = Path(run_dir) / SCRIPT_FILENAME
+        if not script_path.is_file():
+            return ""
+        script = load_json_model(ScriptDocument, script_path)
+    for quote in load_script_facts(script, Path(run_dir)).key_quotes:
+        clause = re.split(r"[,.;:…!?]", quote.strip("¿¡ "))[0].strip()
+        if 2 <= len(clause.split()) <= 6 and len(clause) <= 32 and clause.casefold() not in hook.casefold():
+            return clause
+    return ""
+
+
+def score_confesiones_background(image: Image.Image) -> float:
+    """Puntúa un frame: premia luz media, contraste, color y nitidez; castiga lo oscuro, lo marrón y lo borroso."""
+    small = image.convert("RGB").resize((160, 90))
+    gray = small.convert("L")
+    luma, contrast = ImageStat.Stat(gray).mean[0], ImageStat.Stat(gray).stddev[0]
+    sharpness = ImageStat.Stat(gray.filter(ImageFilter.FIND_EDGES)).mean[0]
+    brown = vivid = 0
+    hues: set[int] = set()
+    pixels = list(small.convert("HSV").getdata())
+    for hue, sat, val in pixels:
+        if 10 <= hue <= 35 and sat > 60 and val < 170:
+            brown += 1
+        elif sat > 90 and val > 120:
+            vivid += 1
+            hues.add(hue // 32)
+    total = len(pixels)
+    return (
+        1.0 - min(1.0, abs(luma - CONFESIONES_BG_TARGET_LUMA) / 90.0)
+        + min(1.0, contrast / 60.0)
+        + min(1.0, sharpness / 20.0)
+        + vivid / total
+        + 0.12 * len(hues)
+        - 1.5 * brown / total
+        - (1.0 if luma < 70 else 0.0)
+    )
+
+
+def grade_confesiones_background(image: Image.Image) -> Image.Image:
+    """Corrección de color: niveles, brillo medio objetivo, saturación y una viñeta suave en los bordes."""
+    graded = ImageOps.autocontrast(image.convert("RGB"), cutoff=0.5, preserve_tone=True)
+    luma = max(1.0, ImageStat.Stat(graded.convert("L")).mean[0])
+    if luma < CONFESIONES_BG_TARGET_LUMA:
+        gamma = max(0.45, math.log(CONFESIONES_BG_TARGET_LUMA / 255.0) / math.log(min(0.99, luma / 255.0)))
+        graded = graded.point([round(255 * (i / 255) ** gamma) for i in range(256)] * 3)
+    graded = ImageEnhance.Contrast(ImageEnhance.Color(graded).enhance(1.05)).enhance(1.05)
+    width, height = graded.size
+    mask = Image.new("L", (width // 8, height // 8), 185)
+    ImageDraw.Draw(mask).ellipse((-width // 40, -height // 40, width // 8 + width // 40, height // 8 + height // 40), fill=255)
+    vignette = mask.filter(ImageFilter.GaussianBlur(width // 80)).resize((width, height), Image.Resampling.BICUBIC)
+    return ImageChops.multiply(graded, Image.merge("RGB", (vignette,) * 3))
+
+
+def _extract_frame(source: Path, timestamp: float, target: Path, *, width: int, height: int) -> bool:
+    cmd = [
+        "ffmpeg", "-y", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf",
+        f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}", str(target),
+    ]  # fmt: skip
+    return run_cmd(cmd, check=False, logger=get_logger(__name__)).returncode == 0 and _is_valid_image_file(target)
+
+
+def extract_confesiones_backgrounds(
+    run_dir: str | Path,
+    *,
+    gameplay_dir: str | Path | None = None,
+    count: int = 3,
+    force: bool = False,
+) -> list[Path]:
+    """Elige los `count` frames más luminosos y nítidos del gameplay y les aplica la corrección de color.
+
+    Usa `tmp_clips/video_base.mp4` (sin subtítulos) o, si ya se borró, los clips de gameplay del canal.
+    """
+    logger = get_logger(__name__)
+    run_root = Path(run_dir)
+    variants_dir = run_root / THUMB_VARIANTS_DIRNAME
+    targets = [variants_dir / f"bg_frame_{idx}.png" for idx in range(1, count + 1)]
+    if not force and all(_is_valid_image_file(path) for path in targets):
+        return targets
+
+    base_video = run_root / BASE_VIDEO_REL_PATH
+    sources = [base_video] if base_video.is_file() and base_video.stat().st_size > 0 else []
+    if not sources and gameplay_dir and Path(gameplay_dir).is_dir():
+        sources = sorted(p for p in Path(gameplay_dir).glob("*.mp4") if p.stat().st_size > 0)
+    if not sources:
+        return []
+
+    variants_dir.mkdir(parents=True, exist_ok=True)
+    durations = {src: _probe_video_duration_sec(src) or 0.0 for src in sources}
+    scored: list[tuple[float, Path, float]] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for idx in range(CONFESIONES_BG_CANDIDATES):
+            src = sources[idx % len(sources)]
+            timestamp = durations[src] * (idx + 0.5) / CONFESIONES_BG_CANDIDATES
+            sample = Path(tmp) / f"{idx}.png"
+            if _extract_frame(src, timestamp, sample, width=320, height=180):
+                with Image.open(sample) as img:
+                    scored.append((score_confesiones_background(img), src, timestamp))
+    scored.sort(key=lambda item: -item[0])
+
+    result: list[Path] = []
+    for (score, src, timestamp), target in zip(scored, targets):
+        if not _extract_frame(src, timestamp, target, width=THUMBNAIL_WIDTH, height=THUMBNAIL_HEIGHT):
+            continue
+        with Image.open(target) as img:
+            graded = grade_confesiones_background(img)
+        graded.save(target, format="PNG")
+        luma = ImageStat.Stat(graded.convert("L")).mean[0]
+        log = logger.info if luma >= CONFESIONES_BG_MIN_LUMA else logger.warning
+        log("Miniaturas (confesiones): fondo %s de %s en %.1f s (puntaje %.2f, brillo %.0f).", target.name, src.name, timestamp, score, luma)
+        result.append(target)
+    return result
 
 
 def extract_atmosphere_frames(
@@ -1212,6 +1358,7 @@ class ThumbnailVariantRequest:
     highlight_span: str | None = None
     extra_css: str = ""
     label: str = ""
+    quote_text: str = ""
 
 
 def render_thumbnail_from_params(
@@ -1273,6 +1420,7 @@ def render_thumbnail_variants(
                 subtitle_badge=spec.subtitle_badge,
                 accent_color=spec.accent_color,
                 extra_css=spec.extra_css,
+                quote_text=spec.quote_text,
             )
         )
         resolved_templates.append(tpl_path)
@@ -1384,7 +1532,7 @@ def _build_variant_templates_and_accents(
     accents: list[str] = []
     seen_accents: set[str] = set()
     if channel_cfg.channel_mode == "confesiones_venganza":
-        preferred_accents: tuple[str, ...] = ("#FFD400", "#FF2E2E", "#FF4500")
+        preferred_accents: tuple[str, ...] = ("#FFE600", "#E11D48", "#E11D2E")
     else:
         preferred_accents = (_pick_accent_color(channel_cfg, primary_tpl.name).upper(), *channel_cfg.packaging.brand_colors, *_VARIANT_ACCENT_FALLBACKS)
     for raw_color in (*preferred_accents, *_VARIANT_ACCENT_FALLBACKS):
@@ -1535,6 +1683,13 @@ def _resolve_variant_backgrounds(
                 )
             paths.append(bg_path)
         return paths, 0.0
+
+    if channel_cfg.channel_mode == "confesiones_venganza":
+        frames = extract_confesiones_backgrounds(
+            run_dir, gameplay_dir=channel_cfg.visual.gameplay_backgrounds_dir, count=count, force=force_bg
+        )
+        if frames:
+            return [frames[idx % len(frames)] for idx in range(count)], 0.0
 
     if channel_cfg.visual.mode == "atmosphere":
         frames = extract_atmosphere_frames(run_dir, loops_dir=loops_dir, count=count, force=force_bg)
@@ -1743,6 +1898,7 @@ def generate_thumbnail_variants_for_job(
         if resolved_channel.channel_mode == "confesiones_venganza"
         else max_bytes
     )
+    is_confesiones = resolved_channel.channel_mode == "confesiones_venganza"
     specs: list[ThumbnailVariantRequest] = []
     for idx, filename in enumerate(VARIANT_FILENAMES):
         specs.append(
@@ -1754,8 +1910,9 @@ def generate_thumbnail_variants_for_job(
                 accent_color=accents[idx],
                 background_path=backgrounds[idx],
                 output_path=variants_dir / filename,
-                extra_css=_VARIANT_EXTRA_CSS[idx % len(_VARIANT_EXTRA_CSS)],
+                extra_css="" if is_confesiones else _VARIANT_EXTRA_CSS[idx % len(_VARIANT_EXTRA_CSS)],
                 label=labels[idx],
+                quote_text=resolve_confesiones_quote(run_dir, script, hook=resolved_hooks[idx]) if is_confesiones else "",
             )
         )
 

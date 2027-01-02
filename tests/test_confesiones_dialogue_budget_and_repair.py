@@ -64,11 +64,11 @@ ACT_2 = (
     "durmiendo en el sillón, con la luz del pasillo encendida."
 )
 ACT_3 = (
-    "La prueba apareció en la impresora: un contrato de alquiler a nombre de Valeria y Sebastián. Guardé una copia y "
-    'visité a Carolina el lunes temprano. "Necesito saber qué puedo reclamar", le dije. "Todo lo que pagaste está '
+    "La prueba apareció en la impresora: un contrato de alquiler a nombre de Valeria y un tal Sebastián. Guardé una copia y "
+    'visité a mi abogada Carolina el lunes temprano. "Necesito saber qué puedo reclamar", le dije. "Todo lo que pagaste está '
     'documentado, no firmes nada todavía", respondió ella. Después preparé una carpeta con cada transferencia ordenada '
     "por mes. \"Con esto no tiene salida\", comentó mi abogada. Durante la cena Valeria me preguntó por qué estaba tan callado y le contesté que era cansancio del cierre "
-    "fiscal. Lavé los platos despacio, sabiendo que faltaban pocos días."
+    "fiscal. Sabía que faltaban pocos días."
 )
 UPDATE_1 = "Actualización:"
 UPDATE_2 = "Segunda actualización, tres meses después:"

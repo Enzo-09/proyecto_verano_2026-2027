@@ -483,7 +483,7 @@ def test_confession_missing_updates_triggers_scene_autorepair_with_cast_and_ngra
     script = ScriptDocument(
         job_id="qa_autorepair_updates_01",
         channel_id="confesiones_venganza_es",
-        title="Mi cuñada Sofía intentó quedarse con mi depósito",
+        title="Mi cuñada casi me deja en la calle",
         language="es",
         target_duration_sec=1320,
         scenes=scenes,

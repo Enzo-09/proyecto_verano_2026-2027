@@ -333,7 +333,14 @@ DASTORIES_CLEAN_SUBTITLE_STYLE: dict[str, Any] = {
     "pause_break_ms": 340,
 }
 
-ACTIVE_WORD_COLOR = "&H000AD6FF&"  # #FFD60A en BGR ASS
+ACTIVE_WORD_COLOR = "&H000AD6FF&"  # #FFD60A en BGR ASS: habla quien narra
+SECONDARY_ACTIVE_WORD_COLOR = "&H00FFE14D&"  # #4DE1FF (cian): habla otro personaje
+
+
+class SubtitleWord(WordTimestamp):
+    """Palabra de pantalla. No se guarda en `04_timestamps.json`: solo existe mientras se compilan los subtítulos."""
+
+    secondary: bool = False
 
 
 def _highlight_active_word_ass(
@@ -343,9 +350,9 @@ def _highlight_active_word_ass(
     cue_start_ms: int,
     base_color: str,
 ) -> str:
-    """Pinta en amarillo solo la palabra que se está diciendo, con los timestamps de la alineación.
+    """Pinta solo la palabra que se está diciendo, con los timestamps de la alineación.
 
-    Cada palabra queda activa hasta que empieza la siguiente: en todo momento del cue hay exactamente una resaltada.
+    Va en amarillo si habla quien narra y en cian si la dice otro personaje. Cada palabra queda activa hasta que empieza la siguiente: en todo momento del cue hay exactamente una resaltada.
     """
     owners = [idx for idx, w in enumerate(group) for _ in w.word.split()]
     starts = [max(0, w.start_ms - cue_start_ms) for w in group]
@@ -359,10 +366,11 @@ def _highlight_active_word_ass(
             continue
         idx = owners[min(token_idx, len(owners) - 1)]
         token_idx += 1
+        active = SECONDARY_ACTIVE_WORD_COLOR if getattr(group[idx], "secondary", False) else ACTIVE_WORD_COLOR
         if starts[idx] == 0:
-            tags = f"\\c{ACTIVE_WORD_COLOR}"
+            tags = f"\\c{active}"
         else:
-            tags = f"\\c{base}\\t({starts[idx]},{starts[idx] + 1},\\c{ACTIVE_WORD_COLOR})"
+            tags = f"\\c{base}\\t({starts[idx]},{starts[idx] + 1},\\c{active})"
         if idx + 1 < len(group):
             end = max(starts[idx] + 1, starts[idx + 1])
             tags += f"\\t({end},{end + 1},\\c{base})"
@@ -393,10 +401,12 @@ def resolve_intro_suppression_ms(manifest: AudioManifest, *, intro_card_enabled:
 
     Sin título hablado (`title_intro_end_ms=None`, `enable_title_intro: false`), la tarjeta acompaña el gancho de la Escena 1: esas palabras
     son parte del guion y llevan subtítulo, que va debajo de la tarjeta.
+    Nunca pasa del inicio de la primera escena: si la tarjeta tarda un poco más en irse, la historia igual lleva subtítulo.
     """
     if not intro_card_enabled or not manifest.title_intro_end_ms:
         return None
-    return max(manifest.title_intro_end_ms or 0, round((manifest.hook_end_sec or 0.0) * 1000)) or None
+    card_end_ms = max(manifest.title_intro_end_ms, round((manifest.hook_end_sec or 0.0) * 1000))
+    return min([card_end_ms, *(t.start_ms for t in manifest.scene_timings)]) or None
 
 
 def resolve_title_intro_range_sec(manifest: AudioManifest) -> tuple[float, float] | None:
@@ -1145,6 +1155,111 @@ def group_words_for_documentary_ass(
 
 
 CONFESIONES_SUBTITLE_END_PADDING_MS = 150
+# Con un silencio más largo nunca se unen palabras de los dos lados
+CONFESIONES_MAX_INNER_PAUSE_MS = 900
+# Además de artículos y preposiciones, no conviene cerrar un subtítulo con estas palabras
+_CONFESIONES_WEAK_TAIL_WORDS = frozenset(
+    "y o e u ni que si no yo tú me te se le les nos lo he ha han había como más muy tan casi incluso algunos algunas "
+    "porque cuando donde qué cada otro otra este esta ese esa sin sobre entre hasta desde".split()
+)
+_DAY_PERIOD_RE = re.compile(r"[ap]\.\s?m\.\W*$", re.IGNORECASE)
+
+
+def _ends_sentence(words: Sequence[WordTimestamp], idx: int) -> bool:
+    """Fin de oración tras `words[idx]`. El punto de `3:00 a.m.` solo cuenta si lo que sigue empieza en mayúscula."""
+    token = words[idx].word.strip()
+    if not _TERMINAL_SENTENCE_PUNCT_RE.search(token):
+        return False
+    following = words[idx + 1].word.lstrip("\"¿¡") if idx + 1 < len(words) else ""
+    return not _DAY_PERIOD_RE.search(token) or not following or following[0].isupper()
+
+
+def group_words_for_confession(
+    words: list[WordTimestamp],
+    *,
+    max_words: int,
+    max_chars: int,
+    max_lines: int = 1,
+    pause_break_ms: int = DEFAULT_PAUSE_BREAK_MS,
+    max_duration_ms: int = DEFAULT_MAX_CUE_DURATION_MS,
+) -> list[list[WordTimestamp]]:
+    """Reparte las palabras en subtítulos eligiendo el conjunto de cortes de menor costo.
+
+    Prefiere cortar en pausas, fines de oración y comienzos de diálogo. Una palabra sola (`lejos.`) es lo más caro: se
+    une al subtítulo vecino o se reparten las palabras entre los dos. Para lograrlo admite una palabra más que `max_words`.
+    """
+    # Lugar para las comillas que `balance_cue_quotes` agrega en los extremos
+    chars = max_chars - 2
+    breaks = [0]
+    for idx in range(1, len(words)):
+        if words[idx].start_ms - words[idx - 1].end_ms > CONFESIONES_MAX_INNER_PAUSE_MS:
+            breaks.append(idx)
+    breaks.append(len(words))
+
+    tokens = [w.word.strip() for w in words]
+    inner = [0.0] * len(words)  # costo de NO cortar antes de la palabra
+    outer = [0.0] * len(words)  # costo de cortar ahí
+    for idx in range(1, len(words)):
+        if words[idx].start_ms - words[idx - 1].end_ms > pause_break_ms:
+            inner[idx] += 20
+        else:
+            outer[idx] += max(-8.0, _subtitle_split_syntax_cost(tokens[idx - 1 : idx], tokens[idx : idx + 1]))
+            if tokens[idx - 1].casefold() in _CONFESIONES_WEAK_TAIL_WORDS:
+                outer[idx] += 10
+        if _ends_sentence(words, idx - 1):
+            inner[idx] += 14
+        elif _DAY_PERIOD_RE.search(tokens[idx - 1]) or re.search(r"\d$", tokens[idx - 1]):
+            outer[idx] += 14  # `28 | años`, `3:00 | a.m.`
+        if tokens[idx].startswith('"'):
+            inner[idx] += 14
+
+    def _size_cost(count: int) -> float:
+        return {1: 90.0, 2: 14.0, 3: 4.0}.get(count, 0.0) + (8.0 if count > max_words else 0.0) + 5.0
+
+    groups: list[list[WordTimestamp]] = []
+    for lo, hi in zip(breaks, breaks[1:]):
+        best = [0.0] + [float("inf")] * (hi - lo)
+        origin = [0] * (hi - lo + 1)
+        for end in range(1, hi - lo + 1):
+            inner_cost = 0.0
+            for start in range(end - 1, max(-1, end - max_words - 2), -1):
+                if start + 1 < end:
+                    inner_cost += inner[lo + start + 1]
+                span = words[lo + start : lo + end]
+                if len(span) > 1 and not _can_fit_words_in_lines(
+                    tokens[lo + start : lo + end], max_chars_per_line=chars, max_lines=max(1, max_lines)
+                ):
+                    break
+                cost = best[start] + inner_cost + _size_cost(len(span)) + (outer[lo + start] if start else 0.0)
+                if max_duration_ms > 0 and span[-1].end_ms - span[0].start_ms > max_duration_ms:
+                    cost += 60
+                if cost < best[end]:
+                    best[end], origin[end] = cost, start
+        cuts = [hi - lo]
+        while cuts[-1] > 0:
+            cuts.append(origin[cuts[-1]])
+        cuts.reverse()
+        groups += [words[lo + a : lo + b] for a, b in zip(cuts, cuts[1:])]
+    return groups
+
+
+def balance_cue_quotes(groups: Sequence[list[WordTimestamp]]) -> list[list[WordTimestamp]]:
+    """Abre y cierra las comillas en cada subtítulo cuando un diálogo ocupa varios seguidos."""
+    balanced: list[list[WordTimestamp]] = []
+    inside = False
+    for group in groups:
+        cue = list(group)
+        if inside and cue:
+            first = cue[0].word.strip()
+            if first.startswith('"'):
+                inside = False  # comilla sin cerrar en el subtítulo anterior: esta abre otro diálogo
+            else:
+                cue[0] = cue[0].model_copy(update={"word": f'"{first}'})
+        inside ^= sum(w.word.count('"') for w in group) % 2 == 1
+        if inside and cue:
+            cue[-1] = cue[-1].model_copy(update={"word": f'{cue[-1].word.strip()}"'})
+        balanced.append(cue)
+    return balanced
 
 
 def sanitize_cue_timings_monotonic(
@@ -1308,6 +1423,7 @@ def compile_ass_subtitles(
     style_name = str(cfg["style_name"])
 
     active_words = _suppress_intro_words(list(timestamps.words), suppress_before_ms)
+    is_confesiones = (channel_mode or "").strip().lower() == "confesiones_venganza"
 
     if use_karaoke:
         groups = group_words_for_subtitles(
@@ -1315,6 +1431,16 @@ def compile_ass_subtitles(
             max_words=max_words,
             max_chars=max_chars,
             pause_break_ms=pause_break_ms,
+        )
+    elif is_confesiones:
+        groups = balance_cue_quotes(
+            group_words_for_confession(
+                active_words,
+                max_words=max_words,
+                max_chars=max_chars,
+                max_lines=max_lines,
+                pause_break_ms=pause_break_ms,
+            )
         )
     else:
         groups = group_words_for_documentary_ass(
@@ -1351,7 +1477,6 @@ def compile_ass_subtitles(
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
 
-    is_confesiones = (channel_mode or "").strip().lower() == "confesiones_venganza"
     end_pad_ms = CONFESIONES_SUBTITLE_END_PADDING_MS if is_confesiones else 0
     raw_ass_cues: list[tuple[int, int, tuple[str, str, list[WordTimestamp]]]] = []
     for idx_g, group in enumerate(groups):
@@ -2228,14 +2353,21 @@ def compile_srt_captions(
     """Exporta un archivo `05_captions.srt` limpio sin estilos ni karaoke (máx. 2 líneas <= 42 chars)."""
     timestamps = sanitize_subtitle_timestamps(timestamps)
     active_words = _suppress_intro_words(list(timestamps.words), suppress_before_ms)
-    groups = group_words_for_srt(
-        active_words,
-        max_words=max_words,
-        max_chars=max_chars,
-        pause_break_ms=pause_break_ms,
-    )
-
     is_confesiones_srt = (channel_mode or "").strip().lower() == "confesiones_venganza"
+    if is_confesiones_srt:
+        groups = balance_cue_quotes(
+            group_words_for_confession(
+                active_words, max_words=max_words, max_chars=max_chars, pause_break_ms=pause_break_ms
+            )
+        )
+    else:
+        groups = group_words_for_srt(
+            active_words,
+            max_words=max_words,
+            max_chars=max_chars,
+            pause_break_ms=pause_break_ms,
+        )
+
     srt_pad_ms = CONFESIONES_SUBTITLE_END_PADDING_MS if is_confesiones_srt else 0
     raw_srt_cues: list[tuple[int, int, str]] = []
     for idx, group in enumerate(groups, start=1):

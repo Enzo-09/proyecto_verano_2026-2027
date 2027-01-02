@@ -344,9 +344,12 @@ class CastEntity(StrictModel):
 class CastBible(StrictModel):
     """Ficha compacta de continuidad de elenco y roles para `confesiones_venganza` (`runs/{job_id}/02a_cast_bible.json`)."""
 
+    protagonist_name: NonBlankStr | None = None
+    protagonist_gender: Literal["F", "M"] | None = None
     narrator_gender: Literal["male", "female"]
     narrator_role: NonBlankStr
     antagonist_name: NonBlankStr
+    antagonist_gender: Literal["F", "M"] | None = None
     antagonist_relation: NonBlankStr
     supporting_characters: list[NonBlankStr] = Field(default_factory=list, max_length=4)
     core_asset_or_conflict: NonBlankStr
@@ -385,6 +388,15 @@ class ContemporarySceneRegenerationOutput(StrictModel):
     visual_prompt: NonBlankStr | None = None
 
 
+class ConfessionLeads(StrictModel):
+    """Protagonista y antagonista de `confesiones_venganza`, con su género, fijados en el outline."""
+
+    protagonist_name: NonBlankStr
+    protagonist_gender: Literal["F", "M"]
+    antagonist_name: NonBlankStr
+    antagonist_gender: Literal["F", "M"]
+
+
 class ContemporaryOutlineBlock(StrictModel):
     """Plan de bloque contemporáneo sin campos históricos para `confesiones_venganza`."""
 
@@ -399,8 +411,11 @@ class ContemporaryOutlineBlock(StrictModel):
     do_not_reveal_yet: list[NonBlankStr] = Field(default_factory=list)
 
 
-class ContemporaryConfessionOutline(StrictModel):
-    """Outline JSON contemporáneo minimalista para `confesiones_venganza` (sin Story Bible histórica ni campos de años/época)."""
+class ContemporaryConfessionOutline(ConfessionLeads):
+    """Outline JSON contemporáneo minimalista para `confesiones_venganza` (sin Story Bible histórica ni campos de años/época).
+
+    Los campos de `ConfessionLeads` van primero: el modelo decide nombres y género antes de escribir el título.
+    """
 
     working_topic: NonBlankStr
     premise_archetype: NonBlankStr | None = None
@@ -446,6 +461,7 @@ class ScriptBlueprint(StrictModel):
     environment_lock: EnvironmentLock | None = None
     sleep_scene_bible: SleepSceneBible | None = None
     story_bible: StoryBible | None = None
+    confession_leads: ConfessionLeads | None = None
     cast_bible: CastBible | None = None
     core_angle: NonBlankStr
     tone_profile: ToneProfile
@@ -807,6 +823,37 @@ class KokoroVoiceConfig(StrictModel):
         return "blend:" + ",".join(f"{name}={weight:g}" for name, weight in self.voice_blend.items())
 
 
+DialogueEmotion = Literal["burlon", "frio", "enojado", "quebrado", "susurro"]
+CharacterAge = Literal["joven", "adulto", "mayor"]
+
+
+class SpeechProsody(StrictModel):
+    """Ajuste relativo de una réplica. Edge TTS no acepta estilos SSML: solo velocidad, tono y volumen."""
+
+    speed_factor: float = Field(default=1.0, ge=0.8, le=1.2)
+    pitch_hz: int = Field(default=0, ge=-25, le=25)
+    volume_pct: int = Field(default=0, ge=-40, le=40)
+
+
+class GenderVoices(StrictModel):
+    """Voces de un género: la del narrador y las de los personajes, en orden de asignación."""
+
+    narrator: NonBlankStr
+    secondary: list[NonBlankStr] = Field(min_length=1, max_length=6)
+    kokoro: KokoroVoiceConfig | None = None
+    kokoro_secondary: list[NonBlankStr] = Field(default_factory=list, max_length=6)
+
+    @model_validator(mode="after")
+    def _validate_distinct_voices(self) -> GenderVoices:
+        voices = [v.lower() for v in (self.narrator, *self.secondary)]
+        local = [v.lower() for v in self.kokoro_secondary]
+        if self.kokoro is not None:
+            local.append(self.kokoro.voice_spec.lower())
+        if len(set(voices)) != len(voices) or len(set(local)) != len(local):
+            raise ValueError("Las voces secundarias deben ser distintas entre sí y de la del narrador.")
+        return self
+
+
 class TTSConfig(StrictModel):
     """Configuración del proveedor TTS de un canal."""
 
@@ -825,6 +872,10 @@ class TTSConfig(StrictModel):
     chunk_words_range: tuple[int, int] | None = None
     dialogue_speed_factor: float = Field(default=1.0, ge=0.85, le=1.15)
     kokoro: KokoroVoiceConfig | None = None
+    punchline_pause_ms_range: tuple[int, int] | None = None
+    voices_by_gender: dict[Literal["F", "M"], GenderVoices] = Field(default_factory=dict)
+    emotion_prosody: dict[DialogueEmotion, SpeechProsody] = Field(default_factory=dict)
+    age_prosody: dict[CharacterAge, SpeechProsody] = Field(default_factory=dict)
     pronunciation_overrides: dict[NonBlankStr, NonBlankStr] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -838,6 +889,7 @@ class TTSConfig(StrictModel):
             "scene_pause_ms_range",
             "emphasis_pause_ms_range",
             "update_pause_ms_range",
+            "punchline_pause_ms_range",
         ):
             pause_range = getattr(self, field_name)
             if pause_range is not None:
@@ -852,6 +904,8 @@ class TTSConfig(StrictModel):
                 raise ValueError(
                     f"`chunk_words_range` debe cumplir 3 <= min < max <= 60; recibido: {self.chunk_words_range}."
                 )
+        if self.voices_by_gender and set(self.voices_by_gender) != {"F", "M"}:
+            raise ValueError("`voices_by_gender` debe definir los dos géneros: `F` y `M`.")
         return self
 
     @property
@@ -891,6 +945,7 @@ class AudioConfig(StrictModel):
     enable_intro_cta: bool = False
     intro_cta_text: NonBlankStr | None = None
     enable_update_sfx: bool = False
+    enable_card_sfx: bool = False
     dialogue_voice_shift: bool = False
     secondary_voice: NonBlankStr | None = None
     music_style_hint: NonBlankStr | None = None

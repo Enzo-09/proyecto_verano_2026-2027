@@ -46,10 +46,10 @@ SAFE_HOOK = (
     'reunión anual frente a todo el equipo, me dijo: "Eres completamente reemplazable".'
 )
 CLIENT_LIST = (
-    "Saqué el contrato firmado por los tres clientes principales – Sánchez & Asociados, Industrias Valderrama y "
+    "Saqué el contrato firmado por los tres clientes principales – Valdés & Asociados, Industrias Valderrama y "
     "Agropecuaria Los Robles– del archivador digital."
 )
-EMPLOYER = "Trabajé en Sánchez & Asociados casi diez años."
+EMPLOYER = "Trabajé en Valdés & Asociados casi diez años."
 HOUSE = (
     "Mi casa también es antigua; mi abuelo la construyó después de volver del frente y siempre huele a canela y madera vieja."
 )
@@ -96,7 +96,7 @@ def test_employer_listed_as_client_is_detected_without_entity_table() -> None:
     """Caso real: la lista está en la Escena 1 y el empleo se declara recién en la 2."""
     issues = detect_confession_entity_collisions(_script(CLIENT_LIST, EMPLOYER).scenes)
     assert [(i.category, i.scene_id) for i in issues] == [("confession_entity_collision", 1)]
-    assert "Sánchez & Asociados es empleador" in issues[0].message
+    assert "Valdés & Asociados es empleador" in issues[0].message
 
 
 def test_gate_blocks_entity_collision() -> None:
@@ -105,8 +105,8 @@ def test_gate_blocks_entity_collision() -> None:
 
 
 def test_entity_table_provides_the_employer() -> None:
-    cast = _cast(("Sánchez y Asociados", "empleador"))
-    assert find_confession_employers([], cast) == ["Sánchez y Asociados"]
+    cast = _cast(("Valdés y Asociados", "empleador"))
+    assert find_confession_employers([], cast) == ["Valdés y Asociados"]
     assert detect_confession_entity_collisions(_script(CLIENT_LIST).scenes, cast)
     assert not detect_confession_entity_collisions(_script(CLIENT_LIST).scenes)
 
@@ -140,7 +140,7 @@ def test_client_phrasings_that_do_not_collide(text: str) -> None:
 
 
 def test_employer_is_only_the_company_of_the_narrator() -> None:
-    assert find_confession_employers([EMPLOYER]) == ["Sánchez & Asociados"]
+    assert find_confession_employers([EMPLOYER]) == ["Valdés & Asociados"]
     assert not find_confession_employers(
         ["Trabajé en Buenos Aires.", "Mi hermana trabajaba en Grupo Norte.", '"Trabajo en Grupo Norte", me dijo.']
     )
@@ -153,16 +153,16 @@ def test_new_job_after_the_outcome_is_not_the_employer() -> None:
 
 
 def test_same_company_with_other_wording() -> None:
-    assert same_story_entity("Estudio Sánchez", "Sánchez & Asociados")
-    assert same_story_entity("Sánchez y Asociados", "SÁNCHEZ & ASOCIADOS")
-    assert not same_story_entity("Carlos Sánchez", "Sánchez & Asociados")
+    assert same_story_entity("Estudio Valdés", "Valdés & Asociados")
+    assert same_story_entity("Valdés y Asociados", "VALDÉS & ASOCIADOS")
+    assert not same_story_entity("Carlos Sánchez", "Valdés & Asociados")
     assert not same_story_entity("Industrias Vega", "Textiles Vega")
 
 
 def test_entity_table_keeps_one_role_per_name() -> None:
     cast = _cast(
-        ("Estudio Sánchez", "cliente"),
-        ("Sánchez & Asociados", "empleador"),
+        ("Estudio Valdés", "cliente"),
+        ("Valdés & Asociados", "empleador"),
         ("Carlos Sánchez", "cliente"),
         ("Textiles Vega", "cliente"),
     )
@@ -172,7 +172,7 @@ def test_entity_table_keeps_one_role_per_name() -> None:
     }
     cleaned = clean_cast_entities(cast)
     assert [(e.name, e.role) for e in cleaned.entities] == [
-        ("Sánchez & Asociados", "empleador"),
+        ("Valdés & Asociados", "empleador"),
         ("Textiles Vega", "cliente"),
     ]
     assert not find_cast_entity_conflicts(cleaned)
@@ -198,9 +198,9 @@ def test_client_antagonist_is_a_valid_story() -> None:
 
 
 def test_entity_table_reaches_the_writer() -> None:
-    block = format_cast_bible_prompt_block(_cast(("Sánchez & Asociados", "empleador"), ("Textiles Vega", "cliente")))
+    block = format_cast_bible_prompt_block(_cast(("Valdés & Asociados", "empleador"), ("Textiles Vega", "cliente")))
     assert "TABLA DE ENTIDADES" in block
-    assert "empleador: Sánchez & Asociados" in block and "cliente: Textiles Vega" in block
+    assert "empleador: Valdés & Asociados" in block and "cliente: Textiles Vega" in block
     assert "TABLA DE ENTIDADES" not in format_cast_bible_prompt_block(_cast())
 
 
@@ -213,7 +213,7 @@ def test_block_is_retried_when_it_lists_the_employer_as_client() -> None:
 
     assert _issues() == []
     assert _issues(prior_texts=[EMPLOYER]) == ["confession_entity_collision"]
-    assert _issues(cast_bible=_cast(("Sánchez & Asociados", "empleador"))) == ["confession_entity_collision"]
+    assert _issues(cast_bible=_cast(("Valdés & Asociados", "empleador"))) == ["confession_entity_collision"]
 
 
 # --- Relleno ambiental --------------------------------------------------------------------------------
@@ -347,10 +347,10 @@ def _run_gate(script: ScriptDocument, provider: _Provider) -> ScriptDocument:
 def test_stage_repairs_the_three_real_failures() -> None:
     clean_list = "Saqué el contrato firmado por los tres clientes principales del archivador digital."
     provider = _Provider(lambda _kwargs: f"{SAFE_HOOK} {clean_list}")
-    result = _run_gate(_script(f"{HOOK} {CLIENT_LIST}", f"{EMPLOYER} {HOUSE} {WEATHER} Carlos me llamó."), provider)
+    result = _run_gate(_script(f"{HOOK} {CLIENT_LIST}", f"{EMPLOYER} {HOUSE} {WEATHER} Carlos, mi jefe, me llamó."), provider)
     assert [sc.narration_text for sc in result.scenes] == [
         f"{SAFE_HOOK} {clean_list}",
-        f"{EMPLOYER} Era viernes por la mañana. Carlos me llamó.",
+        f"{EMPLOYER} Era viernes por la mañana. Carlos, mi jefe, me llamó.",
     ]
     assert [call["operation"] for call in provider.calls if "operation" in call] in ([], ["repair_scene_1"])
     assert len(provider.calls) == 1, "La cita y el relleno puro se corrigen sin llamar al modelo"

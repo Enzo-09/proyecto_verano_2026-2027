@@ -155,6 +155,10 @@ class _FakeBackend:
         if json_schema is ContemporaryConfessionOutline:
             content = ContemporaryConfessionOutline.model_validate(
                 {
+                    "protagonist_name": "Martín",
+                    "protagonist_gender": "M",
+                    "antagonist_name": "Valeria",
+                    "antagonist_gender": "F",
                     "working_topic": "Mi novia me engañó en un hotel",
                     "setting": "Departamento en la ciudad, este año",
                     "core_angle": "Un contador descubre una reserva",

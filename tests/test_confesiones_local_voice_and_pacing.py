@@ -74,13 +74,14 @@ def _words(text: str) -> list[str]:
 
 def test_channel_yaml_validates_and_uses_requested_ranges(channel: ChannelConfig) -> None:
     tts = channel.tts
-    assert tts.sentence_pause_ms_range == (180, 260)
-    assert tts.emphasis_pause_ms_range == (320, 420)
-    assert tts.paragraph_pause_ms_range == tts.update_pause_ms_range == (450, 600)
+    assert tts.sentence_pause_ms_range == (220, 300)
+    assert tts.emphasis_pause_ms_range == (380, 480)
+    assert tts.paragraph_pause_ms_range == tts.punchline_pause_ms_range == (550, 700)
+    assert tts.update_pause_ms_range == (600, 700)
     assert tts.chunk_words_range == (12, 22)
     assert tts.kokoro is not None
     for speed in (tts.speed, tts.kokoro.speed):
-        assert 1.04 <= speed <= 1.10
+        assert 1.0 <= speed <= 1.04
     # Ida y vuelta por JSON, como al guardar `00_job_config.json`
     assert ChannelConfig.model_validate(channel.model_dump(mode="json")) == channel
 
@@ -108,9 +109,9 @@ def test_local_voice_applies_only_when_kokoro_has_no_explicit_voice(channel: Cha
     spec = "blend:em_alex=0.65,im_nicola=0.35"
     assert channel.tts.effective_voice == channel.tts.voice == "es-MX-JorgeNeural"
     local = channel.tts.model_copy(update={"provider": "kokoro"})
-    assert (local.effective_voice, local.effective_speed) == (spec, 1.08)
+    assert (local.effective_voice, local.effective_speed) == (spec, 1.03)
     picked = local.model_copy(update={"voice": "em_santa"})  # elegida a mano en el Studio
-    assert (picked.effective_voice, picked.effective_speed) == ("em_santa", 1.05)
+    assert (picked.effective_voice, picked.effective_speed) == ("em_santa", 1.0)
 
 
 def test_new_fields_do_not_invalidate_existing_jobs(tmp_path: Path, channel: ChannelConfig) -> None:
@@ -180,7 +181,7 @@ def test_pauses_depend_on_narrative_role(channel: ChannelConfig) -> None:
         "Dejé las llaves sobre la mesa.\n\n"
         "Actualización: me llamó tres semanas después."
     )
-    normal, emphasis, paragraph = range(180, 261), range(320, 421), range(450, 601)
+    normal, emphasis, paragraph = range(220, 301), range(380, 481), range(550, 701)
     for fragment, expected in {
         "Abrí la puerta.": normal,
         "Ella estaba sentada.": emphasis,  # entra al diálogo
@@ -196,9 +197,9 @@ def test_pauses_depend_on_narrative_role(channel: ChannelConfig) -> None:
 
 def test_quoted_word_is_not_dialogue_and_open_quote_keeps_normal_pause(channel: ChannelConfig) -> None:
     irony = 'Recordaba las llamadas "urgentes" con la consultora. Nadie preguntó nada.'
-    assert 180 <= _pause_after(irony, "consultora.", channel.tts) <= 260
+    assert 220 <= _pause_after(irony, "consultora.", channel.tts) <= 300
     inside = '"¿Dónde estás? Necesito hablar contigo", dijo sin rodeos.'
-    assert 180 <= _pause_after(inside, "estás?", channel.tts) <= 260
+    assert 220 <= _pause_after(inside, "estás?", channel.tts) <= 300
 
 
 def test_legacy_audiobook_pacing_is_unchanged_without_new_fields() -> None:
@@ -446,9 +447,9 @@ def test_audition_presets_match_request_and_paste_into_channel_yaml(channel: Cha
         raw["tts_provider"] = "kokoro"
         tts = ChannelConfig.model_validate(raw).tts
         assert tts.effective_voice == audition.build_preset_voice(preset, channel).voice_spec
-    # El YAML del canal ya trae la voz de `preset_c`
+    # El YAML del canal ya trae la voz de `preset_c`, a un ritmo más pausado
     chosen = audition.build_preset_voice(presets["preset_c"], channel)
-    assert isinstance(channel.tts.kokoro, KokoroVoiceConfig) and chosen == channel.tts.kokoro
+    assert isinstance(channel.tts.kokoro, KokoroVoiceConfig) and chosen.model_copy(update={"speed": 1.03}) == channel.tts.kokoro
 
 
 def test_excerpt_respects_budget_and_adds_a_complete_quote() -> None:
